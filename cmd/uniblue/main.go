@@ -43,6 +43,7 @@ import (
 	"github.com/karalabe/uniblue/internal/cve"
 	"github.com/karalabe/uniblue/internal/notify"
 	"github.com/karalabe/uniblue/internal/oui"
+	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/server"
@@ -153,47 +154,19 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 
-	snap, profiles, rawFindings, devChildren, report, err := executeCycleDetailed(ctx, cfg, checkList, nil, nil)
+	cycle, err := executeCycle(ctx, cfg, checkList, nil, nil, !*noCVE)
 	if err != nil {
 		return err
 	}
-
-	// Optionally correlate detected software against the local offline CVE
-	// cache when synced, plus collect high-profile target velocity signals for
-	// the 3-lane action queue without altering finding severities.
-	var exactCVEs, potentialCVEs []cve.ProductSummary
-	var rawCVEMatches []cve.Match
-	var targetSignals []blast.TargetSignal
-	cveLoaded := false
-	if !*noCVE {
-		if matches, signals, err := localCVEMatchesAndSignals(cfg, snap, profiles); err == nil {
-			cveLoaded = true
-			rawCVEMatches = matches
-			targetSignals = signals
-			for _, s := range cve.RollupMatches(matches) {
-				if s.Confidence == cve.ConfidenceExact {
-					exactCVEs = append(exactCVEs, s)
-				} else {
-					potentialCVEs = append(potentialCVEs, s)
-				}
-			}
-		}
-	}
-	ctrlHost := ""
-	if u, err := url.Parse(cfg.UniFi.URL); err == nil {
-		ctrlHost = u.Hostname()
-	}
-	blastProfiles := server.AppendDeviceChildProfiles(snap, profiles, devChildren)
-	blastRep, _ := server.EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, cfg.Network, checkList, rawCVEMatches, targetSignals, ctrlHost)
 
 	if *saveState {
 		if !cfg.State.ExplicitPath {
 			warnLegacyCWDState(slog.New(slog.NewTextHandler(stderr, nil)), cfg.State.Path)
 		}
 		prev, _ := risk.LoadState(cfg.State.Path)
-		probedKeys := probedHostKeys(profiles)
-		st := risk.BuildStateWithPrev(prev, snap, report, cfg.Network, probedKeys)
-		_, _, _, st.Actions, st.ActionLastSeen, st.ActionPeakAt, st.CarriedActions, st.ActionAssets, st.KnownClientIPs = risk.ComputeActionDiff(prev, snap, server.ActionAlertsFromBlast(blastRep.Actions), probedKeys, cveLoaded)
+		probedKeys := probedHostKeys(cycle.profiles)
+		st := risk.BuildStateWithPrev(prev, cycle.snap, cycle.report, cycle.netCfg, probedKeys)
+		_, _, _, st.Actions, st.ActionLastSeen, st.ActionPeakAt, st.CarriedActions, st.ActionAssets, st.KnownClientIPs = risk.ComputeActionDiff(prev, cycle.snap, server.ActionAlertsFromBlast(cycle.blast.Actions), probedKeys, cycle.cveLoaded)
 		if err := risk.SaveState(cfg.State.Path, st); err != nil {
 			return err
 		}
@@ -201,17 +174,17 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 
 	if *jsonOut {
 		return writeJSON(stdout, map[string]any{
-			"report":           report,
-			"blast":            blastRep,
-			"profiles":         profiles,
-			"service_coverage": probe.ComputeServiceCoverage(profiles),
-			"cve_correlated":   cveLoaded,
-			"exact_cves":       exactCVEs,
-			"potential_cves":   potentialCVEs,
+			"report":           cycle.report,
+			"blast":            cycle.blast,
+			"profiles":         cycle.profiles,
+			"service_coverage": probe.ComputeServiceCoverage(cycle.profiles),
+			"cve_correlated":   cycle.cveLoaded,
+			"exact_cves":       cycle.exactCVEs,
+			"potential_cves":   cycle.potentialCVEs,
 		})
 	}
-	printReport(stdout, snap, report, &blastRep, profiles, exactCVEs, potentialCVEs, cveLoaded)
-	printLocalSSHKeyAudit(stdout, profiles)
+	printReport(stdout, cycle.snap, cycle.report, cycle.blast, cycle.profiles, cycle.exactCVEs, cycle.potentialCVEs, cycle.cveLoaded)
+	printLocalSSHKeyAudit(stdout, cycle.profiles)
 	return nil
 }
 
@@ -239,14 +212,7 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	ctrl, err := unifi.New(cfg.UniFi)
-	if err != nil {
-		return err
-	}
-	if err := ctrl.Login(ctx); err != nil {
-		return err
-	}
-	snap, err := ctrl.FetchSnapshot(ctx)
+	snap, netCfg, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -255,7 +221,7 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	activeChecks := list
 	var profiles []probe.HostProfile
 	if !*noProbe {
-		fp := newSiteFingerprinter(mergePorts(cfg.Scan.Ports, list), cfg.Scan, cfg.Network.ExcludedSet(), snap)
+		fp := newSiteFingerprinter(mergePorts(cfg.Scan.Ports, list), cfg.Scan, netCfg.ExcludedSet(), snap)
 		if err := fp.SetSSHKeyAudit(cfg.Scan.SSHKeyAudit); err != nil {
 			return err
 		}
@@ -276,13 +242,13 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 			profiles = append(profiles, probe.HostProfile{Client: cl})
 		}
 	}
-	children := enrichSiteAndProfiles(snap, profiles, cfg.Network)
+	children := enrichSiteAndProfiles(snap, profiles, netCfg)
 	profiles = server.AppendDeviceChildProfiles(snap, profiles, children)
 	ctrlURL, err := url.Parse(cfg.UniFi.URL)
 	if err != nil {
 		return err
 	}
-	in := blast.Input{Snapshot: snap, Profiles: profiles, NetCfg: cfg.Network, ControllerHost: ctrlURL.Hostname()}
+	in := blast.Input{Snapshot: snap, Profiles: profiles, NetCfg: netCfg, ControllerHost: ctrlURL.Hostname()}
 	if *compromise != "" {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -303,7 +269,7 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return err
 	}
 	findings = append(findings, checks.FindingsFromProfiles(profiles, findings)...)
-	base := risk.Evaluate(snap, findings, cfg.Network, profiles...)
+	base := risk.Evaluate(snap, findings, netCfg, profiles...)
 	in.Findings, in.Checks = findings, list
 	in.Isolation, in.SwitchPorts = base.Isolation, base.SwitchPorts
 	if !*noCVE {
@@ -315,7 +281,7 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		}
 	}
 	var warnings []string
-	in.Assets, warnings = classify.ResolveAssets(snap, profiles, cfg.Network.Assets)
+	in.Assets, warnings = classify.ResolveAssets(snap, profiles, netCfg.Assets)
 	for _, msg := range warnings {
 		fmt.Fprintln(stderr, msg)
 	}
@@ -588,19 +554,8 @@ func runWatch(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		cfg:    cfg,
 		minSev: minSev,
 		logger: logger,
-		scanBlastFn: func(ctx context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, *blast.Report, bool, error) {
-			snap, profiles, rawFindings, children, report, err := executeCycleDetailed(ctx, cfg, checkList, session.lastSnap, session.prevState)
-			if err != nil {
-				return nil, nil, risk.Report{}, nil, false, err
-			}
-			matches, signals, cveErr := localCVEMatchesAndSignals(cfg, snap, profiles)
-			blastProfiles := server.AppendDeviceChildProfiles(snap, profiles, children)
-			ctrlHost := ""
-			if u, err := url.Parse(cfg.UniFi.URL); err == nil {
-				ctrlHost = u.Hostname()
-			}
-			blastRep, _ := server.EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, cfg.Network, checkList, matches, signals, ctrlHost)
-			return snap, profiles, report, &blastRep, cveErr == nil, nil
+		scanFn: func(ctx context.Context) (*scanResult, error) {
+			return executeCycle(ctx, cfg, checkList, session.lastSnap, session.prevState, true)
 		},
 		sendFn:       notifier.Send,
 		sendWithIDFn: notifier.SendWithID,
@@ -609,18 +564,20 @@ func runWatch(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	}
 
 	// Run one pass immediately, then repeat on a ticker until cancelled.
-	session.runCycle(ctx)
-
+	if err := session.runCycle(ctx); err != nil {
+		return err
+	}
 	ticker := time.NewTicker(cfg.Scan.Interval)
 	defer ticker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("stopping uniblue watch")
 			return nil
 		case <-ticker.C:
-			session.runCycle(ctx)
+			if err := session.runCycle(ctx); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -643,8 +600,7 @@ type watchSession struct {
 
 	// Injectable scan, notification, and state-persistence hooks wired to live
 	// implementations in runWatch and stubbed in unit tests.
-	scanBlastFn  func(ctx context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, *blast.Report, bool, error)
-	scanFn       func(ctx context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, error)
+	scanFn       func(ctx context.Context) (*scanResult, error)
 	sendFn       func(ctx context.Context, site string, diff risk.Diff) error
 	sendWithIDFn func(ctx context.Context, id, site string, diff risk.Diff) error
 	loadFn       func(path string) (*risk.State, error)
@@ -703,51 +659,43 @@ func watchDiffFingerprint(site string, diff risk.Diff) string {
 // stable fingerprinted webhook ID across retries, and advances the in-memory
 // baseline only after notifications succeed (retaining it even if disk save
 // fails so I/O errors cannot cause repeated alert storms).
-func (w *watchSession) runCycle(ctx context.Context) {
+func (w *watchSession) runCycle(ctx context.Context) error {
 	if !w.stateLoaded {
 		prev, err := w.loadFn(w.cfg.State.Path)
 		if err != nil {
 			w.logger.Error("failed to load previous state", "err", err)
-			return
+			return nil
 		}
 		w.prevState = prev
 		w.stateLoaded = true
 	}
 
-	var (
-		snap       *unifi.Snapshot
-		profiles   []probe.HostProfile
-		report     risk.Report
-		blastRep   *blast.Report
-		cveMatched bool
-		err        error
-	)
-	if w.scanBlastFn != nil {
-		snap, profiles, report, blastRep, cveMatched, err = w.scanBlastFn(ctx)
-	} else {
-		snap, profiles, report, err = w.scanFn(ctx)
-	}
+	cycle, err := w.scanFn(ctx)
 	if err != nil {
+		if errors.Is(err, errLoadOverrides) {
+			return err
+		}
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		w.logger.Error("scan cycle failed", "err", err)
-		return
+		return nil
 	}
 
+	snap, report := cycle.snap, cycle.report
 	if preserveUnavailableWatchTelemetry(w.lastSnap, snap) {
-		report = mergePreservedWatchPosture(snap, report, w.cfg.Network)
+		report = mergePreservedWatchPosture(snap, report, cycle.netCfg)
 	}
 	w.lastSnap = cloneWatchTelemetrySnapshot(snap)
 
 	if w.prevState.NeedsScoringRebaseline() {
 		w.logger.Info("upgrading scoring baseline silently", "version", risk.CurrentScoringVersion)
 	}
-	probedKeys := probedHostKeys(profiles)
-	diff := risk.ComputeDiffWithProbed(w.prevState, snap, report, w.cfg.Network, probedKeys)
-	nextState := risk.BuildStateWithPrev(w.prevState, snap, report, w.cfg.Network, probedKeys)
-	if blastRep != nil {
-		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = server.ApplyBlastActionsToDiff(&diff, w.prevState, snap, *blastRep, probedKeys, nil, cveMatched)
+	probedKeys := probedHostKeys(cycle.profiles)
+	diff := risk.ComputeDiffWithProbed(w.prevState, snap, report, cycle.netCfg, probedKeys)
+	nextState := risk.BuildStateWithPrev(w.prevState, snap, report, cycle.netCfg, probedKeys)
+	if cycle.blast != nil {
+		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = server.ApplyBlastActionsToDiff(&diff, w.prevState, snap, *cycle.blast, probedKeys, nil, cycle.cveLoaded)
 	}
 	w.logger.Info("scan cycle complete",
 		"new_actions", len(diff.NewActions),
@@ -777,7 +725,7 @@ func (w *watchSession) runCycle(ctx context.Context) {
 		}
 		if sendErr != nil {
 			w.logger.Error("failed to send notification; preserving previous baseline for retry", "err", sendErr)
-			return
+			return nil
 		}
 		w.pendingWebhookID = ""
 		w.pendingWebhookKey = ""
@@ -794,6 +742,7 @@ func (w *watchSession) runCycle(ctx context.Context) {
 	if err := w.saveFn(w.cfg.State.Path, nextState); err != nil {
 		w.logger.Error("failed to persist state; retaining updated baseline in memory", "path", w.cfg.State.Path, "err", err)
 	}
+	return nil
 }
 
 // preserveUnavailableWatchTelemetry carries forward last-known SecuritySettings,
@@ -1259,11 +1208,53 @@ func reportUnevaluableCheckHints(stderr io.Writer, list []*checks.Check, target 
 	}
 }
 
-// executeCycle runs one end-to-end UniFi snapshot, host fingerprinting pass,
-// declarative check sweep, and blast-radius risk evaluation.
-func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.Check) (*unifi.Snapshot, []probe.HostProfile, risk.Report, error) {
-	prev, _ := risk.LoadState(cfg.State.Path)
-	return executeCycleWithPrev(ctx, cfg, checkList, nil, prev)
+// A scanResult keeps the evaluated snapshot and its effective configuration
+// together so reporting, notifications, and baseline updates use the same rules.
+type scanResult struct {
+	snap          *unifi.Snapshot
+	netCfg        config.NetworkConfig
+	profiles      []probe.HostProfile
+	report        risk.Report
+	blast         *blast.Report
+	exactCVEs     []cve.ProductSummary
+	potentialCVEs []cve.ProductSummary
+	cveLoaded     bool
+}
+
+// errLoadOverrides distinguishes invalid local policy from a transient scan failure in watch mode.
+var errLoadOverrides = errors.New("load network overrides")
+
+// loadEffectiveNetworkConfig resolves both sources of owner decisions against
+// the current snapshot. Watch reads the sidecar anew on each scan.
+func loadEffectiveNetworkConfig(cfg *config.Config, snap *unifi.Snapshot) (config.NetworkConfig, overrides.Merged, error) {
+	var ui overrides.File
+	if cfg.State.Path != "" {
+		var err error
+		ui, err = overrides.LoadFile(overrides.SidecarPath(cfg.State.Path))
+		if err != nil {
+			return config.NetworkConfig{}, overrides.Merged{}, fmt.Errorf("%w: %w", errLoadOverrides, err)
+		}
+	}
+	merged := overrides.Merge(cfg, ui, overrides.AliasesFromSnapshot(snap))
+	return overrides.EffectiveNetworkConfig(cfg.Network, merged), merged, nil
+}
+
+// fetchConfiguredSnapshot pairs the freshly fetched inventory with its location
+// and asset rules before any CLI consumer starts probing or reporting.
+func fetchConfiguredSnapshot(ctx context.Context, cfg *config.Config) (*unifi.Snapshot, config.NetworkConfig, error) {
+	ctrl, err := unifi.New(cfg.UniFi)
+	if err != nil {
+		return nil, config.NetworkConfig{}, err
+	}
+	snap, err := ctrl.FetchSnapshot(ctx)
+	if err != nil {
+		return nil, config.NetworkConfig{}, err
+	}
+	netCfg, _, err := loadEffectiveNetworkConfig(cfg, snap)
+	if err != nil {
+		return nil, config.NetworkConfig{}, err
+	}
+	return snap, netCfg, nil
 }
 
 // watchAuditedSSHHostKeys caches opt-in SSH key audit outcomes for unchanged
@@ -1271,33 +1262,15 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 // sending repeat PK_OK queries.
 var watchAuditedSSHHostKeys = new(probe.SSHKeyAuditCache)
 
-// executeCycleWithPrev runs executeCycleDetailed using caller-provided previous
-// snapshot and baseline state, returning only the snapshot, host profiles, and
-// scored risk report.
-func executeCycleWithPrev(ctx context.Context, cfg *config.Config, checkList []*checks.Check, prevSnap *unifi.Snapshot, prev *risk.State) (*unifi.Snapshot, []probe.HostProfile, risk.Report, error) {
-	snap, profiles, _, _, report, err := executeCycleDetailed(ctx, cfg, checkList, prevSnap, prev)
-	return snap, profiles, report, err
-}
-
-// executeCycleDetailed executes one complete UniFi fetch, telemetry fallback,
-// host fingerprinting sweep, site/bridge/flow enrichment, declarative check
-// run, SSH host-key comparison, profile-finding merge, and risk evaluation. It
-// also returns the raw observed findings and UniFi-device children needed for
-// counterfactual blast-radius analysis.
-func executeCycleDetailed(ctx context.Context, cfg *config.Config, checkList []*checks.Check, prevSnap *unifi.Snapshot, prev *risk.State) (*unifi.Snapshot, []probe.HostProfile, []checks.Finding, map[string][]probe.ChildDevice, risk.Report, error) {
+// executeCycle evaluates findings and blast radius from one snapshot and one
+// set of overrides, preserving unavailable telemetry from the previous scan.
+func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.Check, prevSnap *unifi.Snapshot, prev *risk.State, includeCVE bool) (*scanResult, error) {
 	if prev == nil {
 		prev, _ = risk.LoadState(cfg.State.Path)
 	}
-	ctrl, err := unifi.New(cfg.UniFi)
+	snap, netCfg, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
-		return nil, nil, nil, nil, risk.Report{}, err
-	}
-	if err := ctrl.Login(ctx); err != nil {
-		return nil, nil, nil, nil, risk.Report{}, err
-	}
-	snap, err := ctrl.FetchSnapshot(ctx)
-	if err != nil {
-		return nil, nil, nil, nil, risk.Report{}, err
+		return nil, err
 	}
 	preserveUnavailableWatchTelemetry(prevSnap, snap)
 
@@ -1305,9 +1278,9 @@ func executeCycleDetailed(ctx context.Context, cfg *config.Config, checkList []*
 	// community checks so dropping a YAML check into checks/ works automatically.
 	scanPorts := mergePorts(cfg.Scan.Ports, checkList)
 
-	fp := newSiteFingerprinter(scanPorts, cfg.Scan, cfg.Network.ExcludedSet(), snap)
+	fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap)
 	if err := fp.SetSSHKeyAudit(cfg.Scan.SSHKeyAudit); err != nil {
-		return nil, nil, nil, nil, risk.Report{}, err
+		return nil, err
 	}
 	if prev != nil {
 		fp.SetPreviousSSHHostKeys(prev.SSHHostKeys)
@@ -1319,17 +1292,17 @@ func executeCycleDetailed(ctx context.Context, cfg *config.Config, checkList []*
 	fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, checkList, snap.PortHintsByIP()))
 	profiles := fp.FingerprintAll(ctx, snap.Clients)
 	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, nil, risk.Report{}, err
+		return nil, err
 	}
 
 	// Attach owner-supplied site supplement, bridge/NVR inventories, and passive
 	// service/flow records through the same helper used across all CLI modes.
-	devChildren := enrichSiteAndProfiles(snap, profiles, cfg.Network)
+	devChildren := enrichSiteAndProfiles(snap, profiles, netCfg)
 
 	runner := checks.NewRunner(checkList, cfg.Scan.Concurrency)
 	rawFindings := runner.RunAll(ctx, profiles)
 	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, nil, risk.Report{}, err
+		return nil, err
 	}
 
 	// Attach SSH host-key change and reuse signals onto profiles first so
@@ -1338,9 +1311,40 @@ func executeCycleDetailed(ctx context.Context, cfg *config.Config, checkList []*
 	keys := prev.CompareSSHHostKeys(profiles)
 	rawFindings = append(rawFindings, checks.FindingsFromProfiles(profiles, rawFindings)...)
 
-	report := risk.Evaluate(snap, rawFindings, cfg.Network, profiles...)
+	report := risk.Evaluate(snap, rawFindings, netCfg, profiles...)
 	report.SSHHostKeys = keys
-	return snap, profiles, rawFindings, devChildren, report, nil
+
+	// Optionally correlate detected software against the local offline CVE
+	// cache when synced, plus collect high-profile target velocity signals for
+	// the 3-lane action queue without altering finding severities.
+	var exactCVEs, potentialCVEs []cve.ProductSummary
+	var rawCVEMatches []cve.Match
+	var targetSignals []blast.TargetSignal
+	cveLoaded := false
+	if includeCVE {
+		if matches, signals, err := localCVEMatchesAndSignals(cfg, snap, profiles); err == nil {
+			cveLoaded = true
+			rawCVEMatches = matches
+			targetSignals = signals
+			for _, s := range cve.RollupMatches(matches) {
+				if s.Confidence == cve.ConfidenceExact {
+					exactCVEs = append(exactCVEs, s)
+				} else {
+					potentialCVEs = append(potentialCVEs, s)
+				}
+			}
+		}
+	}
+	ctrlHost := ""
+	if u, err := url.Parse(cfg.UniFi.URL); err == nil {
+		ctrlHost = u.Hostname()
+	}
+	blastProfiles := server.AppendDeviceChildProfiles(snap, profiles, devChildren)
+	blastRep, _ := server.EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, checkList, rawCVEMatches, targetSignals, ctrlHost)
+	return &scanResult{
+		snap: snap, netCfg: netCfg, profiles: profiles, report: report, blast: &blastRep,
+		exactCVEs: exactCVEs, potentialCVEs: potentialCVEs, cveLoaded: cveLoaded,
+	}, nil
 }
 
 // siteSubnets parses all configured IPv4 and IPv6 network prefixes from snap so
@@ -2501,14 +2505,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	ctrl, err := unifi.New(cfg.UniFi)
-	if err != nil {
-		return err
-	}
-	if err := ctrl.Login(ctx); err != nil {
-		return err
-	}
-	snap, err := ctrl.FetchSnapshot(ctx)
+	snap, netCfg, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -2522,13 +2519,13 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 	if !*noProbe {
 		scanPorts := mergePorts(cfg.Scan.Ports, checkList)
-		fp := newSiteFingerprinter(scanPorts, cfg.Scan, cfg.Network.ExcludedSet(), snap)
+		fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap)
 		fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, checkList, snap.PortHintsByIP()))
 		profiles = fp.FingerprintAll(ctx, snap.Clients)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		devChildren = enrichSiteAndProfiles(snap, profiles, cfg.Network)
+		devChildren = enrichSiteAndProfiles(snap, profiles, netCfg)
 		runner := checks.NewRunner(checkList, cfg.Scan.Concurrency)
 		rawFindings = runner.RunAll(ctx, profiles)
 		if err := ctx.Err(); err != nil {
@@ -2543,7 +2540,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		for i, cl := range snap.Clients {
 			profiles[i] = probe.HostProfile{Client: cl}
 		}
-		devChildren = enrichSiteAndProfiles(snap, profiles, cfg.Network)
+		devChildren = enrichSiteAndProfiles(snap, profiles, netCfg)
 		var observeChecks []*checks.Check
 		for _, c := range checkList {
 			if c.Probe.Type == "observe" {
@@ -2565,7 +2562,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return err
 	}
 	classes := classifier.ClassifyAll(snap, profiles)
-	model := topology.Build(snap, classes, cfg.Network)
+	model := topology.Build(snap, classes, netCfg)
 
 	if *jsonOut {
 		return writeJSON(stdout, model)
@@ -2574,7 +2571,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		// Assemble a full StateSnapshot (risk report, optional local CVE rollup,
 		// enriched client views, device children, and blast-radius assessment) so
 		// the static offline HTML export matches the live web dashboard.
-		report := risk.Evaluate(snap, rawFindings, cfg.Network, profiles...)
+		report := risk.Evaluate(snap, rawFindings, netCfg, profiles...)
 		var exactCVEs, potentialCVEs []cve.ProductSummary
 		var exportCVEs []cve.Match
 		var exportSignals []blast.TargetSignal
@@ -2624,14 +2621,14 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			clientViews = append(clientViews, cv)
 		}
 		now := time.Now().UTC()
-		viewModel := server.BuildPresentationModel(snap, report, model, clientViews, exactCVEs, potentialCVEs, profiles)
+		viewModel := server.BuildPresentationModel(snap, report, netCfg, model, clientViews, exactCVEs, potentialCVEs, profiles)
 		server.AttachDeviceChildren(viewModel, devChildren)
 		ctrlHost := ""
 		if u, err := url.Parse(cfg.UniFi.URL); err == nil {
 			ctrlHost = u.Hostname()
 		}
 		blastProfiles := server.AppendDeviceChildProfiles(snap, profiles, devChildren)
-		blastRep, infraReps := server.EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, cfg.Network, checkList, exportCVEs, exportSignals, ctrlHost)
+		blastRep, infraReps := server.EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, checkList, exportCVEs, exportSignals, ctrlHost)
 		server.AttachBlast(viewModel, blastRep, infraReps)
 		stateSnap := server.StateSnapshot{
 			StartedAt:      now,
@@ -2798,19 +2795,12 @@ func runPorts(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	ctrl, err := unifi.New(cfg.UniFi)
-	if err != nil {
-		return err
-	}
-	if err := ctrl.Login(ctx); err != nil {
-		return err
-	}
-	snap, err := ctrl.FetchSnapshot(ctx)
+	snap, netCfg, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}
 
-	report := risk.Evaluate(snap, nil, cfg.Network)
+	report := risk.Evaluate(snap, nil, netCfg)
 	var portFindings []checks.Finding
 	for _, f := range report.Findings {
 		if strings.HasPrefix(f.CheckID, "UB-UNIFI-PORT-") {

@@ -7,12 +7,68 @@
 package risk
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/karalabe/uniblue/internal/checks"
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/unifi"
 )
+
+// TestIndoorPerimeterOverride checks both ends of an overridden feeder cable
+// and the independently exposed jacks on the indoor switch.
+func TestIndoorPerimeterOverride(t *testing.T) {
+	const core, shed, ap = "00:00:5e:00:53:01", "00:00:5e:00:53:02", "00:00:5e:00:53:03"
+	snap := &unifi.Snapshot{
+		Devices: []unifi.Device{
+			{Name: "Core", MAC: core, Ports: []unifi.SwitchPort{{PortIdx: 1}, {PortIdx: 2}}},
+			{Name: "Detached Shed Switch", MAC: shed, UplinkMAC: core, UplinkPort: 1, Ports: []unifi.SwitchPort{
+				{PortIdx: 1, Enabled: true}, {PortIdx: 2, Enabled: true, Up: true},
+				{PortIdx: 3, Enabled: true, Up: true}, {PortIdx: 4, Enabled: true, Up: true},
+			}},
+			{Name: "Garage AP", MAC: ap, UplinkMAC: core, UplinkPort: 2},
+		},
+		Clients: []unifi.Client{{Name: "Camera", SwitchMAC: shed, SwitchPort: 3}},
+	}
+	cfg := config.NetworkConfig{
+		InternalDevices: []string{" detached SHED switch ", "0000.5e00.5303"},
+		PhysicalPorts:   []config.PhysicalPortRule{{Device: shed, Port: 4, Zone: "external"}},
+	}
+	views, findings, notes := AnalyzeSwitchPorts(snap, cfg, nil, nil)
+	if len(views) != 2 || views[0].MAC != core || views[1].ExternalDevice || views[1].ZoneSource != "config" {
+		t.Fatalf("unexpected indoor device placement: %+v", views)
+	}
+	for _, p := range views[0].Ports {
+		if p.Zone != "uplink" {
+			t.Errorf("indoor feeder %d classified as %s", p.PortIdx, p.Zone)
+		}
+	}
+	var exposed []int
+	for _, f := range findings {
+		if f.CheckID == "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
+			t.Errorf("indoor socket reported as exposed: %+v", f)
+		}
+		if f.CheckID == "UB-UNIFI-PORT-EXT-UNRESTRICTED" {
+			exposed = append(exposed, f.Port)
+		}
+	}
+	if !slices.Equal(exposed, []int{3, 4}) || views[1].Ports[0].Zone != "internal" {
+		t.Errorf("exposed ports = %v, shed ports = %+v", exposed, views[1].Ports)
+	}
+	for _, d := range snap.Devices[1:] {
+		if !slices.ContainsFunc(notes, func(n PostureNote) bool {
+			return n.Severity == checks.SeverityInfo && n.Title == "Physical location override: "+d.Name+" treated as indoor"
+		}) {
+			t.Errorf("missing indoor override note for %s", d.Name)
+		}
+	}
+	cfg.ExternalDevices = []string{shed}
+	snap.Devices = append(snap.Devices, unifi.Device{Name: "Garden AP", MAC: "00:00:5e:00:53:04", UplinkMAC: core, UplinkPort: 2})
+	views, _, _ = AnalyzeSwitchPorts(snap, cfg, nil, nil)
+	if !views[0].ExternalDevice || views[0].ZoneSource != "config" || views[1].Ports[1].Zone != "external_uplink" {
+		t.Fatalf("explicit exterior placement or shared outdoor feeder lost: %+v", views)
+	}
+}
 
 // TestAnalyzeSwitchPortsExternalDeviceAndFeederTracing verifies external switch
 // sorting, LLDP feeder cable tracing, and exterior port security findings.

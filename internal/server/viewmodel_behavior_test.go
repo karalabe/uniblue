@@ -51,7 +51,7 @@ func TestSkippedHostAndZeroScannedAt(t *testing.T) {
 		{Client: snap.Clients[2], LastScannedAt: &now},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, nil, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
 
 	excl := pm.Entities["host:11:11:11:11:00:01"]
 	if excl == nil || !excl.Skipped || excl.SkipReason == "" || excl.StateLabel != "Excluded" {
@@ -96,7 +96,7 @@ func TestUniFiDeviceFirmwareCVEsAttached(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, nil, nil, exact, pot, nil)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, nil, exact, pot, nil)
 	gw := pm.Entities["dev:aa:00:00:00:00:01"]
 	if gw == nil || gw.State != VerdictExposed || gw.ExactCVECount != 2 || gw.PotCVECount != 1 {
 		t.Fatalf("expected gateway dev entity to be Exposed with 2 exact and 1 potential CVE, got %+v", gw)
@@ -174,7 +174,7 @@ func TestUnauthorizedMACPortFindingResolutionAndFallback(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
 
 	portEnt := pm.Entities["port:aa:00:00:00:00:02/3"]
 	if portEnt == nil || portEnt.State != VerdictExposed || portEnt.MaxSeverity != "critical" {
@@ -240,7 +240,7 @@ func TestUnscannedHostWithPlacementReviewStaysUnknown(t *testing.T) {
 		{Client: snap.Clients[0], Class: classify.Result{Category: classify.CategoryCamera, Role: "Camera"}, LastScannedAt: nil},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, topo, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, topo, clientViews, nil, nil, nil)
 	cam := pm.Entities["host:22:22:22:22:22:01"]
 	if cam == nil || cam.State != VerdictUnknown {
 		t.Fatalf("expected unscanned host with placement review to stay VerdictUnknown, got %+v", cam)
@@ -275,7 +275,7 @@ func TestUnassignedNetworkHostsAppearInLogicalLanes(t *testing.T) {
 		{Client: snap.Clients[1], LastScannedAt: &now},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, topo, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, topo, clientViews, nil, nil, nil)
 	totalInLanes := 0
 	unassignedFound := 0
 	for _, lane := range pm.Logical {
@@ -333,7 +333,7 @@ func TestHostScopedUniFiFindingsAttachToHostNotGateway(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
 	host := pm.Entities["host:44:44:44:44:44:77"]
 	if host == nil || host.State != VerdictExposed || len(host.Reasons) != 2 {
 		t.Fatalf("expected 2 host-scoped UB-UNIFI-* reasons on host, got %+v", host)
@@ -362,7 +362,7 @@ func TestMultipleGatewayReasonsEmitSeparateQueueItems(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, nil, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, nil, nil, nil, nil)
 	ctrlCount := 0
 	for _, q := range pm.Queue {
 		if q.Category == "controller" {
@@ -390,7 +390,7 @@ func TestMissingWANTelemetryEmitsUnknownCoverageFlow(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, nil, nil, nil, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
 	foundCov := false
 	for _, wf := range pm.WANFlows {
 		if wf.Kind == "coverage" && wf.State == VerdictUnknown {
@@ -443,7 +443,7 @@ func TestWidePortRangeForwardMarksServiceWAN(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
 	ent := pm.Entities["host:55:55:55:55:55:10"]
 	if ent == nil || len(ent.Services) != 2 {
 		t.Fatalf("expected TCP 8080 + wide UDP range chip (2 services), got %+v", ent)
@@ -497,7 +497,7 @@ func TestFirewallPolicyWANFlowRoutingAndHostResolution(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
 	if len(pm.WANFlows) != 1 {
 		t.Fatalf("expected only 1 WANFlow (WAN-LAN, not ISO-LEAK), got %+v", pm.WANFlows)
 	}
@@ -536,7 +536,7 @@ func TestHeadlineNotAllClearWhenUnassessedOrUnexpectedWAN(t *testing.T) {
 	}
 
 	// Case 1: unassessed host with empty queue.
-	pmUnassessed := BuildPresentationModel(snap, risk.Report{}, nil, []ClientView{{Client: snap.Clients[0]}}, nil, nil, nil)
+	pmUnassessed := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: snap.Clients[0]}}, nil, nil, nil)
 	if strings.HasPrefix(pmUnassessed.Headline, "All clear") {
 		t.Fatalf("headline must not say All clear while hosts are unassessed: %q", pmUnassessed.Headline)
 	}
@@ -551,7 +551,7 @@ func TestHeadlineNotAllClearWhenUnassessedOrUnexpectedWAN(t *testing.T) {
 			},
 		},
 	}
-	pmWAN := BuildPresentationModel(snap, repWAN, nil, []ClientView{{Client: snap.Clients[0], LastScannedAt: &now}}, nil, nil, nil)
+	pmWAN := BuildPresentationModel(snap, repWAN, config.NetworkConfig{}, nil, []ClientView{{Client: snap.Clients[0], LastScannedAt: &now}}, nil, nil, nil)
 	if strings.HasPrefix(pmWAN.Headline, "All clear") {
 		t.Fatalf("headline must not say All clear with unexpected WAN forward: %q", pmWAN.Headline)
 	}
@@ -581,7 +581,7 @@ func TestPlacementLookupFallsBackToMACForIPv6OnlyHost(t *testing.T) {
 		{Client: snap.Clients[0], LastScannedAt: &now},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, topo, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, topo, clientViews, nil, nil, nil)
 	cam := pm.Entities["host:88:88:88:88:88:01"]
 	if cam == nil || len(cam.Reasons) != 1 || cam.Reasons[0].Ref != "VLAN-PLACEMENT" {
 		t.Fatalf("expected IPv6-only host to get placement review via MAC fallback, got %+v", cam)
@@ -622,7 +622,7 @@ func TestUnusedPortsCountedOnceWithoutDoubleCounting(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, nil, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, nil, nil, nil, nil)
 	perimItems := 0
 	for _, q := range pm.Queue {
 		if q.Category == "perimeter" {
@@ -671,7 +671,7 @@ func TestQueueSentenceReportsActualCheckFindingCount(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, clientViews, exact, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, exact, nil, nil)
 	if len(pm.Queue) != 1 || !strings.Contains(pm.Queue[0].Sentence, "2 check findings") {
 		t.Fatalf("expected queue sentence to report 2 check findings, got %+v", pm.Queue)
 	}
@@ -701,7 +701,7 @@ func TestUDPForwardServiceChipsAreDeterministicallySorted(t *testing.T) {
 	}
 
 	for run := 0; run < 10; run++ {
-		pm := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, nil)
+		pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
 		ent := pm.Entities["host:aa:bb:cc:dd:ee:01"]
 		if ent == nil || len(ent.Services) != 16 {
 			t.Fatalf("expected 16 UDP services, got %+v", ent)
@@ -735,7 +735,7 @@ func TestServiceChipKeepsHighestSeverityLabel(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
 	ent := pm.Entities["host:aa:bb:cc:dd:ee:02"]
 	if ent == nil || len(ent.Services) != 1 {
 		t.Fatalf("expected 1 service on port 443, got %+v", ent)
@@ -764,7 +764,7 @@ func TestNetIsolatedHonorsTopologyIsolatedVLANs(t *testing.T) {
 		{Client: snap.Clients[0], OpenPorts: []int{80}, LastScannedAt: &now},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, topo, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, topo, clientViews, nil, nil, nil)
 	ent := pm.Entities["host:aa:bb:cc:dd:ee:03"]
 	if ent == nil || len(ent.Services) != 1 || ent.Services[0].Reachable != "vlan-only" {
 		t.Fatalf("expected service on config-isolated IoT VLAN to be vlan-only, got %+v", ent)
@@ -987,7 +987,7 @@ func TestIPv6OnlyHostReceivesAdvisoriesAndClassification(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, nil, clientViews, exact, nil, profiles)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, clientViews, exact, nil, profiles)
 	ent := pm.Entities["host:00:17:88:aa:bb:99"]
 	if ent == nil {
 		t.Fatalf("missing IPv6-only host entity in presentation model")
@@ -1040,7 +1040,7 @@ func TestHostServicesPreservesDistinctProtocolsAcrossAddressFamiliesOnSamePort(t
 		},
 	}
 
-	pm := BuildPresentationModel(snap, risk.Report{}, nil, clientViews, nil, nil, profiles)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, clientViews, nil, nil, profiles)
 	ent := pm.Entities["host:02:aa:bb:cc:dd:44"]
 	if ent == nil {
 		t.Fatal("missing dual-broker entity")
@@ -1098,7 +1098,7 @@ func TestPresentationModelVisibilityForStaleSettings(t *testing.T) {
 		},
 	}
 
-	pm := BuildPresentationModel(snap, report, nil, nil, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, nil, nil, nil, nil)
 	if pm.Visibility == nil {
 		t.Fatal("expected PresentationModel.Visibility to be populated when snap.Visibility is non-nil")
 	}
@@ -1194,7 +1194,7 @@ func TestMixedWideUDPForwardSpecEmitsBothSingleAndRangeChips(t *testing.T) {
 	}
 
 	// Case 1: no observed UDP services -> both UDP :5060 (restricted) and UDP :10000-20000 (unrestricted).
-	pm := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
 	ent := pm.Entities["host:55:55:55:55:55:60"]
 	if ent == nil {
 		t.Fatal("missing pbx-box entity")
@@ -1221,7 +1221,7 @@ func TestMixedWideUDPForwardSpecEmitsBothSingleAndRangeChips(t *testing.T) {
 			},
 		},
 	}
-	pmOutside := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, profilesOutside)
+	pmOutside := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, profilesOutside)
 	entOutside := pmOutside.Entities["host:55:55:55:55:55:60"]
 	sawRange = false
 	for _, svc := range entOutside.Services {
@@ -1242,7 +1242,7 @@ func TestMixedWideUDPForwardSpecEmitsBothSingleAndRangeChips(t *testing.T) {
 			},
 		},
 	}
-	pmInside := BuildPresentationModel(snap, report, nil, clientViews, nil, nil, profilesInside)
+	pmInside := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, nil, nil, profilesInside)
 	entInside := pmInside.Entities["host:55:55:55:55:55:60"]
 	for _, svc := range entInside.Services {
 		if svc.Label == "UDP :10000-20000" {
@@ -1545,7 +1545,7 @@ func TestDualStackHomeKitFindingDashboardRowFollowsObservedEndpoint(t *testing.T
 			raw := checks.NewRunner([]*checks.Check{hap}, 1).RunHost(context.Background(), hp)
 			report := risk.Evaluate(snap, raw, config.NetworkConfig{})
 			topo := topology.Build(snap, nil, config.NetworkConfig{})
-			pm := BuildPresentationModel(snap, report, topo, []ClientView{{Client: cl}}, nil, nil, []probe.HostProfile{hp})
+			pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, topo, []ClientView{{Client: cl}}, nil, nil, []probe.HostProfile{hp})
 
 			var ent *Entity
 			for _, cand := range pm.Entities {
@@ -1601,7 +1601,7 @@ func TestConnectOnlyPortsSurfacedOnEntityAndCoverage(t *testing.T) {
 	}
 	report := risk.Evaluate(snap, nil, config.NetworkConfig{})
 	topo := topology.Build(snap, nil, config.NetworkConfig{})
-	pm := BuildPresentationModel(snap, report, topo, []ClientView{{Client: cl, OpenPorts: []int{9100}}}, nil, nil, []probe.HostProfile{hp})
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, topo, []ClientView{{Client: cl, OpenPorts: []int{9100}}}, nil, nil, []probe.HostProfile{hp})
 	if pm.ServiceCoverage == nil || pm.ServiceCoverage.ConnectOnlyPorts != 1 {
 		t.Fatalf("expected service coverage connect_only_ports=1, got %+v", pm.ServiceCoverage)
 	}

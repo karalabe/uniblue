@@ -115,7 +115,7 @@ func NewDemoEngine(opts Options) (*Engine, error) {
 		return strings.ToLower(clientViews[i].Client.DisplayName()) < strings.ToLower(clientViews[j].Client.DisplayName())
 	})
 
-	view := BuildPresentationModel(snap, report, topo, clientViews, exactCVEs, potentialCVEs, profiles)
+	view := BuildPresentationModel(snap, report, netCfg, topo, clientViews, exactCVEs, potentialCVEs, profiles)
 	demoChecks, _ := checks.LoadFromFS(builtinchecks.BuiltinFS)
 	// Demo mode runs completely offline without a local NVD/KEV cache, so seed
 	// synthetic VelocityHighProfile target signals for representative exposed

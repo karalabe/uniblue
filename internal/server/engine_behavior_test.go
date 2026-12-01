@@ -33,10 +33,82 @@ import (
 	"github.com/karalabe/uniblue/internal/classify"
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/cve"
+	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/unifi"
 )
+
+// TestEngineNetworkOverrides follows a sidecar and YAML policy through the
+// published port report, physical blueprint, wireless clients, and blast tiers.
+func TestEngineNetworkOverrides(t *testing.T) {
+	const sw, ap = "00:00:5e:00:53:01", "00:00:5e:00:53:02"
+	cl := unifi.Client{ID: "Client-A", MAC: "00:00:5e:00:53:03", IP: "192.0.2.3", APMAC: ap}
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cfg.Overrides.PhysicalLocations = []config.PhysicalLocationOverrideConfig{{Device: "Shed Switch", Location: "indoor"}}
+	cfg.Overrides.AssetTiers = []config.AssetTierOverrideConfig{{Host: cl.ID, Tier: "crown"}}
+	path := overrides.SidecarPath(cfg.State.Path)
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true}); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("opening a corrupt sidecar returned %v", err)
+	}
+	if err := overrides.SaveFile(path, overrides.File{
+		PhysicalLocations: []overrides.LocationOverride{{Device: sw, Location: "outdoor"}, {Device: ap, Location: "outdoor"}},
+		AssetTiers:        []overrides.AssetTierOverride{{Host: cl.MAC, Tier: "low"}, {Host: ap, Tier: "disposable"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.snap = &unifi.Snapshot{
+		Devices: []unifi.Device{
+			{Name: "Shed Switch", MAC: sw, Type: "usw", Ports: []unifi.SwitchPort{{PortIdx: 1}, {PortIdx: 2, Enabled: true}}},
+			{Name: "Office AP", MAC: ap, Type: "uap", UplinkMAC: sw, UplinkPort: 1},
+			{Name: "Patio AP", MAC: "00:00:5e:00:53:04", Type: "uap"},
+		},
+		Clients: []unifi.Client{cl},
+	}
+	check := func(side, feeder string) {
+		t.Helper()
+		e.recomputeAndPublish(t.Context(), false, nil)
+		state := e.Snapshot()
+		ports := state.Report.SwitchPorts
+		if len(ports) != 1 || ports[0].ExternalDevice || ports[0].ZoneSource != "config" ||
+			ports[0].Ports[0].Zone != feeder || ports[0].Ports[1].Zone != "internal" {
+			t.Fatalf("switch port evaluation = %+v", ports)
+		}
+		for _, want := range []struct{ mac, side, source string }{
+			{sw, "inside", "config"}, {ap, side, "config"}, {e.snap.Devices[2].MAC, "outside", "auto"},
+		} {
+			id := devEntityID(want.mac)
+			ent := state.View.Entities[id]
+			if ent == nil || ent.Side != want.side || ent.ZoneSource != want.source || !slices.ContainsFunc(state.View.Physical, func(row PhysicalRow) bool {
+				return row.DeviceID == id && row.Side == want.side && row.ZoneSource == want.source
+			}) {
+				t.Errorf("device %s: entity %+v, physical rows %+v", id, ent, state.View.Physical)
+			}
+		}
+		if host := state.View.Entities[hostEntityID(cl)]; host == nil || host.Side != side {
+			t.Errorf("wireless client placement = %+v, want %s", host, side)
+		}
+		for mac, tier := range map[string]string{ap: "disposable", cl.MAC: "crown"} {
+			if !slices.ContainsFunc(state.View.Blast.Simulation.Nodes, func(n blast.SimNode) bool { return n.ID == mac && n.Tier == tier }) {
+				t.Errorf("missing tier %s for %s in blast inventory: %+v", tier, mac, state.View.Blast.Simulation.Nodes)
+			}
+		}
+	}
+	check("outside", "external_uplink")
+	if err := e.overrides.UpsertLocation(overrides.LocationOverride{Device: ap, Location: "indoor"}); err != nil {
+		t.Fatal(err)
+	}
+	check("inside", "uplink")
+}
 
 // TestPollDeltaTimeout checks the local deadline and the budget for paced
 // snapshots, including large durations that could overflow when scaled.

@@ -75,7 +75,7 @@ func runFullPipelineForTest(t *testing.T, snap *unifi.Snapshot, profiles []probe
 		}
 		clientViews = append(clientViews, cv)
 	}
-	pm := BuildPresentationModel(snap, report, topo, clientViews, nil, nil, profiles)
+	pm := BuildPresentationModel(snap, report, netCfg, topo, clientViews, nil, nil, profiles)
 	return report, pm
 }
 
@@ -392,7 +392,7 @@ func TestUDPForwardDoesNotPromoteTCPAdminOnSamePort(t *testing.T) {
 	// Verify PresentationModel marks TCP 27015 as vlan-only (not wan) and UDP 27015 as wan.
 	now := time.Now().UTC()
 	cv := []ClientView{{Client: snap.Clients[0], OpenPorts: []int{27015}, LastScannedAt: &now}}
-	pm := BuildPresentationModel(snap, report, nil, cv, nil, nil, []probe.HostProfile{{Client: snap.Clients[0], OpenPorts: []int{27015}, ScannedAt: now}})
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, cv, nil, nil, []probe.HostProfile{{Client: snap.Clients[0], OpenPorts: []int{27015}, ScannedAt: now}})
 	ent := pm.Entities["host:11:22:33:44:55:03"]
 	if ent == nil {
 		t.Fatal("expected host entity")
@@ -676,7 +676,7 @@ func TestGuestPrinterIPv6IsolationCustomApprovedPathAndDeviceChildren(t *testing
 	}
 
 	// Verify UniFi gateway infrastructure device can own Protect child cameras in PresentationModel.
-	pm := BuildPresentationModel(snap, rep, nil, nil, nil, nil, nil)
+	pm := BuildPresentationModel(snap, rep, netCfg, nil, nil, nil, nil, nil)
 	AttachDeviceChildren(pm, map[string][]probe.ChildDevice{
 		"aa:00:00:00:00:01": {
 			{ID: "cam-front", Name: "Front Doorbell", Category: "camera", IdentitySource: "protect-inventory", DirectLANReachability: "unknown"},
@@ -720,7 +720,7 @@ func TestCameraPeerGapReachesInventory(t *testing.T) {
 	}
 	evaluate := func() *PresentationModel {
 		report := risk.Evaluate(snap, nil, config.NetworkConfig{})
-		return BuildPresentationModel(snap, report, nil, views, nil, nil, nil)
+		return BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, views, nil, nil, nil)
 	}
 
 	vm := evaluate()
@@ -775,14 +775,14 @@ func TestCameraPeerGapReachesInventory(t *testing.T) {
 	// Port references still resolve with no host inventory. Older findings that
 	// contain only host MACs must never restore the host-to-socket inference.
 	rep := risk.Evaluate(snap, nil, config.NetworkConfig{})
-	vm = BuildPresentationModel(snap, rep, nil, nil, nil, nil, nil)
+	vm = BuildPresentationModel(snap, rep, config.NetworkConfig{}, nil, nil, nil, nil, nil)
 	checkEntity(portEntityID(sw, 3), 1, true)
 	for i := range rep.Findings {
 		if rep.Findings[i].CheckID == checkID {
 			rep.Findings[i].AffectedSwitchPorts = nil
 		}
 	}
-	vm = BuildPresentationModel(snap, rep, nil, views, nil, nil, nil)
+	vm = BuildPresentationModel(snap, rep, config.NetworkConfig{}, nil, views, nil, nil, nil)
 	for _, cl := range snap.Clients {
 		checkEntity(hostEntityID(cl), 1, true)
 		checkEntity(portEntityID(sw, cl.SwitchPort), 0, true)

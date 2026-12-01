@@ -274,6 +274,9 @@ func declarativeRules(risks []RiskOverride, locations []LocationOverride, probes
 type Aliases struct {
 	// DeviceByName maps lowercased unambiguous UniFi switch/AP names to canonical MACs.
 	DeviceByName map[string]string
+	// SharedDeviceNames maps lowercased names shared by multiple devices to their canonical MACs.
+	// A YAML rule keyed by a shared name still claims ownership over each matching device.
+	SharedDeviceNames map[string][]string
 	// HostMACBySelector maps controller IDs and canonical IPs to canonical MACs.
 	HostMACBySelector map[string]string
 }
@@ -290,6 +293,7 @@ type Merged struct {
 	AssetTiers []AssetTierOverride `json:"asset_tiers,omitempty"`
 
 	unusedPorts map[string]bool
+	configJacks map[string]bool
 	aliases     Aliases
 	tierAliases map[string]string
 }
@@ -305,6 +309,18 @@ func normalizeAliases(in Aliases) Aliases {
 			v := config.CanonicalMAC(mac)
 			if k != "" && v != "" {
 				out.DeviceByName[k] = v
+			}
+		}
+	}
+	if len(in.SharedDeviceNames) > 0 {
+		out.SharedDeviceNames = make(map[string][]string, len(in.SharedDeviceNames))
+		for name, macs := range in.SharedDeviceNames {
+			if k := strings.ToLower(strings.TrimSpace(name)); k != "" {
+				for _, mac := range macs {
+					if v := config.CanonicalMAC(mac); v != "" {
+						out.SharedDeviceNames[k] = append(out.SharedDeviceNames[k], v)
+					}
+				}
 			}
 		}
 	}
@@ -332,6 +348,7 @@ func Merge(cfg *config.Config, ui File, aliases Aliases) Merged {
 	m := Merged{
 		aliases:     aliases,
 		unusedPorts: make(map[string]bool),
+		configJacks: make(map[string]bool),
 	}
 	risks := make(map[string]RiskOverride)
 	for _, r := range ui.Risks {
@@ -351,17 +368,27 @@ func Merge(cfg *config.Config, ui File, aliases Aliases) Merged {
 		r.Location = normalizeEnum(r.Location)
 		putUIRule(locations, r, aliases.DeviceByName)
 	}
+	// A YAML name shared by multiple devices applies to each of them, so it also
+	// claims their MAC-keyed device/port entries from dashboard overrides.
+	claimShared := func(device string, port int) {
+		for _, mac := range aliases.SharedDeviceNames[config.CanonicalMAC(device)] {
+			m.configJacks[mac+"|"+strconv.Itoa(port)] = true
+		}
+	}
 	setLocation := func(device string, port int, location, reason string) {
 		r := LocationOverride{Device: device, Port: port, Location: location, Reason: reason, Source: SourceConfig}
 		if key := r.key(aliases.DeviceByName); strings.TrimSpace(device) != "" && !m.unusedPorts[key] {
 			locations[key] = r
+			claimShared(device, port)
 		}
-	}
-	for _, device := range cfg.Network.ExternalDevices {
-		setLocation(device, 0, "outdoor", "")
 	}
 	for _, device := range cfg.Network.InternalDevices {
 		setLocation(device, 0, "indoor", "")
+	}
+	// When two network selectors resolve to the same device, the explicit
+	// exterior assignment takes precedence just as it does in port analysis.
+	for _, device := range cfg.Network.ExternalDevices {
+		setLocation(device, 0, "outdoor", "")
 	}
 	for _, p := range cfg.Network.PhysicalPorts {
 		key := locationKey(p.Device, p.Port, aliases.DeviceByName)
@@ -372,10 +399,16 @@ func Merge(cfg *config.Config, ui File, aliases Aliases) Merged {
 			// A disabled jack is owned by YAML but has no indoor/outdoor assignment.
 			delete(locations, key)
 			m.unusedPorts[key] = true
+			claimShared(p.Device, p.Port)
 		}
 	}
 	for _, r := range cfg.Overrides.PhysicalLocations {
 		setLocation(r.Device, r.Port, r.Location, r.Reason)
+	}
+	for key := range m.configJacks {
+		if r, ok := locations[key]; ok && r.Source == SourceUI {
+			delete(locations, key)
+		}
 	}
 	m.PhysicalLocations = sortedRules(locations)
 
@@ -503,7 +536,8 @@ func (m Merged) IsConfigRisk(actionID string) bool {
 // IsConfigLocation reports whether YAML owns the device or port, including an unused jack.
 func (m Merged) IsConfigLocation(device string, port int) bool {
 	r, _ := m.FindLocation(device, port)
-	return r.Source == SourceConfig || m.unusedPorts[locationKey(device, port, m.aliases.DeviceByName)]
+	key := locationKey(device, port, m.aliases.DeviceByName)
+	return r.Source == SourceConfig || m.unusedPorts[key] || m.configJacks[key]
 }
 
 // IsConfigProbe reports whether YAML owns the per-service opt-out.

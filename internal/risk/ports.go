@@ -155,7 +155,7 @@ type SwitchDeviceView struct {
 	// ExternalDevice reports whether the entire device sits outside the secured building perimeter.
 	ExternalDevice bool `json:"external_device"`
 
-	// ZoneSource records how ExternalDevice was classified ("config" or "auto"), if external.
+	// ZoneSource records an explicit placement ("config") or a name-based inference ("auto").
 	ZoneSource string `json:"zone_source,omitempty"`
 
 	// UplinkName is the parent UniFi device display name reported via LLDP, if any.
@@ -188,6 +188,33 @@ type SwitchDeviceView struct {
 	Ports []SwitchPortView `json:"ports"`
 }
 
+// ClassifyDevicePerimeter reports whether a device is outside the secured
+// perimeter. The source is "config" for an explicit placement, "auto" for an
+// inferred exterior device, or empty for a device assumed to be indoors.
+func ClassifyDevicePerimeter(dev unifi.Device, netCfg config.NetworkConfig) (external bool, source string) {
+	mac, _ := config.ParseCanonicalMAC(dev.MAC)
+	name := strings.TrimSpace(dev.Name)
+	matches := func(selectors []string) bool {
+		for _, raw := range selectors {
+			selector := strings.TrimSpace(raw)
+			if selector != "" && (strings.EqualFold(selector, name) || mac != "" && config.CanonicalMAC(selector) == mac) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case matches(netCfg.ExternalDevices):
+		return true, "config"
+	case matches(netCfg.InternalDevices):
+		return false, "config"
+	case externalNamePattern.MatchString(dev.Name):
+		return true, "auto"
+	default:
+		return false, ""
+	}
+}
+
 // AnalyzeSwitchPorts inspects every UniFi device's physical Ethernet/SFP ports,
 // resolves explicit and auto-inferred physical perimeter zones (including
 // tracing LLDP uplinks from external switches back to indoor parent feeder
@@ -202,14 +229,6 @@ func AnalyzeSwitchPorts(
 		return nil, nil, nil
 	}
 
-	// Build explicit config lookup sets with canonicalized MACs so dash/dot/bare
-	// MAC formats always match UniFi colon-form MACs.
-	extDevSet := make(map[string]struct{}, len(netCfg.ExternalDevices))
-	for _, raw := range netCfg.ExternalDevices {
-		if norm := config.CanonicalMAC(raw); norm != "" {
-			extDevSet[norm] = struct{}{}
-		}
-	}
 	portRuleByKey := make(map[string]config.PhysicalPortRule, len(netCfg.PhysicalPorts))
 	for _, r := range netCfg.PhysicalPorts {
 		key := fmt.Sprintf("%s|%d", config.CanonicalMAC(r.Device), r.Port)
@@ -222,7 +241,7 @@ func AnalyzeSwitchPorts(
 		if cl.SwitchMAC == "" || cl.SwitchPort <= 0 {
 			continue
 		}
-		k := fmt.Sprintf("%s|%d", strings.ToLower(cl.SwitchMAC), cl.SwitchPort)
+		k := fmt.Sprintf("%s|%d", config.CanonicalMAC(cl.SwitchMAC), cl.SwitchPort)
 		peersByPort[k] = append(peersByPort[k], PortPeer{
 			Name: cl.DisplayName(),
 			MAC:  strings.ToLower(cl.MAC),
@@ -231,59 +250,49 @@ func AnalyzeSwitchPorts(
 			VLAN: cl.NetworkName,
 		})
 	}
-	devByMAC := make(map[string]unifi.Device, len(snap.Devices))
-	for _, d := range snap.Devices {
-		mac := strings.ToLower(d.MAC)
-		devByMAC[mac] = d
+	// Include portless devices here because an outdoor AP can expose its
+	// parent's feeder cable even when it reports no switch ports of its own.
+	var notes []PostureNote
+	type perimeter struct {
+		external bool
+		source   string
+	}
+	placements := make([]perimeter, len(snap.Devices))
+	extFeederPorts := make(map[string]string)
+	for i, d := range snap.Devices {
+		external, source := ClassifyDevicePerimeter(d, netCfg)
+		placements[i] = perimeter{external, source}
+		if !external && source == "config" && externalNamePattern.MatchString(d.Name) {
+			notes = append(notes, PostureNote{
+				Severity: checks.SeverityInfo,
+				Title:    fmt.Sprintf("Physical location override: %s treated as indoor", d.Name),
+				Detail:   "Outdoor physical-access checks are relaxed because this device is explicitly marked indoor.",
+			})
+		}
 		if d.UplinkMAC != "" && d.UplinkPort > 0 {
-			k := fmt.Sprintf("%s|%d", strings.ToLower(d.UplinkMAC), d.UplinkPort)
+			k := fmt.Sprintf("%s|%d", config.CanonicalMAC(d.UplinkMAC), d.UplinkPort)
 			peersByPort[k] = append(peersByPort[k], PortPeer{
 				Name: d.Name,
-				MAC:  mac,
+				MAC:  strings.ToLower(d.MAC),
 				IP:   d.IP,
 				Kind: "device",
 			})
-		}
-	}
-
-	// First pass: determine which UniFi devices are physically external, and
-	// trace their LLDP uplinks back to the indoor parent switch feeder ports.
-	isExtDev := make(map[string]string) // devMAC -> zoneSource ("config" or "auto")
-	extFeederPorts := make(map[string]string)
-	for _, d := range snap.Devices {
-		mac := strings.ToLower(d.MAC)
-		if _, ok := extDevSet[mac]; ok {
-			isExtDev[mac] = "config"
-		} else if _, ok := extDevSet[strings.ToLower(d.Name)]; ok {
-			isExtDev[mac] = "config"
-		} else if externalNamePattern.MatchString(d.Name) {
-			isExtDev[mac] = "auto"
-		}
-	}
-	for _, d := range snap.Devices {
-		mac := strings.ToLower(d.MAC)
-		if _, ext := isExtDev[mac]; !ext {
-			continue
-		}
-		if d.UplinkMAC != "" && d.UplinkPort > 0 {
-			parentMAC := strings.ToLower(d.UplinkMAC)
-			// Only mark the parent port as external_uplink if the parent itself is indoor.
-			if _, parentExt := isExtDev[parentMAC]; !parentExt {
-				extFeederPorts[fmt.Sprintf("%s|%d", parentMAC, d.UplinkPort)] = d.Name
+			if external {
+				extFeederPorts[k] = d.Name
 			}
 		}
 	}
 
 	var views []SwitchDeviceView
 	var findings []checks.Finding
-	var notes []PostureNote
 
-	for _, dev := range snap.Devices {
+	for i, dev := range snap.Devices {
 		if len(dev.Ports) == 0 {
 			continue
 		}
 		devMAC := strings.ToLower(dev.MAC)
-		extSource, devExternal := isExtDev[devMAC]
+		macKey, nameKey := config.CanonicalMAC(dev.MAC), config.CanonicalMAC(dev.Name)
+		extSource, devExternal := placements[i].source, placements[i].external
 
 		dv := SwitchDeviceView{
 			Name:           dev.Name,
@@ -304,14 +313,14 @@ func AnalyzeSwitchPorts(
 		var indoorTrunkAccessPorts []int
 
 		for _, sp := range dev.Ports {
-			portKey := fmt.Sprintf("%s|%d", devMAC, sp.PortIdx)
+			portKey := fmt.Sprintf("%s|%d", macKey, sp.PortIdx)
 			peers := peersByPort[portKey]
 			sort.Slice(peers, func(i, j int) bool { return peers[i].Name < peers[j].Name })
 
 			// Look up any explicit physical_ports rule by MAC or device name.
 			rule, hasRule := portRuleByKey[portKey]
 			if !hasRule {
-				rule, hasRule = portRuleByKey[fmt.Sprintf("%s|%d", strings.ToLower(dev.Name), sp.PortIdx)]
+				rule, hasRule = portRuleByKey[fmt.Sprintf("%s|%d", nameKey, sp.PortIdx)]
 			}
 
 			state := "inactive_enabled"
@@ -345,7 +354,7 @@ func AnalyzeSwitchPorts(
 			} else if sp.IsWAN {
 				zone = "wan"
 				zoneSrc = "auto"
-			} else if extChild, isFeeder := extFeederPorts[portKey]; isFeeder {
+			} else if extChild, isFeeder := extFeederPorts[portKey]; isFeeder && !devExternal {
 				zone = "external_uplink"
 				zoneSrc = "parent_link"
 				label = "Feeds external " + extChild

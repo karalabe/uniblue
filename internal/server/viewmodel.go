@@ -335,7 +335,7 @@ type PhysicalRow struct {
 	Upgradable bool `json:"upgradable,omitempty"`
 	// Side indicates perimeter placement ("inside" or "outside").
 	Side string `json:"side"`
-	// ZoneSource records why an outdoor device was marked "outside" ("config", "auto", or "parent_link").
+	// ZoneSource records whether device placement is configured, inferred, or the indoor default.
 	ZoneSource string `json:"zone_source,omitempty"`
 	// Depth is the zero-based tree indentation depth below the root gateway.
 	Depth int `json:"depth"`
@@ -919,6 +919,7 @@ func findingSubjectEntityID(f checks.Finding, snap *unifi.Snapshot) string {
 func BuildPresentationModel(
 	snap *unifi.Snapshot,
 	report risk.Report,
+	netCfg config.NetworkConfig,
 	topo *topology.Model,
 	clients []ClientView,
 	exactCVEs, potentialCVEs []cve.ProductSummary,
@@ -1087,11 +1088,14 @@ func BuildPresentationModel(
 		mac := strings.ToLower(d.MAC)
 		id := devEntityID(mac)
 		sw, hasSW := swByMAC[mac]
+		external, source := sw.ExternalDevice, sw.ZoneSource
+		if !hasSW {
+			// Portless APs have no switch view but still determine the side of their wireless clients.
+			external, source = risk.ClassifyDevicePerimeter(d, netCfg)
+		}
 		side := "inside"
-		zoneSrc := "default"
-		if hasSW && sw.ExternalDevice {
+		if external {
 			side = "outside"
-			zoneSrc = sw.ZoneSource
 		}
 		role := "switch"
 		t := strings.ToLower(d.Type)
@@ -1113,7 +1117,7 @@ func BuildPresentationModel(
 			Subtitle:    fmt.Sprintf("%s · %s", d.Model, d.IP),
 			Role:        role,
 			Side:        side,
-			ZoneSource:  zoneSrc,
+			ZoneSource:  cmp.Or(source, "default"),
 			Weight:      weight,
 			State:       VerdictOK,
 			MaxSeverity: "ok",
@@ -1246,8 +1250,8 @@ func BuildPresentationModel(
 			}
 		} else if !cl.IsWired && cl.APMAC != "" {
 			apID = devEntityID(cl.APMAC)
-			if sw, ok := swByMAC[strings.ToLower(cl.APMAC)]; ok && sw.ExternalDevice {
-				side = "outside"
+			if ap := pm.Entities[apID]; ap != nil {
+				side = ap.Side
 			}
 		}
 
@@ -2564,12 +2568,7 @@ func buildPhysicalRows(
 		visited[mac] = true
 		d := devByMAC[mac]
 		sw, hasSW := swByMAC[mac]
-		side := "inside"
-		zoneSrc := ""
-		if hasSW && sw.ExternalDevice {
-			side = "outside"
-			zoneSrc = sw.ZoneSource
-		}
+		device := entities[devEntityID(mac)]
 
 		var portIDs []string
 		sfpStart := 0
@@ -2600,15 +2599,15 @@ func buildPhysicalRows(
 		}
 
 		row := PhysicalRow{
-			DeviceID:      devEntityID(mac),
+			DeviceID:      device.ID,
 			Name:          d.Name,
 			Model:         d.Model,
 			IP:            d.IP,
 			Type:          d.Type,
 			Version:       d.Version,
 			Upgradable:    d.Upgradable,
-			Side:          side,
-			ZoneSource:    zoneSrc,
+			Side:          device.Side,
+			ZoneSource:    device.ZoneSource,
 			Depth:         depth,
 			UplinkUnknown: unknown,
 			ParentID:      parentID,

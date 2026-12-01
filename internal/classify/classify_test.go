@@ -484,3 +484,21 @@ func TestResolveAssetAliases(t *testing.T) {
 		t.Errorf("warnings = %q", warnings)
 	}
 }
+
+// TestSharedControllerID distinguishes repeated observations of one hardware
+// address from an ID shared by two different hosts.
+func TestSharedControllerID(t *testing.T) {
+	snap := &unifi.Snapshot{Clients: []unifi.Client{
+		{ID: "shared"}, {ID: "shared", MAC: "00:00:5e:00:53:01"}, {ID: "shared"},
+	}}
+	override := []config.AssetOverride{{ID: "shared", Tier: "crown"}}
+	assets, warnings := ResolveAssets(snap, nil, override)
+	if len(warnings) != 0 || !assets[snap.Clients[1].MAC].Override {
+		t.Fatalf("ID with one hardware address: assets %+v, warnings %v", assets, warnings)
+	}
+	snap.Devices = []unifi.Device{{ID: "shared", MAC: "00:00:5e:00:53:02"}}
+	assets, warnings = ResolveAssets(snap, nil, override)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "matches multiple") || assets[snap.Devices[0].MAC].Override || assets[snap.Clients[1].MAC].Override {
+		t.Fatalf("ambiguous ID override: assets %+v, warnings %v", assets, warnings)
+	}
+}

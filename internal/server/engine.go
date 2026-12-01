@@ -37,6 +37,7 @@ import (
 	"github.com/karalabe/uniblue/internal/cve"
 	"github.com/karalabe/uniblue/internal/notify"
 	"github.com/karalabe/uniblue/internal/oui"
+	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/topology"
@@ -421,6 +422,7 @@ const (
 // periodic full reconciliation, webhook alerting, and SSE broadcasting.
 type Engine struct {
 	cfg            *config.Config
+	overrides      *overrides.Store
 	opts           Options
 	demoMode       bool
 	ctrl           *unifi.Controller
@@ -550,10 +552,18 @@ func NewEngine(cfg *config.Config, checkList []*checks.Check, scanPorts []int, o
 		}
 	}
 
+	var store *overrides.Store
+	if cfg.State.Path != "" {
+		store, err = overrides.OpenStore(overrides.SidecarPath(cfg.State.Path))
+		if err != nil {
+			return nil, err
+		}
+	}
 	prevState, _ := risk.LoadState(cfg.State.Path)
 
 	return &Engine{
 		cfg:                   cfg,
+		overrides:             store,
 		opts:                  opts,
 		ctrl:                  ctrl,
 		checkList:             checkList,
@@ -578,6 +588,17 @@ func NewEngine(cfg *config.Config, checkList []*checks.Check, scanPorts []int, o
 		hostScanCh:            make(chan hostScanTask, 64),
 		subscribers:           make(map[chan LiveEvent]struct{}),
 	}, nil
+}
+
+// effectiveNetworkConfig resolves the current dashboard and YAML rules against
+// the same inventory that will be used to evaluate ports and asset tiers.
+func (e *Engine) effectiveNetworkConfig(snap *unifi.Snapshot) (config.NetworkConfig, overrides.Merged) {
+	var ui overrides.File
+	if e.overrides != nil {
+		ui = e.overrides.Snapshot()
+	}
+	merged := overrides.Merge(e.cfg, ui, overrides.AliasesFromSnapshot(snap))
+	return overrides.EffectiveNetworkConfig(e.cfg.Network, merged), merged
 }
 
 // Start authenticates with UniFi, fetches an immediate UniFi topology snapshot
@@ -607,7 +628,8 @@ func (e *Engine) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	initPorts := snapshotPortStates(snap, e.cfg.Network)
+	netCfg, _ := e.effectiveNetworkConfig(snap)
+	initPorts := snapshotPortStates(snap, netCfg)
 	snap.Clients = filterOfflineWiredClients(snap.Clients, initPorts)
 	e.mu.Lock()
 	e.snap = snap
@@ -1185,7 +1207,8 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	e.mu.RUnlock()
 	preserveUnavailableTelemetry(prevSnapHint, snap)
 
-	currPorts := snapshotPortStates(snap, e.cfg.Network)
+	netCfg, _ := e.effectiveNetworkConfig(snap)
+	currPorts := snapshotPortStates(snap, netCfg)
 	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 
 	var toScan []hostScanTask
@@ -1886,11 +1909,12 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	}
 	observedAt := time.Now().UTC()
 	preserveUnavailableTelemetry(prevSnapHint, snap)
-	currPorts := snapshotPortStates(snap, e.cfg.Network)
+	netCfg, _ := e.effectiveNetworkConfig(snap)
+	currPorts := snapshotPortStates(snap, netCfg)
 	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 	totalClients := len(snap.Clients)
 
-	fp := probe.NewFingerprinter(e.scanPorts, e.cfg.Scan.Concurrency, e.cfg.Scan.Timeout, e.cfg.Network.ExcludedSet())
+	fp := probe.NewFingerprinter(e.scanPorts, e.cfg.Scan.Concurrency, e.cfg.Scan.Timeout, netCfg.ExcludedSet())
 	if err := fp.SetSSHKeyAudit(e.cfg.Scan.SSHKeyAudit); err != nil {
 		e.logger.Warn("ssh key audit disabled due to key load error", "err", err)
 	}
@@ -1968,7 +1992,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	for i, hp := range profiles {
 		enriched[i] = hp.Clone()
 	}
-	attachConfiguredEnrichments(snap, enriched, e.cfg.Network)
+	attachConfiguredEnrichments(snap, enriched, netCfg)
 	runner := checks.NewRunner(e.checkList, e.cfg.Scan.Concurrency)
 	runner.SetProgressFunc(func(done, total int, host string) {
 		pct := 68
@@ -2267,12 +2291,13 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 	sort.Slice(profiles, func(i, j int) bool {
 		return profiles[i].Client.PrimaryIP() < profiles[j].Client.PrimaryIP()
 	})
-	devChildren := attachConfiguredEnrichments(snap, profiles, e.cfg.Network)
+	netCfg, _ := e.effectiveNetworkConfig(snap)
+	devChildren := attachConfiguredEnrichments(snap, profiles, netCfg)
 
 	keys := prevRisk.CompareSSHHostKeys(profiles)
 	rawFindings := append([]checks.Finding(nil), cachedFindings...)
 	rawFindings = append(rawFindings, checks.FindingsFromProfiles(profiles, rawFindings)...)
-	report := risk.Evaluate(snap, rawFindings, e.cfg.Network, profiles...)
+	report := risk.Evaluate(snap, rawFindings, netCfg, profiles...)
 	report.SSHHostKeys = keys
 
 	var exactCVEs, potentialCVEs []cve.ProductSummary
@@ -2329,7 +2354,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 	} else {
 		classes = make(map[string]classify.Result)
 	}
-	topoModel := topology.Build(snap, classes, e.cfg.Network)
+	topoModel := topology.Build(snap, classes, netCfg)
 
 	// Build enriched per-client views for the dashboard.
 	profileByKey := make(map[string]probe.HostProfile, len(profiles))
@@ -2343,7 +2368,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 		}
 	}
 
-	excludedSet := e.cfg.Network.ExcludedSet()
+	excludedSet := netCfg.ExcludedSet()
 	sitePrefixes := snapshotSubnets(snap)
 	clientViews := make([]ClientView, 0, len(snap.Clients))
 	for _, cl := range snap.Clients {
@@ -2389,7 +2414,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 		}
 	}
 	blastProfiles := AppendDeviceChildProfiles(snap, profiles, devChildren)
-	blastRep, infraReps := EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, e.cfg.Network, e.checkList, allCVEMatches, targetSignals, ctrlHost)
+	blastRep, infraReps := EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, e.checkList, allCVEMatches, targetSignals, ctrlHost)
 
 	// Diff against previous baseline for webhook alerting and live finding events
 	// ONLY after the initial baseline probe has completed, so restarting `serve`
@@ -2406,7 +2431,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 		if rebaselining {
 			e.logger.Info("upgrading scoring baseline silently", "version", risk.CurrentScoringVersion)
 		}
-		diff := risk.ComputeDiffWithProbed(prevRisk, snap, report, e.cfg.Network, probedHostKeys)
+		diff := risk.ComputeDiffWithProbed(prevRisk, snap, report, netCfg, probedHostKeys)
 		var nextExactCVEs map[string]string
 		var nextExactCVELastSeen map[string]time.Time
 		if cveMatched {
@@ -2428,10 +2453,10 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 				})
 			}
 		}
-		nextState = risk.BuildStateWithPrev(prevRisk, snap, report, e.cfg.Network, probedHostKeys)
+		nextState = risk.BuildStateWithPrev(prevRisk, snap, report, netCfg, probedHostKeys)
 		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prevRisk, snap, blastRep, probedHostKeys, diff.NewCVEs, cveMatched)
 		if prevRisk != nil && e.notifier != nil {
-			pushEvents := selectPushWorthyEvents(extraEvents, snap, e.cfg.Network, e.minNotify)
+			pushEvents := selectPushWorthyEvents(extraEvents, snap, netCfg, e.minNotify)
 			if diff.HasAlerts(e.minNotify) {
 				diff.Events = append(diff.Events, pushEvents...)
 				webhooksToSend = splitWebhookByCVEs(snap.Site, diff, maxWebhookCVEsPerBatch)
@@ -2460,7 +2485,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 			}
 		}
 	}
-	viewModel := BuildPresentationModel(snap, report, topoModel, clientViews, exactCVEs, potentialCVEs, profiles)
+	viewModel := BuildPresentationModel(snap, report, netCfg, topoModel, clientViews, exactCVEs, potentialCVEs, profiles)
 	AttachDeviceChildren(viewModel, devChildren)
 	AttachBlast(viewModel, blastRep, infraReps)
 

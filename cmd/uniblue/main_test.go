@@ -30,6 +30,7 @@ import (
 	"github.com/karalabe/uniblue/internal/checks"
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/cve"
+	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/unifi"
@@ -137,7 +138,7 @@ func TestCLIHelpNegativeLimitCacheDirStateCheckAndReportCounts(t *testing.T) {
 	cfg := config.Default()
 	cfg.UniFi.URL = "https://127.0.0.1:1"
 	cfg.UniFi.APIKey = "test-key"
-	_, _, _, err = executeCycle(ctx, cfg, nil)
+	_, err = executeCycle(ctx, cfg, nil, nil, nil, false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from executeCycle with cancelled ctx, got %v", err)
 	}
@@ -223,8 +224,8 @@ func TestWatchSessionRetainsInMemoryBaselineOnSaveFailure(t *testing.T) {
 		cfg:    cfg,
 		minSev: checks.SeverityMedium,
 		logger: slog.New(slog.NewTextHandler(&logBuf, nil)),
-		scanFn: func(context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, error) {
-			return snap, profiles, report, nil
+		scanFn: func(context.Context) (*scanResult, error) {
+			return &scanResult{snap: snap, profiles: profiles, netCfg: cfg.Network, report: report}, nil
 		},
 		sendFn: func(context.Context, string, risk.Diff) error {
 			sendCalls++
@@ -581,7 +582,7 @@ func TestWatchSessionPreservesUnavailableSettingsAcrossTransientOutage(t *testin
 		cfg:    cfg,
 		minSev: checks.SeverityMedium,
 		logger: slog.New(slog.NewTextHandler(&logBuf, nil)),
-		scanFn: func(context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, error) {
+		scanFn: func(context.Context) (*scanResult, error) {
 			cycle++
 			var snap *unifi.Snapshot
 			if cycle == 2 {
@@ -590,7 +591,7 @@ func TestWatchSessionPreservesUnavailableSettingsAcrossTransientOutage(t *testin
 				snap = makeHealthySnap()
 			}
 			rep := risk.Evaluate(snap, nil, cfg.Network)
-			return snap, nil, rep, nil
+			return &scanResult{snap: snap, netCfg: cfg.Network, report: rep}, nil
 		},
 		sendFn: func(_ context.Context, _ string, diff risk.Diff) error {
 			sentDiffs = append(sentDiffs, diff)
@@ -778,9 +779,10 @@ func TestServiceSettingQueue(t *testing.T) {
 	}
 }
 
-// TestBlastShadowCommand exercises both output modes against a controller that
-// provides inventory while withholding firewall rules.
-func TestBlastShadowCommand(t *testing.T) {
+// inventoryConfig points the CLI at a controller that returns inventory but
+// withholds firewall rules, with a separate state directory for each test.
+func inventoryConfig(t *testing.T) (string, string) {
+	t.Helper()
 	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" && !(r.Method == "POST" && strings.Contains(r.URL.Path, "/system-log/")) {
 			t.Errorf("unexpected controller write: %s %s", r.Method, r.URL.Path)
@@ -798,7 +800,7 @@ func TestBlastShadowCommand(t *testing.T) {
 			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
 		}
 	}))
-	defer ctrl.Close()
+	t.Cleanup(ctrl.Close)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "site.yaml")
 	state := filepath.Join(dir, "state.json")
@@ -806,6 +808,13 @@ func TestBlastShadowCommand(t *testing.T) {
 	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
+	return path, state
+}
+
+// TestBlastShadowCommand exercises both output modes against a controller that
+// provides inventory while withholding firewall rules.
+func TestBlastShadowCommand(t *testing.T) {
+	path, state := inventoryConfig(t)
 	args := []string{"blast", "-config", path, "-no-probe", "-no-cve"}
 	var out bytes.Buffer
 	if err := run(args, &out, io.Discard); err != nil {
@@ -829,6 +838,42 @@ func TestBlastShadowCommand(t *testing.T) {
 	}
 }
 
+// TestCLIOverrideSidecar checks that each invocation reads the current policy
+// and that a corrupt file stops evaluations, including the watch loop.
+func TestCLIOverrideSidecar(t *testing.T) {
+	path, state := inventoryConfig(t)
+	sidecar := overrides.SidecarPath(state)
+	for _, tier := range []string{"crown", "disposable"} {
+		if err := overrides.SaveFile(sidecar, overrides.File{AssetTiers: []overrides.AssetTierOverride{{Host: "sensor", Tier: tier}}}); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := runBlast(t.Context(), []string{"-config", path, "-no-probe", "-no-cve", "-json"}, &out, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		var report blast.Report
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(report.Simulation.Nodes, func(n blast.SimNode) bool { return n.ID == "sensor" && n.Tier == tier }) {
+			t.Fatalf("expected tier %s in blast inventory: %+v", tier, report.Simulation.Nodes)
+		}
+	}
+	if err := os.WriteFile(sidecar, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, command := range map[string]func(context.Context, []string, io.Writer, io.Writer) error{
+		"scan": runScan, "watch": runWatch, "topology": runTopology, "blast": runBlast, "ports": runPorts,
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		err := command(ctx, []string{"-config", path}, io.Discard, io.Discard)
+		cancel()
+		if !errors.Is(err, errLoadOverrides) || !strings.Contains(err.Error(), sidecar) {
+			t.Errorf("%s: expected corrupt sidecar error, got %v", name, err)
+		}
+	}
+}
+
 // TestWatchActionBaselineUpgrade runs a legacy baseline through a restart, a
 // newly observed service and a VLAN rename using the watch notification path.
 func TestWatchActionBaselineUpgrade(t *testing.T) {
@@ -845,7 +890,7 @@ func TestWatchActionBaselineUpgrade(t *testing.T) {
 		cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), minSev: checks.SeverityInfo,
 		loadFn: risk.LoadState, saveFn: risk.SaveState,
 		sendFn: func(_ context.Context, _ string, d risk.Diff) error { sent = append(sent, d); return nil },
-		scanBlastFn: func(context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, *blast.Report, bool, error) {
+		scanFn: func(context.Context) (*scanResult, error) {
 			snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
 			report := blast.Report{}
 			raw := []checks.Finding{{CheckID: "existing", Client: cl, Port: 80, BaseSeverity: checks.SeverityMedium}}
@@ -853,7 +898,8 @@ func TestWatchActionBaselineUpgrade(t *testing.T) {
 				raw = append(raw, checks.Finding{CheckID: "service", Client: cl, Port: 23, BaseSeverity: checks.SeverityHigh})
 				report.Actions = []blast.Action{action}
 			}
-			return snap, []probe.HostProfile{{Client: cl}}, risk.Evaluate(snap, raw, cfg.Network), &report, true, nil
+			return &scanResult{snap: snap, profiles: []probe.HostProfile{{Client: cl}}, netCfg: cfg.Network,
+				report: risk.Evaluate(snap, raw, cfg.Network), blast: &report, cveLoaded: true}, nil
 		},
 	}
 	w.runCycle(t.Context())

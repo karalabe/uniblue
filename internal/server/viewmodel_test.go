@@ -32,7 +32,7 @@ func TestHostPatchAdvisories(t *testing.T) {
 		{Product: p, Confidence: cve.ConfidencePotential, NeedsContext: true, TotalCVEs: 1},
 		{Product: p, Confidence: cve.ConfidencePotential, TotalCVEs: 1},
 	}
-	pm := BuildPresentationModel(&unifi.Snapshot{Clients: []unifi.Client{host}}, risk.Report{}, nil,
+	pm := BuildPresentationModel(&unifi.Snapshot{Clients: []unifi.Client{host}}, risk.Report{}, config.NetworkConfig{}, nil,
 		[]ClientView{{Client: host}}, nil, append(groups, groups[1]), nil)
 	ent := pm.Entities[hostEntityID(host)]
 	if ent == nil || ent.PotCVECount != 5 || !reflect.DeepEqual(ent.PotentialCVEs, groups) {
@@ -99,7 +99,7 @@ func TestBuildPresentationModelInvariants(t *testing.T) {
 
 	report := risk.Evaluate(snap, nil, config.NetworkConfig{})
 	topo := topology.Build(snap, classes, config.NetworkConfig{})
-	pm := BuildPresentationModel(snap, report, topo, clientViews, exactCVEs, nil, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, topo, clientViews, exactCVEs, nil, nil)
 
 	// 1. Exact-CVE-only host MUST be Exposed (never OK/Clean), with 3 exact CVEs.
 	cveEnt := pm.Entities["host:11:11:11:11:11:01"]

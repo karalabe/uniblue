@@ -18,8 +18,43 @@ import (
 	"time"
 
 	"github.com/karalabe/uniblue/internal/config"
+	"github.com/karalabe/uniblue/internal/unifi"
 	"gopkg.in/yaml.v3"
 )
+
+// TestAliasesFromSnapshot checks uniqueness across clients and infrastructure,
+// including repeated observations after an address or name has collided.
+func TestAliasesFromSnapshot(t *testing.T) {
+	if got := AliasesFromSnapshot(nil); !reflect.DeepEqual(got, Aliases{}) {
+		t.Fatalf("nil snapshot aliases = %+v", got)
+	}
+	const core, ap, client = "00:00:5e:00:53:01", "00:00:5e:00:53:02", "00:00:5e:00:53:03"
+	snap := &unifi.Snapshot{
+		Devices: []unifi.Device{
+			{Name: " Core Switch ", ID: " Core ", MAC: "0000.5E00.5301", IP: "::ffff:192.0.2.1"},
+			{Name: "Annex AP", ID: "Shared", MAC: ap, IP: "192.0.2.2"},
+			{Name: " ANNEX AP ", MAC: core},
+			{Name: "Annex AP", ID: "AP", MAC: ap},
+			{Name: "Ghost", ID: "Ghost", MAC: "invalid", IP: "192.0.2.1"},
+		},
+		Clients: []unifi.Client{
+			{ID: "Shared", MAC: client, IP: "::ffff:192.0.2.2", IPv6: []string{"2001:0db8::3", "fe80::1%en0", "invalid"}},
+			{ID: "core", MAC: client, IP: "192.0.2.3", IPv6: []string{"::ffff:192.0.2.3"}},
+			{ID: "Shared", MAC: ap, IP: "192.0.2.2", IPv6: []string{"2001:db8::2"}},
+		},
+	}
+	want := Aliases{
+		DeviceByName:      map[string]string{"core switch": core},
+		SharedDeviceNames: map[string][]string{"annex ap": {core, ap}},
+		HostMACBySelector: map[string]string{
+			"Core": core, "AP": ap, "core": client, "192.0.2.1": core,
+			"192.0.2.3": client, "2001:db8::2": ap, "2001:db8::3": client,
+		},
+	}
+	if got := AliasesFromSnapshot(snap); !reflect.DeepEqual(got, want) {
+		t.Fatalf("snapshot aliases = %+v, want %+v", got, want)
+	}
+}
 
 // TestMergeAndExport checks ownership, ordering, and the portable YAML seen by another controller.
 func TestMergeAndExport(t *testing.T) {
@@ -397,5 +432,23 @@ func TestConcurrentStoreEdits(t *testing.T) {
 	wg.Wait()
 	if disk, err := LoadFile(path); err != nil || len(disk.AssetTiers) != writers || !reflect.DeepEqual(s.Snapshot(), disk) {
 		t.Fatalf("lost concurrent edits: %d tiers, %v", len(disk.AssetTiers), err)
+	}
+}
+
+// TestSharedNameKeepsConfigJack checks that a YAML port rule keyed by a name
+// shared across multiple switches still takes precedence over a MAC-keyed UI rule.
+func TestSharedNameKeepsConfigJack(t *testing.T) {
+	const sw1, sw2 = "00:00:5e:00:53:01", "00:00:5e:00:53:02"
+	snap := &unifi.Snapshot{Devices: []unifi.Device{{Name: "USW Flex Mini", MAC: sw1}, {Name: "usw flex mini", MAC: sw2}}}
+	cfg := &config.Config{Network: config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{
+		{Device: "USW Flex Mini", Port: 3, Zone: "external", AllowedMACs: []string{"00:00:5e:00:53:10"}},
+	}}}
+	ui := File{PhysicalLocations: []LocationOverride{{Device: sw1, Port: 3, Location: "indoor"}, {Device: sw2, Port: 4, Location: "indoor"}}}
+	m := Merge(cfg, ui, AliasesFromSnapshot(snap))
+	if _, ok := m.FindLocation(sw1, 3); ok || !m.IsConfigLocation(sw1, 3) || m.IsConfigLocation(sw2, 4) {
+		t.Fatalf("shared-name jack ownership: %+v", m.PhysicalLocations)
+	}
+	if n := EffectiveNetworkConfig(cfg.Network, m); len(n.PhysicalPorts) != 2 || n.PhysicalPorts[1].Device != sw2 {
+		t.Fatalf("effective jacks = %+v", n.PhysicalPorts)
 	}
 }

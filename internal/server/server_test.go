@@ -1246,7 +1246,7 @@ func TestHostBlastCloudKey(t *testing.T) {
 	sw := unifi.Device{ID: "switch-id", MAC: "02:00:00:00:00:02", Name: d.Name, IP: "192.0.2.2", Type: "usw"}
 	in := blast.Input{Snapshot: &unifi.Snapshot{Devices: []unifi.Device{d, sw}}}
 	eng := newTestEngine()
-	eng.current.View = BuildPresentationModel(in.Snapshot, risk.Report{}, nil, nil, nil, nil, nil)
+	eng.current.View = BuildPresentationModel(in.Snapshot, risk.Report{}, in.NetCfg, nil, nil, nil, nil, nil)
 	AttachBlast(eng.current.View, blast.Evaluate(in), blast.EvaluateAllInfra(in))
 	h := eng.Handler()
 	for _, id := range []string{d.ID, d.IP, d.MAC, devEntityID(d.MAC)} {

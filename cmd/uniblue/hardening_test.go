@@ -19,7 +19,6 @@ import (
 
 	"github.com/karalabe/uniblue/internal/checks"
 	"github.com/karalabe/uniblue/internal/config"
-	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/unifi"
 )
@@ -45,8 +44,8 @@ func TestWatchSessionPreservesWebhookIDAcrossRetryCycles(t *testing.T) {
 		cfg:    &config.Config{State: config.StateConfig{Path: filepath.Join(t.TempDir(), "state.json")}},
 		minSev: checks.SeverityMedium,
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		scanFn: func(context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, error) {
-			return snap, nil, risk.Report{ClientCount: 1, Findings: []checks.Finding{finding}}, nil
+		scanFn: func(context.Context) (*scanResult, error) {
+			return &scanResult{snap: snap, report: risk.Report{ClientCount: 1, Findings: []checks.Finding{finding}}}, nil
 		},
 		sendWithIDFn: func(_ context.Context, id, _ string, _ risk.Diff) error {
 			sentIDs = append(sentIDs, id)
@@ -103,12 +102,12 @@ func TestWatchSessionMintsFreshWebhookIDWhenRetriedDiffChanges(t *testing.T) {
 		cfg:    &config.Config{State: config.StateConfig{Path: filepath.Join(t.TempDir(), "state.json")}},
 		minSev: checks.SeverityMedium,
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		scanFn: func(context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, error) {
+		scanFn: func(context.Context) (*scanResult, error) {
 			cycle++
 			if cycle == 1 {
-				return snap, nil, risk.Report{ClientCount: 1, Findings: []checks.Finding{f1}}, nil
+				return &scanResult{snap: snap, report: risk.Report{ClientCount: 1, Findings: []checks.Finding{f1}}}, nil
 			}
-			return snap, nil, risk.Report{ClientCount: 1, Findings: []checks.Finding{f1, f2}}, nil
+			return &scanResult{snap: snap, report: risk.Report{ClientCount: 1, Findings: []checks.Finding{f1, f2}}}, nil
 		},
 		sendWithIDFn: func(_ context.Context, id, _ string, _ risk.Diff) error {
 			sentIDs = append(sentIDs, id)
@@ -210,8 +209,8 @@ func TestWatchRetriesOriginalDeliveryAfterCounterUpdate(t *testing.T) {
 		cfg:    &config.Config{State: config.StateConfig{Path: filepath.Join(t.TempDir(), "state.json")}},
 		minSev: checks.SeverityMedium,
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		scanFn: func(context.Context) (*unifi.Snapshot, []probe.HostProfile, risk.Report, error) {
-			return snap, nil, risk.Report{ClientCount: 1, Findings: []checks.Finding{finding}}, nil
+		scanFn: func(context.Context) (*scanResult, error) {
+			return &scanResult{snap: snap, report: risk.Report{ClientCount: 1, Findings: []checks.Finding{finding}}}, nil
 		},
 		sendWithIDFn: func(_ context.Context, id, _ string, _ risk.Diff) error {
 			sentIDs = append(sentIDs, id)

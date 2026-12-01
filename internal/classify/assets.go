@@ -249,7 +249,15 @@ func (a *assetIndex) add(rawMAC, id string, profile AssetProfile) {
 		a.macOf[key] = mac
 	}
 	if id != "" {
-		a.byID[id] = key
+		// A hardware address fills in an ID-only observation. Two distinct
+		// hardware addresses make the ID unsafe for tiers and relationships.
+		previous, seen := a.byID[id]
+		switch {
+		case !seen || previous == id && a.macOf[id] == "":
+			a.byID[id] = key
+		case mac != "" && previous != key:
+			a.byID[id] = ""
+		}
 	}
 }
 
@@ -293,9 +301,12 @@ func (a *assetIndex) apply(o config.AssetOverride) []string {
 	if mac != "" && strings.ContainsRune("26ae", rune(mac[1])) {
 		warnings = append(warnings, fmt.Sprintf("Asset override for %s uses a randomized (locally administered) MAC address and may stop matching after a reconnect", mac))
 	}
-	byMAC, byID := a.byMAC[mac], a.byID[id]
+	byMAC := a.byMAC[mac]
+	byID, knownID := a.byID[id]
 	key := cmp.Or(byMAC, byID)
 	switch {
+	case key == "" && knownID:
+		warnings = append(warnings, fmt.Sprintf("Asset override for %s was skipped because ID %s matches multiple devices or clients", selector, id))
 	case key == "":
 		warnings = append(warnings, fmt.Sprintf("Asset override for %s did not match any device or client in the current scan", selector))
 	case byMAC != "" && byID != "" && byMAC != byID:
@@ -346,12 +357,15 @@ func (a *assetIndex) targets(ownerKey, selector, relation string, targets []stri
 	var result []string
 	for _, target := range targets {
 		target = strings.TrimSpace(target)
-		key := a.byID[target]
+		key, known := a.byID[target]
 		if mac, ok := config.ParseCanonicalMAC(target); ok {
 			target = mac
-			key = a.byMAC[mac]
+			key, known = a.byMAC[mac]
 		}
 		switch {
+		case key == "" && known:
+			*warnings = append(*warnings, fmt.Sprintf("Asset override for %s lists %s under %s, but that ID matches multiple devices or clients", selector, target, relation))
+			continue
 		case key == "":
 			*warnings = append(*warnings, fmt.Sprintf("Asset override for %s lists %s under %s, but that target did not match any device or client in the current scan", selector, target, relation))
 		case key == ownerKey:
