@@ -367,7 +367,7 @@ func TestControllerBoundedPollAndInFlightCooldown(t *testing.T) {
 		}
 		start := time.Now()
 		arrived := make(chan struct{}, maxControllerConns)
-		release := make(chan struct{})
+		releaseSlot0, releaseOthers := make(chan struct{}), make(chan struct{})
 		fifthAt := make(chan time.Time, 1)
 		c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/fifth" {
@@ -377,14 +377,14 @@ func TestControllerBoundedPollAndInFlightCooldown(t *testing.T) {
 			}
 			if r.URL.Path == "/slot0" && time.Now().Equal(start) {
 				arrived <- struct{}{}
-				<-release
+				<-releaseSlot0
 				w.Header().Set("Retry-After", "5")
 				w.WriteHeader(http.StatusTooManyRequests)
 				return
 			}
 			if time.Now().Equal(start) {
 				arrived <- struct{}{}
-				<-release
+				<-releaseOthers
 			}
 			io.WriteString(w, "{}")
 		})
@@ -398,7 +398,11 @@ func TestControllerBoundedPollAndInFlightCooldown(t *testing.T) {
 		}
 		go func() { done <- c.getJSON(t.Context(), "/fifth", &struct{}{}) }()
 		synctest.Wait()
-		close(release)
+		// Release the throttled request first so its Retry-After deadline is
+		// recorded before the other slots free up for the queued caller.
+		close(releaseSlot0)
+		synctest.Wait()
+		close(releaseOthers)
 		for range maxControllerConns + 1 {
 			if err := <-done; err != nil {
 				t.Fatal(err)
