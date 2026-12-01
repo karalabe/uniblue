@@ -49,6 +49,19 @@ type fact struct {
 	kind          factKind
 	asset, detail string
 }
+
+const serviceSettingPrefix = "service setting: "
+
+// serviceSetting splits a service-setting consequence detail into the socket
+// key used for per-port scoring and the check ID used by the path simulator.
+func (f fact) serviceSetting() (service, checkID string, ok bool) {
+	detail, ok := strings.CutPrefix(f.detail, serviceSettingPrefix)
+	if !ok {
+		return "", "", false
+	}
+	return strings.Cut(detail, " - ")
+}
+
 type edge struct {
 	// to is the destination node index. cut, bundle, and tagCut are one-based
 	// action indexes (0 means uncuttable); cutting any one of them severs this
@@ -210,6 +223,16 @@ func (g *graph) action(id, title, reason string, lane Lane, effort int) int {
 	g.actionIDs[id] = i
 	g.actions = append(g.actions, candidate{Action: Action{ID: id, Title: title, Reason: reason, Lane: lane}, effort: effort})
 	return i
+}
+
+// addBundleMember inserts member's action ID into bundle's sorted BundledActions
+// list without duplicates so bundle membership is deterministic across scans.
+func (g *graph) addBundleMember(bundle, member int) {
+	a := &g.actions[bundle]
+	id := g.actions[member].ID
+	if i, found := slices.BinarySearch(a.BundledActions, id); !found {
+		a.BundledActions = slices.Insert(a.BundledActions, i, id)
+	}
 }
 
 // verify ties missing evidence to its reachable source. Collecting it earns no

@@ -759,6 +759,7 @@ func (b *builder) linkEgressBundles(links []egressLink) {
 		bundle := b.routedAction("act:vlan-ingress:"+dstKey, dstKey, srcs, "Block traffic from "+srcList+" to "+dstName,
 			srcList+" can reach "+dstName+". Blocking only one still leaves it reachable from the rest.", 3)
 		for cut := range cuts {
+			b.addBundleMember(bundle, cut)
 			for _, name := range b.actions[cut].BreaksApproved {
 				b.approved(bundle, name)
 			}

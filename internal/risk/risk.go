@@ -41,7 +41,7 @@ const offlineFindingTTL = 7 * 24 * time.Hour
 const transientPatchActionGrace = 2 * time.Hour
 
 // CurrentScoringVersion identifies the baseline for finding scores and ranked action identities.
-const CurrentScoringVersion = 3
+const CurrentScoringVersion = 4
 
 // Report holds the complete risk-scored output of a single UniBlue scan.
 type Report struct {
@@ -183,6 +183,8 @@ type ActionAlert struct {
 	Reason string `json:"reason,omitempty"`
 	// Lane names the work queue that contains the action.
 	Lane string `json:"lane"`
+	// BundledActions identifies the individual remedies covered at this alert's severity.
+	BundledActions []string `json:"bundled_actions,omitempty"`
 	// Priority is the highest exposure tier reduced by the action.
 	Priority string `json:"priority"`
 	// Severity sets the notification threshold for the action.
@@ -1685,7 +1687,7 @@ func assetTrackedAction(id string) bool {
 // action IDs:
 //   - "act:patch:<...>:<host>", "act:patch-product:<...>:<host>", "act:check-host:<...>:<host>"
 //   - "act:check:<checkID>:<host>:<port>[:tcp|:udp]"
-//   - "act:service:<host>:<proto>/<port>", "act:wan-service:<host>:<proto>/<port>"
+//   - "act:<service|wan-service|check-service>:<host>:<proto>/<port>"
 //
 // Splitting only on the known leading/trailing delimiters keeps colons inside
 // MACs and IPv6 addresses intact. Network-level control IDs return "".
@@ -1702,7 +1704,7 @@ func actionClientHost(id string) string {
 	case "check":
 		_, tail, _ = strings.Cut(tail, ":")
 		tail = strings.TrimSuffix(strings.TrimSuffix(tail, ":tcp"), ":udp")
-	case "service", "wan-service":
+	case "service", "wan-service", "check-service":
 	default:
 		return ""
 	}

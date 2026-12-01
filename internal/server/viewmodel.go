@@ -585,7 +585,7 @@ func ActionAlertsFromBlast(actions []blast.Action) []risk.ActionAlert {
 		alerts = append(alerts, risk.ActionAlert{
 			ID: a.ID, Title: a.Title, Reason: a.Reason, Lane: string(a.Lane),
 			Priority: priority, Severity: risk.ActionPrioritySeverity(priority),
-			Benefits: a.Benefits, AffectedAssets: a.AffectedAssets, HighProfile: a.HighProfile,
+			Benefits: a.Benefits, AffectedAssets: a.AffectedAssets, HighProfile: a.HighProfile, BundledActions: a.BundledActions,
 		})
 	}
 	return alerts
@@ -614,12 +614,26 @@ func ApplyBlastActionsToDiff(diff *risk.Diff, prev *risk.State, snap *unifi.Snap
 	diff.NewActions, diff.EscalatedActions, diff.ResolvedActionIDs = newActions, escalated, resolved
 	// Once action history is live, drop finding alerts already superseded by a
 	// blast action that meets or exceeds the finding's notification severity.
+	// Bundle members are only suppressed when the bundle itself is emitted in
+	// this diff, so an already-baselined bundle cannot silence a newly added
+	// finding at the same priority.
 	live := prev == nil || (!prev.NeedsScoringRebaseline() && prev.Actions != nil)
 	if live && (len(diff.NewFindings) > 0 || len(diff.EscalatedFindings) > 0) {
 		alertSevByID := make(map[string]checks.Severity, len(alerts))
 		for _, a := range alerts {
+			if len(a.BundledActions) > 0 {
+				continue
+			}
 			id := strings.ToLower(a.ID)
 			alertSevByID[id] = max(alertSevByID[id], a.Severity)
+		}
+		for _, list := range [][]risk.ActionAlert{diff.NewActions, diff.EscalatedActions} {
+			for _, a := range list {
+				for _, member := range a.BundledActions {
+					id := strings.ToLower(member)
+					alertSevByID[id] = max(alertSevByID[id], a.Severity)
+				}
+			}
 		}
 		covered := func(f checks.Finding) bool { return blastCoversFinding(alertSevByID, snap, f) }
 		diff.NewFindings = slices.DeleteFunc(diff.NewFindings, covered)
@@ -671,7 +685,7 @@ func blastHostKey(cl unifi.Client) string {
 	return cmp.Or(config.CanonicalMAC(cl.MAC), cl.ID, strings.ToLower(cl.PrimaryIP()))
 }
 
-// blastCoversFinding checks whether an action for the same rule or socket
+// blastCoversFinding checks whether an action or bundle member for the same rule or socket
 // would reach every notification threshold that the finding would reach.
 func blastCoversFinding(alertSevByID map[string]checks.Severity, snap *unifi.Snapshot, f checks.Finding) bool {
 	has := func(id string) bool {

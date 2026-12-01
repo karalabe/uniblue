@@ -336,7 +336,7 @@ func (b *builder) listenerRemedies(s socket) []edge {
 			continue
 		}
 		id := b.actions[e.cut].ID
-		if strings.HasPrefix(id, "act:patch:") || (strings.HasPrefix(id, "act:check:") && e.level < moderate && !strings.HasPrefix(b.facts[e.to].detail, "service setting: ")) {
+		if strings.HasPrefix(id, "act:patch:") || (strings.HasPrefix(id, "act:check:") && e.level < moderate && !strings.HasPrefix(b.facts[e.to].detail, serviceSettingPrefix)) {
 			out = append(out, e)
 		}
 	}
@@ -392,7 +392,8 @@ func conditionalLabel(f checks.Finding, effect string) string {
 
 // simGrant classifies a listener's consequence independently of whether it has a direct fix.
 func (b *builder) simGrant(e edge, disruptionOnly map[string]bool) (tier, label string) {
-	detail := b.facts[e.to].detail
+	f := b.facts[e.to]
+	detail := f.detail
 	id := b.actions[e.cut].ID
 	switch {
 	case strings.HasPrefix(id, "act:patch:") && !disruptionOnly[detail]:
@@ -409,15 +410,17 @@ func (b *builder) simGrant(e edge, disruptionOnly map[string]bool) (tier, label 
 		if e.level < moderate && (strings.HasPrefix(id, "act:check:") || strings.HasPrefix(id, "act:service:")) {
 			return "takeover", "Unauthenticated " + detail
 		}
-	// These four SMB/SSH hardening findings expose lateral movement paths
-	// (relay, SMBv1 exploitation, or weak SSH crypto) and map to "likely" edges.
-	case detail == "service setting: NERVA-SMB-SIGNING-NOT-REQUIRED":
+	}
+	// Only settings with a known lateral movement path contribute a likely edge.
+	_, checkID, _ := f.serviceSetting()
+	switch checkID {
+	case "NERVA-SMB-SIGNING-NOT-REQUIRED":
 		return "likely", "Unsigned SMB (relay risk)"
-	case detail == "service setting: NERVA-SMB-V1-ENABLED":
+	case "NERVA-SMB-V1-ENABLED":
 		return "likely", "Legacy SMBv1 enabled"
-	case detail == "service setting: NERVA-SSH-WEAK-KEX":
+	case "NERVA-SSH-WEAK-KEX":
 		return "likely", "Weak SSH key exchange"
-	case detail == "service setting: NERVA-SSH-WEAK-CIPHER":
+	case "NERVA-SSH-WEAK-CIPHER":
 		return "likely", "Weak SSH cipher"
 	}
 	return "", ""

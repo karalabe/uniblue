@@ -338,6 +338,9 @@ func (b *builder) outdoor() {
 				}
 			}
 			secure := b.action("act:port-ext:"+key, "Secure outdoor "+title, reason, LaneReduceExposure, 3)
+			if bundle != 0 {
+				b.addBundleMember(bundle, secure)
+			}
 			native := b.network(sp.NativeNetworkID, cmp.Or(p.NativeVLAN, sp.NativeNetworkName))
 			if native.Name == "" || sp.IsolationUnknown {
 				b.unknownPhysical = true

@@ -510,15 +510,8 @@ func printBlast(w io.Writer, r blast.Report) {
 		name string
 	}{{blast.LaneFixNow, "Fix now"}, {blast.LaneReduceExposure, "Reduce exposure"}, {blast.LaneVerify, "Verify"}} {
 		fmt.Fprintf(w, "\n%s\n", group.name)
-		n := 0
-		for _, a := range r.Actions {
-			if a.Lane != group.lane {
-				continue
-			}
-			n++
-			if n > 5 {
-				continue
-			}
+		items := summaryLaneActions(r.Actions, group.lane)
+		for _, a := range items[:min(5, len(items))] {
 			fmt.Fprintf(w, "  [%s] %s", humanPriority(a), a.Title)
 			if a.HighProfile {
 				fmt.Fprint(w, " [frequently targeted]")
@@ -531,10 +524,10 @@ func printBlast(w io.Writer, r blast.Report) {
 				fmt.Fprintf(w, "    Note: would interrupt approved path(s): %s.\n", strings.Join(a.BreaksApproved, ", "))
 			}
 		}
-		if n == 0 {
+		if len(items) == 0 {
 			fmt.Fprintln(w, "  None.")
-		} else if n > 5 {
-			fmt.Fprintf(w, "  ...and %d more (run with -json to inspect all).\n", n-5)
+		} else if len(items) > 5 {
+			fmt.Fprintf(w, "  ...and %d more (run with -json to inspect all).\n", len(items)-5)
 		}
 	}
 	fmt.Fprintln(w, "\nDevice internet access")
@@ -1617,6 +1610,27 @@ func loadAllChecks(extraDir string) ([]*checks.Check, error) {
 	return checks.Merge(builtins, custom)
 }
 
+// summaryLaneActions returns the actions for a single CLI lane, omitting
+// zero-credit individual remedies that are already represented by a bundle in
+// the same lane so human summaries show one entry per bundled fix.
+func summaryLaneActions(actions []blast.Action, lane blast.Lane) []blast.Action {
+	bundled := make(map[string]bool)
+	for _, a := range actions {
+		if a.Lane == lane {
+			for _, id := range a.BundledActions {
+				bundled[id] = true
+			}
+		}
+	}
+	var items []blast.Action
+	for _, a := range actions {
+		if a.Lane == lane && (a.HighestTierReduced != "" || !bundled[a.ID]) {
+			items = append(items, a)
+		}
+	}
+	return items
+}
+
 // printActionQueueSummary prints a concise 3-lane action queue overview at the
 // top of `uniblue scan` while keeping all detailed check sections intact below.
 func printActionQueueSummary(w io.Writer, r blast.Report) {
@@ -1629,12 +1643,7 @@ func printActionQueueSummary(w io.Writer, r blast.Report) {
 		{blast.LaneReduceExposure, "Reduce exposure"},
 		{blast.LaneVerify, "Verify"},
 	} {
-		var items []blast.Action
-		for _, a := range r.Actions {
-			if a.Lane == group.lane {
-				items = append(items, a)
-			}
-		}
+		items := summaryLaneActions(r.Actions, group.lane)
 		if len(items) == 0 {
 			continue
 		}

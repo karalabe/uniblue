@@ -292,39 +292,68 @@ func (b *builder) grant(s socket, from fact, g checks.GrantSpec, id int) *edge {
 	return e
 }
 
-type serviceBundleKey struct{ host, label string }
+type serviceBundleKind uint8
+
+const (
+	settingsBySocket serviceBundleKind = iota
+	checksByHost
+	patchesByProduct
+)
+
+type serviceBundleKey struct {
+	host, label string
+	kind        serviceBundleKind
+}
 type serviceMember struct{ node, edge, port int }
 
-// serviceBundles indexes confirmed remedy edges by host and product or check.
+// serviceBundles groups remedy edges by host and the socket, check or product they share.
 type serviceBundles map[serviceBundleKey][]serviceMember
 
 // record stores the slice index of the edge just linked from `from` so bundle
 // assignment survives slice growth. Callers must invoke it immediately after
 // link or grant.
-func (groups serviceBundles) record(b *builder, from fact, port int, label string) {
+func (groups serviceBundles) record(b *builder, from fact, port int, kind serviceBundleKind, label string) {
 	n := b.ids[from]
-	k := serviceBundleKey{from.asset, label}
+	k := serviceBundleKey{from.asset, label, kind}
 	groups[k] = append(groups[k], serviceMember{n, len(b.edges[n]) - 1, port})
 }
 
 // bundleServices assigns a single bundle remedy across multiple distinct
-// remedies on the same host, preserving each narrower remedy alongside it. When
-// checksByID is non-nil it bundles check findings spanning at least two ports;
-// when checksByID is nil it bundles version-matched CVEs by product label.
+// remedies on the same host, preserving each narrower remedy alongside it.
 func (b *builder) bundleServices(groups serviceBundles, checksByID map[string]*checks.Check) {
+	// Count total edges per individual cut so a bundle only claims membership
+	// for remedies it completely covers (for example, a CVE shared by two
+	// products on the same host stays unbundled on its individual cut).
+	cutEdges := make([]int, len(b.actions))
+	for _, list := range b.edges {
+		for _, e := range list {
+			if e.cut != 0 {
+				cutEdges[e.cut]++
+			}
+		}
+	}
 	for key, members := range groups {
 		ports := map[int]bool{}
-		ids := map[int]bool{}
+		ids := map[int]int{}
 		for _, m := range members {
 			ports[m.port] = true
-			ids[b.edges[m.node][m.edge].cut] = true
+			ids[b.edges[m.node][m.edge].cut]++
 		}
 		if len(ids) < 2 {
 			continue
 		}
 		name := b.assets[key.host].name
 		var bundle int
-		if checksByID != nil {
+		switch key.kind {
+		case settingsBySocket:
+			titles := make(map[string]bool)
+			for id := range ids {
+				titles[b.actions[id].Reason] = true
+			}
+			proto, _, _ := strings.Cut(key.label, "/")
+			title := fmt.Sprintf("Review %s on %s (%d settings)", name, formatServicePort(proto, members[0].port), len(ids))
+			bundle = b.action("act:check-service:"+key.host+":"+key.label, title, strings.Join(sortedKeys(titles), ", "), LaneReduceExposure, 1)
+		case checksByHost:
 			if len(ports) < 2 {
 				continue
 			}
@@ -334,13 +363,27 @@ func (b *builder) bundleServices(groups serviceBundles, checksByID map[string]*c
 			}
 			title := cmp.Or(checksByID[key.label].Title, key.label)
 			bundle = b.action("act:check-host:"+key.label+":"+key.host, "Require sign-in or disable "+name+" ("+title+", ports "+strings.Join(list, ", ")+")", "Apply the same access restriction on every affected port.", LaneFixNow, 1)
-		} else {
+		case patchesByProduct:
 			bundle = b.action("act:patch-product:"+ProductSlug(key.label)+":"+key.host, "Update "+key.label+" on "+name+" ("+strconv.Itoa(len(ids))+" CVEs)", "One product update can address these version-matched vulnerabilities.", LaneFixNow, 2)
+		}
+		for id, count := range ids {
+			if count == cutEdges[id] {
+				b.addBundleMember(bundle, id)
+			}
 		}
 		for _, m := range members {
 			b.edges[m.node][m.edge].bundle = bundle
 		}
 	}
+}
+
+// formatServicePort keeps common TCP labels concise ("port 22") while naming
+// non-TCP transports ("UDP port 443") so TCP and UDP actions stay distinct.
+func formatServicePort(proto string, port int) string {
+	if proto != "" && proto != "tcp" {
+		return fmt.Sprintf("%s port %d", strings.ToUpper(proto), port)
+	}
+	return fmt.Sprintf("port %d", port)
 }
 
 // ProductSlug gives product-wide actions a stable, readable identifier.
@@ -351,7 +394,7 @@ func ProductSlug(label string) string {
 // services wires check grants, protocol traits, CVEs, management ownership, and
 // declared publications into the graph before network reachability is added.
 func (b *builder) services() {
-	checkBundles, productBundles := serviceBundles{}, serviceBundles{}
+	bundles := serviceBundles{}
 	byID := map[string]*checks.Check{}
 	for _, c := range b.Checks {
 		byID[c.ID] = c
@@ -396,11 +439,16 @@ func (b *builder) services() {
 				continue
 			}
 			// Non-inventory findings that declare no capability grants still represent
-			// hardening issues and are modeled as "service setting: <CheckID>" consequences.
+			// hardening issues; each gets an individual action while multiple settings
+			// on the same socket are bundled together below.
 			if !inventoryOnly && len(grants) == 0 && (c == nil || len(c.Grants) == 0) {
-				title := fmt.Sprintf("Review %s on port %d", b.assets[host].name, s.port)
-				a := b.action("act:check:"+f.CheckID+":"+host+":"+serviceName(s.proto, s.port), title, cmp.Or(f.Title, "A service check found a setting that needs attention."), LaneReduceExposure, 1)
-				cf := fact{consequence, host, "service setting: " + f.CheckID}
+				service := serviceName(s.proto, s.port)
+				title := fmt.Sprintf("Review %s on %s", b.assets[host].name, formatServicePort(s.proto, s.port))
+				if f.Title != "" {
+					title += " (" + f.Title + ")"
+				}
+				a := b.action("act:check:"+f.CheckID+":"+host+":"+service, title, cmp.Or(f.Title, f.CheckID), LaneReduceExposure, 1)
+				cf := fact{consequence, host, serviceSettingPrefix + service + " - " + f.CheckID}
 				node := b.node(cf)
 				b.settingSeverity[node] = max(b.settingSeverity[node], f.BaseSeverity)
 				level := low
@@ -408,6 +456,7 @@ func (b *builder) services() {
 					level = moderate
 				}
 				b.link(s.fact(), cf, level, a, 0)
+				bundles.record(b, s.fact(), s.port, settingsBySocket, service)
 				if b.isHighProfileSocket(s) {
 					b.markHighProfile(s.fact(), s.fact())
 				}
@@ -448,7 +497,7 @@ func (b *builder) services() {
 					a := b.action(id, title, reason, lane, 1)
 					b.grant(s, from, g, a)
 					if lane == LaneFixNow && c != nil {
-						checkBundles.record(b, from, s.port, f.CheckID)
+						bundles.record(b, from, s.port, checksByHost, f.CheckID)
 					}
 				}
 			}
@@ -496,10 +545,9 @@ func (b *builder) services() {
 		}
 	}
 	for _, m := range b.CVEMatches {
-		b.cve(m, productBundles)
+		b.cve(m, bundles)
 	}
-	b.bundleServices(checkBundles, byID)
-	b.bundleServices(productBundles, nil)
+	b.bundleServices(bundles, byID)
 	for key, p := range b.Assets {
 		if _, ok := b.assets[key]; !ok {
 			b.addAsset(key, key, p)
@@ -617,7 +665,7 @@ func (b *builder) cve(m cve.Match, bundles serviceBundles) {
 		}
 		b.patchProducts[edge.to] = label
 		if m.Product.Label != "" {
-			bundles.record(b, s.fact(), s.port, m.Product.Label)
+			bundles.record(b, s.fact(), s.port, patchesByProduct, m.Product.Label)
 		}
 	}
 }

@@ -129,6 +129,8 @@ type Action struct {
 	Reason string `json:"reason"`
 	// Lane identifies the kind of work involved.
 	Lane Lane `json:"lane"`
+	// BundledActions lists the individual action IDs included in this remedy.
+	BundledActions []string `json:"bundled_actions,omitempty"`
 	// HighestTierReduced is the most urgent priority improved by this change.
 	HighestTierReduced Priority `json:"highest_tier_reduced,omitempty"`
 	// PairsByTier counts distinct device and consequence pairs improved at P1 through P5, capped at three each.

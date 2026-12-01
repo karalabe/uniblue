@@ -70,17 +70,15 @@ func (g *graph) prioritiesByFact(baseline, states [][]uint8, cuts []bool, pairs 
 }
 
 // pairIndexes counts one patch benefit per product and one hygiene benefit per
-// host. This keeps unrelated product updates independently actionable while
-// several advisories fixed by the same update count only once.
+// socket. Each listener can be hardened independently of the others on its host.
 func (g *graph) pairIndexes() []int {
 	pairs := make([]int, len(g.facts))
 	first := map[fact]int{}
 	for n, f := range g.facts {
-		switch {
-		case strings.HasPrefix(f.detail, "CVE-"):
+		if strings.HasPrefix(f.detail, "CVE-") {
 			f.detail = "unpatched software: " + g.patchProducts[n]
-		case strings.HasPrefix(f.detail, "service setting: "):
-			f.detail = "service settings"
+		} else if service, _, ok := f.serviceSetting(); ok {
+			f.detail = "service settings: " + service
 		}
 		if i, ok := first[f]; ok {
 			pairs[n] = i

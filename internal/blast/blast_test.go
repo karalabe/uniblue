@@ -1763,10 +1763,10 @@ func TestSimulationWeakAuth(t *testing.T) {
 		in.Profiles = []probe.HostProfile{{Client: dst, ProbeIP: dst.IP, SSH: &probe.SSHInfo{
 			Port: 2222, AuthMethods: tc.methods, NoneAuthAccepted: tc.none}}}
 		want := map[string][]string{
-			"Unsigned SMB (relay risk) - tcp/445": {"act:check:NERVA-SMB-SIGNING-NOT-REQUIRED:service:tcp/445", "act:vlan-egress:guest->lan"},
-			"Weak SSH key exchange - tcp/2222":    {"act:check:NERVA-SSH-WEAK-KEX:service:tcp/2222", "act:vlan-egress:guest->lan"},
-			"Legacy SMBv1 enabled - tcp/445":      {"act:check:NERVA-SMB-V1-ENABLED:service:tcp/445", "act:vlan-egress:guest->lan"},
-			"Weak SSH cipher - tcp/2222":          {"act:check:NERVA-SSH-WEAK-CIPHER:service:tcp/2222", "act:vlan-egress:guest->lan"},
+			"Unsigned SMB (relay risk) - tcp/445": {"act:check:NERVA-SMB-SIGNING-NOT-REQUIRED:service:tcp/445", "act:check-service:service:tcp/445", "act:vlan-egress:guest->lan"},
+			"Weak SSH key exchange - tcp/2222":    {"act:check:NERVA-SSH-WEAK-KEX:service:tcp/2222", "act:check-service:service:tcp/2222", "act:vlan-egress:guest->lan"},
+			"Legacy SMBv1 enabled - tcp/445":      {"act:check:NERVA-SMB-V1-ENABLED:service:tcp/445", "act:check-service:service:tcp/445", "act:vlan-egress:guest->lan"},
+			"Weak SSH cipher - tcp/2222":          {"act:check:NERVA-SSH-WEAK-CIPHER:service:tcp/2222", "act:check-service:service:tcp/2222", "act:vlan-egress:guest->lan"},
 		}
 		if tc.label != "" {
 			want[tc.label+" - tcp/2222"] = []string{"act:vlan-egress:guest->lan"}
@@ -2159,8 +2159,12 @@ func TestServiceRemedyBundles(t *testing.T) {
 		in.CVEMatches = append(in.CVEMatches, cve.Match{Product: cve.Product{Label: tc.label, HostIP: cl.IP, Version: tc.version}, Record: cve.Record{KEV: true, AttackVector: tc.vector}, Confidence: cve.ConfidencePotential})
 	}
 	r := Evaluate(in)
-	for _, id := range []string{"act:check-host:UB-0002:compute", "act:patch-product:web-server:compute", "act:patch-product:proxy:compute"} {
-		if a := action(t, r, id); a.HighestTierReduced == "" || a.Lane != LaneFixNow {
+	for id, members := range map[string][]string{
+		"act:check-host:UB-0002:compute":       {"act:check:UB-0002:compute:5900", "act:check:UB-0002:compute:5901"},
+		"act:patch-product:web-server:compute": {"act:patch:CVE-2022-1000:compute", "act:patch:CVE-2023-1000:compute"},
+		"act:patch-product:proxy:compute":      {"act:patch:CVE-2022-2000:compute", "act:patch:CVE-2023-2000:compute"},
+	} {
+		if a := action(t, r, id); a.HighestTierReduced == "" || a.Lane != LaneFixNow || !slices.Equal(a.BundledActions, members) {
 			t.Fatal(a)
 		}
 	}
@@ -2200,6 +2204,7 @@ func TestSwitchOutdoorBundle(t *testing.T) {
 	tags := action(t, r, "act:port-tags:"+sw.MAC+":13")
 	bundle := action(t, r, "act:port-ext-switch:"+sw.MAC)
 	if bundle.HighestTierReduced == "" || bundle.Lane != LaneReduceExposure ||
+		!slices.Equal(bundle.BundledActions, []string{secure.ID, "act:port-ext:" + sw.MAC + ":2"}) ||
 		!slices.Contains(bundle.AffectedAssets, cl.ID) || !slices.Contains(bundle.Benefits, cl.Name) {
 		t.Fatal(bundle)
 	}
@@ -2252,6 +2257,43 @@ func TestLocalServiceHygiene(t *testing.T) {
 	}
 	if a := action(t, r, "act:check:UB-0012:storage:161:udp"); a.Lane != LaneReduceExposure {
 		t.Fatal(a)
+	}
+}
+
+// TestServiceSettingCredit verifies per-socket setting credit, medium/low bundle
+// tie-breaking, distinct UDP/TCP titles, and that a single dual-stack finding
+// does not create a bundle.
+func TestServiceSettingCredit(t *testing.T) {
+	cl := client("storage", "192.0.2.7", "servers")
+	cl.IPv6 = []string{"2001:db8::7"}
+	kex := checks.Finding{CheckID: "NERVA-SSH-WEAK-KEX", Port: 22, Client: cl, ObservedIPs: cl.AllIPs(), BaseSeverity: checks.SeverityMedium}
+	mac, otherPort, otherTransport := kex, kex, kex
+	mac.CheckID, mac.BaseSeverity = "NERVA-SSH-WEAK-MAC", checks.SeverityLow
+	otherPort.Port, otherTransport.Transport = 2222, "udp"
+	r := Evaluate(Input{Assets: map[string]classify.AssetProfile{cl.ID: {Tier: classify.TierHigh}},
+		Findings: []checks.Finding{kex, mac, otherPort, otherTransport}})
+
+	bundle := action(t, r, "act:check-service:storage:tcp/22")
+	members := []string{"act:check:NERVA-SSH-WEAK-KEX:storage:tcp/22", "act:check:NERVA-SSH-WEAK-MAC:storage:tcp/22"}
+	if bundle.PairsByTier != [5]int{0, 0, 1, 0, 0} || !slices.Equal(bundle.BundledActions, members) {
+		t.Fatal(bundle)
+	}
+	for _, id := range members {
+		if a := action(t, r, id); a.HighestTierReduced != "" || a.Title != "Review storage on port 22" {
+			t.Fatal(a)
+		}
+	}
+	for _, svc := range []string{"tcp/2222", "udp/22"} {
+		a := action(t, r, "act:check:NERVA-SSH-WEAK-KEX:storage:"+svc)
+		if a.HighestTierReduced != P3 {
+			t.Fatal(a)
+		}
+		if svc == "udp/22" && a.Title != "Review storage on UDP port 22" {
+			t.Fatalf("UDP title = %q, want UDP port label", a.Title)
+		}
+		if slices.ContainsFunc(r.Actions, func(a Action) bool { return a.ID == "act:check-service:storage:"+svc }) {
+			t.Fatalf("single dual-stack check on %s created a bundle", svc)
+		}
 	}
 }
 
@@ -2437,7 +2479,7 @@ func TestKeyOnlyHygiene(t *testing.T) {
 		Profiles:      []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, SSH: &probe.SSHInfo{Port: 22, AuthMethods: []string{"publickey"}}}},
 		Findings:      []checks.Finding{{CheckID: "NERVA-SSH-WEAK-MAC", Port: 22, Client: cl, BaseSeverity: checks.SeverityLow}}}
 	r := Evaluate(in)
-	if x := exposure(t, r, Internet, cl.ID, "service setting: NERVA-SSH-WEAK-MAC"); x.Priority != P3 {
+	if x := exposure(t, r, Internet, cl.ID, "service setting: tcp/22 - NERVA-SSH-WEAK-MAC"); x.Priority != P3 {
 		t.Fatal(x)
 	}
 	if a := action(t, r, "act:wan-pf:ssh"); a.HighestTierReduced != P3 || a.Lane != LaneReduceExposure {

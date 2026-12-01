@@ -285,6 +285,18 @@ func normalizeNervaCheckID(rawID string) string {
 func describeNervaFinding(sf probe.ServiceFinding, svc probe.Service) (title, summary string, actions []string) {
 	id := strings.ToLower(sf.ID)
 	switch {
+	case id == "ssh-weak-kex":
+		return "Weak SSH Key Exchange",
+			"The SSH server offers weak key exchange algorithms. Disable the legacy algorithms so clients negotiate a stronger session key.",
+			[]string{"review_service_configuration"}
+	case id == "ssh-weak-cipher":
+		return "Weak SSH Cipher",
+			"The SSH server offers weak encryption ciphers. Disable those ciphers to protect session traffic.",
+			[]string{"review_service_configuration"}
+	case id == "ssh-weak-mac":
+		return "Weak SSH MAC",
+			"The SSH server offers weak message authentication codes. Disable those MAC algorithms to protect the integrity of session traffic.",
+			[]string{"review_service_configuration"}
 	case id == "smb-v1-enabled":
 		return "Legacy SMBv1 Protocol Enabled",
 			"Server negotiates deprecated SMBv1 (vulnerable to historic wormable exploits like EternalBlue and lacks modern encryption). Disable SMBv1 / NT1 in your NAS SMB settings and require SMB2/SMB3.",

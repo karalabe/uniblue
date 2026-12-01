@@ -720,7 +720,7 @@ func TestVerifiedContainmentPreservesSeverity(t *testing.T) {
 // including an empty action queue followed by its first actionable exposure.
 func TestLegacyStateScoringVersionSilentRebaseline(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "uniblue-state.json")
-	const legacy = `{"scoring_version":2,"actions":{"act:retired":"P2"},"findings":{"service|02:00:00:00:00:01|23":"medium"}}`
+	const legacy = `{"scoring_version":3,"actions":{"act:retired":"P2"},"findings":{"service|02:00:00:00:00:01|23":"medium"}}`
 	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +743,7 @@ func TestLegacyStateScoringVersionSilentRebaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	prev, err = LoadState(path)
-	if err != nil || prev == nil || prev.ScoringVersion != 3 || prev.Actions == nil || len(prev.Actions) != 0 {
+	if err != nil || prev == nil || prev.ScoringVersion != CurrentScoringVersion || prev.Actions == nil || len(prev.Actions) != 0 {
 		t.Fatalf("reloaded baseline = %+v, err = %v", prev, err)
 	}
 	action := ActionAlert{ID: "act:check:service:" + cl.MAC + ":23", Priority: "P3"}
@@ -778,6 +778,7 @@ func TestLegacyOfflineFindingRebaseline(t *testing.T) {
 	host := config.CanonicalMAC(cl.MAC)
 	current := []ActionAlert{
 		{ID: "act:check:service:" + host + ":tcp/23", Priority: "P3"},
+		{ID: "act:check-service:" + host + ":tcp/23", Priority: "P3"},
 		{ID: "act:service:" + host + ":tcp/23", Priority: "P3"},
 		{ID: "act:patch:CVE-1:" + host, Priority: "P3"},
 		{ID: "act:wan-service:" + host + ":tcp/23", Priority: "P3"},
@@ -1224,6 +1225,16 @@ func TestOfflineWANBundleRequiresPublicSocket(t *testing.T) {
 		st, d := actionCycle(prev, &tc.snap, nil, nil, true)
 		if (st.Actions[a.ID] != "") != tc.keep || slices.Contains(d.ResolvedActionIDs, a.ID) == tc.keep {
 			t.Errorf("%s: actions=%v resolved=%v", tc.name, st.Actions, d.ResolvedActionIDs)
+		}
+	}
+}
+
+// TestServiceSettingBundleHost verifies that actionClientHost preserves colons
+// in MAC and IPv6 host keys for act:check-service: actions during state carry.
+func TestServiceSettingBundleHost(t *testing.T) {
+	for _, host := range []string{"02:00:00:00:00:0a", "2001:db8::a"} {
+		if got := actionClientHost("act:check-service:" + host + ":tcp/22"); got != host {
+			t.Errorf("bundle host = %q, want %q", got, host)
 		}
 	}
 }

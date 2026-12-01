@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -697,6 +698,49 @@ func TestActionQueueBenefits(t *testing.T) {
 	}
 }
 
+// TestServiceSettingQueue verifies that multiple SSH weak-algorithm findings on
+// one port bundle into a single ranked CLI entry while keeping distinct
+// individual action titles and IDs in the full Blast report.
+func TestServiceSettingQueue(t *testing.T) {
+	cl := unifi.Client{Name: "Heatpump", MAC: "02:00:00:00:00:09", IP: "192.0.2.9"}
+	profiles := []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, Services: []probe.Service{{
+		Protocol: "ssh", Port: 22, Findings: []probe.ServiceFinding{
+			{ID: "ssh-weak-mac", Severity: "low"}, {ID: "ssh-weak-kex", Severity: "medium"}, {ID: "ssh-weak-cipher", Severity: "medium"},
+		},
+	}}}}
+	r := blast.Evaluate(blast.Input{Findings: checks.FindingsFromProfiles(profiles, nil)})
+	const title = "Review Heatpump on port 22"
+	var members []string
+	for _, setting := range []struct{ id, title string }{
+		{"CIPHER", "Weak SSH Cipher"}, {"KEX", "Weak SSH Key Exchange"}, {"MAC", "Weak SSH MAC"},
+	} {
+		id := "act:check:NERVA-SSH-WEAK-" + setting.id + ":" + cl.MAC + ":tcp/22"
+		members = append(members, id)
+		if !slices.ContainsFunc(r.Actions, func(a blast.Action) bool {
+			return a.ID == id && a.Title == title+" ("+setting.title+")" && a.HighestTierReduced == ""
+		}) {
+			t.Fatalf("missing individual remedy %s: %+v", id, r.Actions)
+		}
+	}
+	bundle := r.Actions[0]
+	if bundle.ID != "act:check-service:"+cl.MAC+":tcp/22" || bundle.HighestTierReduced == "" ||
+		bundle.Title != title+" (3 settings)" || bundle.Reason != "Weak SSH Cipher, Weak SSH Key Exchange, Weak SSH MAC" ||
+		!slices.Equal(bundle.BundledActions, members) {
+		t.Fatal(bundle)
+	}
+	var summary, detail strings.Builder
+	printActionQueueSummary(&summary, r)
+	printBlast(&detail, r)
+	if !strings.Contains(summary.String(), "Reduce exposure (1):") {
+		t.Fatal(summary.String())
+	}
+	for _, out := range []string{summary.String(), detail.String()} {
+		if strings.Count(out, "] "+title) != 1 || !strings.Contains(out, "] "+bundle.Title) {
+			t.Fatal(out)
+		}
+	}
+}
+
 // TestBlastShadowCommand exercises both output modes against a controller that
 // provides inventory while withholding firewall rules.
 func TestBlastShadowCommand(t *testing.T) {
@@ -777,7 +821,7 @@ func TestWatchActionBaselineUpgrade(t *testing.T) {
 	}
 	w.runCycle(t.Context())
 	st, err := risk.LoadState(cfg.State.Path)
-	if err != nil || st == nil || st.ScoringVersion != 3 || st.Actions == nil || len(sent) != 0 {
+	if err != nil || st == nil || st.ScoringVersion != risk.CurrentScoringVersion || st.Actions == nil || len(sent) != 0 {
 		t.Fatalf("upgrade state=%+v err=%v alerts=%+v", st, err, sent)
 	}
 	w.stateLoaded = false

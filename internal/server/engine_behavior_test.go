@@ -2441,7 +2441,7 @@ func TestEngineActionBaselineUpgrade(t *testing.T) {
 	publish(80)
 	st, err := risk.LoadState(cfg.State.Path)
 	id := "act:check:service-80:" + cl.MAC + ":tcp/80"
-	if err != nil || st == nil || st.ScoringVersion != 3 || st.Actions[id] == "" || st.ActionPeakAt[id].IsZero() || e.webhookSeq != 0 {
+	if err != nil || st == nil || st.ScoringVersion != risk.CurrentScoringVersion || st.Actions[id] == "" || st.ActionPeakAt[id].IsZero() || e.webhookSeq != 0 {
 		t.Fatalf("upgrade state=%+v err=%v queued=%d", st, err, e.webhookSeq)
 	}
 	publish(443)
@@ -2559,6 +2559,43 @@ func TestBlastAlertCoverage(t *testing.T) {
 				t.Fatalf("high finding lost webhook delivery: %+v", d)
 			}
 		})
+	}
+}
+
+// TestServiceSettingBundleAlerts verifies that a newly emitted bundle covers
+// its same-severity member findings without hiding higher-severity members,
+// unrelated auth findings, or new findings joining an already-baselined bundle.
+func TestServiceSettingBundleAlerts(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:0a"}
+	kex := checks.Finding{CheckID: "NERVA-SSH-WEAK-KEX", Port: 22, Client: cl, EffectiveSeverity: checks.SeverityMedium}
+	mac, auth, cipher := kex, kex, kex
+	mac.CheckID, mac.EffectiveSeverity = "NERVA-SSH-WEAK-MAC", checks.SeverityHigh
+	auth.CheckID, auth.Grants = "UB-SSH-NONE-AUTH", []checks.GrantSpec{{Effect: checks.GrantControl}}
+	cipher.CheckID = "NERVA-SSH-WEAK-CIPHER"
+	bundleID := "act:check-service:" + cl.MAC + ":tcp/22"
+	rep := blast.Report{Actions: []blast.Action{{
+		ID: bundleID, Lane: blast.LaneReduceExposure, HighestTierReduced: blast.P3,
+		BundledActions: []string{
+			"act:check:" + kex.CheckID + ":" + cl.MAC + ":tcp/22",
+			"act:check:" + mac.CheckID + ":" + cl.MAC + ":tcp/22",
+			"act:check:" + cipher.CheckID + ":" + cl.MAC + ":tcp/22",
+		},
+	}}}
+	findings := []checks.Finding{kex, mac, auth}
+	d := risk.Diff{NewFindings: slices.Clone(findings), EscalatedFindings: slices.Clone(findings)}
+	ApplyBlastActionsToDiff(&d, nil, &unifi.Snapshot{Clients: []unifi.Client{cl}}, rep, nil, nil, true)
+	for _, remaining := range [][]checks.Finding{d.NewFindings, d.EscalatedFindings} {
+		if len(remaining) != 2 || remaining[0].CheckID != mac.CheckID || remaining[1].CheckID != auth.CheckID {
+			t.Fatalf("findings after bundle alert = %+v", remaining)
+		}
+	}
+	// When the bundle is already in the baseline at the same priority, a new
+	// member finding must not be silently dropped by the unchanged bundle.
+	prev := &risk.State{ScoringVersion: risk.CurrentScoringVersion, Actions: map[string]string{bundleID: "P3"}}
+	d2 := risk.Diff{NewFindings: []checks.Finding{cipher}}
+	ApplyBlastActionsToDiff(&d2, prev, &unifi.Snapshot{Clients: []unifi.Client{cl}}, rep, nil, nil, true)
+	if len(d2.NewActions) != 0 || len(d2.NewFindings) != 1 || d2.NewFindings[0].CheckID != cipher.CheckID {
+		t.Fatalf("unchanged bundle silenced new finding: %+v", d2)
 	}
 }
 
