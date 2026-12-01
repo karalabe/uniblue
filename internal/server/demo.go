@@ -7,9 +7,9 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"time"
 
@@ -21,9 +21,8 @@ import (
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/cve"
 	"github.com/karalabe/uniblue/internal/oui"
+	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/probe"
-	"github.com/karalabe/uniblue/internal/risk"
-	"github.com/karalabe/uniblue/internal/topology"
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
@@ -44,79 +43,14 @@ func NewDemoEngine(opts Options) (*Engine, error) {
 	}
 
 	snap, netCfg, profiles, rawFindings, demoCVEMatches, events := buildDemoDataset(now)
-	var exactCVEs, potentialCVEs []cve.ProductSummary
-	for _, s := range cve.RollupMatches(demoCVEMatches) {
-		if s.Confidence == cve.ConfidenceExact {
-			exactCVEs = append(exactCVEs, s)
-		} else {
-			potentialCVEs = append(potentialCVEs, s)
-		}
+	demoChecks, err := checks.LoadFromFS(builtinchecks.BuiltinFS)
+	if err != nil {
+		return nil, err
 	}
-
-	// Merge synthetic Nerva protocol findings using the real deduplication path.
-	nervaFindings := checks.FindingsFromProfiles(profiles, rawFindings)
-	allRaw := append(rawFindings, nervaFindings...)
-
-	report := risk.Evaluate(snap, allRaw, netCfg, profiles...)
-	classes := classifier.ClassifyAll(snap, profiles)
-	topo := topology.Build(snap, classes, netCfg)
-
-	// Build ClientView rows matching Engine.recomputeAndPublish.
-	findingsByIP := make(map[string][]checks.Finding)
-	for _, f := range report.Findings {
-		if f.Client.IP != "" {
-			findingsByIP[f.Client.IP] = append(findingsByIP[f.Client.IP], f)
-		}
+	store, err := overrides.NewMemoryStore(overrides.File{})
+	if err != nil {
+		return nil, err
 	}
-	profByIP := make(map[string]probe.HostProfile, len(profiles))
-	for _, p := range profiles {
-		profByIP[p.Client.IP] = p
-	}
-	clientViews := make([]ClientView, 0, len(snap.Clients))
-	for _, cl := range snap.Clients {
-		var openPorts []int
-		var lastScanned *time.Time
-		if p, ok := profByIP[cl.IP]; ok {
-			openPorts = append([]int(nil), p.OpenPorts...)
-			t := p.ScannedAt
-			lastScanned = &t
-		}
-		fs := findingsByIP[cl.IP]
-		maxSev := "clean"
-		var best checks.Severity
-		activeCount := 0
-		for _, f := range fs {
-			if f.IsInventoryOnly() {
-				continue
-			}
-			activeCount++
-			if activeCount == 1 || f.EffectiveSeverity > best {
-				best = f.EffectiveSeverity
-				maxSev = best.String()
-			}
-		}
-		cls := classes[cl.IP]
-		if cls.Category == "" {
-			cls = classes[cl.MAC]
-		}
-		clientViews = append(clientViews, ClientView{
-			Client:        cl,
-			Class:         cls,
-			OpenPorts:     openPorts,
-			FindingCount:  activeCount,
-			MaxSeverity:   maxSev,
-			LastScannedAt: lastScanned,
-		})
-	}
-	sort.Slice(clientViews, func(i, j int) bool {
-		if clientViews[i].FindingCount != clientViews[j].FindingCount {
-			return clientViews[i].FindingCount > clientViews[j].FindingCount
-		}
-		return strings.ToLower(clientViews[i].Client.DisplayName()) < strings.ToLower(clientViews[j].Client.DisplayName())
-	})
-
-	view := BuildPresentationModel(snap, report, netCfg, topo, clientViews, exactCVEs, potentialCVEs, profiles)
-	demoChecks, _ := checks.LoadFromFS(builtinchecks.BuiltinFS)
 	// Demo mode runs completely offline without a local NVD/KEV cache, so seed
 	// synthetic VelocityHighProfile target signals for representative exposed
 	// services to exercise the same frequently-targeted badges and blast paths.
@@ -140,46 +74,37 @@ func NewDemoEngine(opts Options) (*Engine, error) {
 			})
 		}
 	}
-	blastRep, infraReps := EvaluateSiteBlast(snap, profiles, allRaw, report, netCfg, demoChecks, demoCVEMatches, demoSignals, "192.168.1.1")
-	AttachBlast(view, blastRep, infraReps)
-
 	eng := &Engine{
-		cfg:           &config.Config{Network: netCfg},
-		opts:          opts,
-		demoMode:      true,
-		classifier:    classifier,
-		logger:        opts.Logger,
-		startedAt:     now.Add(-4 * time.Minute),
-		eventMode:     "demo",
-		snap:          snap,
-		profilesByMAC: make(map[string]probe.HostProfile, len(profiles)),
-		findingsByMAC: make(map[string][]checks.Finding),
-		events:        events,
-		fullRescanCh:  make(chan string, 1),
-		hostScanCh:    make(chan hostScanTask, 8),
-		subscribers:   make(map[chan LiveEvent]struct{}),
-		current: StateSnapshot{
-			StartedAt:      now.Add(-4 * time.Minute),
-			UpdatedAt:      now,
-			LastFullScanAt: now.Add(-12 * time.Second),
-			EventMode:      "demo",
-			Scanning:       false,
-			Site:           snap.Site,
-			ControllerType: snap.ControllerType,
-			CVELoaded:      true,
-			Report:         report,
-			ExactCVEs:      exactCVEs,
-			PotentialCVEs:  potentialCVEs,
-			Topology:       topo,
-			Clients:        clientViews,
-			Events:         events,
-			View:           view,
-		},
+		cfg:            &config.Config{Network: netCfg},
+		opts:           opts,
+		demoMode:       true,
+		demoCVEMatches: demoCVEMatches,
+		demoSignals:    demoSignals,
+		demoCtrlHost:   "192.168.1.1",
+		checkList:      demoChecks,
+		overrides:      store,
+		classifier:     classifier,
+		logger:         opts.Logger,
+		startedAt:      now.Add(-4 * time.Minute),
+		eventMode:      "demo",
+		snap:           snap,
+		profilesByMAC:  make(map[string]probe.HostProfile, len(profiles)),
+		findingsByMAC:  make(map[string][]checks.Finding),
+		events:         events,
+		fullRescanCh:   make(chan string, 1),
+		hostScanCh:     make(chan hostScanTask, 8),
+		subscribers:    make(map[chan LiveEvent]struct{}),
+		current:        StateSnapshot{LastFullScanAt: now.Add(-12 * time.Second)},
 	}
 	eng.eventSeq.Store(int64(len(events)))
 	for _, p := range profiles {
-		eng.profilesByMAC[p.Client.MAC] = p
+		eng.profilesByMAC[clientKey(p.Client)] = p
 	}
+	for _, f := range rawFindings {
+		k := clientKey(f.Client)
+		eng.findingsByMAC[k] = append(eng.findingsByMAC[k], f)
+	}
+	eng.recomputeAndPublish(context.Background(), false, nil)
 	return eng, nil
 }
 

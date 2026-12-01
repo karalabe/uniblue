@@ -418,7 +418,7 @@ func (e *Engine) Serve(ctx context.Context) error {
 		e.logger.Warn("uniblue web UI listening on non-loopback address without UNIBLUE_API_TOKEN; set UNIBLUE_API_TOKEN to require bearer auth on /api/v1/*", "listen", addr)
 	}
 
-	mux := e.Handler()
+	mux := e.handler(ctx)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -457,6 +457,12 @@ func (e *Engine) Serve(ctx context.Context) error {
 // endpoints wrapped with Host (DNS-rebinding), Origin/Sec-Fetch-Site (CSRF),
 // and optional Bearer token / HttpOnly session cookie protection.
 func (e *Engine) Handler() http.Handler {
+	return e.handler(context.Background())
+}
+
+// handler binds asynchronous webhook work triggered by dashboard edits to the
+// server lifetime so returning the HTTP response does not cancel delivery.
+func (e *Engine) handler(ctx context.Context) http.Handler {
 	// Store sessions in a sibling .sessions.json file alongside e.cfg.State.Path.
 	// Initializing here also invalidates saved sessions if the server starts with
 	// a rotated API token.
@@ -475,6 +481,14 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/session", e.handleSessionCreate)
 	mux.HandleFunc("DELETE /api/v1/session", e.handleSessionDelete)
 	mux.HandleFunc("GET /api/v1/state", e.handleState)
+	mux.HandleFunc("GET /api/v1/overrides", e.handleOverrides)
+	for _, category := range []string{"risks", "locations", "probes", "tiers"} {
+		for _, method := range []string{http.MethodPut, http.MethodDelete} {
+			mux.HandleFunc(method+" /api/v1/overrides/"+category, func(w http.ResponseWriter, r *http.Request) {
+				e.handleOverrideEdit(ctx, w, r, category)
+			})
+		}
+	}
 	mux.HandleFunc("GET /api/v1/findings", e.handleFindings)
 	mux.HandleFunc("GET /api/v1/blast", e.handleBlast)
 	mux.HandleFunc("GET /api/v1/cves", e.handleCVEs)
@@ -841,6 +855,12 @@ func (e *Engine) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 // of the full UniBlue console (with embedded logos and baked JSON state) for
 // `uniblue topology -out` and `uniblue demo -out`.
 func RenderStaticHTML(w io.Writer, snap StateSnapshot) error {
+	// An export of a running demo or live server has no mutation endpoint.
+	if snap.View != nil && snap.View.Overrides != nil && snap.View.Overrides.Writable {
+		view, decisions := *snap.View, *snap.View.Overrides
+		decisions.Writable = false
+		view.Overrides, snap.View = &decisions, &view
+	}
 	rawState, err := json.Marshal(snap)
 	if err != nil {
 		return fmt.Errorf("marshal static state: %w", err)

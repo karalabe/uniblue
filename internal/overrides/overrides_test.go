@@ -506,3 +506,40 @@ func TestSharedNameKeepsConfigJack(t *testing.T) {
 		t.Fatalf("effective jacks = %+v", n.PhysicalPorts)
 	}
 }
+
+func TestMemoryStore(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if _, err := NewMemoryStore(File{Version: -1}); err == nil {
+		t.Fatal("invalid initial file accepted")
+	}
+	store, err := NewMemoryStore(File{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := RiskOverride{ID: "act:wan-pf:test"}
+	if err := store.UpsertRisk(r); err != nil || len(store.Snapshot().Risks) != 1 {
+		t.Fatalf("in-memory upsert: %v", err)
+	}
+	if deleted, err := store.DeleteRisk(r.ID); !deleted || err != nil || len(store.Snapshot().Risks) != 0 {
+		t.Fatalf("in-memory delete: %t, %v", deleted, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected files: %v, %v", entries, err)
+	}
+	if err := SaveFile("", File{}); err == nil {
+		t.Fatal("SaveFile accepted an empty path")
+	}
+}
+
+// TestIsConfigLocationSharedNameSpellsMAC covers a shared device name that is
+// also one of its members' MACs, ensuring conflict checks terminate and claim both.
+func TestIsConfigLocationSharedNameSpellsMAC(t *testing.T) {
+	const a, b = "02:aa:bb:00:00:51", "02:aa:bb:00:00:52"
+	snap := &unifi.Snapshot{Devices: []unifi.Device{{MAC: a, Name: "02:AA:BB:00:00:51"}, {MAC: b, Name: "02:AA:BB:00:00:51"}}}
+	cfg := &config.Config{}
+	cfg.Network.InternalDevices = []string{b}
+	if !Merge(cfg, File{}, AliasesFromSnapshot(snap)).IsConfigLocation(a, 0) {
+		t.Fatal("shared selector bypassed the configured member")
+	}
+}

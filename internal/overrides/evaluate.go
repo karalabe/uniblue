@@ -87,7 +87,7 @@ type RiskEvaluation struct {
 
 	activeByAction     map[string]*EvaluatedRisk
 	driftedByAction    map[string]*EvaluatedRisk
-	suppressedFindings map[string]bool
+	suppressedFindings map[string]*EvaluatedRisk
 	suppressedCVEs     map[string]bool
 	knownOwners        map[string]string
 }
@@ -313,12 +313,48 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 			}
 		}
 	}
+	// A check drawer and the Blast queue can address the same listener using
+	// different ID forms. Preserve explicit decisions on either spelling.
+	for id := range obs {
+		alias := checkPortID(id)
+		if alias == "" || direct[id] && direct[alias] {
+			continue
+		}
+		// Prefer a direct assessment over inherited bundle membership.
+		from, to := id, alias
+		if direct[alias] || !direct[id] && e.activeByAction[id] == nil && e.driftedByAction[id] == nil {
+			from, to = alias, id
+		}
+		for _, covered := range []map[string]*EvaluatedRisk{e.activeByAction, e.driftedByAction} {
+			if r := covered[from]; r != nil {
+				covered[to] = r
+			} else {
+				delete(covered, to)
+			}
+		}
+	}
 	// Findings already in the previous state need removal even on a silent diff.
-	e.suppressedFindings = make(map[string]bool)
+	e.suppressedFindings = make(map[string]*EvaluatedRisk)
 	for _, findings := range [][]checks.Finding{in.Findings, in.Report.Findings} {
 		for _, f := range findings {
 			if e.coversFinding(t, f) {
-				e.suppressedFindings[risk.StateFindingKey(f)] = true
+				// A finding covered by several independent rules has no single restore target.
+				key := risk.StateFindingKey(f)
+				if strings.EqualFold(f.CheckID, "UB-UNIFI-PORTFWD") {
+					// The finding displays only the first port of a multi-port forward.
+					f.Port = 0
+				}
+				var owner *EvaluatedRisk
+				for _, id := range t.findingIDs(f) {
+					if v, ok := e.ActiveRule(id); ok {
+						if owner != nil && v != owner {
+							owner = nil
+							break
+						}
+						owner = v
+					}
+				}
+				e.suppressedFindings[key] = owner
 			}
 		}
 	}
@@ -340,6 +376,13 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 func (e *RiskEvaluation) ActiveRule(actionID string) (*EvaluatedRisk, bool) {
 	v, ok := e.activeByAction[RiskKey(actionID)]
 	return v, ok
+}
+
+// FindingRule returns the active decision covering a state finding key. A suppressed
+// finding covered by several independent decisions has no single owning rule.
+func (e *RiskEvaluation) FindingRule(key string) (*EvaluatedRisk, bool) {
+	r, ok := e.suppressedFindings[key]
+	return r, ok
 }
 
 // ActiveDisposition returns the disposition and original ID of the covering rule.

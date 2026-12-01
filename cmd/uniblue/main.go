@@ -2693,10 +2693,11 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		blastProfiles := server.AppendDeviceChildProfiles(snap, profiles, devChildren)
 		blastRep, infraReps := server.EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, checkList, exportCVEs, exportSignals, ctrlHost)
 		prev, _ := risk.LoadState(cfg.State.Path)
-		overrides.ApplyRisks(&blastRep, prev, overrides.EvaluateInput{
+		riskEval := overrides.ApplyRisks(&blastRep, prev, overrides.EvaluateInput{
 			Merged: merged, Snapshot: snap, Profiles: blastProfiles, Findings: rawFindings, Report: report, CVEMatches: exportCVEs,
 		})
 		server.AttachBlast(viewModel, blastRep, infraReps)
+		server.AttachOverrides(viewModel, snap, cfg.Network, profiles, merged, riskEval, false)
 		stateSnap := server.StateSnapshot{
 			StartedAt:      now,
 			UpdatedAt:      now,

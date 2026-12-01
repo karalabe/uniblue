@@ -170,11 +170,11 @@ func (t targets) findingIDs(f checks.Finding) []string {
 	port := strconv.Itoa(f.Port)
 	switch strings.ToUpper(f.CheckID) {
 	case "UB-UNIFI-PORTFWD":
-		key, ok := strings.CutPrefix(RiskKey(f.Property), "portfwd:")
-		if !ok || key == "" {
+		prefix, id, _ := strings.Cut(strings.TrimSpace(f.Property), ":")
+		if !strings.EqualFold(prefix, "portfwd") || id == "" {
 			return nil
 		}
-		if pf, ok := t.forwards[key]; ok {
+		if pf, ok := t.forwards[RiskKey(id)]; ok {
 			var ids []string
 			t.forwardTargets(pf, func(id string, l listener, _ string) {
 				if f.Port == 0 || f.Port == l.port {
@@ -183,9 +183,9 @@ func (t targets) findingIDs(f checks.Finding) []string {
 			})
 			return ids
 		}
-		return []string{"act:wan-pf:" + key}
+		return []string{"act:wan-pf:" + id}
 	case "UB-UNIFI-FW-WAN-GW", "UB-UNIFI-FW-WAN-LAN":
-		if id, ok := strings.CutPrefix(RiskKey(f.Client.MAC), "fw:"); ok && id != "" {
+		if prefix, id, _ := strings.Cut(strings.TrimSpace(f.Client.MAC), ":"); strings.EqualFold(prefix, "fw") && id != "" {
 			if strings.EqualFold(f.CheckID, "UB-UNIFI-FW-WAN-GW") {
 				return []string{"act:gateway-local:" + id}
 			}
@@ -207,6 +207,27 @@ func (t targets) findingIDs(f checks.Finding) []string {
 	}
 	suffix := (listener{host, proto, f.Port}).suffix()
 	return []string{id, "act:check:" + f.CheckID + ":" + suffix, "act:service:" + suffix}
+}
+
+// FindingActionID identifies the individual dashboard remedy for a finding.
+// A physical finding needs a specific jack before it can be assessed individually.
+func FindingActionID(f checks.Finding, snap *unifi.Snapshot) string {
+	if strings.HasPrefix(f.CheckID, "UB-UNIFI-PORT-") && f.Port <= 0 {
+		return ""
+	}
+	var t targets
+	if f.CheckID == "UB-UNIFI-PORTFWD" {
+		t = scanTargets(snap, nil)
+	}
+	ids := t.findingIDs(f)
+	if len(ids) == 0 || !config.ValidRiskActionID(ids[0]) {
+		return ""
+	}
+	// A service shared by several forwards cannot individually identify this rule.
+	if f.CheckID == "UB-UNIFI-PORTFWD" && !strings.HasPrefix(ids[0], "act:wan-pf:") {
+		return ""
+	}
+	return ids[0]
 }
 
 // patchIDs also relates single-CVE findings to product decisions after a bundle shrinks.

@@ -172,7 +172,17 @@ type keyed interface {
 	key(map[string]string) string
 }
 
-func (r RiskOverride) key(_ map[string]string) string { return RiskKey(r.ID) }
+func (r RiskOverride) key(_ map[string]string) string { return riskIdentity(r.ID) }
+
+// riskIdentity treats the socket (tcp/445) and port (445) spellings of a check
+// action as one decision so ownership, merging, and edits cannot diverge.
+func riskIdentity(id string) string {
+	key := RiskKey(id)
+	if alias := checkPortID(key); alias != "" {
+		return alias
+	}
+	return key
+}
 func (r LocationOverride) key(aliases map[string]string) string {
 	return locationKey(r.Device, r.Port, aliases)
 }
@@ -186,6 +196,8 @@ const (
 	CurrentSchemaVersion = 1
 	// MaxRulesPerCategory bounds the number of dashboard decisions in each category.
 	MaxRulesPerCategory = 1024
+	// MaxAuditLabelLen bounds sidecar display metadata fields per rule.
+	MaxAuditLabelLen = 256
 )
 
 // File is the on-disk representation of dashboard decisions.
@@ -214,28 +226,48 @@ func (f *File) Validate() error {
 	if err := o.Validate(config.NetworkConfig{}); err != nil {
 		return err
 	}
-	// Copy back normalized YAML fields while retaining sidecar-only audit evidence.
+	// Copy back normalized YAML fields while retaining bounded sidecar audit metadata.
+	trimLabel := func(s *string) {
+		v := strings.TrimSpace(*s)
+		if len(v) > MaxAuditLabelLen {
+			// Drop any rune split by the byte limit so the label stays valid UTF-8.
+			v = strings.TrimSpace(strings.ToValidUTF8(v[:MaxAuditLabelLen], ""))
+		}
+		*s = v
+	}
 	for i, rule := range o.Risks {
 		r := &f.Risks[i]
 		r.ID = rule.ID
 		r.Disposition = Disposition(rule.Disposition)
 		r.Reason = rule.Reason
 		r.Source = SourceUI
+		trimLabel(&r.DeviceName)
+		trimLabel(&r.IP)
+		trimLabel(&r.PortLabel)
+		trimLabel(&r.RuleID)
+		trimLabel(&r.Title)
 	}
 	for i, rule := range o.PhysicalLocations {
 		r := &f.PhysicalLocations[i]
 		r.Device, r.Location = rule.Device, rule.Location
 		r.Reason, r.Source = rule.Reason, SourceUI
+		trimLabel(&r.DeviceName)
+		trimLabel(&r.PortLabel)
 	}
 	for i, rule := range o.ProbeOptOuts {
 		r := &f.ProbeOptOuts[i]
 		r.Host, r.Transport, r.Mode = rule.Host, rule.Transport, rule.Mode
 		r.Reason, r.Source = rule.Reason, SourceUI
+		trimLabel(&r.DeviceName)
+		trimLabel(&r.IP)
+		trimLabel(&r.PortLabel)
 	}
 	for i, rule := range o.AssetTiers {
 		r := &f.AssetTiers[i]
 		r.Host, r.Tier = rule.Host, rule.Tier
 		r.Reason, r.Source = rule.Reason, SourceUI
+		trimLabel(&r.DeviceName)
+		trimLabel(&r.IP)
 	}
 	f.Version = CurrentSchemaVersion
 	return nil
@@ -583,6 +615,9 @@ func (m Merged) ProbeOptOutLookup() probe.ProbeOptOutFunc {
 	}
 }
 
+// ResolveTierHost returns the canonical asset selector for a tier edit.
+func (m Merged) ResolveTierHost(host string) string { return hostKey(host, m.tierAliases) }
+
 // FindAssetTier looks up a host's tier by MAC or controller ID.
 func (m Merged) FindAssetTier(host string) (AssetTierOverride, bool) {
 	return findRule(m.AssetTiers, AssetTierOverride{Host: host}, m.tierAliases)
@@ -594,11 +629,17 @@ func (m Merged) IsConfigRisk(actionID string) bool {
 	return r.Source == SourceConfig
 }
 
-// IsConfigLocation reports whether YAML owns the device or port, including an unused jack.
+// IsConfigLocation reports whether YAML owns the device or port, including an
+// unused jack or any device addressed by a shared switch name.
 func (m Merged) IsConfigLocation(device string, port int) bool {
-	r, _ := m.FindLocation(device, port)
-	key := locationKey(device, port, m.aliases.DeviceByName)
-	return r.Source == SourceConfig || m.unusedPorts[key] || m.configJacks[key]
+	owned := func(device string) bool {
+		r, _ := m.FindLocation(device, port)
+		key := locationKey(device, port, m.aliases.DeviceByName)
+		return r.Source == SourceConfig || m.unusedPorts[key] || m.configJacks[key]
+	}
+	// Check each device behind a shared name directly. A shared name can spell
+	// one of its members' MACs, so recursing would never terminate.
+	return owned(device) || slices.ContainsFunc(m.aliases.SharedDeviceNames[config.CanonicalMAC(device)], owned)
 }
 
 // IsConfigProbe reports whether YAML owns the per-service opt-out.

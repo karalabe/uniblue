@@ -1270,6 +1270,7 @@ func writeTestCVEShard(cacheDir string, recs []cve.Record, stats *cve.CacheStats
 // CVEs arrive.
 func TestBackgroundCVESyncAutoLoadsAndSkipsUnchanged(t *testing.T) {
 	eng := NewDemoEngineForTest(t)
+	eng.demoMode = false // Exercise live shard matching against the synthetic inventory.
 	cacheDir := t.TempDir()
 	eng.cfg.CVE.CacheDir = cacheDir
 	eng.cfg.State.Path = filepath.Join(t.TempDir(), "state.json")

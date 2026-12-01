@@ -16,6 +16,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/karalabe/uniblue/internal/config"
 )
 
 // SidecarPath returns the override file alongside the scan state.
@@ -96,6 +98,12 @@ func saveValidated(path string, f File) error {
 
 // Store serializes dashboard edits and publishes them after the sidecar replacement succeeds.
 type Store struct {
+	*storeData
+	targets Merged
+}
+
+// storeData is shared by inventory-bound editors so every edit uses the same lock and file.
+type storeData struct {
 	mu   sync.RWMutex
 	path string
 	file File
@@ -107,8 +115,26 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{path: path, file: f}, nil
+	return &Store{storeData: &storeData{path: path, file: f}}, nil
 }
+
+// NewMemoryStore starts a private, validated store for an interactive offline dashboard.
+func NewMemoryStore(initial File) (*Store, error) {
+	f := initial.clone()
+	if err := f.Validate(); err != nil {
+		return nil, err
+	}
+	return &Store{storeData: &storeData{file: f}}, nil
+}
+
+// WithTargets resolves edits through the inventory used to merge the displayed rules.
+// An edit replaces all equivalent persisted selectors in a single transaction.
+func (s *Store) WithTargets(m Merged) *Store {
+	return &Store{storeData: s.storeData, targets: m}
+}
+
+// ErrInvalidRule identifies a rejected edit, including one exceeding the sidecar rule limit.
+var ErrInvalidRule = errors.New("invalid override")
 
 // Snapshot returns a deep copy that callers can modify without affecting the store.
 func (s *Store) Snapshot() File {
@@ -135,25 +161,27 @@ func (s *Store) update(edit func(*File)) error {
 	defer s.mu.Unlock()
 	next := s.file.clone()
 	edit(&next)
-	if err := next.Validate(); err != nil {
-		return err
-	}
 	return s.save(next)
 }
 
 // save publishes the new snapshot under the caller's lock only after the rename succeeds.
 func (s *Store) save(next File) error {
-	if err := saveValidated(s.path, next); err != nil {
-		return err
+	if err := next.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidRule, err)
+	}
+	if s.path != "" {
+		if err := saveValidated(s.path, next); err != nil {
+			return err
+		}
 	}
 	s.file = next
 	return nil
 }
 
 // upsert retains the original creation time when an edit omits it.
-func upsert[T keyed](rules []T, rule T, createdAt func(*T) *time.Time) []T {
-	key := rule.key(nil)
-	i := slices.IndexFunc(rules, func(r T) bool { return r.key(nil) == key })
+func upsert[T keyed](rules []T, rule T, aliases map[string]string, createdAt func(*T) *time.Time) []T {
+	key := rule.key(aliases)
+	i := slices.IndexFunc(rules, func(r T) bool { return r.key(aliases) == key })
 	stamp := createdAt(&rule)
 	if stamp.IsZero() {
 		if i >= 0 {
@@ -167,21 +195,23 @@ func upsert[T keyed](rules []T, rule T, createdAt func(*T) *time.Time) []T {
 		return append(rules, rule)
 	}
 	rules[i] = rule
-	return rules
+	tail := slices.DeleteFunc(rules[i+1:], func(r T) bool { return r.key(aliases) == key })
+	return rules[:i+1+len(tail)]
 }
 
 // deleteRule checks the persisted selector under the write lock so a missing
 // rule requires no write and concurrent edits cannot invalidate the index.
-func deleteRule[T keyed](s *Store, key string, category func(*File) *[]T) (bool, error) {
+func deleteRule[T keyed](s *Store, query T, aliases map[string]string, category func(*File) *[]T) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.file
+	key := query.key(aliases)
+	next := s.file.clone()
 	rules := category(&next)
-	i := slices.IndexFunc(*rules, func(r T) bool { return r.key(nil) == key })
+	i := slices.IndexFunc(*rules, func(r T) bool { return r.key(aliases) == key })
 	if i < 0 {
 		return false, nil
 	}
-	*rules = slices.Delete(slices.Clone(*rules), i, i+1)
+	*rules = slices.DeleteFunc(*rules, func(r T) bool { return r.key(aliases) == key })
 	if err := s.save(next); err != nil {
 		return false, err
 	}
@@ -191,47 +221,56 @@ func deleteRule[T keyed](s *Store, key string, category func(*File) *[]T) (bool,
 // UpsertRisk persists a dashboard risk assessment and its evidence.
 func (s *Store) UpsertRisk(r RiskOverride) error {
 	return s.update(func(f *File) {
-		f.Risks = upsert(f.Risks, r.clone(), func(r *RiskOverride) *time.Time { return &r.CreatedAt })
+		f.Risks = upsert(f.Risks, r.clone(), nil, func(r *RiskOverride) *time.Time { return &r.CreatedAt })
 	})
 }
 
 // DeleteRisk reports whether it removed the dashboard disposition for an action.
 func (s *Store) DeleteRisk(actionID string) (bool, error) {
-	return deleteRule(s, RiskKey(actionID), func(f *File) *[]RiskOverride { return &f.Risks })
+	return deleteRule(s, RiskOverride{ID: actionID}, nil, func(f *File) *[]RiskOverride { return &f.Risks })
 }
 
 // UpsertLocation persists a dashboard device or port assignment.
 func (s *Store) UpsertLocation(r LocationOverride) error {
 	return s.update(func(f *File) {
-		f.PhysicalLocations = upsert(f.PhysicalLocations, r, func(r *LocationOverride) *time.Time { return &r.CreatedAt })
+		if mac := s.targets.aliases.DeviceByName[config.CanonicalMAC(r.Device)]; mac != "" {
+			r.Device = mac
+		}
+		f.PhysicalLocations = upsert(f.PhysicalLocations, r, s.targets.aliases.DeviceByName, func(r *LocationOverride) *time.Time { return &r.CreatedAt })
 	})
 }
 
 // DeleteLocation reports whether it removed the dashboard assignment for an exact device or port.
 func (s *Store) DeleteLocation(device string, port int) (bool, error) {
-	return deleteRule(s, LocationKey(device, port), func(f *File) *[]LocationOverride { return &f.PhysicalLocations })
+	return deleteRule(s, LocationOverride{Device: device, Port: port}, s.targets.aliases.DeviceByName, func(f *File) *[]LocationOverride { return &f.PhysicalLocations })
 }
 
 // UpsertProbeOptOut persists a per-service dashboard opt-out.
 func (s *Store) UpsertProbeOptOut(r ProbeOptOut) error {
 	return s.update(func(f *File) {
-		f.ProbeOptOuts = upsert(f.ProbeOptOuts, r, func(r *ProbeOptOut) *time.Time { return &r.CreatedAt })
+		if mac := s.targets.aliases.HostMACBySelector[TierKey(r.Host)]; mac != "" {
+			r.Host = mac
+		}
+		f.ProbeOptOuts = upsert(f.ProbeOptOuts, r, s.targets.aliases.HostMACBySelector, func(r *ProbeOptOut) *time.Time { return &r.CreatedAt })
 	})
 }
 
 // DeleteProbeOptOut reports whether it removed the dashboard opt-out for an exact service.
 func (s *Store) DeleteProbeOptOut(host, transport string, port int) (bool, error) {
-	return deleteRule(s, ProbeKey(host, transport, port), func(f *File) *[]ProbeOptOut { return &f.ProbeOptOuts })
+	return deleteRule(s, ProbeOptOut{Host: host, Transport: transport, Port: port}, s.targets.aliases.HostMACBySelector, func(f *File) *[]ProbeOptOut { return &f.ProbeOptOuts })
 }
 
 // UpsertAssetTier persists a dashboard asset tier assignment.
 func (s *Store) UpsertAssetTier(r AssetTierOverride) error {
 	return s.update(func(f *File) {
-		f.AssetTiers = upsert(f.AssetTiers, r, func(r *AssetTierOverride) *time.Time { return &r.CreatedAt })
+		if mac := s.targets.tierAliases[TierKey(r.Host)]; mac != "" {
+			r.Host = mac
+		}
+		f.AssetTiers = upsert(f.AssetTiers, r, s.targets.tierAliases, func(r *AssetTierOverride) *time.Time { return &r.CreatedAt })
 	})
 }
 
 // DeleteAssetTier reports whether it removed the dashboard tier for a host.
 func (s *Store) DeleteAssetTier(host string) (bool, error) {
-	return deleteRule(s, TierKey(host), func(f *File) *[]AssetTierOverride { return &f.AssetTiers })
+	return deleteRule(s, AssetTierOverride{Host: host}, s.targets.tierAliases, func(f *File) *[]AssetTierOverride { return &f.AssetTiers })
 }

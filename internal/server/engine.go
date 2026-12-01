@@ -425,6 +425,9 @@ type Engine struct {
 	overrides      *overrides.Store
 	opts           Options
 	demoMode       bool
+	demoCVEMatches []cve.Match
+	demoSignals    []blast.TargetSignal
+	demoCtrlHost   string
 	ctrl           *unifi.Controller
 	checkList      []*checks.Check
 	scanPorts      []int
@@ -445,6 +448,9 @@ type Engine struct {
 	// pollMu serializes UniFi delta polls so concurrent websocket + ticker polls
 	// never apply an older snapshot on top of a newer one.
 	pollMu sync.Mutex
+
+	// overrideMu serializes API edits from ownership checks through publication.
+	overrideMu sync.Mutex
 
 	// recomputeMu serializes read-diff-save-publish so concurrent scans
 	// never double-alert, roll back dashboard state, or race on state.json.
@@ -476,35 +482,43 @@ type Engine struct {
 	cveSyncFn func(ctx context.Context, cache *cve.Cache) (*cve.CacheStats, error)
 
 	// mu protects the live state maps and the published StateSnapshot.
-	mu               sync.RWMutex
-	snap             *unifi.Snapshot
-	deltaGen         uint64
-	profilesByMAC    map[string]probe.HostProfile
-	findingsByMAC    map[string][]checks.Finding
-	ipv4ByMAC        map[string]*clientIPv4History
-	missingClients   map[string]missingClient
-	lastPorts        map[string]portLiveState
-	anomalies        *anomalyTracker
-	lastClasses      map[string]classify.Result
-	lastPolicySig    string
-	lastFwdSig       string
-	fwdSigInit       bool
-	policySigInit    bool
-	baselineComplete bool
-	lastScanError    string
-	lastDiscovery    *probe.LANDiscovery
-	lastDiscoveryAt  time.Time
-	prevRiskState    *risk.State
-	auditedSSHHosts  *probe.SSHKeyAuditCache
-	events           []LiveEvent
-	current          StateSnapshot
-	scanProgress     *ScanProgress
-	lastProgressEmit time.Time
-	activeScans      atomic.Int32
-	fullRescanCh     chan string
-	hostScanCh       chan hostScanTask
-	subMu            sync.Mutex
-	subscribers      map[chan LiveEvent]struct{}
+	mu                sync.RWMutex
+	snap              *unifi.Snapshot
+	deltaGen          uint64
+	profilesByMAC     map[string]probe.HostProfile
+	findingsByMAC     map[string][]checks.Finding
+	ipv4ByMAC         map[string]*clientIPv4History
+	missingClients    map[string]missingClient
+	lastPorts         map[string]portLiveState
+	anomalies         *anomalyTracker
+	lastClasses       map[string]classify.Result
+	lastPolicySig     string
+	lastFwdSig        string
+	fwdSigInit        bool
+	policySigInit     bool
+	baselineComplete  bool
+	lastScanError     string
+	lastDiscovery     *probe.LANDiscovery
+	lastDiscoveryAt   time.Time
+	prevRiskState     *risk.State
+	lastScan          *scanEvidence
+	lastRawBlast      blast.Report
+	lastRawFindings   []checks.Finding
+	lastReport        risk.Report
+	lastBlastProfiles []probe.HostProfile
+	lastCVEMatches    []cve.Match
+	lastMerged        overrides.Merged
+	lastRiskEval      *overrides.RiskEvaluation
+	auditedSSHHosts   *probe.SSHKeyAuditCache
+	events            []LiveEvent
+	current           StateSnapshot
+	scanProgress      *ScanProgress
+	lastProgressEmit  time.Time
+	activeScans       atomic.Int32
+	fullRescanCh      chan string
+	hostScanCh        chan hostScanTask
+	subMu             sync.Mutex
+	subscribers       map[chan LiveEvent]struct{}
 }
 
 // NewEngine initializes all UniBlue components (UniFi client, checks, IEEE OUI
@@ -2213,24 +2227,27 @@ func projectSiblingProbeIPs(clients []unifi.Client, profiles map[string]probe.Ho
 	return siblings
 }
 
-// recomputeAndPublish merges cached check findings with profile-derived
-// findings without issuing any host network I/O, then runs blast-radius risk
-// evaluation, CVE rollup, topology construction, and webhook diffing against
-// the current in-memory snapshot and host profiles. Any extraEvents (and newly
-// detected findings) are broadcast over SSE only after e.current is atomically
-// updated so UI clients immediately fetch the fresh snapshot.
-func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extraEvents []LiveEvent) {
-	// Serialize the entire read -> diff -> notify -> save -> publish sequence so
-	// concurrent host scans, delta polls, and full scans never double-alert,
-	// publish stale snapshots out of order, or race on state.json.
-	e.recomputeMu.Lock()
-	defer e.recomputeMu.Unlock()
+// scanEvidence retains the observations from one scan so edits can re-evaluate
+// policy without reading controller feeds, enrichment files or CVE shards again.
+type scanEvidence struct {
+	source, snapshot      *unifi.Snapshot
+	profiles              []probe.HostProfile
+	probedHostKeys        map[string]struct{}
+	findings              []checks.Finding
+	sshHostKeys           map[string]string
+	deviceChildren        map[string][]probe.ChildDevice
+	matches               []cve.Match
+	signals               []blast.TargetSignal
+	cveLoaded, cveMatched bool
+}
 
+// collectScanEvidence takes a private inventory snapshot before enriching the scan.
+func (e *Engine) collectScanEvidence() *scanEvidence {
 	e.mu.RLock()
 	snapPtr := e.snap
 	if snapPtr == nil {
 		e.mu.RUnlock()
-		return
+		return nil
 	}
 	// Shallow-copy Snapshot header so site-supplement enrichment never mutates shared pointers.
 	snapCopy := *snapPtr
@@ -2281,7 +2298,6 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 		}
 	}
 	prevRisk := e.prevRiskState
-	baselineReady := e.baselineComplete || isFullScan
 	cveCache := e.cveCache
 	cveIdent := e.cveIdent
 	velGen := e.velocityGen
@@ -2296,22 +2312,19 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 	sort.Slice(profiles, func(i, j int) bool {
 		return profiles[i].Client.PrimaryIP() < profiles[j].Client.PrimaryIP()
 	})
-	netCfg, merged := e.effectiveNetworkConfig(snap)
-	devChildren := attachConfiguredEnrichments(snap, profiles, netCfg)
+	devChildren := attachConfiguredEnrichments(snap, profiles, e.cfg.Network)
 
 	keys := prevRisk.CompareSSHHostKeys(profiles)
 	rawFindings := append([]checks.Finding(nil), cachedFindings...)
 	rawFindings = append(rawFindings, checks.FindingsFromProfiles(profiles, rawFindings)...)
-	report := risk.Evaluate(snap, rawFindings, netCfg, profiles...)
-	report.SSHHostKeys = keys
-
-	var exactCVEs, potentialCVEs []cve.ProductSummary
-	var rawExactMatches []cve.Match
 	var allCVEMatches []cve.Match
 	var targetSignals []blast.TargetSignal
 	cveLoaded := false
 	cveMatched := false
-	if cveCache != nil && cveIdent != nil {
+	if e.demoMode {
+		cveLoaded, cveMatched = true, true
+		allCVEMatches, targetSignals = e.demoCVEMatches, e.demoSignals
+	} else if cveCache != nil && cveIdent != nil {
 		cveLoaded = true
 		nowVel := time.Now().UTC()
 		products := cveIdent.Identify(snap, profiles)
@@ -2338,18 +2351,76 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 		} else {
 			cveMatched = true
 			allCVEMatches = matches
-			for _, m := range matches {
-				if m.Confidence == cve.ConfidenceExact {
-					rawExactMatches = append(rawExactMatches, m)
-				}
-			}
-			for _, s := range cve.RollupMatches(matches) {
-				if s.Confidence == cve.ConfidenceExact {
-					exactCVEs = append(exactCVEs, s)
-				} else {
-					potentialCVEs = append(potentialCVEs, s)
-				}
-			}
+		}
+	}
+	return &scanEvidence{
+		source: snapPtr, snapshot: snap, profiles: profiles, probedHostKeys: probedHostKeys,
+		sshHostKeys: keys, findings: rawFindings, deviceChildren: devChildren, matches: allCVEMatches, signals: targetSignals,
+		cveLoaded: cveLoaded, cveMatched: cveMatched,
+	}
+}
+
+// recomputeAndPublish merges cached check findings with profile-derived
+// findings without issuing any host network I/O, then runs blast-radius risk
+// evaluation, CVE rollup, topology construction, and webhook diffing against
+// the current in-memory snapshot and host profiles. Any extraEvents (and newly
+// detected findings) are broadcast over SSE only after e.current is atomically
+// updated so UI clients immediately fetch the fresh snapshot.
+func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extraEvents []LiveEvent) {
+	// Serialize the entire read -> diff -> notify -> save -> publish sequence so
+	// concurrent host scans, delta polls, and full scans never double-alert,
+	// publish stale snapshots out of order, or race on state.json.
+	e.recomputeMu.Lock()
+	defer e.recomputeMu.Unlock()
+
+	e.publishAssessment(ctx, e.collectScanEvidence(), isFullScan, extraEvents)
+}
+
+// publishAssessment reuses immutable scan observations while the caller holds recomputeMu.
+func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFullScan bool, extraEvents []LiveEvent) {
+	var baseNet config.NetworkConfig
+	if e.cfg != nil {
+		baseNet = e.cfg.Network
+	}
+	if scan == nil {
+		// Edits before the first scan still have a published view and an SSE sequence.
+		_, merged := e.effectiveNetworkConfig(nil)
+		pm := &PresentationModel{}
+		eval := overrides.EvaluateRisks(overrides.EvaluateInput{Merged: merged})
+		AttachOverrides(pm, nil, baseNet, nil, merged, eval, e.overrides != nil)
+		e.mu.Lock()
+		e.current.View = pm
+		e.lastMerged, e.lastRiskEval = merged, eval
+		for _, ev := range extraEvents {
+			e.emitLocked(ev)
+		}
+		e.mu.Unlock()
+		return
+	}
+	e.mu.RLock()
+	prevRisk := e.prevRiskState
+	baselineReady := e.baselineComplete || isFullScan
+	e.mu.RUnlock()
+
+	snap, profiles, rawFindings := scan.snapshot, scan.profiles, scan.findings
+	devChildren, probedHostKeys := scan.deviceChildren, scan.probedHostKeys
+	allCVEMatches, targetSignals := scan.matches, scan.signals
+	cveMatched, cveLoaded := scan.cveMatched, scan.cveLoaded
+	netCfg, merged := e.effectiveNetworkConfig(snap)
+	report := risk.Evaluate(snap, rawFindings, netCfg, profiles...)
+	report.SSHHostKeys = scan.sshHostKeys
+	var exactCVEs, potentialCVEs []cve.ProductSummary
+	var rawExactMatches []cve.Match
+	for _, m := range allCVEMatches {
+		if m.Confidence == cve.ConfidenceExact {
+			rawExactMatches = append(rawExactMatches, m)
+		}
+	}
+	for _, s := range cve.RollupMatches(allCVEMatches) {
+		if s.Confidence == cve.ConfidenceExact {
+			exactCVEs = append(exactCVEs, s)
+		} else {
+			potentialCVEs = append(potentialCVEs, s)
 		}
 	}
 
@@ -2412,7 +2483,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 		return clientViews[i].Client.PrimaryIP() < clientViews[j].Client.PrimaryIP()
 	})
 
-	ctrlHost := ""
+	ctrlHost := e.demoCtrlHost
 	if e.cfg != nil && e.cfg.UniFi.URL != "" {
 		if u, err := url.Parse(e.cfg.UniFi.URL); err == nil {
 			ctrlHost = u.Hostname()
@@ -2420,9 +2491,25 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 	}
 	blastProfiles := AppendDeviceChildProfiles(snap, profiles, devChildren)
 	blastRep, infraReps := EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, e.checkList, allCVEMatches, targetSignals, ctrlHost)
-	riskEval := overrides.ApplyRisks(&blastRep, prevRisk, overrides.EvaluateInput{
-		Merged: merged, Snapshot: snap, Profiles: blastProfiles, Findings: rawFindings, Report: report, CVEMatches: allCVEMatches,
-	})
+	// Suppression compacts the action and edge slices and updates node entry exposure.
+	// Keep the raw report available to capture a baseline for an already suppressed action.
+	evalIn := overrides.EvaluateInput{
+		Merged: merged, Snapshot: snap, Profiles: blastProfiles, Findings: rawFindings,
+		Report: report, CVEMatches: allCVEMatches, Blast: blastRep,
+	}
+	if prevRisk != nil {
+		evalIn.PrevBaselines, evalIn.KnownOwners = prevRisk.RiskOverrideBaselines, prevRisk.KnownClientIPs
+	}
+	if len(merged.Risks) > 0 {
+		blastRep.Actions = slices.Clone(blastRep.Actions)
+		if blastRep.Simulation != nil {
+			sim := *blastRep.Simulation
+			sim.Edges, sim.Nodes = slices.Clone(sim.Edges), slices.Clone(sim.Nodes)
+			blastRep.Simulation = &sim
+		}
+	}
+	riskEval := overrides.EvaluateRisks(evalIn)
+	riskEval.ApplyToBlast(&blastRep)
 
 	// Diff against previous baseline for webhook alerting and live finding events
 	// ONLY after the initial baseline probe has completed, so restarting `serve`
@@ -2463,7 +2550,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 				})
 			}
 		}
-		if prevRisk != nil && e.notifier != nil {
+		if !e.demoMode && prevRisk != nil && e.notifier != nil {
 			pushEvents := selectPushWorthyEvents(extraEvents, snap, netCfg, e.minNotify)
 			if diff.HasAlerts(e.minNotify) {
 				diff.Events = append(diff.Events, pushEvents...)
@@ -2483,7 +2570,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 				e.logger.Error("failed to persist pending webhooks; retaining previous baseline to prevent alert loss", "err", err)
 			}
 		}
-		if webhookPersistOK && e.cfg != nil && e.cfg.State.Path != "" {
+		if !e.demoMode && webhookPersistOK && e.cfg != nil && e.cfg.State.Path != "" {
 			if err := risk.SaveState(e.cfg.State.Path, nextState); err != nil {
 				e.logger.Error("failed to persist state baseline", "path", e.cfg.State.Path, "err", err)
 			}
@@ -2492,13 +2579,14 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 	viewModel := BuildPresentationModel(snap, report, netCfg, topoModel, clientViews, exactCVEs, potentialCVEs, profiles)
 	AttachDeviceChildren(viewModel, devChildren)
 	AttachBlast(viewModel, blastRep, infraReps)
+	AttachOverrides(viewModel, snap, baseNet, profiles, merged, riskEval, e.overrides != nil)
 
 	now := time.Now().UTC()
 	e.mu.Lock()
 	// A concurrent poll may have published newer logs during this assessment.
 	// Keep the newer window when its counts agree with the findings and notes.
 	scannerIPs := snap.ScannerIPs
-	if e.snap != snapPtr {
+	if e.snap != nil && e.snap != scan.source {
 		logs := e.snap.SiteLogs()
 		if risk.CountPostureLogs(report.UniFiPosture.RecentLogs) == risk.CountPostureLogs(logs) {
 			report.UniFiPosture.RecentLogs = logs
@@ -2509,6 +2597,10 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 		e.prevRiskState = nextState
 	}
 	e.lastClasses = classes
+	// Publish the unsuppressed inputs together with the view they produced.
+	e.lastScan, e.lastMerged, e.lastRiskEval = scan, merged, riskEval
+	e.lastRawBlast, e.lastReport = evalIn.Blast, evalIn.Report
+	e.lastBlastProfiles, e.lastRawFindings, e.lastCVEMatches = blastProfiles, rawFindings, allCVEMatches
 	lastFull := e.current.LastFullScanAt
 	if isFullScan {
 		lastFull = now

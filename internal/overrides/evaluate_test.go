@@ -569,3 +569,22 @@ func TestSilentStateSuppression(t *testing.T) {
 		t.Fatalf("suppressed diff: %+v", diff)
 	}
 }
+
+// TestFindingAndSocketActionIDs checks that assessing a listener from its check drawer
+// captures the same priority and suppresses the same remedy as the Blast queue.
+func TestFindingAndSocketActionIDs(t *testing.T) {
+	f := checks.Finding{CheckID: "UB-test", Client: unifi.Client{ID: "client-A"}, Port: 5353, Transport: "udp"}
+	id := FindingActionID(f, nil)
+	socketID := "act:check:UB-test:client-A:udp/5353"
+	report := blast.Report{Actions: []blast.Action{{ID: socketID, HighestTierReduced: "P2"}}}
+	in := EvaluateInput{Merged: Merge(nil, File{Risks: []RiskOverride{{ID: id}}}, Aliases{}), Findings: []checks.Finding{f}, Blast: report}
+	b := CaptureBaseline(id, in)
+	if b == nil || b.Priority != "P2" {
+		t.Fatalf("baseline for %s: %+v", id, b)
+	}
+	eval := EvaluateRisks(in)
+	eval.ApplyToBlast(&report)
+	if len(report.Actions) != 0 || len(report.SuppressedActions) != 1 || report.SuppressedActions[0].OverrideID != id {
+		t.Fatal("socket action remained in queue")
+	}
+}

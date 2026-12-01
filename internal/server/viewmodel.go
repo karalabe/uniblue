@@ -22,6 +22,7 @@ import (
 	"github.com/karalabe/uniblue/internal/classify"
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/cve"
+	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/topology"
@@ -45,6 +46,22 @@ const (
 
 // Reason represents one concrete evidenced fact contributing to an entity's Verdict.
 type Reason struct {
+	// findingKey links secondary and bundled reasons to the evaluator's original observation.
+	findingKey string
+	// Transport identifies the listener that produced a check finding.
+	Transport string `json:"transport,omitempty"`
+	// ActionID identifies the individual remedy for this reason.
+	ActionID string `json:"action_id,omitempty"`
+	// OverrideID identifies the decision covering this reason.
+	OverrideID string `json:"override_id,omitempty"`
+	// OverrideDisposition records the operator's assessment.
+	OverrideDisposition string `json:"override_disposition,omitempty"`
+	// OverrideStatus reports whether the decision is active or has drifted.
+	OverrideStatus string `json:"override_status,omitempty"`
+	// OverrideSource identifies the owner of the decision.
+	OverrideSource string `json:"override_source,omitempty"`
+	// DriftReasons describes the regressions that reopened this reason.
+	DriftReasons []string `json:"drift_reasons,omitempty"`
 	// ID identifies this reason within the presentation model (a cross-linked reason can share its ID across entities).
 	ID string `json:"id"`
 	// State is the verdict level contributed by this reason ("exposed", "review", "unknown", or "ok").
@@ -79,6 +96,10 @@ type Reason struct {
 // ServiceView represents one discovered network service on a host along with
 // its computed reachability boundary and evidence provenance.
 type ServiceView struct {
+	// ProbeOptOutMode identifies the probing restriction for this listener.
+	ProbeOptOutMode string `json:"probe_opt_out_mode,omitempty"`
+	// ProbeOptOutSource identifies who owns the probing restriction.
+	ProbeOptOutSource string `json:"probe_opt_out_source,omitempty"`
 	// Port is the TCP or UDP port number (or start port for a wide UDP forward range).
 	Port int `json:"port"`
 	// Proto is the transport protocol ("tcp" or "udp").
@@ -119,6 +140,19 @@ type ServiceView struct {
 //	rule:<idx>  (includes the finding's slice index and can shift between snapshots)
 //	child:<parentID>/<childID>
 type Entity struct {
+	// AssetTier is the resolved asset value used by Blast.
+	AssetTier string `json:"asset_tier,omitempty"`
+	// AutoAssetTier is the inferred value before operator assignments.
+	AutoAssetTier string `json:"auto_asset_tier,omitempty"`
+	// AssetTierSource identifies the owner of an explicit tier assignment.
+	AssetTierSource string `json:"asset_tier_source,omitempty"`
+	// AutoSide is the physical placement inferred without location overrides.
+	AutoSide string `json:"auto_side,omitempty"`
+	// LocationOverrideSource identifies the owner of a direct location assignment.
+	LocationOverrideSource string `json:"location_override_source,omitempty"`
+	// CVEOverrides maps exact product labels to their patch actions and decisions.
+	CVEOverrides map[string]RiskOverrideRef `json:"cve_overrides,omitempty"`
+
 	// controllerID preserves the adopted device ID alongside its MAC-based drawer ID.
 	controllerID string
 
@@ -315,6 +349,12 @@ type WANFlow struct {
 	Severity string `json:"severity"`
 	// PinNumber mirrors the rule or target entity's Fix-Next pin number when unexpected.
 	PinNumber int `json:"pin_number,omitempty"`
+	// ActionID identifies the individual remedy for an alerting WAN flow.
+	ActionID string `json:"action_id,omitempty"`
+	// Override describes the active or drifted decision covering ActionID, if any.
+	Override *RiskOverrideRef `json:"override,omitempty"`
+
+	findingKey string
 }
 
 // PhysicalRow represents one UniFi device row in the Physical Blueprint lens,
@@ -413,6 +453,8 @@ type Census struct {
 
 // PresentationModel is the complete single-source-of-truth UI model built in Go.
 type PresentationModel struct {
+	// Overrides lists effective operator decisions and their current evidence.
+	Overrides *OverridesView `json:"overrides,omitempty"`
 	// Headline is the one-sentence top-of-page posture verdict.
 	Headline string `json:"headline"`
 	// Census holds summary entity counts for dashboard filter pills.
@@ -944,6 +986,17 @@ func findingSubjectEntityID(f checks.Finding, snap *unifi.Snapshot) string {
 	return hostEntityID(f.Client)
 }
 
+// physicalPortSide honors a jack's explicit indoor assignment even on an outdoor switch.
+func physicalPortSide(sw risk.SwitchDeviceView, p risk.SwitchPortView) string {
+	if p.Zone == "internal" && p.ZoneSource == "config" {
+		return "inside"
+	}
+	if sw.ExternalDevice || p.Zone == "external" {
+		return "outside"
+	}
+	return "inside"
+}
+
 // BuildPresentationModel derives the entire verdict, graph, queue, physical
 // blueprint, and logical zone model once in Go so every UI widget and offline
 // HTML export agrees 100%.
@@ -1270,12 +1323,14 @@ func BuildPresentationModel(
 			if sw, ok := swByMAC[sm]; ok {
 				if sw.ExternalDevice {
 					side = "outside"
-				} else {
-					for _, sp := range sw.Ports {
-						if sp.PortIdx == cl.SwitchPort && (sp.Zone == "external" || sp.Zone == "external_uplink") {
+				}
+				for _, sp := range sw.Ports {
+					if sp.PortIdx == cl.SwitchPort {
+						side = physicalPortSide(sw, sp)
+						if sp.Zone == "external_uplink" {
 							side = "outside"
-							break
 						}
+						break
 					}
 				}
 			}
@@ -1292,31 +1347,32 @@ func BuildPresentationModel(
 		}
 
 		ent := &Entity{
-			ID:          hid,
-			Kind:        "host",
-			Label:       cl.DisplayName(),
-			Subtitle:    cv.Class.Role,
-			Role:        role,
-			Side:        side,
-			Weight:      weight,
-			State:       VerdictOK,
-			MaxSeverity: "ok",
-			StateLabel:  "No findings",
-			ScannedAt:   scannedAt,
-			Skipped:     cv.Skipped,
-			SkipReason:  cv.SkipReason,
-			DeviceID:    devID,
-			PortID:      portID,
-			NetworkID:   netEntByName[strings.ToLower(cl.NetworkName)],
-			NetworkName: cl.NetworkName,
-			APID:        apID,
-			ESSID:       cl.ESSID,
-			IP:          cl.IP,
-			IPv6:        cl.IPv6,
-			MAC:         mac,
-			Vendor:      firstStr(cv.Class.Vendor, cl.OUI),
-			IsWired:     cl.IsWired,
-			IsBMC:       isBMC,
+			controllerID: cl.ID,
+			ID:           hid,
+			Kind:         "host",
+			Label:        cl.DisplayName(),
+			Subtitle:     cv.Class.Role,
+			Role:         role,
+			Side:         side,
+			Weight:       weight,
+			State:        VerdictOK,
+			MaxSeverity:  "ok",
+			StateLabel:   "No findings",
+			ScannedAt:    scannedAt,
+			Skipped:      cv.Skipped,
+			SkipReason:   cv.SkipReason,
+			DeviceID:     devID,
+			PortID:       portID,
+			NetworkID:    netEntByName[strings.ToLower(cl.NetworkName)],
+			NetworkName:  cl.NetworkName,
+			APID:         apID,
+			ESSID:        cl.ESSID,
+			IP:           cl.IP,
+			IPv6:         cl.IPv6,
+			MAC:          mac,
+			Vendor:       firstStr(cv.Class.Vendor, cl.OUI),
+			IsWired:      cl.IsWired,
+			IsBMC:        isBMC,
 		}
 
 		// Attach placement verdict computed by topology.Build (with MAC fallback for IPv6-only hosts).
@@ -1403,10 +1459,7 @@ func BuildPresentationModel(
 		swID := devEntityID(swMAC)
 		for _, p := range sw.Ports {
 			pid := portEntityID(swMAC, p.PortIdx)
-			side := "inside"
-			if sw.ExternalDevice || p.Zone == "external" {
-				side = "outside"
-			}
+			side := physicalPortSide(sw, p)
 			peerIDs := make([]string, 0, len(p.Peers))
 			for _, peer := range p.Peers {
 				pmac := strings.ToLower(peer.MAC)
@@ -1530,12 +1583,27 @@ func BuildPresentationModel(
 	}
 
 	// 4. Attach confirmed findings from report.Findings to their target entities.
+	forwardFindings := make(map[string]checks.Finding)
 	for idxF, f := range report.Findings {
-		if f.CheckID == "UB-UNIFI-PORTFWD" || f.CheckID == "UB-UNIFI-FIRMWARE" {
+		if f.CheckID == "UB-UNIFI-PORTFWD" {
+			// Port forwards render as WAN flows and do not change host verdicts.
+			forwardFindings[f.Property] = f
+			continue
+		}
+		if f.CheckID == "UB-UNIFI-FIRMWARE" {
 			continue
 		}
 		fid := fmt.Sprintf("find:%s@%d", f.CheckID, idxF)
 		sev := f.EffectiveSeverity.String()
+		actionID := overrides.FindingActionID(f, snap)
+		findingKey := risk.StateFindingKey(f)
+		reasonFor := func(r Reason) Reason {
+			r.ActionID, r.findingKey = cmp.Or(r.ActionID, actionID), findingKey
+			r.Transport = f.EffectiveTransport()
+			r.Ref, r.Severity = f.CheckID, sev
+			r.Evidence, r.Remediation = f.Evidence, f.Remediation.Summary
+			return r
+		}
 
 		switch {
 		case strings.HasPrefix(f.CheckID, "UB-UNIFI-PORT-"):
@@ -1591,6 +1659,12 @@ func BuildPresentationModel(
 				}
 			}
 
+			portAction := func(idx int) string {
+				jack := f
+				jack.Client.MAC, jack.Port = swMAC, idx
+				return overrides.FindingActionID(jack, snap)
+			}
+			actionID = portAction(portIdx)
 			pid := portEntityID(swMAC, portIdx)
 			if f.CheckID == "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
 				// Attach to each unused external/restricted port on this switch and the switch device itself.
@@ -1611,21 +1685,18 @@ func BuildPresentationModel(
 								if sp.Zone == "external" || sw.ExternalDevice {
 									title = "Unused external port left enabled"
 								}
-								pe.Reasons = append(pe.Reasons, Reason{
-									ID:          fmt.Sprintf("%s/%d", fid, sp.PortIdx),
-									State:       VerdictExposed,
-									Kind:        "policy",
-									Ref:         f.CheckID,
-									Title:       title,
-									Severity:    sev,
-									Expected:    "Operation = Disabled",
-									Observed:    "Enabled (inactive, " + sp.TaggedPolicy + ")",
-									Evidence:    f.Evidence,
-									Remediation: f.Remediation.Summary,
-									Source:      "unifi-port",
-									Port:        sp.PortIdx,
-									Secondary:   hasSwitchEnt,
-								})
+								pe.Reasons = append(pe.Reasons, reasonFor(Reason{
+									ID:        fmt.Sprintf("%s/%d", fid, sp.PortIdx),
+									State:     VerdictExposed,
+									Kind:      "policy",
+									Title:     title,
+									Expected:  "Operation = Disabled",
+									Observed:  "Enabled (inactive, " + sp.TaggedPolicy + ")",
+									Source:    "unifi-port",
+									Port:      sp.PortIdx,
+									ActionID:  portAction(sp.PortIdx),
+									Secondary: hasSwitchEnt,
+								}))
 								attached = true
 							}
 						}
@@ -1638,38 +1709,30 @@ func BuildPresentationModel(
 						expected = "Unused external ports disabled"
 						title = f.Title
 					}
-					de.Reasons = append(de.Reasons, Reason{
-						ID:          fid,
-						State:       VerdictExposed,
-						Kind:        "policy",
-						Ref:         f.CheckID,
-						Title:       title,
-						Severity:    sev,
-						Expected:    expected,
-						Observed:    f.Evidence,
-						Evidence:    f.Evidence,
-						Remediation: f.Remediation.Summary,
-						Source:      "unifi-port",
-						Port:        portIdx,
-					})
+					de.Reasons = append(de.Reasons, reasonFor(Reason{
+						ID:       fid,
+						State:    VerdictExposed,
+						Kind:     "policy",
+						Title:    title,
+						Expected: expected,
+						Observed: f.Evidence,
+						Source:   "unifi-port",
+						Port:     portIdx,
+					}))
 					attached = true
 				}
 				if !attached {
 					if gw, ok := pm.Entities[pm.GatewayID]; ok {
-						gw.Reasons = append(gw.Reasons, Reason{
-							ID:          fid,
-							State:       VerdictExposed,
-							Kind:        "policy",
-							Ref:         f.CheckID,
-							Title:       f.Title,
-							Severity:    sev,
-							Expected:    "Unused ports disabled",
-							Observed:    f.Evidence,
-							Evidence:    f.Evidence,
-							Remediation: f.Remediation.Summary,
-							Source:      "unifi-port",
-							Port:        portIdx,
-						})
+						gw.Reasons = append(gw.Reasons, reasonFor(Reason{
+							ID:       fid,
+							State:    VerdictExposed,
+							Kind:     "policy",
+							Title:    f.Title,
+							Expected: "Unused ports disabled",
+							Observed: f.Evidence,
+							Source:   "unifi-port",
+							Port:     portIdx,
+						}))
 					}
 				}
 			} else {
@@ -1686,20 +1749,16 @@ func BuildPresentationModel(
 				}
 				attached := false
 				if pe, ok := pm.Entities[pid]; ok {
-					pe.Reasons = append(pe.Reasons, Reason{
-						ID:          fid,
-						State:       VerdictExposed,
-						Kind:        "policy",
-						Ref:         f.CheckID,
-						Title:       f.Title,
-						Severity:    sev,
-						Expected:    expected,
-						Observed:    fmt.Sprintf("VLAN=%s, Tagged=%s, MAC-lock=%s", pe.NativeVLAN, pe.TaggedPolicy, portSecurityLabel(pe.PortSecurity, pe.PortSecurityUnknown)),
-						Evidence:    f.Evidence,
-						Remediation: f.Remediation.Summary,
-						Source:      "unifi-port",
-						Port:        portIdx,
-					})
+					pe.Reasons = append(pe.Reasons, reasonFor(Reason{
+						ID:       fid,
+						State:    VerdictExposed,
+						Kind:     "policy",
+						Title:    f.Title,
+						Expected: expected,
+						Observed: fmt.Sprintf("VLAN=%s, Tagged=%s, MAC-lock=%s", pe.NativeVLAN, pe.TaggedPolicy, portSecurityLabel(pe.PortSecurity, pe.PortSecurityUnknown)),
+						Source:   "unifi-port",
+						Port:     portIdx,
+					}))
 					attached = true
 				}
 				// Also attach unauthorized-MAC findings to the intruding host when present,
@@ -1709,21 +1768,17 @@ func BuildPresentationModel(
 					(f.Client.SwitchMAC != "" && !strings.EqualFold(f.Client.MAC, swMAC)) {
 					if hid := lookupHostID(f.Client); hid != "" {
 						if he, ok := pm.Entities[hid]; ok {
-							he.Reasons = append(he.Reasons, Reason{
-								ID:          fid + "/host",
-								State:       VerdictExposed,
-								Kind:        "policy",
-								Ref:         f.CheckID,
-								Title:       f.Title,
-								Severity:    sev,
-								Expected:    expected,
-								Observed:    f.Evidence,
-								Evidence:    f.Evidence,
-								Remediation: f.Remediation.Summary,
-								Source:      "unifi-port",
-								Port:        portIdx,
-								Secondary:   attached,
-							})
+							he.Reasons = append(he.Reasons, reasonFor(Reason{
+								ID:        fid + "/host",
+								State:     VerdictExposed,
+								Kind:      "policy",
+								Title:     f.Title,
+								Expected:  expected,
+								Observed:  f.Evidence,
+								Source:    "unifi-port",
+								Port:      portIdx,
+								Secondary: attached,
+							}))
 							attached = true
 						}
 					}
@@ -1741,20 +1796,16 @@ func BuildPresentationModel(
 						fallback = pm.Entities[pm.GatewayID]
 					}
 					if fallback != nil {
-						fallback.Reasons = append(fallback.Reasons, Reason{
-							ID:          fid,
-							State:       VerdictExposed,
-							Kind:        "policy",
-							Ref:         f.CheckID,
-							Title:       f.Title,
-							Severity:    sev,
-							Expected:    expected,
-							Observed:    f.Evidence,
-							Evidence:    f.Evidence,
-							Remediation: f.Remediation.Summary,
-							Source:      "unifi-port",
-							Port:        portIdx,
-						})
+						fallback.Reasons = append(fallback.Reasons, reasonFor(Reason{
+							ID:       fid,
+							State:    VerdictExposed,
+							Kind:     "policy",
+							Title:    f.Title,
+							Expected: expected,
+							Observed: f.Evidence,
+							Source:   "unifi-port",
+							Port:     portIdx,
+						}))
 					}
 				}
 			}
@@ -1771,20 +1822,16 @@ func BuildPresentationModel(
 					target = pm.Entities[pm.GatewayID]
 				}
 				if target != nil {
-					target.Reasons = append(target.Reasons, Reason{
-						ID:          fid,
-						State:       VerdictExposed,
-						Kind:        "policy",
-						Ref:         f.CheckID,
-						Title:       f.Title,
-						Severity:    sev,
-						Expected:    "Deny untrusted cross-zone path",
-						Observed:    f.Evidence,
-						Evidence:    f.Evidence,
-						Remediation: f.Remediation.Summary,
-						Source:      "unifi-isolation",
-						Port:        f.Port,
-					})
+					target.Reasons = append(target.Reasons, reasonFor(Reason{
+						ID:       fid,
+						State:    VerdictExposed,
+						Kind:     "policy",
+						Title:    f.Title,
+						Expected: "Deny untrusted cross-zone path",
+						Observed: f.Evidence,
+						Source:   "unifi-isolation",
+						Port:     f.Port,
+					}))
 				}
 				break
 			}
@@ -1798,21 +1845,17 @@ func BuildPresentationModel(
 					if he, ok := pm.Entities[hid]; ok {
 						targetID = hid
 						targetName = he.Label
-						he.Reasons = append(he.Reasons, Reason{
-							ID:          fid + "/host",
-							State:       VerdictExposed,
-							Kind:        "policy",
-							Ref:         f.CheckID,
-							Title:       f.Title,
-							Severity:    sev,
-							Expected:    "Block / Restrict External ingress",
-							Observed:    f.Evidence,
-							Evidence:    f.Evidence,
-							Remediation: f.Remediation.Summary,
-							Source:      "unifi-policy",
-							Port:        f.Port,
-							Secondary:   true,
-						})
+						he.Reasons = append(he.Reasons, reasonFor(Reason{
+							ID:        fid + "/host",
+							State:     VerdictExposed,
+							Kind:      "policy",
+							Title:     f.Title,
+							Expected:  "Block / Restrict External ingress",
+							Observed:  f.Evidence,
+							Source:    "unifi-policy",
+							Port:      f.Port,
+							Secondary: true,
+						}))
 					}
 				}
 			}
@@ -1829,19 +1872,15 @@ func BuildPresentationModel(
 				StateLabel:  "Mismatch",
 				IP:          targetIP,
 				DeviceID:    pm.GatewayID,
-				Reasons: []Reason{{
-					ID:          fid,
-					State:       VerdictExposed,
-					Kind:        "policy",
-					Ref:         f.CheckID,
-					Title:       f.Title,
-					Severity:    sev,
-					Expected:    "Block / Restrict External ingress",
-					Observed:    f.Evidence,
-					Evidence:    f.Evidence,
-					Remediation: f.Remediation.Summary,
-					Source:      "unifi-policy",
-				}},
+				Reasons: []Reason{reasonFor(Reason{
+					ID:       fid,
+					State:    VerdictExposed,
+					Kind:     "policy",
+					Title:    f.Title,
+					Expected: "Block / Restrict External ingress",
+					Observed: f.Evidence,
+					Source:   "unifi-policy",
+				})},
 			}
 			pm.Entities[rid] = ruleEnt
 			pm.WANFlows = append(pm.WANFlows, WANFlow{
@@ -1854,6 +1893,8 @@ func BuildPresentationModel(
 				TargetName: targetName,
 				State:      VerdictExposed,
 				Severity:   sev,
+				ActionID:   overrides.FindingActionID(f, snap),
+				findingKey: risk.StateFindingKey(f),
 			})
 
 		case strings.HasPrefix(f.CheckID, "UB-UNIFI-BMC-"):
@@ -1864,33 +1905,25 @@ func BuildPresentationModel(
 				if he.Weight < 3 {
 					he.Weight = 3
 				}
-				he.Reasons = append(he.Reasons, Reason{
-					ID:          fid,
-					State:       VerdictExposed,
-					Kind:        "policy",
-					Ref:         f.CheckID,
-					Title:       f.Title,
-					Severity:    sev,
-					Expected:    "Dedicated OOB Management VLAN",
-					Observed:    "Shared VLAN: " + f.Client.NetworkName,
-					Evidence:    f.Evidence,
-					Remediation: f.Remediation.Summary,
-					Source:      "unifi-policy",
-				})
+				he.Reasons = append(he.Reasons, reasonFor(Reason{
+					ID:       fid,
+					State:    VerdictExposed,
+					Kind:     "policy",
+					Title:    f.Title,
+					Expected: "Dedicated OOB Management VLAN",
+					Observed: "Shared VLAN: " + f.Client.NetworkName,
+					Source:   "unifi-policy",
+				}))
 			} else if gw, ok := pm.Entities[pm.GatewayID]; ok {
-				gw.Reasons = append(gw.Reasons, Reason{
-					ID:          fid,
-					State:       VerdictExposed,
-					Kind:        "policy",
-					Ref:         f.CheckID,
-					Title:       f.Title,
-					Severity:    sev,
-					Expected:    "Dedicated OOB Management VLAN",
-					Observed:    f.Evidence,
-					Evidence:    f.Evidence,
-					Remediation: f.Remediation.Summary,
-					Source:      "unifi-policy",
-				})
+				gw.Reasons = append(gw.Reasons, reasonFor(Reason{
+					ID:       fid,
+					State:    VerdictExposed,
+					Kind:     "policy",
+					Title:    f.Title,
+					Expected: "Dedicated OOB Management VLAN",
+					Observed: f.Evidence,
+					Source:   "unifi-policy",
+				}))
 			}
 
 		case strings.HasPrefix(f.CheckID, "UB-UNIFI-ISO-"):
@@ -1913,20 +1946,16 @@ func BuildPresentationModel(
 					// peer-isolation summary rendered in both network and host drawers.
 					observed = ""
 				}
-				reason := Reason{
-					ID:          fid,
-					State:       VerdictExposed,
-					Kind:        "policy",
-					Ref:         f.CheckID,
-					Title:       f.Title,
-					Severity:    sev,
-					Expected:    expected,
-					Observed:    observed,
-					Evidence:    f.Evidence,
-					Remediation: f.Remediation.Summary,
-					Source:      "unifi-isolation",
-					Port:        f.Port,
-				}
+				reason := reasonFor(Reason{
+					ID:       fid,
+					State:    VerdictExposed,
+					Kind:     "policy",
+					Title:    f.Title,
+					Expected: expected,
+					Observed: observed,
+					Source:   "unifi-isolation",
+					Port:     f.Port,
+				})
 				target.Reasons = append(target.Reasons, reason)
 				// Cross-link the finding as a secondary reason onto the specific clients
 				// and switch ports identified by the isolation evaluator so inspecting
@@ -1963,20 +1992,16 @@ func BuildPresentationModel(
 				target = pm.Entities[pm.GatewayID]
 			}
 			if target != nil {
-				target.Reasons = append(target.Reasons, Reason{
-					ID:          fid,
-					State:       VerdictExposed,
-					Kind:        "policy",
-					Ref:         f.CheckID,
-					Title:       f.Title,
-					Severity:    sev,
-					Expected:    "Hardened UniFi control plane",
-					Observed:    f.Evidence,
-					Evidence:    f.Evidence,
-					Remediation: f.Remediation.Summary,
-					Source:      "unifi-controller",
-					Port:        f.Port,
-				})
+				target.Reasons = append(target.Reasons, reasonFor(Reason{
+					ID:       fid,
+					State:    VerdictExposed,
+					Kind:     "policy",
+					Title:    f.Title,
+					Expected: "Hardened UniFi control plane",
+					Observed: f.Evidence,
+					Source:   "unifi-controller",
+					Port:     f.Port,
+				}))
 			}
 
 		default:
@@ -1997,20 +2022,16 @@ func BuildPresentationModel(
 					recordObservedService(he, f)
 					continue
 				}
-				he.Reasons = append(he.Reasons, Reason{
-					ID:          fid,
-					State:       VerdictExposed,
-					Kind:        "check",
-					Ref:         f.CheckID,
-					Title:       f.Title,
-					Severity:    sev,
-					Expected:    "Authenticated / modern protocol / isolated",
-					Observed:    f.Evidence,
-					Evidence:    f.Evidence,
-					Remediation: f.Remediation.Summary,
-					Source:      "probe",
-					Port:        f.Port,
-				})
+				he.Reasons = append(he.Reasons, reasonFor(Reason{
+					ID:       fid,
+					State:    VerdictExposed,
+					Kind:     "check",
+					Title:    f.Title,
+					Expected: "Authenticated / modern protocol / isolated",
+					Observed: f.Evidence,
+					Source:   "probe",
+					Port:     f.Port,
+				}))
 				// Mark matching service as exposed (or add observed/UDP service like HomeKit, IPMI 623, SNMP 161).
 				markServiceExposed(he, f, lookupWANForIPs(f.EndpointIPs()), netIsolated[strings.ToLower(he.NetworkName)], isSnapshotWANBehindCGNAT(snap))
 			}
@@ -2031,7 +2052,7 @@ func BuildPresentationModel(
 		} else if isExpected {
 			st = VerdictOK
 		}
-		pm.WANFlows = append(pm.WANFlows, WANFlow{
+		flow := WANFlow{
 			ID:         fmt.Sprintf("wanfwd:%d", i),
 			Kind:       "forward",
 			Label:      fmt.Sprintf("%s %s → %s:%s", strings.ToUpper(a.Forward.Proto), a.Forward.DstPort, targetIP, a.Forward.FwdPort),
@@ -2042,7 +2063,12 @@ func BuildPresentationModel(
 			Expected:   isExpected,
 			State:      st,
 			Severity:   a.Severity.String(),
-		})
+		}
+		pf := a.Forward
+		if f, ok := forwardFindings["portfwd:"+firstStr(pf.ID, fmt.Sprintf("%s-%s-%s-%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort))]; ok {
+			flow.ActionID, flow.findingKey = overrides.FindingActionID(f, snap), risk.StateFindingKey(f)
+		}
+		pm.WANFlows = append(pm.WANFlows, flow)
 	}
 	missingWANFeeds := 0
 	if vis := snap.Visibility; vis != nil {
