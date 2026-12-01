@@ -3100,7 +3100,8 @@ const blastTiers = {
   takeover: {rank: 0, tone: "crit", label: "Direct Takeover"},
   likely: {rank: 1, tone: "warn", label: "Likely Risk"},
   pivot: {rank: 2, tone: "warn", label: "Admin Pivot"},
-  l2: {rank: 3, tone: "l2", label: "L2 Exposure"},
+  worst: {rank: 3, tone: "neutral", label: "Unverified Version"},
+  l2: {rank: 4, tone: "l2", label: "L2 Exposure"},
   wan: {tone: "blue", label: "WAN entry"}
 };
 
@@ -3109,7 +3110,7 @@ const blastTiers = {
 const blastModeTiers = {
   proven: new Set(["takeover", "unknown-takeover"]),
   realistic: new Set(["takeover", "likely", "unknown-takeover", "unknown-likely"]),
-  worst: new Set(["takeover", "likely", "pivot", "l2", "unknown-takeover", "unknown-likely", "unknown"])
+  worst: new Set(["takeover", "likely", "pivot", "worst", "l2", "unknown-takeover", "unknown-likely", "unknown"])
 };
 
 function blastTag(tone, label) {
@@ -3318,8 +3319,8 @@ function drawBlastSVG() {
     for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
     return el;
   };
-  const colors = {wan: "var(--blue)", takeover: "var(--crit-solid)", likely: "var(--warn-solid)", pivot: "var(--warn-solid)", l2: "var(--l2)"};
-  const dashes = {pivot: "6 3", l2: "4 4", wan: "1 4"};
+  const colors = {wan: "var(--blue)", takeover: "var(--crit-solid)", likely: "var(--warn-solid)", pivot: "var(--warn-solid)", worst: "var(--text-2)", l2: "var(--l2)"};
+  const dashes = {pivot: "6 3", worst: "2 4", l2: "4 4", wan: "1 4"};
   const defs = element("defs", {});
   for (const [tier, fill] of Object.entries(colors)) {
     const marker = element("marker", {id: "br-tip-" + tier, viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 5, markerHeight: 5, orient: "auto"});
@@ -4339,6 +4340,7 @@ function renderDrawer() {
           This exact version has ${s.total_cves} publicly documented security flaw${s.total_cves === 1 ? "" : "s"}${s.kev_count ? ` (${s.kev_count} actively exploited in the wild)` : ""}.
         </div>
         <div class="fix-step"><strong>How to fix:</strong> ${esc(fixTxt)}</div>
+        ${s.ssh_auth_hint ? `<div class="small">${esc(s.ssh_auth_hint)}</div>` : ""}
         <div class="small mono" style="margin-top:8px">${esc((s.top_cves || []).join(", "))}</div>
       </div>`;
     }
@@ -4478,16 +4480,17 @@ function renderDrawer() {
   if (ent.potential_cves && ent.potential_cves.length) {
     b += `<div class="dsec-t" style="margin-top:8px">Unverified Patch Advisories (${ent.potential_cves.length})</div>`;
     for (const s of ent.potential_cves) {
-      const product = [s.product.label, s.product.version].filter(Boolean).join(" ");
-      let qualifier = "version hidden";
-      if (s.confidence === "version-ambiguous") {
-        qualifier = "distro/vendor backports - verify package updates";
-      } else if (s.product.version || s.client_only || s.needs_context) {
-        const guidance = s.client_only ? "verify SSH client tools" : "verify applicability";
-        qualifier = s.product.version ? guidance : "version hidden - " + guidance;
-      }
+      const product = [s.product.label, s.product.version, s.client_only && "(client tools)"].filter(Boolean).join(" ");
+      const guidance = [];
+      if (!s.product.version) guidance.push("Verify installed version");
+      if (s.client_only) guidance.push("Verify SSH client tools");
+      else if (s.needs_context) guidance.push("Verify platform applicability");
+      if (!s.client_only && (s.confidence === "version-ambiguous" || s.product.version_ambiguous)) guidance.push("Verify distro backport");
+      if (!guidance.length) guidance.push("Verify affected release");
       b += `<div style="padding:9px 11px;border-radius:9px;background:var(--surface);border:1px solid var(--border);margin-bottom:8px;font-size:12px">
-        <strong>${esc(product)}</strong> · ${s.total_cves} possible CVE(s) (${qualifier})
+        <strong>${esc(product)}</strong> · ${s.total_cves} possible CVE(s) (highest advisory CVSS ${Number(s.max_cvss).toFixed(1)})
+        <div class="small">${guidance.join(". ")}</div>
+        ${s.ssh_auth_hint ? `<div class="small">${esc(s.ssh_auth_hint)}</div>` : ""}
         <div class="small mono" style="margin-top:2px">${esc((s.top_cves || []).join(", "))}</div>
       </div>`;
     }

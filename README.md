@@ -108,7 +108,7 @@ UniBlue inspects every switch, gateway, and In-Wall AP port, including link stat
 
 UniBlue builds a reachability graph from your UniFi policies, port forwards, observed services, and matched CVEs to rank which fixes shrink exposure most:
 
-- **Three simulation modes:** **Proven** (confirmed zero-click takeovers and hardware control), **Realistic** (default; adds conditional control checks, unversioned critical/KEV CVEs, SMBv1/unsigned SMB, and weak SSH auth/crypto), and **Worst-Case** (adds admin-port credential pivots, compromised-gear client pivots, unverified routes, and non-cascading same-VLAN L2 exposure).
+- **Three simulation modes:** **Proven** (confirmed zero-click takeovers and hardware control), **Realistic** (default; adds conditional control checks, potentially backported critical/KEV CVEs, SMBv1/unsigned SMB, and weak SSH auth/crypto), and **Worst-Case** (adds unversioned or platform-gated critical/KEV CVE assumptions, admin-port credential pivots, compromised-gear client pivots, unverified routes, and non-cascading same-VLAN L2 exposure).
 - **What-If fixes & asset value:** Toggle simulatable fixes in the dashboard or pass repeatable `?fix=<action-id>` params to the API to preview exposure cuts. Ranking weighs device value tiers (`network.assets`) and frequently targeted stacks, and flags fixes that would interrupt approved paths.
 
 ### 4. Declarative checks & safe protocol probes

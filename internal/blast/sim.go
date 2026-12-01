@@ -57,7 +57,7 @@ type SimEdge struct {
 	From string `json:"from"`
 	// To identifies the destination asset.
 	To string `json:"to"`
-	// Tier classifies the edge evidence: "wan", "takeover", "likely", "pivot",
+	// Tier classifies the edge evidence: "wan", "takeover", "likely", "pivot", "worst",
 	// "l2", "unknown", "unknown-takeover", or "unknown-likely". Unknown variants
 	// preserve the underlying evidence tier for mode-specific traversal.
 	Tier string `json:"tier"`
@@ -89,7 +89,7 @@ const (
 	ModeProven SimulationMode = "proven"
 	// ModeRealistic also follows paths supported by conditional evidence.
 	ModeRealistic SimulationMode = "realistic"
-	// ModeWorstCase also assumes credential reuse and includes terminal L2 peers.
+	// ModeWorstCase also assumes credential reuse and vulnerable unversioned products, and includes terminal L2 peers.
 	ModeWorstCase SimulationMode = "worst"
 )
 
@@ -162,7 +162,7 @@ func (m SimulationMode) permits(tier string) bool {
 		return true
 	case "likely", "unknown-likely":
 		return m == ModeRealistic || m == ModeWorstCase
-	case "pivot", "l2", "unknown":
+	case "pivot", "worst", "l2", "unknown":
 		return m == ModeWorstCase
 	}
 	return false
@@ -181,7 +181,7 @@ func (s *Simulation) hostGraph(indices map[string]int, mode SimulationMode, cuts
 	for i := range rows {
 		rows[i] = make([]hostRoute, len(s.Nodes))
 	}
-	rank := map[string]int{"takeover": 0, "likely": 1, "pivot": 2, "l2": 3}
+	rank := map[string]int{"takeover": 0, "likely": 1, "pivot": 2, "worst": 3, "l2": 4}
 	isCut := func(id string) bool { return cuts[id] }
 	for i := range s.Edges {
 		e := &s.Edges[i]
@@ -444,6 +444,7 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 	type witness struct {
 		socket  socket
 		product string
+		tier    string
 	}
 	critical := map[witness]bool{}
 	disruptionOnly := map[string]bool{}
@@ -460,9 +461,11 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 			disruptionOnly[r.ID] = true
 			continue
 		}
-		// An unbounded advisory is insufficient evidence against a reported version.
+		// Skip exact matches (handled via graph edges) and unbounded non-KEV entries
+		// against a known version, while retaining bounded platform-gated advisories
+		// and KEVs for Worst-Case analysis.
 		if m.Confidence != cve.ConfidenceVersionAmbiguous &&
-			(m.Confidence != cve.ConfidencePotential || strings.TrimSpace(m.Product.Version) != "") {
+			(m.Confidence != cve.ConfidencePotential || (strings.TrimSpace(m.Product.Version) != "" && !m.MatchedCPE.Bounded() && !r.KEV)) {
 			continue
 		}
 		if (!r.KEV && r.Severity < checks.SeverityCritical) || (r.AttackVector != "N" && !(r.AttackVector == "" && r.KEV)) {
@@ -488,8 +491,14 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 				sockets = append(sockets, socket{host, ip, strings.ToLower(cmp.Or(ep.Transport, "tcp")), ep.Port})
 			}
 		}
+		// Only bounded distro/appliance backports qualify for Realistic traversal;
+		// unversioned products and platform-gated advisories stay in Worst-Case.
+		tier := "worst"
+		if m.Confidence == cve.ConfidenceVersionAmbiguous && strings.TrimSpace(m.Product.Version) != "" {
+			tier = "likely"
+		}
 		for _, s := range sockets {
-			key := witness{s, m.Product.Label}
+			key := witness{s, m.Product.Label, tier}
 			critical[key] = critical[key] || r.Severity >= checks.SeverityCritical
 		}
 	}
@@ -501,7 +510,7 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 		if key.product != "" {
 			label += " (" + key.product + ")"
 		}
-		listeners.add(key.socket, "likely", label, false)
+		listeners.add(key.socket, key.tier, label, false)
 	}
 	return disruptionOnly
 }

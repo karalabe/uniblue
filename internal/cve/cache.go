@@ -1183,6 +1183,11 @@ func (c *Cache) MatchProducts(products []Product, opts MatchOptions) ([]Match, e
 					if !strings.EqualFold(vendor, cpe.Vendor) || !matchesAnyPattern(prod.Products, cpe.Product) {
 						continue
 					}
+					// Unbounded wildcard CPEs carry no version evidence; skip them for
+					// known versions unless the CVE is in CISA KEV.
+					if verKey != "" && !rec.KEV && !cpe.Bounded() {
+						continue
+					}
 					ok, conf := matchesRange(prod.Version, cpe, prod.Source == "unifi-firmware" || isUniFiFirmwareCPE(cpe))
 					if !ok {
 						continue
@@ -1204,6 +1209,9 @@ func (c *Cache) MatchProducts(products []Product, opts MatchOptions) ([]Match, e
 				}
 				if best.Confidence == "" {
 					continue
+				}
+				if fix := best.MatchedCPE.EndExcl; fix != "" && !best.ClientOnly && !prod.VersionAmbiguous && !best.affectsRelease(fix) {
+					best.FixedVersion = fix
 				}
 
 				// Deduplicate by (host, product label, product version, CVE ID)

@@ -1427,8 +1427,7 @@ func TestSimulationCVEImpact(t *testing.T) {
 	}
 }
 
-// TestSSHClientAdvisories keeps client tools out of inbound paths, including
-// the likely paths normally shown for critical CVEs on unversioned listeners.
+// TestSSHClientAdvisories keeps client tools out of inbound paths in every mode.
 func TestSSHClientAdvisories(t *testing.T) {
 	in, src, dst := routedSimulation()
 	ssh := cve.Product{Label: "OpenSSH", Source: "ssh-banner", HostIP: dst.IP, Ports: []cve.EndpointPort{{Transport: "tcp", Port: 22}}}
@@ -1438,7 +1437,7 @@ func TestSSHClientAdvisories(t *testing.T) {
 			Record: cve.Record{ID: "CVE-2023-38408", Severity: checks.SeverityCritical, AttackVector: "N"}}}
 		r := Evaluate(in)
 		for _, e := range r.Simulation.Edges {
-			if e.From == src.ID && e.To == dst.ID && (e.Tier == "takeover" || e.Tier == "likely") {
+			if e.From == src.ID && e.To == dst.ID && strings.Contains(e.Label, "CVE") {
 				t.Errorf("SSH client advisory produced an inbound edge: %+v", e)
 			}
 		}
@@ -1649,29 +1648,45 @@ func TestSimulationPotentialCVEs(t *testing.T) {
 			var got []string
 			for _, e := range Evaluate(in).Simulation.Edges {
 				if e.From == src.ID && e.Tier != "pivot" {
-					if e.Tier != "likely" {
+					tier := "worst"
+					if strings.Contains(e.Label, "(OpenSSH)") {
+						tier = "likely"
+					}
+					if e.Tier != tier {
 						t.Fatal(e)
 					}
 					got = append(got, e.Label)
 				}
 			}
+			slices.Sort(got)
 			if !slices.Equal(got, want) {
 				t.Fatalf("got %v, want %v", got, want)
 			}
 		})
 	}
-	// A rule allowing only the web interface cannot expose the printer socket.
+	// Allow only IPP so a management-port pivot cannot account for this path.
 	policy := &in.Snapshot.FirewallPolicies[0]
-	policy.Protocol, policy.Destination.AnyPort, policy.Destination.Ports = "tcp", false, []int{443}
+	policy.Protocol, policy.Destination.AnyPort, policy.Destination.Ports = "tcp", false, []int{631}
 	in.Profiles[0].OpenPorts = []int{443, 631}
 	var paths []string
-	for _, e := range Evaluate(in).Simulation.Edges {
-		if e.From == src.ID && e.To == dst.ID && e.Tier == "likely" {
+	r := Evaluate(in)
+	for _, e := range r.Simulation.Edges {
+		if e.From == src.ID && e.To == dst.ID && e.Tier == "worst" {
 			paths = append(paths, e.Label)
 		}
 	}
-	if !slices.Equal(paths, []string{"Potential critical CVEs (HP LaserJet M453) - tcp/443"}) {
+	if !slices.Equal(paths, []string{"Potential critical CVEs (HP LaserJet M453) - tcp/631"}) {
 		t.Fatal("unexpected permitted listeners", paths)
+	}
+	if a := action(t, r, "act:verify:unversioned:service:hp-laserjet-m453"); a.Lane != LaneVerify {
+		t.Fatal(a)
+	}
+	for _, mode := range []SimulationMode{ModeRealistic, ModeWorstCase} {
+		sim, ok := r.Simulation.SimulateHost(src.ID, mode, nil)
+		reached := slices.ContainsFunc(sim.Paths, func(p HostBlastPath) bool { return p.Target.ID == dst.ID })
+		if !ok || reached != (mode == ModeWorstCase) {
+			t.Errorf("%s reached unversioned printer: %t", mode, reached)
+		}
 	}
 }
 
@@ -1689,7 +1704,7 @@ func TestWorkstationHostnameCVE(t *testing.T) {
 			t.Fatalf("expected a personal workstation, got %+v", role)
 		}
 		for _, e := range Evaluate(in).Simulation.Edges {
-			if e.From == src.ID && e.To == dst.ID && e.Tier == "likely" {
+			if e.From == src.ID && e.To == dst.ID && strings.Contains(e.Label, "CVE") {
 				t.Errorf("hostname fingerprint borrowed port %d: %+v", port, e)
 			}
 		}
@@ -1723,13 +1738,13 @@ func TestSimulationIPv6Listeners(t *testing.T) {
 		want []string
 	}{
 		{first, []string{"Potential critical CVEs (HP LaserJet M453) - tcp/443"}},
-		{second, []string{"Potential critical CVEs (Nginx) - tcp/9443", "Unauthenticated control - tcp/502"}},
+		{second, []string{"Unauthenticated control - tcp/502", "Potential critical CVEs (Nginx) - tcp/9443"}},
 	} {
 		allow := &in.Snapshot.FirewallPolicies[0]
 		allow.IPVersion, allow.Destination.AnyTarget, allow.Destination.IPs = "ipv6", false, []string{tc.ip}
 		var got []string
 		for _, e := range Evaluate(in).Simulation.Edges {
-			if e.From == src.ID && e.To == dst.ID && (e.Tier == "likely" || e.Tier == "takeover") {
+			if e.From == src.ID && e.To == dst.ID && (e.Tier == "worst" || e.Tier == "takeover") {
 				got = append(got, e.Label)
 			}
 		}

@@ -35,6 +35,43 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
+// TestPatchVerification verifies that CLI Section 3 counts distinct host
+// products without double-counting client/server splits, leads unverified rows
+// with VERIFY, and preserves auth hints and client-only labels.
+func TestPatchVerification(t *testing.T) {
+	ssh := cve.Product{Label: "OpenSSH", Version: "10.3", HostIP: "192.0.2.1"}
+	rows := []cve.ProductSummary{
+		{Product: ssh, NeedsContext: true, SSHAuthHint: "probed port 22 offered publickey only"},
+		{Product: ssh, ClientOnly: true},
+		{Product: cve.Product{Label: "Lighttpd", HostIP: ssh.HostIP}},
+		{Product: cve.Product{Label: "OpenSSH", Version: ssh.Version, HostIP: "192.0.2.2"}, Confidence: cve.ConfidenceVersionAmbiguous},
+	}
+	for i := range rows {
+		if rows[i].Confidence == "" {
+			rows[i].Confidence = cve.ConfidencePotential
+		}
+		rows[i].MaxSeverity, rows[i].MaxCVSS, rows[i].TotalCVEs = checks.SeverityCritical, 10, 1
+	}
+	var buf bytes.Buffer
+	printReport(&buf, &unifi.Snapshot{}, risk.Report{}, nil, nil, nil, rows, true)
+	out := buf.String()
+	for _, want := range []string{"Patch Verification (3 product(s))", "OpenSSH 10.3 (client tools)",
+		"highest advisory CVSS 10.0", "Verify installed version", "Verify platform applicability",
+		"Verify distro backport", "Verify SSH client tools", "probed port 22 offered publickey only"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in report:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "\n  VERIFY ") != len(rows) {
+		t.Errorf("expected a VERIFY label for each unverified row:\n%s", out)
+	}
+	buf.Reset()
+	printCVEMatchTable(&buf, []cve.Match{{Product: ssh, ClientOnly: true, Record: cve.Record{ID: "CVE-2026-60002", Severity: checks.SeverityHigh, CVSS: 7.7}}}, 10)
+	if !strings.Contains(buf.String(), "OpenSSH 10.3 (client tools)") {
+		t.Errorf("cve explore table missing client tools label:\n%s", buf.String())
+	}
+}
+
 // TestCLIHelpNegativeLimitCacheDirStateCheckAndReportCounts verifies core CLI
 // invariants: -h returns flag.ErrHelp, negative -limit is rejected without
 // panic, cve subcommands honor config.yaml cve.cache_dir, unwritable state

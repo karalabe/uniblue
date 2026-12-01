@@ -7,8 +7,12 @@
 package cve
 
 import (
+	"cmp"
 	"fmt"
+	"regexp"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/karalabe/uniblue/internal/checks"
 )
@@ -28,6 +32,9 @@ type ProductSummary struct {
 	// ClientOnly reports whether the advisories concern SSH client tools on a host running sshd.
 	ClientOnly bool `json:"client_only,omitempty"`
 
+	// SSHAuthHint describes the listener's offer when an advisory names an unoffered method.
+	SSHAuthHint string `json:"ssh_auth_hint,omitempty"`
+
 	// TotalCVEs is the total number of matching CVEs in this rollup.
 	TotalCVEs int `json:"total_cves"`
 
@@ -46,11 +53,8 @@ type ProductSummary struct {
 	// TopCVEs lists up to 3 highest-priority CVE IDs for quick `uniblue cve show` inspection.
 	TopCVEs []string `json:"top_cves"`
 
-	// MinFixedVersion records the highest exclusive upper bound (versionEndExcluding)
-	// observed across matching CVEs when it strictly exceeds every matched inclusive
-	// upper bound (e.g., "7.3.0" -> operator should verify >= 7.3.0). It is left
-	// empty if a matched EndIncl bound is at or above it so callers never suggest
-	// upgrading to a still-vulnerable version.
+	// MinFixedVersion is the highest matched exclusive upper bound when it exceeds
+	// every matched inclusive bound and no advisory in the rollup covers that release.
 	MinFixedVersion string `json:"min_fixed_version,omitempty"`
 
 	// MaxAffectedVersion records the highest inclusive upper bound
@@ -62,8 +66,8 @@ type ProductSummary struct {
 
 // RollupMatches deterministically collapses a slice of granular CVE Matches
 // into ProductSummaries sorted by urgency.
-// Callers should pre-sort matches by priority (as MatchProducts does) because
-// TopCVEs retains the first three CVE IDs encountered in each group.
+// Versioned groups retain the caller's priority order. When the version is
+// unknown, KEVs and recent advisories take precedence over historical scores.
 func RollupMatches(matches []Match) []ProductSummary {
 	if len(matches) == 0 {
 		return nil
@@ -78,6 +82,7 @@ func RollupMatches(matches []Match) []ProductSummary {
 	}
 	type groupState struct {
 		summary *ProductSummary
+		matches []*Match
 		maxExcl string
 		maxIncl string
 	}
@@ -85,7 +90,8 @@ func RollupMatches(matches []Match) []ProductSummary {
 	order := make([]groupKey, 0)
 	groups := make(map[groupKey]*groupState)
 
-	for _, m := range matches {
+	for i := range matches {
+		m := &matches[i]
 		k := groupKey{
 			hostIP:     m.Product.HostIP,
 			label:      m.Product.Label,
@@ -106,6 +112,7 @@ func RollupMatches(matches []Match) []ProductSummary {
 			order = append(order, k)
 		}
 		sum := st.summary
+		st.matches = append(st.matches, m)
 
 		sum.TotalCVEs++
 		sum.NeedsContext = sum.NeedsContext || m.MatchedCPE.NeedsContext || m.ClientOnly
@@ -124,8 +131,8 @@ func RollupMatches(matches []Match) []ProductSummary {
 		if m.Record.CVSS > sum.MaxCVSS {
 			sum.MaxCVSS = m.Record.CVSS
 		}
-		if len(sum.TopCVEs) < 3 {
-			sum.TopCVEs = append(sum.TopCVEs, m.Record.ID)
+		if sum.SSHAuthHint == "" {
+			sum.SSHAuthHint = m.sshAuthHint()
 		}
 
 		// A listener cannot establish the installed client version or account for backported fixes.
@@ -140,8 +147,8 @@ func RollupMatches(matches []Match) []ProductSummary {
 			}
 		}
 		incl := m.MatchedCPE.EndIncl
-		if incl == "" && m.MatchedCPE.Version != "" && m.MatchedCPE.Version != "*" && m.MatchedCPE.Version != "-" {
-			incl = m.MatchedCPE.Version
+		if incl == "" {
+			incl = m.MatchedCPE.exactVersion()
 		}
 		if incl != "" {
 			if st.maxIncl == "" || CompareVersions(incl, st.maxIncl) > 0 {
@@ -153,10 +160,22 @@ func RollupMatches(matches []Match) []ProductSummary {
 	out := make([]ProductSummary, 0, len(order))
 	for _, k := range order {
 		st := groups[k]
+		if k.ver == "" {
+			slices.SortFunc(st.matches, compareUnversionedAdvisories)
+		}
+		for _, m := range st.matches[:min(3, len(st.matches))] {
+			st.summary.TopCVEs = append(st.summary.TopCVEs, m.Record.ID)
+		}
 		if st.maxExcl != "" && (st.maxIncl == "" || CompareVersions(st.maxExcl, st.maxIncl) > 0) {
-			st.summary.MinFixedVersion = st.maxExcl
+			// Verify the common exclusive upgrade target against every bounded
+			// branch across the rollup so we never recommend an affected release.
+			if !slices.ContainsFunc(st.matches, func(m *Match) bool { return m.affectsRelease(st.maxExcl) }) {
+				st.summary.MinFixedVersion = st.maxExcl
+			}
 		} else if st.maxIncl != "" {
-			st.summary.MaxAffectedVersion = st.maxIncl
+			if !slices.ContainsFunc(st.matches, func(m *Match) bool { return m.affectsReleaseAbove(st.maxIncl) }) {
+				st.summary.MaxAffectedVersion = st.maxIncl
+			}
 		}
 		out = append(out, *st.summary)
 	}
@@ -182,6 +201,48 @@ func RollupMatches(matches []Match) []ProductSummary {
 	return out
 }
 
+// compareUnversionedAdvisories prioritizes CISA KEVs, then newest NVD
+// publication dates, then CVE year and numeric sequence so recent advisories
+// surface ahead of historical ones on version-hidden products.
+func compareUnversionedAdvisories(a, b *Match) int {
+	if a.Record.KEV != b.Record.KEV {
+		if a.Record.KEV {
+			return -1
+		}
+		return 1
+	}
+	if a.Record.Published != b.Record.Published {
+		return strings.Compare(b.Record.Published, a.Record.Published)
+	}
+	ay, an, _ := strings.Cut(strings.TrimPrefix(a.Record.ID, "CVE-"), "-")
+	by, bn, _ := strings.Cut(strings.TrimPrefix(b.Record.ID, "CVE-"), "-")
+	return cmp.Or(strings.Compare(by, ay), cmp.Compare(len(bn), len(an)), strings.Compare(bn, an), cmp.Compare(b.Record.CVSS, a.Record.CVSS))
+}
+
+// passwordAuth matches SSH authentication-method phrasing (such as password or
+// keyboard-interactive authentication) without triggering on unrelated mentions.
+var passwordAuth = regexp.MustCompile(`\bpassword(?:[ -]based)?(?: (?:or|and) keyboard-interactive)?[ -]?(?:auth(?:entication)?|login)s?\b`)
+
+// sshAuthHint adds context from the probed SSH listener when an OpenSSH
+// advisory depends on an authentication method that the listener did not offer.
+// Because Match User rules can still differ, this is strictly a hint and never
+// suppresses the match.
+func (m Match) sshAuthHint() string {
+	methods := m.Product.SSHAuthMethods
+	if len(methods) == 0 || m.ClientOnly || m.MatchedCPE.Vendor != "openbsd" || m.MatchedCPE.Product != "openssh" {
+		return ""
+	}
+	d := strings.ToLower(m.Record.Description)
+	if (passwordAuth.MatchString(d) && !slices.Contains(methods, "password")) ||
+		(strings.Contains(d, "keyboard-interactive") && !slices.Contains(methods, "keyboard-interactive")) {
+		if m.Product.SSHAuthPort > 0 {
+			return fmt.Sprintf("probed port %d offered %s only", m.Product.SSHAuthPort, strings.Join(methods, ", "))
+		}
+		return "probed listener offered " + strings.Join(methods, ", ") + " only"
+	}
+	return ""
+}
+
 // Headline formats a crisp single-line breakdown of a ProductSummary suitable
 // for CLI tables and webhook alerts.
 func (s ProductSummary) Headline() string {
@@ -189,17 +250,23 @@ func (s ProductSummary) Headline() string {
 	if s.Product.Version != "" {
 		ver = " " + s.Product.Version
 	}
+	if s.ClientOnly {
+		ver += " (client tools)"
+	}
 	extra := ""
 	if s.KEVCount > 0 {
 		extra += fmt.Sprintf(", %d KEV", s.KEVCount)
 	}
-	if s.ClientOnly {
-		extra += ", verify SSH client tools"
-	} else if s.NeedsContext {
-		extra += ", verify platform applicability"
+	if s.Product.Version == "" {
+		extra += ", Verify installed version"
 	}
-	if s.Confidence == ConfidenceVersionAmbiguous {
-		extra += ", verify distribution or appliance package fixes"
+	if s.ClientOnly {
+		extra += ", Verify SSH client tools"
+	} else if s.NeedsContext {
+		extra += ", Verify platform applicability"
+	}
+	if !s.ClientOnly && (s.Confidence == ConfidenceVersionAmbiguous || s.Product.VersionAmbiguous) {
+		extra += ", Verify distro backport"
 	} else if s.MinFixedVersion != "" {
 		extra += fmt.Sprintf(", verify >= %s", s.MinFixedVersion)
 	} else if s.MaxAffectedVersion != "" {
@@ -212,5 +279,12 @@ func (s ProductSummary) Headline() string {
 			extra += fmt.Sprintf(", verify > %s", s.MaxAffectedVersion)
 		}
 	}
-	return fmt.Sprintf("%s%s: %d CVE(s) (max CVSS %.1f%s)", s.Product.Label, ver, s.TotalCVEs, s.MaxCVSS, extra)
+	if s.SSHAuthHint != "" {
+		extra += ", " + s.SSHAuthHint
+	}
+	score := "max CVSS"
+	if s.Confidence != ConfidenceExact {
+		score = "highest advisory CVSS"
+	}
+	return fmt.Sprintf("%s%s: %d CVE(s) (%s %.1f%s)", s.Product.Label, ver, s.TotalCVEs, score, s.MaxCVSS, extra)
 }

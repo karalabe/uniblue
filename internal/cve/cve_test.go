@@ -216,7 +216,7 @@ func TestSyncMatchLookupAndSearch(t *testing.T) {
 	if len(summaries) != 2 {
 		t.Fatalf("expected 2 rollup summaries, got %d", len(summaries))
 	}
-	if summaries[0].MinFixedVersion != "9.8p1" || summaries[0].KEVCount != 1 {
+	if matches[0].FixedVersion != "9.8p1" || summaries[0].MinFixedVersion != "9.8p1" || summaries[0].KEVCount != 1 {
 		t.Fatalf("unexpected OpenSSH rollup summary: %+v", summaries[0])
 	}
 	profiles[0].SSHBanner = "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3"
@@ -230,7 +230,7 @@ func TestSyncMatchLookupAndSearch(t *testing.T) {
 		t.Fatalf("packaged OpenSSH match: %+v", m)
 	}
 	summary := RollupMatches(matches)[0]
-	if summary.Confidence != ConfidenceVersionAmbiguous || summary.MinFixedVersion != "" || !strings.Contains(summary.Headline(), "distribution") {
+	if summary.Confidence != ConfidenceVersionAmbiguous || summary.MinFixedVersion != "" || !strings.Contains(summary.Headline(), "Verify distro backport") {
 		t.Fatalf("packaged OpenSSH verification: %+v", summary)
 	}
 	profiles[0].SSHBanner = "SSH-2.0-OpenSSH_9.8p1 Ubuntu-1"
@@ -461,6 +461,117 @@ func TestOpenSSHListenerAdvisories(t *testing.T) {
 		if clientOnlyOpenSSH(Record{Description: description}) {
 			t.Errorf("classified as client-only: %q", description)
 		}
+	}
+}
+
+// TestOpenSSHVersionEvidence verifies unbounded-wildcard filtering, alternate
+// branch upgrade-bound validation, and port-scoped SSH authentication hints.
+func TestOpenSSHVersionEvidence(t *testing.T) {
+	cache := NewCache(t.TempDir())
+	dir := filepath.Join(cache.dir, "vendors")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ssh := CPEMatch{Vendor: "openbsd", Product: "openssh", Version: "*"}
+	rhel, linux := ssh, ssh
+	rhel.Version, rhel.NeedsContext = "-", true
+	linux.NeedsContext, linux.EndExcl = true, "10.6"
+	base, portable := linux, linux
+	base.EndExcl, base.Version = "", "10.6"
+	portable.EndExcl, portable.Version = "", "10.6p1"
+	records := []Record{
+		{ID: "CVE-2023-51767", Matches: []CPEMatch{ssh}},
+		{ID: "CVE-2008-3844", Matches: []CPEMatch{rhel}},
+		{ID: "CVE-2026-123158", Description: "sshd password authentication bypass on Linux using musl libc without PAM.", Matches: []CPEMatch{linux, base, portable}},
+		{ID: "CVE-2000-9999", KEV: true, Matches: []CPEMatch{ssh}},
+	}
+	if _, err := writeGzipJSONAtomic(filepath.Join(dir, "openbsd.json.gz"), records); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := LoadFingerprinter(fingerprints.BuiltinFS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	banner := "SSH-2.0-OpenSSH_10.3"
+	hp := probe.HostProfile{Client: unifi.Client{IP: "192.0.2.1"}, SSHBanner: banner,
+		SSH:      &probe.SSHInfo{Banner: banner, Port: 2222, AuthMethods: []string{"publickey"}},
+		Services: []probe.Service{{Port: 22, Protocol: "ssh", Banner: "SSH-2.0-OpenSSH_10.7"}}}
+	products := fp.Identify(nil, []probe.HostProfile{hp})
+	if len(products) != 2 || products[0].Version != "10.3" || !slices.Equal(products[0].SSHAuthMethods, hp.SSH.AuthMethods) ||
+		len(products[1].SSHAuthMethods) != 0 {
+		t.Fatalf("SSH methods on distinct listeners: %+v", products)
+	}
+	matches, err := cache.MatchProducts(products[:1], MatchOptions{})
+	if err != nil || len(matches) != 2 || !matches[0].Record.KEV || matches[1].Record.ID != "CVE-2026-123158" {
+		t.Fatalf("OpenSSH 10.3 matches: %+v, %v", matches, err)
+	}
+	m := matches[1]
+	s := RollupMatches(matches[1:])[0]
+	if m.Confidence != ConfidencePotential || !s.NeedsContext || m.FixedVersion != "" || s.MinFixedVersion != "" ||
+		s.SSHAuthHint != "probed port 2222 offered publickey only" {
+		t.Fatalf("platform-gated OpenSSH advisory: %+v, fix %q", s, m.FixedVersion)
+	}
+	// Matching exact 10.6 must not suggest "verify > 10.6" when 10.6p1 is also affected.
+	exact106 := products[0]
+	exact106.Version = "10.6"
+	if m106, err := cache.MatchProducts([]Product{exact106}, MatchOptions{}); err != nil || len(m106) != 2 {
+		t.Fatalf("OpenSSH 10.6 matches: %+v, %v", m106, err)
+	} else if s106 := RollupMatches(m106[1:])[0]; s106.MaxAffectedVersion != "" || s106.MinFixedVersion != "" {
+		t.Fatalf("OpenSSH 10.6 must suppress unsafe upper bound when 10.6p1 is affected: %+v", s106)
+	}
+	// An unbounded wildcard CPE alongside a bounded range must not veto the bounded fix.
+	wildAlt := m
+	wildAlt.Record.Matches = []CPEMatch{m.MatchedCPE, ssh}
+	if wildAlt.affectsRelease("10.6") {
+		t.Error("unbounded wildcard CPE must not veto bounded fix 10.6")
+	}
+	for _, id := range []string{"CVE-2023-51767", "CVE-2008-3844"} {
+		if rec, err := cache.LookupCVE(t.Context(), id); err != nil || rec == nil || rec.ID != id {
+			t.Errorf("offline lookup %s: %+v, %v", id, rec, err)
+		}
+	}
+	// A second range can cover the candidate release, even if it starts
+	// above the installed version. An unrelated product has its own bounds.
+	alt := CPEMatch{Vendor: "openbsd", Product: "openssh", StartIncl: "10.5", EndExcl: "10.8"}
+	m.Record.Matches = []CPEMatch{m.MatchedCPE, alt}
+	if !m.affectsRelease("10.6") {
+		t.Error("overlapping range must rule out upgrade to 10.6")
+	}
+	m.Record.Matches[1].Product = "opensmtpd"
+	if m.affectsRelease("10.6") {
+		t.Error("unrelated product ruled out upgrade to 10.6")
+	}
+	m.Product.SSHAuthMethods = []string{"password"}
+	if hint := m.sshAuthHint(); hint != "" {
+		t.Errorf("offered password authentication: %q", hint)
+	}
+	m.Record.Description = "sshd keyboard-interactive authentication"
+	if hint := m.sshAuthHint(); hint == "" {
+		t.Error("missing hint for unoffered keyboard-interactive authentication")
+	}
+	m.Product.SSHAuthMethods = nil
+	if hint := m.sshAuthHint(); hint != "" {
+		t.Errorf("hint without an SSH method offer: %q", hint)
+	}
+}
+
+// TestVersionlessTopCVEs keeps historical scores in the rollup totals while
+// ranking CISA KEVs first, then newest publication dates and CVE IDs.
+func TestVersionlessTopCVEs(t *testing.T) {
+	var matches []Match
+	for _, r := range []Record{
+		{ID: "CVE-2007-3949", Published: "2007-07-24", CVSS: 10},
+		{ID: "CVE-2025-30000", Published: "2025-11-01", CVSS: 9},
+		{ID: "CVE-2026-42127", Published: "2026-06-01", CVSS: 8},
+		{ID: "CVE-2026-14199", Published: "2026-09-15", CVSS: 7},
+		{ID: "CVE-2010-1000", Published: "2010-03-01", KEV: true, CVSS: 6},
+	} {
+		matches = append(matches, Match{Product: Product{Label: "Lighttpd"}, Record: r, Confidence: ConfidencePotential})
+	}
+	s := RollupMatches(matches)[0]
+	if !slices.Equal(s.TopCVEs, []string{"CVE-2010-1000", "CVE-2026-14199", "CVE-2026-42127"}) ||
+		s.TotalCVEs != len(matches) || s.MaxCVSS != 10 {
+		t.Fatalf("versionless advisory order and counts: %+v", s)
 	}
 }
 
@@ -1995,8 +2106,8 @@ func TestCVSSMetricPrecedence(t *testing.T) {
 }
 
 // TestFirmwareHardwareANDAndDistroBackports verifies that NVD firmware+hardware
-// AND nodes stay exact, unbounded wildcard CPEs on distro packages never promote
-// above potential, RHEL rebuilds/FreeBSD flag version-ambiguous, and superseding
+// AND nodes stay exact, versioned distro packages need bounded evidence,
+// RHEL rebuilds/FreeBSD flag version-ambiguous, and superseding
 // a host-only product preserves WAN exposure.
 func TestFirmwareHardwareANDAndDistroBackports(t *testing.T) {
 	// 1. Firmware AND hardware node must stay exact (NeedsContext=false).
@@ -2023,7 +2134,7 @@ func TestFirmwareHardwareANDAndDistroBackports(t *testing.T) {
 		t.Fatalf("wildcard OS prerequisite must set NeedsContext: %+v", osMatches)
 	}
 
-	// 2. Wildcard CPE + VersionAmbiguous stays ConfidencePotential.
+	// 2. A distro version still rules out advisories with only a product name.
 	cache := NewCache(t.TempDir())
 	if err := os.Mkdir(filepath.Join(cache.dir, "vendors"), 0o755); err != nil {
 		t.Fatal(err)
@@ -2032,7 +2143,10 @@ func TestFirmwareHardwareANDAndDistroBackports(t *testing.T) {
 		{ID: "CVE-1999-1237", Published: "1999-06-01", Severity: checks.SeverityCritical, CVSS: 10.0,
 			Matches: []CPEMatch{{Part: "a", Vendor: "apache", Product: "http_server"}}},
 		{ID: "CVE-2024-9999", Published: "2024-06-01", Severity: checks.SeverityHigh, CVSS: 7.5,
-			Matches: []CPEMatch{{Part: "a", Vendor: "apache", Product: "http_server", EndExcl: "2.4.60"}}},
+			Matches: []CPEMatch{
+				{Part: "a", Vendor: "apache", Product: "http_server", Version: "*"},
+				{Part: "a", Vendor: "apache", Product: "http_server", EndExcl: "2.4.60"},
+			}},
 	}
 	if _, err := writeGzipJSONAtomic(filepath.Join(cache.dir, "vendors", "apache.json.gz"), recs); err != nil {
 		t.Fatal(err)
@@ -2046,11 +2160,17 @@ func TestFirmwareHardwareANDAndDistroBackports(t *testing.T) {
 	for _, m := range got {
 		byID[m.Record.ID] = m.Confidence
 	}
-	if byID["CVE-1999-1237"] != ConfidencePotential {
-		t.Fatalf("wildcard CPE on distro package should stay potential, got %+v", byID)
+	if _, ok := byID["CVE-1999-1237"]; ok {
+		t.Fatalf("unbounded non-KEV advisory on a distro package: %+v", byID)
 	}
 	if byID["CVE-2024-9999"] != ConfidenceVersionAmbiguous {
 		t.Fatalf("bounded CPE on distro package should be version-ambiguous, got %+v", byID)
+	}
+	coarse := prod
+	coarse.Version = "2.4"
+	if got, err := cache.MatchProducts([]Product{coarse}, MatchOptions{}); err != nil || len(got) != 1 ||
+		got[0].Confidence != ConfidencePotential || got[0].MatchedCPE.EndExcl != "2.4.60" {
+		t.Fatalf("coarse version lost its bounded alternative: %+v, %v", got, err)
 	}
 	// Missing platform context outranks distro ambiguity on a bounded range.
 	if _, err := writeGzipJSONAtomic(filepath.Join(cache.dir, "vendors", "apache.json.gz"), []Record{

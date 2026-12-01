@@ -256,10 +256,18 @@ func (f *Fingerprinter) Identify(snap *unifi.Snapshot, profiles []probe.HostProf
 			}
 		}
 	}
+	type sshListener struct {
+		ip   string
+		port int
+	}
+	sshMethods := make(map[sshListener][]string)
 	for _, hp := range profiles {
 		hostIP := hp.Client.PrimaryIP()
 		hostIPs[hostIP] = hp.Client.AllIPs()
 		probeIP := cmp.Or(hp.ProbeIP, hostIP)
+		if ssh := hp.SSH; ssh != nil && ssh.Port > 0 && len(ssh.AuthMethods) > 0 {
+			sshMethods[sshListener{probeIP, ssh.Port}] = ssh.AuthMethods
+		}
 		var observed []Product
 		appliance := f.storageAppliance(hp)
 		for _, rule := range f.rules {
@@ -372,6 +380,23 @@ func (f *Fingerprinter) Identify(snap *unifi.Snapshot, profiles []probe.HostProf
 				return cmp.Or(cmp.Compare(a.Transport, b.Transport), cmp.Compare(a.Port, b.Port))
 			})
 			p.Ports = slices.Compact(p.Ports)
+			// Bind SSH authentication evidence after supersession so it stays attached
+			// to the surviving version on the exact address and port that answered.
+			if slices.Contains(p.Vendors, "openbsd") && slices.Contains(p.Products, "openssh") {
+				for _, ep := range p.Ports {
+					if methods := sshMethods[sshListener{p.HostIP, ep.Port}]; ep.Transport == "tcp" && len(methods) > 0 {
+						p.SSHAuthMethods = mergeUniqueStringsCI(p.SSHAuthMethods, methods)
+						if p.SSHAuthPort == 0 {
+							p.SSHAuthPort = ep.Port
+						} else if p.SSHAuthPort != ep.Port {
+							p.SSHAuthPort = -1
+						}
+					}
+				}
+				if p.SSHAuthPort < 0 {
+					p.SSHAuthPort = 0
+				}
+			}
 			products = append(products, p)
 		}
 	}
@@ -587,7 +612,11 @@ func (r *FingerprintRule) matchAll(hp probe.HostProfile) []ruleHit {
 		}
 		if !located && hp.SSHBanner != "" {
 			if m := r.sshBannerRe.FindStringSubmatch(hp.SSHBanner); m != nil {
-				hits = append(hits, r.serviceHit(m, hp.SSHBanner, "ssh-banner", 22))
+				port := 22
+				if ssh := hp.SSH; ssh != nil && ssh.Banner == hp.SSHBanner && ssh.Port > 0 {
+					port = ssh.Port
+				}
+				hits = append(hits, r.serviceHit(m, hp.SSHBanner, "ssh-banner", port))
 			}
 		}
 	}

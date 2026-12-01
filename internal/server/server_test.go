@@ -1401,23 +1401,21 @@ func TestDashboardPatchAdvisories(t *testing.T) {
 	}
 	script := `const esc = String, ent = {potential_cves: [
   {product: {label: "OpenSSH", version: "10.0p2"}, confidence: "version-ambiguous"},
-  {product: {label: "OpenSSH", version: "10.0p2"}, needs_context: true},
+  {product: {label: "OpenSSH", version: "8.2"}, needs_context: true, ssh_auth_hint: "probed port 22 offered publickey only"},
   {product: {label: "OpenSSH", version: "8.2"}, client_only: true},
   {product: {label: "OpenSSH"}, client_only: true, needs_context: true},
   {product: {label: "OpenSSH"}, needs_context: true},
   {product: {label: "OpenSSH"}}
-].map(s => ({...s, total_cves: 1}))}; let b = "";` + rows + `console.log(b);`
+].map(s => ({...s, total_cves: 1, max_cvss: 10}))}; let b = "";` + rows + `console.log(b);`
 	output, err := exec.Command(node, "-e", script).CombinedOutput()
 	if err != nil {
 		t.Fatalf("render advisory rows: %v\n%s", err, output)
 	}
 	for _, want := range []string{
-		"OpenSSH 10.0p2</strong> · 1 possible CVE(s) (distro/vendor backports - verify package updates)",
-		"OpenSSH 10.0p2</strong> · 1 possible CVE(s) (verify applicability)",
-		"OpenSSH 8.2</strong> · 1 possible CVE(s) (verify SSH client tools)",
-		"OpenSSH</strong> · 1 possible CVE(s) (version hidden - verify SSH client tools)",
-		"OpenSSH</strong> · 1 possible CVE(s) (version hidden - verify applicability)",
-		"OpenSSH</strong> · 1 possible CVE(s) (version hidden)",
+		"OpenSSH 8.2</strong>", "OpenSSH 8.2 (client tools)</strong>", "OpenSSH (client tools)</strong>",
+		"highest advisory CVSS 10.0", "Verify distro backport", "Verify SSH client tools",
+		"Verify installed version. Verify platform applicability", "Verify installed version. Verify SSH client tools",
+		"probed port 22 offered publickey only",
 	} {
 		if !strings.Contains(string(output), want) {
 			t.Errorf("missing %q in rendered rows:\n%s", want, output)

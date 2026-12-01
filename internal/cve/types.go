@@ -217,6 +217,10 @@ type Product struct {
 
 	// Ports lists observed service endpoints. Host inventory has no port binding.
 	Ports []EndpointPort `json:"ports,omitempty"`
+	// SSHAuthMethods lists authentication methods offered on a probed OpenSSH endpoint.
+	SSHAuthMethods []string `json:"ssh_auth_methods,omitempty"`
+	// SSHAuthPort records the TCP port that answered the SSH authentication probe.
+	SSHAuthPort int `json:"ssh_auth_port,omitempty"`
 	// VersionAmbiguous indicates that distribution or appliance packaging obscures patch status.
 	VersionAmbiguous bool `json:"version_ambiguous,omitempty"`
 	// HighConfidence reports whether the product identity came from controller
@@ -262,6 +266,10 @@ type Match struct {
 
 	// MatchedCPE records the specific CPE vendor/product/range that triggered.
 	MatchedCPE CPEMatch `json:"matched_cpe"`
+
+	// FixedVersion is the matched exclusive upper bound when no affected branch
+	// covers that release and upstream version advice applies to this product.
+	FixedVersion string `json:"fixed_version,omitempty"`
 }
 
 // preferredTo selects the strongest evidence across overlapping ranges and vendor
@@ -270,5 +278,8 @@ func (m Match) preferredTo(other Match) bool {
 	if m.Confidence != other.Confidence {
 		return m.Confidence.rank() > other.Confidence.rank()
 	}
-	return other.ClientOnly && !m.ClientOnly
+	if m.ClientOnly != other.ClientOnly {
+		return !m.ClientOnly
+	}
+	return m.MatchedCPE.Bounded() && !other.MatchedCPE.Bounded()
 }

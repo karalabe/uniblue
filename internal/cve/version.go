@@ -7,9 +7,81 @@
 package cve
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
+
+// exactVersion normalizes both NVD CPE wildcard spellings ("*" and "-") to "".
+func (m CPEMatch) exactVersion() string {
+	if m.Version == "*" || m.Version == "-" {
+		return ""
+	}
+	return m.Version
+}
+
+// Bounded reports whether the CPE constrains affected product versions rather
+// than acting as a product-only wildcard.
+func (m CPEMatch) Bounded() bool {
+	return m.exactVersion() != "" || m.StartIncl != "" || m.StartExcl != "" || m.EndIncl != "" || m.EndExcl != ""
+}
+
+// matchesCPEProduct reports whether alt refers to the same fingerprinted
+// vendor/product family as m, using the same pattern rules as MatchProducts.
+func (m Match) matchesCPEProduct(alt CPEMatch) bool {
+	if len(m.Product.Vendors) > 0 && len(m.Product.Products) > 0 {
+		vendorOK := slices.ContainsFunc(m.Product.Vendors, func(v string) bool { return strings.EqualFold(v, alt.Vendor) })
+		return vendorOK && matchesAnyPattern(m.Product.Products, alt.Product)
+	}
+	return strings.EqualFold(alt.Vendor, m.MatchedCPE.Vendor) && strings.EqualFold(alt.Product, m.MatchedCPE.Product)
+}
+
+// affectsRelease reports whether any bounded CPE branch for the matched product
+// still covers version, preventing an upgrade hint from suggesting a vulnerable release.
+func (m Match) affectsRelease(version string) bool {
+	cpe := m.MatchedCPE
+	firmware := m.Product.Source == "unifi-firmware" || isUniFiFirmwareCPE(cpe)
+	if cpe.Bounded() {
+		if ok, _ := matchesRange(version, cpe, firmware); ok {
+			return true
+		}
+	}
+	for _, alt := range m.Record.Matches {
+		if alt == cpe || !alt.Bounded() || !m.matchesCPEProduct(alt) {
+			continue
+		}
+		altFirmware := m.Product.Source == "unifi-firmware" || isUniFiFirmwareCPE(alt)
+		if ok, _ := matchesRange(version, alt, altFirmware); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// affectsReleaseAbove reports whether any bounded CPE branch for the matched
+// product affects versions strictly above version (for example exact 10.6p1
+// when version is 10.6), preventing a "verify > version" hint from naming an
+// unsafe boundary.
+func (m Match) affectsReleaseAbove(version string) bool {
+	for _, alt := range m.Record.Matches {
+		if !alt.Bounded() || !m.matchesCPEProduct(alt) {
+			continue
+		}
+		if exact := alt.exactVersion(); exact != "" && CompareVersions(exact, version) > 0 {
+			return true
+		}
+		if alt.EndIncl != "" && CompareVersions(alt.EndIncl, version) > 0 {
+			return true
+		}
+		if alt.EndExcl != "" && CompareVersions(alt.EndExcl, version) > 0 {
+			return true
+		}
+		if alt.exactVersion() == "" && alt.EndIncl == "" && alt.EndExcl == "" && (alt.StartIncl != "" || alt.StartExcl != "") {
+			return true
+		}
+	}
+	return false
+}
 
 // MatchesRange checks whether an observed version string falls inside a CPE
 // match's vulnerable version constraints.
@@ -38,10 +110,7 @@ func matchesRange(version string, m CPEMatch, unifiFirmware bool) (bool, Confide
 		return true, ConfidencePotential
 	}
 
-	hasExact := m.Version != "" && m.Version != "*" && m.Version != "-"
-	hasRange := m.StartIncl != "" || m.StartExcl != "" || m.EndIncl != "" || m.EndExcl != ""
-
-	if !hasExact && !hasRange {
+	if !m.Bounded() {
 		return true, ConfidencePotential
 	}
 
@@ -52,7 +121,7 @@ func matchesRange(version string, m CPEMatch, unifiFirmware bool) (bool, Confide
 		return version
 	}
 
-	if hasExact {
+	if m.exactVersion() != "" {
 		v := eff(m.Version)
 		if isCoarsePrefix(v, m.Version) {
 			return true, ConfidencePotential

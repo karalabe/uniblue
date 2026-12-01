@@ -1766,16 +1766,20 @@ func printReport(w io.Writer, snap *unifi.Snapshot, report risk.Report, blastRep
 
 	// 3. Rolled-up Patch Verification Reminders.
 	if cveLoaded && len(potentialCVEs) > 0 {
-		fmt.Fprintf(w, "\n3. Patch Verification (%d product(s)):\n", len(potentialCVEs))
+		type hostProduct struct{ ip, label string }
+		products := make(map[hostProduct]struct{})
+		for _, s := range potentialCVEs {
+			products[hostProduct{s.Product.HostIP, s.Product.Label}] = struct{}{}
+		}
+		fmt.Fprintf(w, "\n3. Patch Verification (%d product(s)):\n", len(products))
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "  MAX SEV\tHOST\tVLAN\tSUMMARY\tTOP CVES")
+		fmt.Fprintln(tw, "  STATUS\tHOST\tVLAN\tSUMMARY\tTOP CVES")
 		for _, s := range potentialCVEs {
 			vlan := s.Product.VLAN
 			if vlan == "" {
 				vlan = "-"
 			}
-			fmt.Fprintf(tw, "  %s\t%s (%s)\t%s\t%s\t%s\n",
-				strings.ToUpper(s.MaxSeverity.String()),
+			fmt.Fprintf(tw, "  VERIFY\t%s (%s)\t%s\t%s\t%s\n",
 				s.Product.HostName, s.Product.HostIP,
 				vlan,
 				s.Headline(),
@@ -2397,6 +2401,9 @@ func printCVEMatchTable(w io.Writer, matches []cve.Match, maxRows int) {
 		prod := m.Product.Label
 		if m.Product.Version != "" {
 			prod = fmt.Sprintf("%s %s", prod, m.Product.Version)
+		}
+		if m.ClientOnly {
+			prod += " (client tools)"
 		}
 		summary := m.Record.Description
 		if len(summary) > 78 {
