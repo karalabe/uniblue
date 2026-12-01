@@ -681,6 +681,22 @@ func TestCVEHistoryFromOfflineSync(t *testing.T) {
 	}
 }
 
+// TestActionQueueBenefits verifies that CLI action lanes label downstream
+// protected assets explicitly so they are not confused with the port subject.
+func TestActionQueueBenefits(t *testing.T) {
+	const title = "Secure outdoor port 13 on Garden (feeds U7 Outdoor)"
+	r := blast.Report{Actions: []blast.Action{{
+		Title: title, Lane: blast.LaneReduceExposure, HighestTierReduced: blast.P3, Benefits: []string{"Recorder", "Indoor AP"},
+	}}}
+	for _, printQueue := range []func(io.Writer, blast.Report){printBlast, printActionQueueSummary} {
+		var out strings.Builder
+		printQueue(&out, r)
+		if !strings.Contains(out.String(), "[Medium] "+title+" (helps protect Recorder, Indoor AP)") {
+			t.Errorf("missing labeled benefits in action lane:\n%s", out.String())
+		}
+	}
+}
+
 // TestBlastShadowCommand exercises both output modes against a controller that
 // provides inventory while withholding firewall rules.
 func TestBlastShadowCommand(t *testing.T) {

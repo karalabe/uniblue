@@ -1280,7 +1280,7 @@ func TestHostBlastCloudKey(t *testing.T) {
 func TestDashboardSimulationControls(t *testing.T) {
 	html := string(dashboardHTML)
 	for _, s := range []string{
-		`data-action="checkup-page"`, `data-action="checkup-lane"`, "const checkupPageSize = 5",
+		`data-action="checkup-page"`, `data-action="checkup-lane"`, "const checkupPageSize = 5", "Helps protect:",
 		`let blastMode = "realistic"`, `<select id="blast-device"`, `blastControl("mode", "proven", "Proven"`,
 		`blastControl("mode", "realistic", "Realistic"`, `blastControl("mode", "worst", "Worst-Case"`,
 		"For this device", "All simulatable", "WAN Gateway",

@@ -524,7 +524,7 @@ func printBlast(w io.Writer, r blast.Report) {
 				fmt.Fprint(w, " [frequently targeted]")
 			}
 			if len(a.Benefits) > 0 {
-				fmt.Fprintf(w, " (%s)", strings.Join(a.Benefits, ", "))
+				fmt.Fprintf(w, " (helps protect %s)", strings.Join(a.Benefits, ", "))
 			}
 			fmt.Fprintf(w, "\n    %s\n", a.Reason)
 			if len(a.BreaksApproved) > 0 {
@@ -1643,7 +1643,7 @@ func printActionQueueSummary(w io.Writer, r blast.Report) {
 			prefix := "[" + humanPriority(a) + "]"
 			extra := ""
 			if len(a.Benefits) > 0 {
-				extra = " (" + strings.Join(a.Benefits, ", ") + ")"
+				extra = " (helps protect " + strings.Join(a.Benefits, ", ") + ")"
 			}
 			if a.HighProfile {
 				extra += " [frequently targeted]"

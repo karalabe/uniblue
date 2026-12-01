@@ -261,6 +261,45 @@ func (b *builder) assessEgress(a attachment, deps []probe.OutboundDependency, is
 	return e, allowed, missing
 }
 
+// outdoorPortSubject extracts a short parenthetical identifying what an outdoor
+// port feeds. It prefers an explicit or inferred port label (since a feeder can
+// carry multiple MACs behind it), and otherwise uses the peer name only when a
+// single distinct device is attached.
+func outdoorPortSubject(p risk.SwitchPortView) string {
+	if rest, ok := strings.CutPrefix(p.Label, "Feeds external "); ok {
+		if name := strings.TrimSpace(rest); name != "" {
+			return "feeds " + name
+		}
+	} else if label := strings.TrimSpace(p.Label); label != "" {
+		return label
+	}
+	var singleMAC, singleName string
+	seen := 0
+	for _, peer := range p.Peers {
+		mac := canonicalMAC(peer.MAC)
+		name := strings.TrimSpace(peer.Name)
+		if mac == "" && name == "" {
+			continue
+		}
+		// Deduplicate a device that appears in both client and UniFi device tables.
+		if mac != "" && singleMAC != "" && mac == singleMAC {
+			if singleName == "" {
+				singleName = name
+			}
+			continue
+		}
+		seen++
+		if seen > 1 {
+			return ""
+		}
+		singleMAC, singleName = mac, name
+	}
+	if singleName != "" {
+		return "feeds " + singleName
+	}
+	return ""
+}
+
 // outdoor models untagged and tagged VLAN access on outdoor sockets separately
 // so removing trunk tags never earns credit for blocking native-VLAN traffic.
 func (b *builder) outdoor() {
@@ -278,22 +317,31 @@ func (b *builder) outdoor() {
 		bundle := 0
 		if len(outdoor) > 1 {
 			bundle = b.action("act:port-ext-switch:"+canonicalMAC(sw.MAC), "Lock down outdoor ports on "+cmp.Or(sw.Name, sw.MAC), "Secure every outdoor socket on this switch to close the remaining physical entry points.", LaneReduceExposure, 2)
-			b.actions[bundle].addTarget(canonicalMAC(sw.MAC))
 		}
 		for _, p := range outdoor {
 			key := ref(sw.MAC, p.PortIdx)
 			sp := raw[key]
 			name := fmt.Sprintf("port %d on %s", p.PortIdx, cmp.Or(sw.Name, sw.MAC))
+			title := name
+			if subject := outdoorPortSubject(p); subject != "" {
+				title += " (" + subject + ")"
+			}
 			reason := "Anyone who can unplug or tap this outdoor cable can reach the networks assigned to this port."
 			if !p.PortSecurityUnknown && (p.PortSecurity || len(p.PortSecurityMACs) > 0) {
-				reason += " MAC pinning is only a speed bump because the camera's MAC address can be copied."
+				reason += " MAC pinning is only a speed bump because the connected device's MAC address can be copied."
 			}
-			secure := b.action("act:port-ext:"+key, "Secure outdoor "+name, reason, LaneReduceExposure, 3)
-			b.actions[secure].addTarget(canonicalMAC(sw.MAC))
+			targets := make([]string, 0, 1+len(p.Peers))
+			targets = append(targets, canonicalMAC(sw.MAC))
+			for _, peer := range p.Peers {
+				if mac := canonicalMAC(peer.MAC); mac != "" {
+					targets = append(targets, mac)
+				}
+			}
+			secure := b.action("act:port-ext:"+key, "Secure outdoor "+title, reason, LaneReduceExposure, 3)
 			native := b.network(sp.NativeNetworkID, cmp.Or(p.NativeVLAN, sp.NativeNetworkName))
 			if native.Name == "" || sp.IsolationUnknown {
 				b.unknownPhysical = true
-				b.verify(root(Physical), "port-profile", key, "Check the switch port profile for "+name, "The controller did not report which networks are assigned to this socket.", canonicalMAC(sw.MAC))
+				b.verify(root(Physical), "port-profile", key, "Check the switch port profile for "+title, "The controller did not report which networks are assigned to this socket.", targets...)
 			}
 			// Treat custom tagged policies with missing or unresolved tagged VLAN IDs
 			// as unknown rather than assuming the port blocks non-native VLANs (the
@@ -303,8 +351,9 @@ func (b *builder) outdoor() {
 			customUnknown := sp.TaggedVLANUnknown || p.TaggedPolicy == "unknown" || missingMembers || (p.TaggedPolicy == "custom" && sp.TaggedNetworkIDs == nil && sp.ExcludedNetworkIDs == nil)
 			if customUnknown {
 				b.unknownPhysical = true
-				b.verify(root(Physical), "tagged-vlans", key, "Check allowed VLANs on "+name, "The controller did not report the complete set of tagged VLANs on this port.", canonicalMAC(sw.MAC))
+				b.verify(root(Physical), "tagged-vlans", key, "Check allowed VLANs on "+title, "The controller did not report the complete set of tagged VLANs on this port.", targets...)
 			}
+			var tagAction int
 			for _, n := range b.Snapshot.Networks {
 				if strings.EqualFold(n.ZoneName, "External") || strings.HasPrefix(strings.ToLower(n.Purpose), "wan") {
 					continue
@@ -328,11 +377,23 @@ func (b *builder) outdoor() {
 					}
 					// Attach tag removal only to non-native tagged VLANs so stripping trunk
 					// tags earns credit for extra VLANs without claiming the native VLAN is closed.
-					tag = b.action("act:port-tags:"+key, "Remove unused tagged VLANs from "+name, "Extra tagged VLANs on this outdoor port can be reached from outside. Keep only the VLAN this device needs.", LaneReduceExposure, 1)
-					b.actions[tag].addTarget(canonicalMAC(sw.MAC))
+					if tagAction == 0 {
+						tagAction = b.action("act:port-tags:"+key, "Remove unused tagged VLANs from "+title, "Extra tagged VLANs on this outdoor port can be reached from outside. Keep only the VLAN this device needs.", LaneReduceExposure, 1)
+					}
+					tag = tagAction
 				}
 				pos := risk.Position{NetworkID: n.ID, NetworkName: n.Name, SwitchMAC: sw.MAC, SwitchPort: p.PortIdx, IsWired: true}
 				b.link(root(Physical), b.position(pos), level, secure, bundle).tagCut = tag
+			}
+			// Register both the switch and any attached peers so host-filtered
+			// blast queries include the port's remediation actions.
+			for _, id := range []int{secure, tagAction, bundle} {
+				if id == 0 {
+					continue
+				}
+				for _, target := range targets {
+					b.actions[id].addTarget(target)
+				}
 			}
 		}
 	}

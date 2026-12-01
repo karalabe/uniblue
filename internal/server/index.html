@@ -2699,7 +2699,8 @@ function renderCheckup() {
         : blastTag("neutral", a.benefits?.[i] || "Associated device");
     });
     html += `<div class="priority-row">${blastPriority(a)}<div class="priority-copy"><strong>${esc(a.title)}</strong>
-      <div class="priority-reason" title="${esc(a.reason)}">${esc(a.reason)}</div><div class="aq-meta">${chips.join("")}</div></div></div>`;
+      <div class="priority-reason" title="${esc(a.reason)}">${esc(a.reason)}</div>
+      ${chips.length ? `<div class="aq-meta"><span>Helps protect:</span>${chips.join("")}</div>` : ""}</div></div>`;
   }
   if (!top.length) html += '<p class="br-empty">No changes with measured risk reduction.</p>';
   if (top.length) html += `<div class="priority-pages"><span>${start + 1}-${start + top.length} of ${priorities.length}</span>

@@ -134,7 +134,7 @@ func TestOutdoorPortMembershipAndRecorder(t *testing.T) {
 		t.Fatal(x)
 	}
 	a := action(t, r, "act:port-ext:"+s.Devices[0].MAC+":3")
-	if !strings.Contains(a.Reason, "MAC pinning") {
+	if a.Title != "Secure outdoor port 3 on Garden" || !strings.Contains(a.Reason, "MAC pinning") {
 		t.Fatal(a)
 	}
 	if a := action(t, r, "act:port-tags:"+s.Devices[0].MAC+":3"); a.HighestTierReduced != "" {
@@ -2186,14 +2186,55 @@ func TestServiceRemedyBundles(t *testing.T) {
 // TestSwitchOutdoorBundle confirms that two exposed sockets require a shared remedy.
 func TestSwitchOutdoorBundle(t *testing.T) {
 	cl := client("recorder", "192.0.2.10", "storage")
-	sw := risk.SwitchDeviceView{MAC: "02:00:00:00:00:09", Name: "Garden"}
-	for _, p := range []int{1, 2} {
-		sw.Ports = append(sw.Ports, risk.SwitchPortView{PortIdx: p, Enabled: true, Zone: "external", NativeVLAN: "cameras"})
-	}
+	const u7MAC = "02:00:00:00:00:a7"
+	const otherMAC = "02:00:00:00:00:10"
+	sw := risk.SwitchDeviceView{MAC: "02:00:00:00:00:09", Name: "Garden", Ports: []risk.SwitchPortView{
+		{PortIdx: 13, Enabled: true, Zone: "external_uplink", Label: "Feeds external U7 Outdoor", NativeVLAN: "cameras", TaggedPolicy: "all", PortSecurity: true,
+			Peers: []risk.PortPeer{{Name: "U7 Outdoor", MAC: strings.ToUpper(u7MAC)}, {Name: "Bridge", MAC: otherMAC}}},
+		{PortIdx: 2, Enabled: true, Zone: "external", NativeVLAN: "cameras"},
+	}}
 	in := Input{SwitchPorts: []risk.SwitchDeviceView{sw}, Snapshot: &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("cameras"), network("storage")}, FirewallPolicies: []unifi.FirewallPolicy{allow("cameras", "storage")}}}
 	observed(&in, cl, 5900, checks.GrantControl)
-	if a := action(t, Evaluate(in), "act:port-ext-switch:"+sw.MAC); a.HighestTierReduced == "" || a.Lane != LaneReduceExposure {
-		t.Fatal(a)
+	r := Evaluate(in)
+	secure := action(t, r, "act:port-ext:"+sw.MAC+":13")
+	tags := action(t, r, "act:port-tags:"+sw.MAC+":13")
+	bundle := action(t, r, "act:port-ext-switch:"+sw.MAC)
+	if bundle.HighestTierReduced == "" || bundle.Lane != LaneReduceExposure ||
+		!slices.Contains(bundle.AffectedAssets, cl.ID) || !slices.Contains(bundle.Benefits, cl.Name) {
+		t.Fatal(bundle)
+	}
+	const port = "port 13 on Garden (feeds U7 Outdoor)"
+	if secure.Title != "Secure outdoor "+port || tags.Title != "Remove unused tagged VLANs from "+port || !strings.Contains(secure.Reason, "connected device's MAC address") {
+		t.Fatal(secure.Title, tags.Title, secure.Reason)
+	}
+	for _, a := range []Action{secure, tags, bundle} {
+		for _, mac := range []string{u7MAC, otherMAC} {
+			if !a.TargetsAsset(mac) || slices.Contains(a.AffectedAssets, mac) {
+				t.Errorf("%s: direct peer %s, targets %v, protected assets %v", a.ID, mac, a.targetAssets, a.AffectedAssets)
+			}
+		}
+	}
+}
+
+// TestOutdoorPortSubject verifies port subject formatting for explicit labels,
+// duplicate peer records, single-peer fallbacks, and ambiguous multi-peer ports.
+func TestOutdoorPortSubject(t *testing.T) {
+	for _, tc := range []struct {
+		label string
+		peers []risk.PortPeer
+		want  string
+	}{
+		{" Driveway PoE camera drop ", []risk.PortPeer{{Name: "Camera"}}, "Driveway PoE camera drop"},
+		{"", []risk.PortPeer{{Name: " "}, {Name: " U7 Outdoor "}}, "feeds U7 Outdoor"},
+		{"", []risk.PortPeer{{MAC: "02:00:00:00:00:a7", Name: "U7 Outdoor"}, {MAC: "02-00-00-00-00-A7", Name: "U7 Outdoor"}}, "feeds U7 Outdoor"},
+		{"", []risk.PortPeer{{MAC: "02:00:00:00:00:a7", Name: "U7 Outdoor"}, {MAC: "02:00:00:00:00:b8"}}, ""},
+		{"", []risk.PortPeer{{Name: "AP"}, {Name: "Camera"}}, ""},
+		{"", []risk.PortPeer{{Name: " "}}, ""},
+		{"", nil, ""},
+	} {
+		if got := outdoorPortSubject(risk.SwitchPortView{Label: tc.label, Peers: tc.peers}); got != tc.want {
+			t.Errorf("label %q, peers %v: got %q, want %q", tc.label, tc.peers, got, tc.want)
+		}
 	}
 }
 
