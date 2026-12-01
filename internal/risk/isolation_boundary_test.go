@@ -1305,7 +1305,7 @@ func TestPartialPortRangeApprovalAndPartialSourceBlockNeverHideAccess(t *testing
 			for _, sip := range srcPool {
 				for _, dip := range dstPool {
 					for port := 8000; port <= 8016; port++ {
-						if isTransitProbeApproved(snap, nil, aps, "Guest", "Guest", snap.Networks[0], dip, "tcp", port, "ipv4") {
+						if isTransitProbeApproved(snap, nil, aps, IsolationCell{SourceZone: "Guest", SourceNetwork: "Guest", SourceIP: sip, DestZone: snap.Networks[0].ZoneName, DestNetwork: snap.Networks[0].Name, DestIP: dip, Transport: "tcp", Port: port, IPFamily: "ipv4"}) == matchYes {
 							continue
 						}
 						dec := evaluateGatewayPolicies(pols, pathQuery{
@@ -2311,6 +2311,148 @@ func TestRoutedHostAliases(t *testing.T) {
 		}
 		if count != 1 {
 			t.Errorf("got %d %q notes, want 1", count, prefix)
+		}
+	}
+}
+
+// TestApprovedSourcePartitions checks that the exact solver continues beyond a
+// permitted source class, including when a policy keeps its name but widens.
+func TestApprovedSourcePartitions(t *testing.T) {
+	for _, changed := range []string{"none", "wider IPs", "wider MACs", "different group", "different rule", "any port"} {
+		t.Run(changed, func(t *testing.T) {
+			s, cfg := dualStackContainmentSite()
+			src, dst := s.Networks[0], s.Networks[2]
+			p := zoneRule(1, src.ZoneName, dst.ZoneName, "ALLOW", "tcp")
+			p.Name = "Admin SSH"
+			p.Source.AnyTarget, p.Source.IPs = false, []string{"192.0.2.0/28"}
+			p.Source.MACs, p.Source.GroupNames = []string{"02:00:00:00:00:01"}, []string{"Admins"}
+			p.Destination.AnyPort, p.Destination.Ports = false, []int{22}
+			ap := config.ApprovedPath{Name: "Maintenance", SourceZone: src.Name, DestZone: dst.Name, Transport: "tcp", Port: 22,
+				SourceIPs: p.Source.IPs, SourceMACs: p.Source.MACs, SourceGroup: "Admins", PolicyName: p.Name}
+			switch changed {
+			case "wider IPs":
+				p.Source.IPs = []string{src.Subnet}
+			case "wider MACs":
+				p.Source.MACs = nil
+			case "different group":
+				p.Source.GroupNames = []string{"Operators"}
+			case "different rule":
+				p.Name = "Alternate SSH"
+			case "any port":
+				p.Destination.AnyPort, p.Destination.Ports = true, nil
+			}
+			s.FirewallPolicies = []unifi.FirewallPolicy{p, zoneRule(2, src.ZoneName, dst.ZoneName, "BLOCK", "all")}
+			cfg.IsolationPolicy.ApprovedPaths = []config.ApprovedPath{ap}
+			o := NewOracle(s, cfg)
+			cell := o.evaluateBoundary(nil, cfg.IsolationPolicy, src, dst, src.ZoneName, dst.ZoneName, "ipv4", "deny", nil)
+			if changed == "none" {
+				if cell.Verdict != IsolationBlockedOK {
+					t.Fatal(cell)
+				}
+				matrix, _, _ := EvaluateIsolation(s, nil, cfg)
+				if !slices.ContainsFunc(matrix.Cells, func(c IsolationCell) bool {
+					return c.DestFunction == ap.Name && c.Verdict == IsolationApproved && c.MatchesApprovedSource(ap)
+				}) {
+					t.Fatal("declared source workflow was not verified")
+				}
+			} else if cell.Verdict != IsolationViolation || isTransitProbeApproved(s, nil, []config.ApprovedPath{ap}, cell) != matchNo {
+				t.Fatalf("missing unapproved witness: %+v", cell)
+			}
+		})
+	}
+}
+
+// workflowBoundarySite permits one service from Sensors to Office. Tests can
+// narrow the rule and its approval independently to exercise source boundaries.
+func workflowBoundarySite(proto string, port int) (*unifi.Snapshot, config.NetworkConfig) {
+	src := unifi.Network{ID: "s", Name: "Sensors", ZoneName: "IoT", Subnet: "192.0.2.0/24"}
+	dst := unifi.Network{ID: "o", Name: "Office", ZoneName: "Internal", Subnet: "198.51.100.0/24"}
+	p := zoneRule(1, src.ZoneName, dst.ZoneName, "ALLOW", proto)
+	p.Destination.AnyPort, p.Destination.Ports = false, []int{port}
+	ap := config.ApprovedPath{Name: "Maintenance", SourceZone: src.Name, DestZone: dst.Name, Transport: proto, Port: port}
+	return &unifi.Snapshot{Networks: []unifi.Network{src, dst}, FirewallPolicies: []unifi.FirewallPolicy{p}},
+		config.NetworkConfig{TrustedVLANs: []string{dst.Name}, IsolatedVLANs: []string{src.Name},
+			IsolationPolicy: config.IsolationIntent{ApprovedPaths: []config.ApprovedPath{ap}}}
+}
+
+// workflowBoundaryCell retrieves the IPv4 result for the named workflow or transit boundary.
+func workflowBoundaryCell(t *testing.T, s *unifi.Snapshot, cfg config.NetworkConfig, function string) IsolationCell {
+	t.Helper()
+	m, _, _ := EvaluateIsolation(s, nil, cfg)
+	for _, c := range m.Cells {
+		if c.SourceNetwork == s.Networks[0].Name && c.DestNetwork == s.Networks[1].Name && c.IPFamily == "ipv4" && c.DestFunction == function {
+			return c
+		}
+	}
+	t.Fatalf("missing %s cell", function)
+	return IsolationCell{}
+}
+
+// TestSubnetlessApprovedSource keeps unobserved sources in a VLAN-wide assessment.
+func TestSubnetlessApprovedSource(t *testing.T) {
+	s, cfg := workflowBoundarySite("tcp", 22)
+	s.Networks[0].Subnet = ""
+	cl := unifi.Client{IP: "192.0.2.22", NetworkID: s.Networks[0].ID}
+	s.Clients = []unifi.Client{cl}
+	cfg.IsolationPolicy.ApprovedPaths[0].SourceIPs = []string{cl.IP}
+	if c := workflowBoundaryCell(t, s, cfg, "trusted-lan-transit"); c.Verdict != IsolationUnknown || c.SourceIP != "" {
+		t.Fatalf("one observed source on a subnet-less VLAN: %+v", c)
+	}
+}
+
+// TestTiedApprovedPolicies checks approval coverage across all equal-priority permits.
+func TestTiedApprovedPolicies(t *testing.T) {
+	s, cfg := workflowBoundarySite("tcp", 22)
+	p := s.FirewallPolicies[0]
+	p.ID, p.Name = "second", "Second SSH rule"
+	s.FirewallPolicies = append(s.FirewallPolicies, p)
+	for i := range s.FirewallPolicies {
+		src := &s.FirewallPolicies[i].Source
+		src.AnyTarget, src.IPs, src.GroupNames = false, []string{s.Networks[0].Subnet}, []string{"Admins"}
+	}
+	for _, tc := range []struct {
+		name, group string
+		want        IsolationVerdict
+	}{
+		{"Other SSH rule", "", IsolationViolation},
+		{p.Name, "", IsolationUnknown},
+		{"", "Admins", IsolationBlockedOK},
+	} {
+		ap := &cfg.IsolationPolicy.ApprovedPaths[0]
+		ap.PolicyName, ap.SourceGroup = tc.name, tc.group
+		if c := workflowBoundaryCell(t, s, cfg, "trusted-lan-transit"); c.Verdict != tc.want {
+			t.Errorf("policy %q, group %q: %+v, want %s", tc.name, tc.group, c, tc.want)
+		}
+	}
+}
+
+// TestNamedPolicyWorkflowSource confines dependency findings to the named policy's sources.
+func TestNamedPolicyWorkflowSource(t *testing.T) {
+	s, cfg := workflowBoundarySite("tcp", 22)
+	p := &s.FirewallPolicies[0]
+	p.Name = "Admin SSH"
+	p.Source.AnyTarget, p.Source.IPs = false, []string{"192.0.2.22"}
+	ap := &cfg.IsolationPolicy.ApprovedPaths[0]
+	ap.PolicyName = p.Name
+	if c := workflowBoundaryCell(t, s, cfg, ap.Name); c.Verdict != IsolationApproved || c.SourceIP != p.Source.IPs[0] {
+		t.Fatalf("only the admin IP needs SSH: %+v", c)
+	}
+	block := zoneRule(0, p.Source.ZoneName, p.Destination.ZoneName, "BLOCK", "tcp")
+	s.FirewallPolicies = append(s.FirewallPolicies, block)
+	if c := workflowBoundaryCell(t, s, cfg, ap.Name); c.Verdict != IsolationBrokenDependency || c.SourceIP != p.Source.IPs[0] {
+		t.Fatalf("admin SSH is shadowed: %+v", c)
+	}
+}
+
+// TestMACGroupApprovalOnBaselinePorts checks both baseline protocols against a resolved MAC group.
+func TestMACGroupApprovalOnBaselinePorts(t *testing.T) {
+	for _, ep := range []endpointSpec{{proto: "tcp", port: 443}, {proto: "udp", port: 53}} {
+		s, cfg := workflowBoundarySite(ep.proto, ep.port)
+		src := &s.FirewallPolicies[0].Source
+		src.AnyTarget, src.MACs, src.GroupNames = false, []string{"02:00:00:00:00:22"}, []string{"Admins"}
+		cfg.IsolationPolicy.ApprovedPaths[0].SourceGroup = "Admins"
+		if c := workflowBoundaryCell(t, s, cfg, "trusted-lan-transit"); c.Verdict != IsolationBlockedOK {
+			t.Errorf("MAC-only group on %s/%d: %+v", ep.proto, ep.port, c)
 		}
 	}
 }

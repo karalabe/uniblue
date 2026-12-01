@@ -1397,3 +1397,33 @@ func TestSSHForwardAssessment(t *testing.T) {
 		}
 	}
 }
+
+// TestMTLSExposureClassification checks that certificate enforcement on a
+// translated TLS listener cannot relax a wider or mixed-protocol forward.
+func TestMTLSExposureClassification(t *testing.T) {
+	cl := unifi.Client{ID: "files", IP: "192.0.2.4"}
+	pf := unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: cl.IP, DstPort: "4443", FwdPort: "9443"}
+	hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, HTTP: map[int]probe.HTTPBanner{9443: {Scheme: "https", TLSClientAuth: "required"}}}
+	var classifier ExposureClassifier
+	if got := classifier.Classify(pf, cl, hp); got.Class != "mtls-entrypoint" || got.Severity != checks.SeverityLow || !strings.Contains(got.Summary, "requires a client certificate") {
+		t.Fatal(got)
+	}
+	for _, spec := range []struct{ proto, wan, backend string }{{"tcp_udp", "4443", "9443"}, {"tcp", "4443", "9443-9444"}, {"tcp", "4443,4444", "9443"}} {
+		pf.Proto, pf.DstPort, pf.FwdPort = spec.proto, spec.wan, spec.backend
+		if got := classifier.Classify(pf, cl, hp); got.Class == "mtls-entrypoint" {
+			t.Fatal(got)
+		}
+	}
+	anonymous := probe.Service{IP: cl.IP, Port: 9443, AnonymousAccess: true}
+	for _, transport := range []string{"udp", "tcp"} {
+		anonymous.Transport = transport
+		hp.Services = []probe.Service{anonymous}
+		want := "required"
+		if transport == "tcp" {
+			want = ""
+		}
+		if got := ObservedTLSClientAuth([]probe.HostProfile{hp}, cl, cl.IP, 9443); got != want {
+			t.Errorf("anonymous %s service: client auth = %q, want %q", transport, got, want)
+		}
+	}
+}

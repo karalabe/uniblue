@@ -12,18 +12,26 @@ package probe
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/karalabe/uniblue/internal/config"
@@ -84,6 +92,9 @@ type HTTPBanner struct {
 	// for HTTP authentication.
 	WWWAuthenticate string `json:"www_authenticate,omitempty"`
 
+	// TLSClientAuth records whether the listener requested or required a client certificate.
+	TLSClientAuth string `json:"tls_client_auth,omitempty"`
+
 	// TLSSubjectCN is the leaf TLS certificate Common Name observed on HTTPS ports.
 	TLSSubjectCN string `json:"tls_subject_cn,omitempty"`
 
@@ -138,6 +149,9 @@ type Service struct {
 
 	// TLS reports whether the service spoke TLS on this port.
 	TLS bool `json:"tls,omitempty"`
+
+	// TLSClientAuth records whether the listener requested or required a client certificate.
+	TLSClientAuth string `json:"tls_client_auth,omitempty"`
 
 	// Version is the software version string extracted from the protocol banner
 	// or handshake, when advertised (e.g., "nginx/1.24.0", "OpenSSH_9.6p1").
@@ -1119,21 +1133,138 @@ func (f *Fingerprinter) walkVNCDisplays(ctx context.Context, dialer net.Dialer, 
 	}
 }
 
+// clientCertRequest retains the negotiated version when a listener asks for a
+// certificate. HTTP can cancel a request while its handshake is still running.
+type clientCertRequest struct {
+	version atomic.Uint32
+}
+
+// anonymous observes the request while presenting an empty certificate chain.
+func (r *clientCertRequest) anonymous(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	r.version.Store(uint32(info.Version))
+	return &tls.Certificate{}, nil
+}
+
+// probeClientCertificate creates one untrusted identity for this process. The
+// probe keeps the key in memory and only generates it after a certificate alert.
+var probeClientCertificate = sync.OnceValues(func() (*tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "UniBlue TLS probe"},
+		NotBefore:   now.Add(-time.Hour),
+		NotAfter:    now.AddDate(10, 0, 0),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
+})
+
+// rejectedClientCertificate recognizes remote TLS alerts indicating client
+// certificate rejection. TLS 1.3 delivers post-handshake alerts on the first
+// read after Handshake completes.
+func rejectedClientCertificate(err error, version uint16, complete, presented bool) bool {
+	duringHandshake := version == tls.VersionTLS12 && !complete
+	afterHandshake := version == tls.VersionTLS13 && complete
+	var alert *net.OpError
+	if (!duringHandshake && !afterHandshake) || !errors.As(err, &alert) || alert.Op != "remote error" {
+		return false
+	}
+	switch alert.Err.Error() {
+	case "tls: bad certificate", "tls: certificate required", "tls: unknown certificate authority":
+		return true
+	case "tls: handshake failure":
+		// Stock TLS 1.2 servers (including Go's crypto/tls) send handshake_failure
+		// for an empty client chain; allow it only on the initial probe so the
+		// follow-up handshake with an untrusted certificate still requires an
+		// explicit certificate alert.
+		return version == tls.VersionTLS12 && !presented
+	case "tls: access denied":
+		return presented
+	}
+	return false
+}
+
+// result verifies that the listener rejects an untrusted client certificate
+// before treating its rejection of an empty certificate as enforced mTLS.
+func (r *clientCertRequest) result(ctx context.Context, addr string, timeout time.Duration, err error, complete bool) string {
+	version := uint16(r.version.Load())
+	if version == 0 {
+		return ""
+	}
+	if !rejectedClientCertificate(err, version, complete, false) {
+		return "requested"
+	}
+	cert, err := probeClientCertificate()
+	if err != nil {
+		return "requested"
+	}
+	ctx, cancel := context.WithTimeout(ctx, min(timeout, 500*time.Millisecond))
+	defer cancel()
+	presented := false
+	dialer := tls.Dialer{Config: &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // read-only LAN fingerprinting
+		MinVersion:         version,
+		MaxVersion:         version,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			presented = true
+			return cert, nil
+		},
+	}}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err == nil {
+		defer conn.Close()
+		if version == tls.VersionTLS13 {
+			deadline, _ := ctx.Deadline()
+			_ = conn.SetReadDeadline(deadline)
+			var data [1]byte
+			_, err = conn.Read(data[:])
+		}
+	}
+	if presented && rejectedClientCertificate(err, version, conn != nil, presented) {
+		return "required"
+	}
+	return "requested"
+}
+
 // fetchHTTPBanner performs one bounded GET / request against a local host and
 // extracts its status code, Server/X-Powered-By headers, HTML title, negotiated
 // TLS protocol version, and peer certificate metadata (subject, expiry,
 // self-signed status, and chain verification).
 func (f *Fingerprinter) fetchHTTPBanner(ctx context.Context, scheme, ip string, port int) (HTTPBanner, bool) {
-	targetURL := fmt.Sprintf("%s://%s/", scheme, net.JoinHostPort(ip, strconv.Itoa(port)))
+	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	targetURL := fmt.Sprintf("%s://%s/", scheme, addr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return HTTPBanner{}, false
 	}
 	req.Header.Set("User-Agent", "UniBlue-Fingerprinter/0.1")
 
-	resp, err := f.httpClient.Do(req)
+	client := f.httpClient
+	var auth clientCertRequest
+	var complete atomic.Bool
+	if scheme == "https" {
+		// Isolate the callback per listener. The HTTP response read also picks
+		// up TLS 1.3 alerts sent after the client completed its handshake.
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) { complete.Store(err == nil) },
+		}))
+		tr := client.Transport.(*http.Transport).Clone()
+		tr.TLSClientConfig.GetClientCertificate = auth.anonymous
+		client = &http.Client{Transport: tr, CheckRedirect: client.CheckRedirect, Timeout: client.Timeout}
+		defer client.CloseIdleConnections()
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return HTTPBanner{}, false
+		state := auth.result(ctx, addr, f.timeout, err, complete.Load())
+		return HTTPBanner{Scheme: scheme, TLSClientAuth: state}, state != ""
 	}
 	defer resp.Body.Close()
 
@@ -1141,6 +1272,7 @@ func (f *Fingerprinter) fetchHTTPBanner(ctx context.Context, scheme, ip string, 
 	banner := HTTPBanner{
 		Scheme:          scheme,
 		StatusCode:      resp.StatusCode,
+		TLSClientAuth:   auth.result(ctx, addr, f.timeout, nil, true),
 		Server:          strings.TrimSpace(resp.Header.Get("Server")),
 		PoweredBy:       strings.TrimSpace(resp.Header.Get("X-Powered-By")),
 		Title:           extractTitle(string(body)),

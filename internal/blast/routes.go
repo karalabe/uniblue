@@ -667,17 +667,7 @@ func (b *builder) routes() {
 				// physical outdoor-port cuts that feed `from`.
 				if hasApproved {
 					for _, ap := range b.Oracle.ApprovedServices(pos, a.client, b.Findings, fam) {
-						dst := a.client
-						if ap.DestIP != "" {
-							dst = pin(dst, ap.DestIP)
-						}
-						var cell risk.IsolationCell
-						if ap.Port == 0 {
-							cell = b.Oracle.AnyPort(pos, dst, fam)
-						} else {
-							cell = b.Oracle.Service(pos, dst, cmp.Or(ap.Transport, "tcp"), ap.Port, fam)
-						}
-						if cell.Effective == "allow" {
+						if cell, ok := b.Oracle.ApprovedService(pos, a.client, fam, ap); ok {
 							if a.client.NetworkID != risk.GatewayNetworkID || ((ap.Transport == "" || strings.EqualFold(ap.Transport, "tcp")) && (ap.Port == 0 || slices.Contains(gatewayManagementPorts, ap.Port))) {
 								cut, _, _, _ := b.boundary(pos, a.client.NetworkID, cell)
 								b.approved(cut, ap.Name)
@@ -971,20 +961,39 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 			if webOnly {
 				webOnly = classifyForward(unifi.PortForward{Enabled: true, Name: c.DecisiveRuleName}, s, a.client) == "web-entrypoint"
 			}
+			remedies := b.listenerRemedies(s)
+			clean := len(remedies) == 0
+			mtls := false
 			switch kind {
 			case "port-forward":
 				kind = "wan-pf"
+				clean = clean && !b.anonymousSockets[s]
+				name := cmp.Or(c.DecisiveRuleName, "to "+label)
+				title = "Close port forward " + name
+				why = "This port forward exposes a local service directly to the internet."
 				if pf, ok := b.portForward(c, s); ok {
 					class := classifyForward(pf, s, a.client)
-					webOnly = class == "web-entrypoint" && strings.EqualFold(pf.Proto, "tcp") && pf.OnlyPorts(80, 443)
+					port, single := pf.SingleBackendPort()
+					tcp := strings.EqualFold(pf.Proto, "tcp")
+					webOnly = tcp && class == "web-entrypoint" && pf.OnlyPorts(80, 443)
 					expected = class == "expected-p2p" || class == "vpn-entrypoint"
-					sshOnly = s.port == 22 && strings.EqualFold(pf.Proto, "tcp") && pf.OnlyBackendPort(22)
+					sshOnly = single && tcp && port == 22
+					if single && !b.anonymousSockets[s] && !slices.ContainsFunc(remedies, func(e edge) bool { return e.level < moderate }) {
+						mtls = tcp && risk.ObservedTLSClientAuth(b.Profiles, a.client, s.ip, port) == "required"
+						if mtls || class == "unclassified-wan" {
+							title = "Review public port forward " + name
+							why = "Confirm this service needs internet access."
+						}
+						if mtls {
+							title += " (client certificate required)"
+							why = "This service requires a client certificate (mTLS). " + why
+							expected, webOnly, sshOnly = false, false, false
+						}
+					}
 					if pf.DstPort != "" {
 						entryLabel = "WAN " + strings.ToUpper(s.proto) + "/" + pf.DstPort
 					}
 				}
-				title = "Close port forward " + cmp.Or(c.DecisiveRuleName, "to "+label)
-				why = "This port forward exposes a local service directly to the internet."
 			case "proxy-route", "published-tunnel":
 				entryLabel = "Public proxy"
 				if kind == "published-tunnel" {
@@ -1006,8 +1015,10 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 			// A listener is "clean" when it has no qualifying listener remedy (patch
 			// or direct check action); intentional public entrypoints (VPN/P2P/gateway
 			// VPN) that are clean are omitted rather than flagged as unwanted exposure.
-			clean := len(b.listenerRemedies(s)) == 0
 			outcomeLevel := trivial
+			if mtls {
+				lane, level, outcomeLevel = LaneReduceExposure, moderate, moderate
+			}
 			if clean && webOnly {
 				lane, outcomeLevel = LaneReduceExposure, moderate
 				title = "Review public web entrypoint " + cmp.Or(c.DecisiveRuleName, label)
@@ -1035,9 +1046,18 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 			if expected && clean {
 				continue
 			}
-			act := b.action("act:"+kind+":"+id, title, why, lane, 1)
+			actionID := "act:" + kind + ":" + id
+			_, existing := b.actionIDs[actionID]
+			act := b.action(actionID, title, why, lane, 1)
+			if !existing && mtls {
+				b.actions[act].priorityCap = P3
+			} else if !mtls {
+				// One action can cover several listeners. A single unprotected
+				// route keeps the full benefit of closing the forward.
+				b.actions[act].priorityCap = ""
+			}
 			for _, ap := range b.Oracle.ApprovedServices(risk.Position{Zone: "External"}, dst, b.Findings, fam) {
-				if (ap.Port == 0 || ap.Port == s.port) && (ap.Transport == "" || strings.EqualFold(ap.Transport, s.proto)) {
+				if (ap.Port == 0 || ap.Port == s.port) && (ap.Transport == "" || strings.EqualFold(ap.Transport, s.proto)) && b.Oracle.PublicationMatchesSource(c, dst, ap) {
 					b.approved(act, ap.Name)
 				}
 			}

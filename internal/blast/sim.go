@@ -336,7 +336,8 @@ func (b *builder) listenerRemedies(s socket) []edge {
 			continue
 		}
 		id := b.actions[e.cut].ID
-		if strings.HasPrefix(id, "act:patch:") || (strings.HasPrefix(id, "act:check:") && e.level < moderate && !strings.HasPrefix(b.facts[e.to].detail, serviceSettingPrefix)) {
+		grant := strings.HasPrefix(id, "act:service:") || strings.HasPrefix(id, "act:check:") && !strings.HasPrefix(b.facts[e.to].detail, serviceSettingPrefix)
+		if strings.HasPrefix(id, "act:patch:") || grant && e.level < moderate {
 			out = append(out, e)
 		}
 	}

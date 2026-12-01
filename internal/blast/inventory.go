@@ -41,6 +41,8 @@ type attachment struct {
 }
 
 type builder struct {
+	// anonymousSockets records direct evidence of anonymous access, including findings without a graph grant.
+	anonymousSockets map[socket]bool
 	Input
 	*graph
 	clients         []attachment               // populated in inventory: all unique (host, position) attachments
@@ -394,6 +396,7 @@ func ProductSlug(label string) string {
 // services wires check grants, protocol traits, CVEs, management ownership, and
 // declared publications into the graph before network reachability is added.
 func (b *builder) services() {
+	b.anonymousSockets = make(map[socket]bool)
 	bundles := serviceBundles{}
 	byID := map[string]*checks.Check{}
 	for _, c := range b.Checks {
@@ -431,6 +434,9 @@ func (b *builder) services() {
 			s, ok := b.socket(host, ip, f.EffectiveTransport(), f.Port)
 			if !ok {
 				continue
+			}
+			if len(grants) == 0 && (f.ClaimKind == checks.ClaimConfirmedPermission || f.Property == "auth-anon" || f.Category == "unauth-control") {
+				b.anonymousSockets[s] = true
 			}
 			b.link(root(TrustedLAN), s.fact(), trivial, 0, 0)
 			// UB-0010 checks open DNS recursion; suppress it on private LAN-only port
@@ -513,6 +519,9 @@ func (b *builder) services() {
 			s, ok := b.socket(host, ip, svc.Transport, svc.Port)
 			if !ok {
 				continue
+			}
+			if svc.AnonymousAccess {
+				b.anonymousSockets[s] = true
 			}
 			trait, ok := classify.LookupProtocol(svc.Protocol)
 			if !ok || (svc.State != "" && svc.State != probe.ServiceStateObservedProtocol) {

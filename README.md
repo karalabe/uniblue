@@ -94,7 +94,7 @@ Prefer the terminal or scheduled checks? Every feature works from the CLI too:
 
 UniBlue evaluates your UniFi Zone-Based Firewall rules in order, respecting IPv4 vs. IPv6, new vs. established return traffic, and whether a path is routed by your gateway or an L3 switch:
 
-- **Approved workflows stay out of your way:** Declare intentional shared paths (such as guests printing to an office IPPS printer on TCP 631) in `network.isolation_policy.approved_paths`. UniBlue verifies printing works while confirming printer admin pages stay blocked, keeping your action queue clean.
+- **Approved workflows stay out of your way:** Declare intentional shared paths (such as guests printing to an office IPPS printer on TCP 631, or admin SSH scoped by `source_ips`, `source_macs`, `source_group`, or `policy_name`) in `network.isolation_policy.approved_paths`. UniBlue verifies approved paths work while confirming unapproved ports or sources stay blocked, keeping your action queue clean.
 - **Catches subtle leaks:** Spots IPv6 rules that quietly bypass IPv4 blocks (such as a guest network reaching a server BMC over IPv6), separates UDP game forwards from TCP admin services sharing a port number, and marks boundaries `unknown` whenever switch ACLs or firewall feeds are unavailable.
 
 ### 2. Outdoor cables & physical switch ports

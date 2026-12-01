@@ -154,6 +154,14 @@ func LoadExposureClassifier(fsys fs.FS) (*ExposureClassifier, error) {
 // Optional probe profiles let SSH entrypoints escalate severity via
 // ObservedSSHAccess when password or credential-free login is observed.
 func (c *ExposureClassifier) Classify(pf unifi.PortForward, cl unifi.Client, profiles ...probe.HostProfile) ExposureAssessment {
+	if port, ok := pf.SingleBackendPort(); ok && pf.Enabled && strings.EqualFold(pf.Proto, "tcp") &&
+		ObservedTLSClientAuth(profiles, cl, pf.FwdIP, port) == "required" {
+		return ExposureAssessment{
+			Forward: pf, Client: cl, Class: "mtls-entrypoint", RuleName: "Public mTLS Entrypoint",
+			Severity: checks.SeverityLow, Summary: "The service requires a client certificate (mTLS). Confirm it needs internet access.",
+			Actions: []string{"review_port_forward"},
+		}
+	}
 	if c != nil {
 		for _, r := range c.rules {
 			if r.matches(pf) {
@@ -195,6 +203,49 @@ func (c *ExposureClassifier) Classify(pf unifi.PortForward, cl unifi.Client, pro
 	}
 }
 
+// profileIdentity associates evidence with the same inventory device across observations.
+func profileIdentity(cl unifi.Client) string {
+	return cmp.Or(config.CanonicalMAC(cl.MAC), cl.ID, canonicalIsolationIP(cl.PrimaryIP()))
+}
+
+// ObservedTLSClientAuth returns the client certificate requirement observed on
+// this exact TCP listener. A successful anonymous request rules out enforcement.
+func ObservedTLSClientAuth(profiles []probe.HostProfile, cl unifi.Client, ip string, port int) string {
+	host, listener := profileIdentity(cl), canonicalIsolationIP(ip)
+	if host == "" || listener == "" {
+		return ""
+	}
+	var result string
+	for _, hp := range profiles {
+		if profileIdentity(hp.Client) != host {
+			continue
+		}
+		if b, ok := hp.HTTP[port]; ok && canonicalIsolationIP(hp.EffectiveProbeIP()) == listener {
+			if b.TLSClientAuth == "requested" {
+				result = "requested"
+			} else if b.StatusCode > 0 {
+				return ""
+			} else if b.TLSClientAuth == "required" && result == "" {
+				result = "required"
+			}
+		}
+		for _, svc := range hp.Services {
+			if svc.Port != port || (svc.Transport != "" && !strings.EqualFold(svc.Transport, "tcp")) || hp.ServiceIP(svc) != listener {
+				continue
+			}
+			if svc.AnonymousAccess {
+				return ""
+			}
+			if svc.TLSClientAuth == "requested" {
+				result = "requested"
+			} else if svc.TLSClientAuth == "required" && result == "" {
+				result = "required"
+			}
+		}
+	}
+	return result
+}
+
 // ObservedSSHAccess inspects probed SSH host profiles for cl on (ip, port) and
 // returns the strongest observed authentication exposure: "none" (unauthenticated
 // login accepted), "password" (password or keyboard-interactive offered),
@@ -205,10 +256,7 @@ func (c *ExposureClassifier) Classify(pf unifi.PortForward, cl unifi.Client, pro
 // "publickey" requires an exact listener IP match because key-only enforcement
 // on one address family does not guarantee the other listener is key-only.
 func ObservedSSHAccess(profiles []probe.HostProfile, cl unifi.Client, ip string, port int) string {
-	identity := func(c unifi.Client) string {
-		return cmp.Or(config.CanonicalMAC(c.MAC), c.ID, canonicalIsolationIP(c.PrimaryIP()))
-	}
-	host := identity(cl)
+	host := profileIdentity(cl)
 	listener, err := netip.ParseAddr(strings.TrimSpace(ip))
 	if host == "" || err != nil {
 		return ""
@@ -217,7 +265,7 @@ func ObservedSSHAccess(profiles []probe.HostProfile, cl unifi.Client, ip string,
 	var exact, fallback string
 	for _, hp := range profiles {
 		s := hp.SSH
-		if s == nil || s.Port != port || identity(hp.Client) != host {
+		if s == nil || s.Port != port || profileIdentity(hp.Client) != host {
 			continue
 		}
 		addr, err := netip.ParseAddr(hp.EffectiveProbeIP())

@@ -326,7 +326,7 @@ func TestPriorityTableAndImpactCap(t *testing.T) {
 			}
 		}
 	}
-	highest, counts := impact([]Priority{P1, P4, P4, P4, P4, P4}, []Priority{P2, "", "", "", "", ""})
+	highest, counts := impact([]Priority{P1, P4, P4, P4, P4, P4}, []Priority{P2, "", "", "", "", ""}, "")
 	if highest != P1 || counts != [5]int{1, 0, 0, 3, 0} {
 		t.Fatal(highest, counts)
 	}
@@ -2563,5 +2563,131 @@ func TestGatewaySecondaryIPv6(t *testing.T) {
 	in := Input{Snapshot: snap, NetCfg: config.NetworkConfig{IsolationPolicy: config.IsolationIntent{IoTVLANs: []string{"iot"}}}}
 	if got := exposure(t, Evaluate(in), AssumeBreach, gw.ID, "network management"); got.State != "no-known-path" {
 		t.Fatalf("secondary gateway interface: %+v", got)
+	}
+}
+
+// TestClientCertificatePublication binds authenticated WAN ingress to the exact
+// listener and restores urgency when a client certificate no longer protects it.
+func TestClientCertificatePublication(t *testing.T) {
+	for _, mode := range []string{"required", "requested", "unobserved", "other IP", "range", "CVE", "post-auth CVE", "grant", "anonymous finding", "restricted"} {
+		t.Run(mode, func(t *testing.T) {
+			cl := client("files", "192.0.2.8", "lan")
+			pf := unifi.PortForward{ID: "files", Enabled: true, Name: "Files", FwdIP: cl.IP, DstPort: "4443", FwdPort: "9443", Proto: "tcp"}
+			svc := probe.Service{Port: 9443, IP: cl.IP, Transport: "tcp", TLS: true, TLSClientAuth: "required"}
+			entry := Internet
+			switch mode {
+			case "requested", "unobserved":
+				svc.TLSClientAuth = ""
+				if mode == "requested" {
+					svc.TLSClientAuth = mode
+				}
+			case "other IP":
+				svc.IP = "2001:db8::8"
+			case "range":
+				pf.DstPort = "4443-4444"
+			case "restricted":
+				pf.Src = "198.51.100.8"
+				entry = InternetSource
+			}
+			in := Input{Snapshot: &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true}, Networks: []unifi.Network{network("lan")}, Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}},
+				Assets: map[string]classify.AssetProfile{cl.ID: {Tier: classify.TierCrown}}, Profiles: []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, Services: []probe.Service{svc}}}}
+			if mode == "CVE" || mode == "post-auth CVE" {
+				in.CVEMatches = []cve.Match{{Confidence: cve.ConfidenceExact, Record: cve.Record{ID: "CVE-2025-1234", Severity: checks.SeverityCritical, AttackVector: "N", KEV: true},
+					Product: cve.Product{Label: "Files", HostIP: cl.IP, HighConfidence: true, Ports: []cve.EndpointPort{{Transport: "tcp", Port: 9443}}}}}
+			}
+			if mode == "post-auth CVE" {
+				in.CVEMatches[0].Record.PrivilegesRequired = "H"
+			}
+			if mode == "anonymous finding" {
+				in.Findings = []checks.Finding{{Client: cl, CheckID: "anon-access", ClaimKind: checks.ClaimConfirmedPermission, BaseSeverity: checks.SeverityHigh, ObservedIPs: []string{cl.IP}, Port: 9443, Transport: "tcp"}}
+			}
+			if mode == "grant" {
+				observed(&in, cl, 9443, checks.GrantControl)
+			}
+			r := Evaluate(in)
+			act := action(t, r, "act:wan-pf:files")
+			x := exposure(t, r, entry, cl.ID, "public access to tcp/9443")
+			switch mode {
+			case "required", "restricted", "post-auth CVE":
+				if act.Title != "Review public port forward Files (client certificate required)" || act.Lane != LaneReduceExposure ||
+					act.HighestTierReduced < P3 || x.Priority < P3 || x.Lane != LaneReduceExposure {
+					t.Fatalf("action %+v, exposure %+v", act, x)
+				}
+			default:
+				title := "Review public port forward Files"
+				if mode == "range" || mode == "grant" || mode == "CVE" || mode == "anonymous finding" {
+					title = "Close port forward Files"
+				}
+				if act.Title != title || act.Lane != LaneFixNow || x.Priority != P1 {
+					t.Fatalf("action %+v, exposure %+v", act, x)
+				}
+			}
+		})
+	}
+}
+
+// TestScopedApprovedCut checks that a VLAN-wide cut can break a narrow service
+// even when the first permitted packet is outside its approved source range.
+func TestScopedApprovedCut(t *testing.T) {
+	p := allow("IoT", "Office")
+	p.Protocol = "tcp"
+	p.Source.AnyTarget, p.Source.IPs, p.Source.GroupNames = false, []string{"192.0.2.0/25"}, []string{"Controllers"}
+	p.Destination.AnyPort, p.Destination.Ports = false, []int{22}
+	src, dst := network("IoT"), network("Office")
+	src.Subnet, dst.Subnet = "192.0.2.0/25", "198.51.100.0/24"
+	s := &unifi.Snapshot{Networks: []unifi.Network{src, dst}, Clients: []unifi.Client{client("files", "198.51.100.8", dst.Name)}, FirewallPolicies: []unifi.FirewallPolicy{p}}
+	ap := config.ApprovedPath{Name: "Maintenance", SourceZone: src.Name, DestZone: dst.Name, Port: 22, Transport: "tcp",
+		SourceIPs: []string{"192.0.2.64/26"}, SourceGroup: "Controllers", PolicyName: p.Name}
+	intent := config.IsolationIntent{IoTVLANs: []string{src.Name}, ApprovedPaths: []config.ApprovedPath{ap}}
+	in := Input{Snapshot: s, NetCfg: config.NetworkConfig{IsolationPolicy: intent}}
+	for _, changed := range []string{"none", "source", "policy", "group"} {
+		path := ap
+		switch changed {
+		case "source":
+			path.SourceIPs = []string{"192.0.2.250"}
+		case "policy":
+			path.PolicyName = "Other policy"
+		case "group":
+			path.SourceGroup = "Other group"
+		}
+		in.NetCfg.IsolationPolicy.ApprovedPaths[0] = path
+		a := action(t, Evaluate(in), "act:vlan-egress:IoT->Office")
+		if slices.Contains(a.BreaksApproved, ap.Name) != (changed == "none") {
+			t.Fatalf("%s: %+v", changed, a)
+		}
+	}
+}
+
+// TestApprovedVLANInternetCut includes offline workflows on their own VLAN
+// even when a different client supplies the evidence for the egress action.
+func TestApprovedVLANInternetCut(t *testing.T) {
+	iot, lab := network("IoT"), network("Lab")
+	iot.Subnet, lab.Subnet = "192.0.2.0/24", "198.51.100.0/24"
+	iot.ZoneName, lab.ZoneName = "Devices", "Devices"
+	const mac = "02:00:00:00:00:42"
+	group := allow("Devices", "External")
+	group.Name = "Controller updates"
+	group.Source.AnyTarget, group.Source.MACs, group.Source.GroupNames = false, []string{mac}, []string{"Controllers"}
+	fallback := allow("Devices", "External")
+	fallback.Index = 1
+	in := Input{Snapshot: &unifi.Snapshot{
+		Networks:         []unifi.Network{iot, lab},
+		Clients:          []unifi.Client{client("sensor", "192.0.2.10", iot.Name), client("meter", "198.51.100.10", lab.Name)},
+		KnownClients:     []unifi.HistoricalClient{{MAC: mac, LastNetworkName: iot.Name}},
+		FirewallPolicies: []unifi.FirewallPolicy{group, fallback},
+	}, NetCfg: config.NetworkConfig{IsolationPolicy: config.IsolationIntent{
+		IoTVLANs: []string{iot.Name, lab.Name},
+		ApprovedPaths: []config.ApprovedPath{
+			{Name: "IP", SourceZone: "Devices", DestZone: "Internet", SourceIPs: []string{"192.0.2.64/26"}, DestIP: "8.8.8.8"},
+			{Name: "MAC", SourceZone: "Devices", DestZone: "External", SourceMACs: []string{mac}, Transport: "tcp", Port: 443},
+			{Name: "Group", SourceZone: "Devices", DestZone: "External", SourceGroup: "Controllers", PolicyName: group.Name, Transport: "tcp", Port: 443},
+		},
+	}}}
+	r := Evaluate(in)
+	if a := action(t, r, "act:vlan-egress:IoT->internet"); !slices.Equal(a.BreaksApproved, []string{"Group", "IP", "MAC"}) {
+		t.Fatalf("offline workflows on IoT: %+v", a)
+	}
+	if a := action(t, r, "act:vlan-egress:Lab->internet"); len(a.BreaksApproved) != 0 {
+		t.Fatalf("workflows on another VLAN: %+v", a)
 	}
 }

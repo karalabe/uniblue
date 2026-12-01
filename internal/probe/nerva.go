@@ -169,10 +169,11 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 	// so bounded fallback banner/TLS probes run concurrently across hosts while
 	// keeping at most one active connection per host for IoT safety.
 	type fallbackHostJob struct {
-		idx   int
-		ip    string
-		name  string
-		ports []int
+		idx           int
+		ip            string
+		name          string
+		ports         []int
+		classifiedTLS map[int][]int
 	}
 	var fallbackJobs []fallbackHostJob
 	totalFallbacks := 0
@@ -184,14 +185,28 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 		}
 		allIPs := hp.Client.AllIPs()
 		covered := make(map[int]bool, len(hp.Services))
-		for _, s := range hp.Services {
-			if s.Transport == "" || strings.EqualFold(s.Transport, "tcp") {
+		classifiedTLS := make(map[int][]int)
+		listenerIP := canonicalIPKey(targetIP)
+		for j := range hp.Services {
+			s := &hp.Services[j]
+			if hp.ServiceIP(*s) == listenerIP && (s.Transport == "" || strings.EqualFold(s.Transport, "tcp")) {
 				covered[s.Port] = true
+				b := hp.HTTP[s.Port]
+				s.TLSClientAuth = b.TLSClientAuth
+				if (s.TLS || s.Protocol == "tls" || s.Protocol == "ssl" || s.Protocol == "https") && b.TLSVersion == "" && b.TLSClientAuth == "" {
+					classifiedTLS[s.Port] = append(classifiedTLS[s.Port], j)
+				}
 			}
 		}
 		var pendingPorts []int
 		for _, port := range hp.OpenPorts {
-			if hp.sshPort(port) || port == 445 || covered[port] || hp.IsRawPrintPort(port) || isRawPrintSinkPortAny(port, f.discovery, allIPs) {
+			if hp.sshPort(port) || port == 445 || hp.IsRawPrintPort(port) || isRawPrintSinkPortAny(port, f.discovery, allIPs) {
+				continue
+			}
+			if covered[port] {
+				if len(classifiedTLS[port]) > 0 {
+					pendingPorts = append(pendingPorts, port)
+				}
 				continue
 			}
 			// Promote already-fetched HTTP/TLS banners into hp.Services before
@@ -218,6 +233,7 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 					AddressFamily: ipFamilyOf(targetIP),
 					ObservedAt:    &now,
 					TLS:           isTLS,
+					TLSClientAuth: b.TLSClientAuth,
 					Title:         b.Title,
 					Banner:        b.Server,
 				})
@@ -227,10 +243,11 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 		}
 		if len(pendingPorts) > 0 {
 			fallbackJobs = append(fallbackJobs, fallbackHostJob{
-				idx:   i,
-				ip:    targetIP,
-				name:  hp.Client.DisplayName(),
-				ports: pendingPorts,
+				idx:           i,
+				ip:            targetIP,
+				name:          hp.Client.DisplayName(),
+				ports:         pendingPorts,
+				classifiedTLS: classifiedTLS,
 			})
 			totalFallbacks += len(pendingPorts)
 		}
@@ -259,7 +276,17 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 							return
 						}
 						label := fmt.Sprintf("%s:%d", job.name, port)
-						if svc, ok := probeAlternatePortFallback(ctx, job.ip, port, nervaTimeout); ok {
+						if indices := job.classifiedTLS[port]; len(indices) != 0 {
+							if tlsSvc, ok := probeTLSListener(ctx, job.ip, port, nervaTimeout); ok {
+								for _, index := range indices {
+									hp.Services[index].TLSClientAuth = tlsSvc.TLSClientAuth
+								}
+								if banner, ok := hp.HTTP[port]; ok {
+									banner.TLSClientAuth = tlsSvc.TLSClientAuth
+									hp.HTTP[port] = banner
+								}
+							}
+						} else if svc, ok := probeAlternatePortFallback(ctx, job.ip, port, nervaTimeout); ok {
 							// probeAlternatePortFallback closes its connection after reading the
 							// greeting line, so open a second TCP connection to run the full
 							// pre-auth KEX/host-key observation and opt-in SSH audit on non-infrastructure hosts.
@@ -492,29 +519,42 @@ func probeAlternatePortFallback(ctx context.Context, ip string, port int, timeou
 	}
 
 	// 2. Read-only TLS handshake check: establishes TLS without inventing an app.
-	tlsConn, tlsErr := tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", addr, &tls.Config{
-		InsecureSkipVerify: true, //nolint:gosec // read-only LAN fingerprinting
-	})
-	if tlsErr == nil {
-		cs := tlsConn.ConnectionState()
-		_ = tlsConn.Close()
-		proto := "tls"
-		state := ServiceStateTLSUnknownApp
-		if alpn := strings.ToLower(strings.TrimSpace(cs.NegotiatedProtocol)); alpn == "h2" || alpn == "http/1.1" {
-			proto = "https"
-			state = ServiceStateObservedProtocol
-		}
-		return Service{
-			Port:          port,
-			Transport:     "tcp",
-			Protocol:      proto,
-			State:         state,
-			AddressFamily: ipFamilyOf(ip),
-			ObservedAt:    &now,
-			TLS:           true,
-		}, true
+	return probeTLSListener(ctx, ip, port, timeout)
+}
+
+// probeTLSListener observes anonymous TLS without assuming the application
+// protocol. TLS 1.3 servers can reject the empty certificate after Handshake.
+func probeTLSListener(ctx context.Context, ip string, port int, timeout time.Duration) (Service, bool) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var auth clientCertRequest
+	dialer := tls.Dialer{Config: &tls.Config{
+		InsecureSkipVerify:   true, //nolint:gosec // read-only LAN fingerprinting
+		GetClientCertificate: auth.anonymous,
+	}}
+	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil && auth.version.Load() == 0 {
+		return Service{}, false
 	}
-	return Service{}, false
+	now := time.Now().UTC()
+	svc := Service{Port: port, Transport: "tcp", Protocol: "tls", State: ServiceStateTLSUnknownApp,
+		AddressFamily: ipFamilyOf(ip), ObservedAt: &now, TLS: true}
+	if err == nil {
+		defer conn.Close()
+		cs := conn.(*tls.Conn).ConnectionState()
+		if cs.NegotiatedProtocol == "h2" || cs.NegotiatedProtocol == "http/1.1" {
+			svc.Protocol, svc.State = "https", ServiceStateObservedProtocol
+		}
+		if cs.Version == tls.VersionTLS13 && auth.version.Load() != 0 {
+			deadline, _ := ctx.Deadline()
+			_ = conn.SetReadDeadline(deadline)
+			var buf [1]byte
+			_, err = conn.Read(buf[:])
+		}
+	}
+	svc.TLSClientAuth = auth.result(ctx, addr, timeout, err, conn != nil)
+	return svc, true
 }
 
 // shouldKeepNervaFinding drops noisy LAN web-header lint findings and Nerva's

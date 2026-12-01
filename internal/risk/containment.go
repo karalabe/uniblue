@@ -1177,8 +1177,8 @@ func (e containmentEvaluator) evaluateRoutedAxis(
 	})
 
 	type permittedPath struct {
-		cell       IsolationCell
-		unapproved bool
+		index int
+		check func(string, config.IsolationIntent) IsolationCell
 	}
 	states := make(map[string]bool)
 	var permitted []permittedPath
@@ -1248,25 +1248,7 @@ func (e containmentEvaluator) evaluateRoutedAxis(
 			case IsolationApproved:
 				state = "open"
 			}
-			// Under strict mode, re-evaluate with configured ApprovedPaths so
-			// only traffic outside approved pinholes remains an unapproved leak
-			// (and any evaluation uncertainty stays visible as IsolationUnknown).
-			unapproved := strict
-			if strict && len(e.intent.ApprovedPaths) > 0 {
-				exception := check("deny", e.intent)
-				unapproved = exception.Verdict == IsolationViolation
-				if unapproved {
-					permit = exception
-				} else if exception.Verdict == IsolationUnknown {
-					cells = append(cells, exception)
-					state = "unknown"
-				}
-			}
-			permitted = append(permitted, permittedPath{cell: permit, unapproved: unapproved})
-			if !unapproved {
-				permit.Expected = "allow"
-				permit.Verdict = IsolationApproved
-			}
+			permitted = append(permitted, permittedPath{index: len(cells), check: check})
 		}
 		states[state] = true
 		cells = append(cells, permit)
@@ -1290,24 +1272,33 @@ func (e containmentEvaluator) evaluateRoutedAxis(
 	detail := stateDetails[state]
 
 	// Preserve every proved permit on a mixed boundary even if another path is unknown.
+	var firstLeak string
 	for _, p := range permitted {
+		c := cells[p.index]
 		id, fix := "", ""
 		var actions []string
 		sev := checks.SeverityLow
-		// Even without explicit strict mode, blocking one IP family while
-		// leaving the other open on the same source network indicates operator
-		// intent to block this boundary, so escalate the open family as a High
-		// dual-stack leak.
-		parity := false
-		if !strict {
-			for _, other := range cells {
-				if other.SourceNetwork == p.cell.SourceNetwork && other.IPFamily != p.cell.IPFamily && other.Verdict == IsolationBlockedOK {
-					parity = true
-					break
+		// A block in the other family implies deny intent on this boundary.
+		// Keep the raw reachability state, but use the exact unapproved witness
+		// for both the matrix and the finding when enforcing that intent.
+		parity := slices.ContainsFunc(cells, func(other IsolationCell) bool {
+			return other.SourceNetwork == c.SourceNetwork && other.IPFamily != c.IPFamily && other.Verdict == IsolationBlockedOK
+		})
+		if strict || parity {
+			if len(e.intent.ApprovedPaths) > 0 {
+				witness := p.check("deny", e.intent)
+				switch witness.Verdict {
+				case IsolationViolation:
+					c, cells[p.index] = witness, witness
+				case IsolationBlockedOK, IsolationApproved:
+					cells[p.index].Expected, cells[p.index].Verdict = "allow", IsolationApproved
+					continue
+				default:
+					cells[p.index] = witness
+					state, detail = "unknown", stateDetails["unknown"]
+					continue
 				}
 			}
-		}
-		if p.unapproved || parity {
 			sev = checks.SeverityHigh
 			if isInternet {
 				id = "UB-UNIFI-ISO-INTERNET-LEAK"
@@ -1318,7 +1309,11 @@ func (e containmentEvaluator) evaluateRoutedAxis(
 				fix = "Restrict inbound access to approved controllers and ports across all enabled address families."
 				actions = []string{"restrict_inbound_to_isolated_zone"}
 			}
-		} else if !strict && (state == "open" || state == "partial") && (archetype == "iot" || archetype == "camera") {
+		} else {
+			cells[p.index].Expected, cells[p.index].Verdict = "allow", IsolationApproved
+			if (state != "open" && state != "partial") || (archetype != "iot" && archetype != "camera") {
+				continue
+			}
 			id = "UB-UNIFI-ISO-" + strings.ToUpper(archetype)
 			if isInternet {
 				id += "-INTERNET"
@@ -1333,29 +1328,25 @@ func (e containmentEvaluator) evaluateRoutedAxis(
 				actions = []string{"restrict_inbound_to_isolated_zone"}
 			}
 		}
-		if id == "" {
-			continue
-		}
-
-		c := p.cell
 		evidence := fmt.Sprintf("%s -> %s permits %s %s via %s", c.SourceNetwork, c.DestNetwork, c.IPFamily, c.Transport, c.DecisiveRuleName)
 		if c.Port != 0 {
 			evidence += fmt.Sprintf(" (port %d)", c.Port)
 		}
-		// Flip matching allow cells to IsolationViolation when dual-stack
-		// parity escalation applies so the matrix and axis Violation flag
-		// stay consistent with the emitted High leak finding.
-		if parity {
-			for i := range cells {
-				if cells[i].Effective == "allow" && cells[i].SourceNetwork == c.SourceNetwork && cells[i].IPFamily == c.IPFamily {
-					cells[i].Expected = "deny"
-					cells[i].Verdict = IsolationViolation
+		title := evidence
+		if sev == checks.SeverityHigh {
+			if c.SourceIP != "" && c.DestIP != "" {
+				evidence += fmt.Sprintf(". A matching packet travels from %s to %s", c.SourceIP, c.DestIP)
+				if c.SourceMAC != "" {
+					evidence += " from MAC " + c.SourceMAC
 				}
+			}
+			if firstLeak == "" {
+				firstLeak = evidence
 			}
 		}
 		findings = append(findings, checks.Finding{
 			CheckID:           id,
-			Title:             evidence,
+			Title:             title,
 			Category:          "isolation-policy",
 			ClaimKind:         checks.ClaimConfiguredAccess,
 			Property:          function + "-" + strings.ToLower(n.Name) + "-" + c.SourceNetwork + "-" + c.IPFamily,
@@ -1386,5 +1377,5 @@ func (e containmentEvaluator) evaluateRoutedAxis(
 			break
 		}
 	}
-	return ContainmentAxis{State: state, Detail: detail, Violation: violation}, cells, findings, notes
+	return ContainmentAxis{State: state, Detail: cmp.Or(firstLeak, detail), Violation: violation}, cells, findings, notes
 }

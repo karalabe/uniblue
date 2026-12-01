@@ -1934,7 +1934,7 @@ func convertPortForwards(raw []rawPortForward, groups groupIndex) []PortForward 
 			case !*rf.SrcLimitingEnabled:
 				src = "any"
 			case strings.EqualFold(rf.SrcLimitingType, "FIREWALL_GROUP"):
-				ips, ok := groups.addressGroup(rf.SrcGroupID)
+				ips, ok := groups.lookup(rf.SrcGroupID).addresses()
 				src = strings.Join(ips, ",")
 				unknown = !ok
 			case strings.EqualFold(rf.SrcLimitingType, "IP") || rf.SrcLimitingType == "":
@@ -2574,6 +2574,9 @@ func convertPolicyEndpoint(ep integrationPolicyEndpoint, zoneNames map[string]st
 			if list.Type != "IPV4_ADDRESSES" && list.Type != "IPV6_ADDRESSES" || len(out.IPs) != len(list.Items) {
 				out.UnsupportedSelector = "invalid IP list"
 			}
+			if list.Name != "" {
+				out.GroupNames = append(out.GroupNames, list.Name)
+			}
 			if len(out.IPs) == 0 {
 				out.UnsupportedSelector = fmt.Sprintf("opaque ipAddressFilter list (%q)", list.Name)
 			}
@@ -2594,15 +2597,26 @@ func convertPolicyEndpoint(ep integrationPolicyEndpoint, zoneNames map[string]st
 		}
 	}
 	if tf.MACAddressFilter != nil {
-		if len(tf.MACAddressFilter.MACAddresses) > 0 {
+		filter := tf.MACAddressFilter
+		macs := filter.MACAddresses
+		if id := strings.TrimSpace(filter.TrafficMatchingListID); id != "" {
+			list, ok := tmlByID[id]
+			if !ok || list.Type != "MAC_ADDRESSES" || len(list.Items) == 0 || len(macs) != 0 {
+				out.UnsupportedSelector = "invalid MAC list"
+			} else {
+				for _, item := range list.Items {
+					macs = append(macs, string(item.Value))
+				}
+				if list.Name != "" {
+					out.GroupNames = append(out.GroupNames, list.Name)
+				}
+			}
+		}
+		if len(macs) > 0 {
 			recognized = true
 			out.AnyTarget = false
 			out.NegateTarget = out.NegateTarget || tf.MACAddressFilter.MatchOpposite
-			for _, m := range tf.MACAddressFilter.MACAddresses {
-				if norm := strings.ToLower(strings.TrimSpace(m)); norm != "" {
-					out.MACs = append(out.MACs, norm)
-				}
-			}
+			out.MACs = append(out.MACs, macs...)
 		} else {
 			out.AnyTarget = false
 			out.UnsupportedSelector = "reference macAddressFilter (empty)"
@@ -2713,7 +2727,7 @@ func convertPolicyEndpoint(ep integrationPolicyEndpoint, zoneNames map[string]st
 		}
 	}
 	for i, v := range out.MACs {
-		out.MACs[i] = canonicalMAC(v)
+		out.MACs[i] = canonicalMAC(strings.TrimSpace(v))
 		if out.MACs[i] == "" {
 			out.UnsupportedSelector = "invalid MAC selector"
 		}

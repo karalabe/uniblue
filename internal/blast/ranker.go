@@ -92,13 +92,14 @@ func (g *graph) pairIndexes() []int {
 
 // impact compares two fixpoint priority tables. Each downgraded (asset,
 // consequence) pair counts once at its prior priority, capped at 3 per tier.
-func impact(before, after []Priority) (Priority, [5]int) {
+func impact(before, after []Priority, cap Priority) (Priority, [5]int) {
 	var counts [5]int
 	var highest Priority
 	for n, p := range before {
 		if p == "" || (after[n] != "" && after[n] <= p) {
 			continue
 		}
+		p = max(p, cap)
 		if highest == "" || p < highest {
 			highest = p
 		}
@@ -254,7 +255,7 @@ func (g *graph) rank(states [][]uint8) []Action {
 			}
 			after, _, _ := g.prioritiesByFact(initialStates, trial, cuts, pairs)
 			cuts[id] = false
-			c.HighestTierReduced, c.PairsByTier = impact(before, after)
+			c.HighestTierReduced, c.PairsByTier = impact(before, after, c.priorityCap)
 			c.HighProfile = false
 			c.tieBreakHP = false
 			if c.HighestTierReduced != "" {

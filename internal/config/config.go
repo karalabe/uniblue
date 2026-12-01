@@ -206,6 +206,14 @@ type ApprovedPath struct {
 	Name string `yaml:"name" json:"name"`
 	// SourceZone names the originating firewall zone or network.
 	SourceZone string `yaml:"source_zone" json:"source_zone"`
+	// SourceIPs limits the workflow to these source addresses or prefixes.
+	SourceIPs []string `yaml:"source_ips,omitempty" json:"source_ips,omitempty"`
+	// SourceMACs limits the workflow to these source hardware addresses.
+	SourceMACs []string `yaml:"source_macs,omitempty" json:"source_macs,omitempty"`
+	// SourceGroup requires the permitting rule to match this UniFi address or MAC group.
+	SourceGroup string `yaml:"source_group,omitempty" json:"source_group,omitempty"`
+	// PolicyName requires this UniFi policy to permit the specified service.
+	PolicyName string `yaml:"policy_name,omitempty" json:"policy_name,omitempty"`
 	// DestRole optionally matches destinations by classified role or category.
 	DestRole string `yaml:"dest_role,omitempty" json:"dest_role,omitempty"`
 	// DestIP optionally restricts the destination to a specific IP address.
@@ -622,8 +630,7 @@ func defaultFallbackStatePath(baseName string) string {
 }
 
 // Validate checks that required fields are present and well-formed before any
-// network calls are attempted, and normalizes/canonicalizes c.Network.Assets
-// entries in place.
+// network calls are attempted and normalizes asset and approved path selectors.
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.UniFi.URL) == "" {
 		return errors.New("config: unifi.url is required")
@@ -673,6 +680,36 @@ func (c *Config) Validate() error {
 		case "external", "internal", "unused":
 		default:
 			return fmt.Errorf("config: unsupported physical_ports zone %q for %s port %d (want external, internal, or unused)", pr.Zone, pr.Device, pr.Port)
+		}
+	}
+	for i := range c.Network.IsolationPolicy.ApprovedPaths {
+		ap := &c.Network.IsolationPolicy.ApprovedPaths[i]
+		ap.PolicyName = strings.TrimSpace(ap.PolicyName)
+		ap.SourceGroup = strings.TrimSpace(ap.SourceGroup)
+		ap.Transport = strings.ToLower(strings.TrimSpace(ap.Transport))
+		if ap.PolicyName != "" && (ap.Port < 1 || ap.Port > 65535 || (ap.Transport != "tcp" && ap.Transport != "udp")) {
+			return fmt.Errorf("config: approved_paths[%d].policy_name requires a port in 1..65535 and tcp or udp transport", i)
+		}
+		for j, raw := range ap.SourceIPs {
+			ip := strings.TrimSpace(raw)
+			if a, err := netip.ParseAddr(ip); err == nil && a.Zone() == "" {
+				ap.SourceIPs[j] = a.Unmap().String()
+			} else if prefix, err := netip.ParsePrefix(ip); err == nil {
+				prefix = prefix.Masked()
+				if prefix.Addr().Is4In6() {
+					prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+				}
+				ap.SourceIPs[j] = prefix.String()
+			} else {
+				return fmt.Errorf("config: approved_paths[%d].source_ips contains invalid address or prefix %q", i, raw)
+			}
+		}
+		for j, raw := range ap.SourceMACs {
+			mac, ok := ParseCanonicalMAC(raw)
+			if !ok {
+				return fmt.Errorf("config: approved_paths[%d].source_macs contains invalid MAC %q", i, raw)
+			}
+			ap.SourceMACs[j] = mac
 		}
 	}
 	return validateAssets(c.Network.Assets)

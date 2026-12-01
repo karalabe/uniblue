@@ -213,11 +213,15 @@ func (b *builder) egress(a attachment, deps []probe.OutboundDependency, isApplia
 		id := b.action("act:move-iot:"+networkKey(n), "Move IoT devices off "+netName+" to an isolated IoT network", "A dedicated IoT network separates these appliances from other devices on "+netName+".", LaneReduceExposure, 2)
 		b.link(root(AssumeBreach), fact{consequence, a.host, "shared network placement on " + netName}, low, id, 0)
 	} else if allowed && dedicated && (isAppliance || e.State == cloudConnected) {
-		id := b.action("act:vlan-egress:"+networkKey(n)+"->internet", "Limit internet access from "+netName, "Blocking outbound internet traffic stops these devices from contacting external servers. Confirm they do not need cloud access or updates first.", LaneReduceExposure, 2)
+		actionID := "act:vlan-egress:" + networkKey(n) + "->internet"
+		_, exists := b.actionIDs[actionID]
+		id := b.action(actionID, "Limit internet access from "+netName, "Blocking outbound internet traffic stops these devices from contacting external servers. Confirm they do not need cloud access or updates first.", LaneReduceExposure, 2)
 		b.link(root(CloudEgress), fact{consequence, a.host, "internet access"}, low, id, 0)
-		for _, ap := range b.NetCfg.IsolationPolicy.ApprovedPaths {
-			if (strings.EqualFold(ap.DestZone, "External") || strings.EqualFold(ap.DestZone, "Internet")) && (strings.EqualFold(ap.SourceZone, n.Name) || strings.EqualFold(ap.SourceZone, n.ZoneName)) {
-				b.approved(id, ap.Name)
+		if !exists {
+			for _, ap := range b.NetCfg.IsolationPolicy.ApprovedPaths {
+				if b.Oracle.AllowsApprovedEgress(n, ap) {
+					b.approved(id, ap.Name)
+				}
 			}
 		}
 	}

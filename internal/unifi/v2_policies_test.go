@@ -267,3 +267,42 @@ func TestReadContracts(t *testing.T) {
 		t.Fatal("oversize body accepted")
 	}
 }
+
+// TestNamedSourceGroups verifies that both policy feeds retain the object name
+// with its resolved members. Port groups cannot authorize a source.
+func TestNamedSourceGroups(t *testing.T) {
+	for _, tc := range []struct {
+		target, legacyType, listType, filter, member string
+	}{
+		{"IP", "address-group", "IPV4_ADDRESSES", "ipAddressFilter", "192.0.2.8"},
+		{"MAC", "mac-group", "MAC_ADDRESSES", "macAddressFilter", "02:00:00:00:00:08"},
+	} {
+		groups := indexGroups([]firewallGroup{{ID: "g", Name: "Admins", Type: tc.legacyType, Members: []string{tc.member}}})
+		ep := v2Endpoint{Zone: "z", Target: tc.target, Subtype: "OBJECT", IPGroup: "g", MACGroup: "g", PortType: "ANY"}
+		v2 := ep.policyEndpoint(map[string]FirewallZone{"z": {ID: "z", Name: "Office"}}, nil, groups)
+		var endpoint integrationPolicyEndpoint
+		if err := json.Unmarshal([]byte(`{"trafficFilter":{"`+tc.filter+`":{"trafficMatchingListId":"g"}}}`), &endpoint); err != nil {
+			t.Fatal(err)
+		}
+		var list integrationTrafficMatchingList
+		if err := json.Unmarshal([]byte(`{"type":"`+tc.listType+`","name":"Admins","items":[{"value":"`+tc.member+`"}]}`), &list); err != nil {
+			t.Fatal(err)
+		}
+		v1 := convertPolicyEndpoint(endpoint, nil, map[string]integrationTrafficMatchingList{"g": list})
+		for _, got := range []PolicyEndpoint{v1, v2} {
+			if got.UnsupportedSelector != "" || !slices.Equal(got.GroupNames, []string{"Admins"}) || !slices.Contains(slices.Concat(got.IPs, got.MACs), tc.member) {
+				t.Fatalf("%s source group = %+v", tc.target, got)
+			}
+		}
+		ep.IPGroup, ep.MACGroup = "missing", "missing"
+		unrelated := firewallGroup{ID: "other", Name: "Other group", Type: tc.legacyType, Members: []string{tc.member}}
+		missingID := unrelated
+		missingID.ID = ""
+		for _, rows := range [][]firewallGroup{nil, {unrelated}, {missingID}} {
+			got := ep.policyEndpoint(map[string]FirewallZone{"z": {ID: "z"}}, nil, indexGroups(rows))
+			if got.UnsupportedSelector == "" || len(got.IPs)+len(got.MACs)+len(got.GroupNames) != 0 {
+				t.Fatalf("missing %s group resolved against %+v: %+v", tc.target, rows, got)
+			}
+		}
+	}
+}

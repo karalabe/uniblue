@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1443,5 +1444,64 @@ func TestIPv6OnlyClientSelectsAllowedULAOverOutOfSubnetGUA(t *testing.T) {
 	profiles := fp.FingerprintAll(context.Background(), []unifi.Client{clLoop})
 	if len(profiles) != 1 || !profiles[0].HasPort(port) {
 		t.Fatalf("expected FingerprintAll to probe allowed IPv6 ::1 on port %d, got %+v", port, profiles)
+	}
+}
+
+// TestTLSClientAuth verifies both HTTPS and fallback TLS probes against stock
+// TLS 1.2 and TLS 1.3 servers across RequireAndVerifyClientCert,
+// RequireAnyClientCert, RequestClientCert, and NoClientCert modes.
+func TestTLSClientAuth(t *testing.T) {
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		for _, mode := range []tls.ClientAuthType{tls.RequireAndVerifyClientCert, tls.RequireAnyClientCert, tls.RequestClientCert, tls.NoClientCert} {
+			t.Run(tls.VersionName(version)+"/"+mode.String(), func(t *testing.T) {
+				rejectEmpty := mode == tls.RequireAndVerifyClientCert || mode == tls.RequireAnyClientCert
+				want, handshakes := "requested", int32(1)
+				if mode == tls.NoClientCert {
+					want = ""
+				}
+				if rejectEmpty {
+					handshakes = 2
+					if mode == tls.RequireAndVerifyClientCert {
+						want = "required"
+					}
+				}
+				var hellos atomic.Int32
+				s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if len(r.TLS.PeerCertificates) != 0 {
+						t.Error("verification handshake sent an HTTP request")
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				s.TLS = &tls.Config{MinVersion: version, MaxVersion: version, ClientAuth: mode,
+					GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+						hellos.Add(1)
+						return nil, nil
+					}}
+				s.StartTLS()
+				defer s.Close()
+				addr := s.Listener.Addr().(*net.TCPAddr)
+				port, ip := addr.Port, addr.IP.String()
+				fp := NewFingerprinter(nil, 1, time.Second, nil)
+				b, ok := fp.fetchHTTPBanner(t.Context(), "https", ip, port)
+				if !ok || b.TLSClientAuth != want || (b.StatusCode == http.StatusNoContent) == rejectEmpty || hellos.Load() != handshakes {
+					t.Fatalf("HTTPS banner = %+v, ok = %v, handshakes = %d, want %q in %d", b, ok, hellos.Load(), want, handshakes)
+				}
+				svc, ok := probeAlternatePortFallback(t.Context(), ip, port, 500*time.Millisecond)
+				if !ok || !svc.TLS || svc.TLSClientAuth != want || hellos.Load() != 2*handshakes {
+					t.Fatalf("fallback service = %+v, ok = %v, total handshakes = %d, want %q in %d", svc, ok, hellos.Load(), want, 2*handshakes)
+				}
+				if version == tls.VersionTLS13 && mode == tls.RequireAndVerifyClientCert {
+					// A TLS classification on an alternate port bypasses the passive fallback.
+					profiles := []HostProfile{{Client: unifi.Client{IP: ip}, ProbeIP: ip, OpenPorts: []int{port},
+						HTTP: make(map[int]HTTPBanner), Services: []Service{{Port: port, Protocol: "tls", TLS: true}}}}
+					fp.enrichWithNerva(t.Context(), profiles)
+					if !slices.ContainsFunc(profiles[0].Services, func(svc Service) bool {
+						return svc.Protocol == "tls" && svc.Port == port && svc.TLSClientAuth == "required"
+					}) {
+						t.Fatalf("classified TLS listener lost its client certificate requirement: %+v", profiles[0].Services)
+					}
+				}
+			})
+		}
 	}
 }

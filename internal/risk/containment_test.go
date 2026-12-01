@@ -778,3 +778,54 @@ func TestPeerSummaryBounds(t *testing.T) {
 		t.Fatalf("lost partial coverage: %+v, %s", f, axis.Detail)
 	}
 }
+
+// TestApprovedInboundParity keeps the raw family mismatch visible and uses
+// the first unapproved permit for every escalation of the inbound boundary.
+func TestApprovedInboundParity(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		for _, other := range []string{"blocked", "allowed", "unknown"} {
+			t.Run(fmt.Sprintf("strict=%t/%s", strict, other), func(t *testing.T) {
+				s, cfg := dualStackContainmentSite()
+				cfg.TrustedVLANs = []string{"Office"}
+				s.Networks = slices.Delete(s.Networks, 1, 2)
+				if !strict {
+					cfg.IsolationPolicy.StrictInboundVLANs = nil
+				}
+				p := zoneRule(1, "Internal", "Hotspot", "ALLOW", "tcp")
+				p.Name, p.ID, p.IPVersion = "Admin SSH", "admin", "ipv4"
+				p.Destination.AnyPort, p.Destination.Ports = false, []int{22}
+				s.FirewallPolicies = []unifi.FirewallPolicy{p, zoneRule(3, "Internal", "Hotspot", "BLOCK", "all")}
+				cfg.IsolationPolicy.ApprovedPaths = []config.ApprovedPath{{Name: "Maintenance", SourceZone: "Office", DestZone: "Sensors", Transport: "tcp", Port: 22, PolicyName: p.Name}}
+				if other != "blocked" {
+					p.Name, p.ID, p.Index, p.Destination.Ports = "Second permit", "second", 2, []int{23}
+					if other == "unknown" {
+						p.Schedule = "weekdays"
+					}
+					s.FirewallPolicies = append(s.FirewallPolicies, p)
+				}
+				matrix, findings, _ := EvaluateIsolation(s, nil, cfg)
+				axis := matrix.Containment[0].LANInbound
+				wantHigh := other == "allowed"
+				if axis.Violation != wantHigh || (other == "blocked" && axis.State != "partial") || (other == "unknown" && axis.State != "unknown") {
+					t.Fatalf("unexpected inbound axis %+v", axis)
+				}
+				gotHigh := false
+				for _, f := range findings {
+					if f.CheckID == "UB-UNIFI-ISO-INBOUND-LEAK" {
+						gotHigh = true
+						if f.EffectiveSeverity != checks.SeverityHigh || f.Port != 23 || !strings.Contains(f.Evidence, "Second permit") {
+							t.Fatal(f)
+						}
+					}
+				}
+				wantVerdict := map[string]IsolationVerdict{"allowed": IsolationViolation, "blocked": IsolationApproved, "unknown": IsolationUnknown}[other]
+				if gotHigh != wantHigh || !slices.ContainsFunc(matrix.Cells, func(c IsolationCell) bool {
+					return c.DestFunction == "lan-inbound" && c.IPFamily == "ipv4" && c.Verdict == wantVerdict &&
+						(!wantHigh || (c.Port == 23 && c.DecisiveRuleID == "second"))
+				}) {
+					t.Fatalf("HIGH = %t, inbound cells = %+v", gotHigh, matrix.Cells)
+				}
+			})
+		}
+	}
+}

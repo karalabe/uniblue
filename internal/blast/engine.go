@@ -132,6 +132,9 @@ type graph struct {
 }
 type candidate struct {
 	Action
+	// priorityCap limits credit for reviewing an authenticated publication. A
+	// separate patch can still earn full credit for a post-authentication CVE.
+	priorityCap Priority
 	// effort breaks ties after impact and lane (lower values rank earlier).
 	effort int
 	// tieBreakHP marks actions that improve a high-profile target reachable from

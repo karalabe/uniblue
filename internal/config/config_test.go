@@ -447,3 +447,43 @@ func TestSSHProbeDefaults(t *testing.T) {
 		})
 	}
 }
+
+// TestApprovedPathScope checks that a zone-wide service can be approved while
+// a named policy cannot become a wildcard exception through omitted fields.
+func TestApprovedPathScope(t *testing.T) {
+	t.Setenv("UNIBLUE_UNIFI_URL", "https://controller.example")
+	t.Setenv("UNIBLUE_UNIFI_API_KEY", "test-key")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := `network:
+  isolation_policy:
+    approved_paths:
+      - source_zone: Office
+        source_ips: [192.0.2.3, "2001:db8::/64"]
+        source_macs: ["02-AA-BB-CC-DD-EE"]
+        source_group: Admins
+        policy_name: Admin SSH
+        dest_zone: Sensors
+        port: 22
+        transport: tcp
+`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := cfg.Network.IsolationPolicy.ApprovedPaths[0]
+	if ap.SourceMACs[0] != "02:aa:bb:cc:dd:ee" || len(ap.SourceIPs) != 2 || ap.SourceGroup != "Admins" || ap.PolicyName != "Admin SSH" {
+		t.Fatal(ap)
+	}
+	for _, invalid := range []ApprovedPath{
+		{SourceIPs: []string{"192.0.2.1/200"}}, {SourceMACs: []string{"typo"}},
+		{PolicyName: "Admin SSH"}, {PolicyName: "Admin SSH", Port: 22}, {PolicyName: "Admin SSH", Transport: "tcp"},
+	} {
+		cfg.Network.IsolationPolicy.ApprovedPaths[0] = invalid
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("accepted invalid approval %+v", invalid)
+		}
+	}
+}

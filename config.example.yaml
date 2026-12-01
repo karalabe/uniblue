@@ -93,6 +93,12 @@ unifi:
 #         function: "ipps-printing"
 #         transport: "tcp"
 #         port: 631
+#       - name: "Admin SSH to IoT"
+#         source_zone: "Default"
+#         source_ips: ["192.168.1.10/32"]    # Optional: IPs/CIDRs, source_macs, source_group, or policy_name
+#         dest_zone: "IoT"
+#         transport: "tcp"
+#         port: 22
 
 # scan:
 #   extra_ports: []        # Added on top of UniBlue's curated port list

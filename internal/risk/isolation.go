@@ -9,6 +9,7 @@ package risk
 import (
 	"fmt"
 	"iter"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -42,6 +43,12 @@ type IsolationCell struct {
 	SourceZone string `json:"source_zone"`
 	// SourceNetwork names the originating VLAN or the permitted WAN sources.
 	SourceNetwork string `json:"source_network,omitempty"`
+	// SourceIP is the source address used for a routed decision.
+	SourceIP string `json:"source_ip,omitempty"`
+	// SourceMAC is the source hardware address when the decision distinguishes MACs.
+	SourceMAC string `json:"source_mac,omitempty"`
+	// permits retains every rule that could have permitted this packet at the winning priority.
+	permits []policyPermit
 	// DestZone is the firewall zone containing the destination.
 	DestZone string `json:"dest_zone"`
 	// DestNetwork names the network containing the destination.
@@ -126,7 +133,14 @@ type pathQuery struct {
 	state      string // "new" | "established"
 }
 
+// policyPermit keeps a rule name paired with the groups it positively matched.
+type policyPermit struct {
+	name         string
+	sourceGroups []string
+}
+
 type policyDecision struct {
+	permits      []policyPermit
 	action       string // "allow" | "deny" | "unknown"
 	ruleID       string
 	ruleName     string
@@ -248,12 +262,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 					if fam == "ipv6" && !siteHasIPv6Context(snap, srcNet, bmcNet, bmc, false) {
 						continue
 					}
-					target := unifi.Client{NetworkName: bmc.NetworkName, IP: targetIP}
-					expected := "deny"
-					if hasApprovedPath(intent.ApprovedPaths, srcZone, srcNet.Name, target, bmcZone, "bmc", ep.proto, ep.port, fam) {
-						expected = "allow"
-					}
-					cell := o.evaluateRoutedPath(
+					cell := o.workflowCell(
 						srcNet, bmcNet,
 						pathQuery{
 							srcZone:    srcZone,
@@ -268,7 +277,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 							port:       ep.port,
 							ipFamily:   fam,
 							state:      "new",
-						}, bmc.DisplayName(), ep.function, expected,
+						}, bmc.DisplayName(), ep.function, "bmc", intent.ApprovedPaths, false,
 					)
 
 					if cell.Verdict == IsolationViolation {
@@ -327,15 +336,10 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 				if fam == "ipv6" && !siteHasIPv6Context(snap, srcNet, prnNet, prn, false) {
 					continue
 				}
-				target := unifi.Client{NetworkName: prn.NetworkName, IP: prnAddr}
 				addrDisp := firstNonEmptyStr(prnAddr, "address unknown")
 
 				// 2a. IPPS/IPP Printing (default TCP 631).
-				ippsExpected := "deny"
-				if hasApprovedPath(intent.ApprovedPaths, srcZone, srcNet.Name, target, prnZone, "printing", "tcp", printPort, fam) {
-					ippsExpected = "allow"
-				}
-				ippsCell := o.evaluateRoutedPath(
+				ippsCell := o.workflowCell(
 					srcNet, prnNet,
 					pathQuery{
 						srcZone:    srcZone,
@@ -350,7 +354,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 						port:       printPort,
 						ipFamily:   fam,
 						state:      "new",
-					}, prn.DisplayName(), "ipps-printing", ippsExpected,
+					}, prn.DisplayName(), "ipps-printing", "printing", intent.ApprovedPaths, false,
 				)
 				if ippsCell.Verdict == IsolationBrokenDependency {
 					ippsCell.RecommendedFix = fmt.Sprintf(
@@ -583,7 +587,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 					if fam == "ipv6" && !siteHasIPv6Context(snap, srcNet, dstNet, dstClient, false) {
 						continue
 					}
-					cell := o.evaluateRoutedPath(
+					cell := o.workflowCell(
 						srcNet, dstNet,
 						pathQuery{
 							srcZone:    srcZone,
@@ -598,7 +602,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 							port:       ap.Port,
 							ipFamily:   fam,
 							state:      "new",
-						}, dstName, funcLabel, "allow",
+						}, dstName, funcLabel, "", []config.ApprovedPath{ap}, true,
 					)
 					if cell.Verdict == IsolationBrokenDependency {
 						cell.RecommendedFix = fmt.Sprintf(
@@ -808,6 +812,7 @@ func applyDecisionToCell(cell *IsolationCell, dec policyDecision) {
 	cell.DecisiveRuleID = dec.ruleID
 	cell.DecisiveRuleName = dec.ruleName
 	cell.DecisiveReason = dec.reason
+	cell.permits = dec.permits
 	cell.MissingInput = dec.missingInput
 
 	switch dec.action {
@@ -855,6 +860,7 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 				}
 				if revSrc == matchYes && revDst == matchYes {
 					return policyDecision{
+						permits:  []policyPermit{{name: pol.Name}},
 						action:   "allow",
 						ruleID:   pol.ID,
 						ruleName: pol.Name,
@@ -912,7 +918,12 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 
 		act := strings.ToUpper(strings.TrimSpace(pol.Action))
 		if act == "ALLOW" {
+			var groups []string
+			if !pol.Source.NegateTarget {
+				groups = pol.Source.GroupNames
+			}
 			return policyDecision{
+				permits:  []policyPermit{{name: pol.Name, sourceGroups: groups}},
 				action:   "allow",
 				ruleID:   pol.ID,
 				ruleName: pol.Name,
@@ -960,6 +971,7 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 					missingInput: fmt.Sprintf("Ambiguous firewall policy priority: conflicting rules share index %d", idx),
 				}
 			}
+			dec.permits = append(dec.permits, d.permits...)
 		}
 		if matched {
 			return dec
@@ -1034,7 +1046,7 @@ func evaluateSwitchACLs(acls []unifi.SwitchACL, switchMAC string, q pathQuery) p
 			return policyDecision{action: "unknown", ruleID: acl.ID, ruleName: acl.Name, missingInput: firstNonEmptyStr(sr, dr)}
 		}
 		if strings.EqualFold(acl.Action, "ALLOW") {
-			return policyDecision{action: "allow", ruleID: acl.ID, ruleName: acl.Name, reason: "matched switch ACL ALLOW"}
+			return policyDecision{action: "allow", permits: []policyPermit{{name: acl.Name}}, ruleID: acl.ID, ruleName: acl.Name, reason: "matched switch ACL ALLOW"}
 		}
 		return policyDecision{action: "deny", ruleID: acl.ID, ruleName: acl.Name, reason: "matched switch ACL BLOCK"}
 	}
@@ -1406,40 +1418,108 @@ func siteHasIPv6Context(snap *unifi.Snapshot, a, b unifi.Network, cl unifi.Clien
 	return false
 }
 
-// hasApprovedPath reports whether any operator-configured ApprovedPath permits
-// traffic from (srcZone, srcNet) to dst on (proto, port, fam) matching fnHint.
-func hasApprovedPath(paths []config.ApprovedPath, srcZone, srcNet string, dst unifi.Client, dstZone, fnHint, proto string, port int, fam string) bool {
-	for _, ap := range paths {
-		if ap.SourceZone != "" && !strings.EqualFold(ap.SourceZone, srcZone) && !strings.EqualFold(ap.SourceZone, srcNet) {
-			continue
-		}
-		if ap.DestIP != "" && !slices.Contains(peerAddresses(dst, fam), canonicalIsolationIP(ap.DestIP)) {
-			continue
-		}
-		if ap.DestZone != "" && !strings.EqualFold(ap.DestZone, dstZone) && !strings.EqualFold(ap.DestZone, dst.NetworkName) {
-			continue
-		}
-		if ap.Port > 0 && ap.Port != port {
-			continue
-		}
-		if ap.Transport != "" && !matchesProtocol(ap.Transport, proto) {
-			continue
-		}
-		if ap.IPVersion != "" && !matchesIPFamily(ap.IPVersion, fam) {
-			continue
-		}
-		if fnHint != "" {
-			fnLow := strings.ToLower(fnHint)
-			if ap.Function != "" && !matchesApprovedRoleOrFunc(ap.Function, fnLow) && !matchesApprovedRoleOrFunc(ap.DestRole, fnLow) {
-				continue
-			}
-			// Check DestRole independently so an approved path with dest_role="printer"
-			// and empty function never approves a BMC path on the same port.
-			if ap.DestRole != "" && !matchesApprovedRoleOrFunc(ap.DestRole, fnLow) {
-				continue
-			}
-		}
+// approvalScope matches the network pair, transport and family shared by all
+// packet classes considered for an approved workflow.
+func approvalScope(ap config.ApprovedPath, srcZone, srcNet, dstZone, dstNet, proto, fam string) bool {
+	return (ap.SourceZone == "" || strings.EqualFold(ap.SourceZone, srcZone) || strings.EqualFold(ap.SourceZone, srcNet)) &&
+		(ap.DestZone == "" || strings.EqualFold(ap.DestZone, dstZone) || strings.EqualFold(ap.DestZone, dstNet)) &&
+		(ap.Transport == "" || matchesProtocol(ap.Transport, proto)) && (ap.IPVersion == "" || matchesIPFamily(ap.IPVersion, fam))
+}
+
+// matchesApprovedDestination checks the destination and service before the
+// solver partitions the source and identifies the permitting policy.
+func matchesApprovedDestination(ap config.ApprovedPath, srcZone, srcNet string, dst unifi.Client, dstZone, fnHint, proto string, port int, fam string) bool {
+	if !approvalScope(ap, srcZone, srcNet, dstZone, dst.NetworkName, proto, fam) || (ap.Port > 0 && ap.Port != port) {
+		return false
+	}
+	if ap.DestIP != "" && !slices.Contains(peerAddresses(dst, fam), canonicalIsolationIP(ap.DestIP)) {
+		return false
+	}
+	if fnHint == "" {
 		return true
+	}
+	return (ap.DestRole == "" || matchesApprovedRoleOrFunc(ap.DestRole, fnHint)) &&
+		(ap.Function == "" || matchesApprovedRoleOrFunc(ap.Function, fnHint) || matchesApprovedRoleOrFunc(ap.DestRole, fnHint))
+}
+
+// workflowCell verifies the declared source classes of a service workflow.
+// Dedicated services also check for unintended access from outside those classes.
+func (o *Oracle) workflowCell(srcNet, dstNet unifi.Network, q pathQuery, host, function, hint string, paths []config.ApprovedPath, declaredOnly bool) IsolationCell {
+	var applicable []config.ApprovedPath
+	for _, ap := range paths {
+		dst := unifi.Client{NetworkName: dstNet.Name, IP: q.dstIP}
+		if matchesApprovedDestination(ap, q.srcZone, srcNet.Name, dst, q.dstZone, hint, q.proto, q.port, q.ipFamily) {
+			applicable = append(applicable, ap)
+		}
+	}
+	if len(applicable) == 0 && !declaredOnly {
+		return o.evaluateRoutedPath(srcNet, dstNet, q, host, function, "deny")
+	}
+	for _, ap := range applicable {
+		if len(ap.SourceIPs)+len(ap.SourceMACs) == 0 && ap.SourceGroup == "" && ap.PolicyName == "" {
+			return o.evaluateRoutedPath(srcNet, dstNet, q, host, function, "allow")
+		}
+	}
+
+	return o.evaluateRoutedPathAcrossSourceNetwork(srcNet, dstNet, q, host, function, "deny",
+		sampleNetworkIPForFamily(srcNet, o.snap, q.ipFamily), applicable, func(c *IsolationCell) bool {
+			intended := false
+			for _, ap := range applicable {
+				if approvedAddress(ap, c.SourceIP, c.SourceMAC, q.ipFamily) == matchNo || !o.workflowSource(ap, *c, srcNet.ID) {
+					continue
+				}
+				intended = true
+				source := c.approvedSource(ap)
+				if source == matchUnknown {
+					c.Verdict = IsolationUnknown
+					c.MissingInput = "The source or decisive policy of this workflow could not be verified"
+					continue
+				}
+				if c.Effective == "allow" && source == matchNo {
+					continue
+				}
+				c.Expected = "allow"
+				switch c.Effective {
+				case "allow":
+					c.Verdict = IsolationApproved
+				case "deny":
+					c.Verdict = IsolationBrokenDependency
+				}
+				break
+			}
+			return intended || !declaredOnly
+		})
+}
+
+// workflowSource checks the declared rule's source even when an earlier rule
+// blocked the packet. Only a block inside that source scope breaks the workflow.
+func (o *Oracle) workflowSource(ap config.ApprovedPath, c IsolationCell, netID string) bool {
+	if ap.SourceGroup == "" && ap.PolicyName == "" {
+		return true
+	}
+	matches := func(name string, ep unifi.PolicyEndpoint) bool {
+		if ap.PolicyName != "" && !strings.EqualFold(name, ap.PolicyName) {
+			return false
+		}
+		if ap.SourceGroup != "" {
+			if !containsFold(ep.GroupNames, ap.SourceGroup) || (ap.PolicyName != "" && ep.NegateTarget) {
+				return false
+			}
+			ep.NegateTarget = false
+		}
+		ep.AnyPort = true
+		match, _ := matchesEndpoint(ep, c.SourceZone, netID, c.SourceNetwork, c.SourceIP, c.SourceMAC, 0, c.IPFamily)
+		return match == matchYes
+	}
+	for _, p := range o.sortedPolicies {
+		if matches(p.Name, p.Source) {
+			return true
+		}
+	}
+	for _, acl := range o.sortedACLs {
+		if ap.PolicyName != "" && matches(acl.Name, acl.Source) {
+			return true
+		}
 	}
 	return false
 }
@@ -1626,21 +1706,51 @@ func clientMatchesApprovedRole(cl unifi.Client, rawFindings []checks.Finding, ro
 	}
 }
 
-// isTransitProbeApproved reports whether a specific transit counterexample
-// (dstIP, proto, port, fam) is covered by an explicit port-scoped ApprovedPath,
-// verifying the resolved destination client's role whenever the approval sets
-// DestRole or sets Function without a fixed DestIP.
-func isTransitProbeApproved(
-	snap *unifi.Snapshot,
-	rawFindings []checks.Finding,
-	paths []config.ApprovedPath,
-	srcZone, srcNet string,
-	dstNet unifi.Network,
-	dstIP, proto string,
-	port int,
-	fam string,
-) bool {
-	canonDstIP := canonicalIsolationIP(dstIP)
+// MatchesApprovedSource checks the packet identity and the decisive permit.
+// An address-group exception only covers traffic positively matched by that group.
+func (c IsolationCell) MatchesApprovedSource(ap config.ApprovedPath) bool {
+	return c.approvedSource(ap) == matchYes
+}
+
+// approvedSource preserves uncertainty when several rules could be decisive.
+func (c IsolationCell) approvedSource(ap config.ApprovedPath) triMatch {
+	address := approvedAddress(ap, c.SourceIP, c.SourceMAC, c.IPFamily)
+	if address == matchNo || (ap.PolicyName == "" && ap.SourceGroup == "") {
+		return address
+	}
+	matched := 0
+	for _, p := range c.permits {
+		if (ap.PolicyName == "" || strings.EqualFold(ap.PolicyName, p.name)) &&
+			(ap.SourceGroup == "" || containsFold(p.sourceGroups, ap.SourceGroup)) {
+			matched++
+		}
+	}
+	if matched == 0 {
+		return matchNo
+	}
+	if matched < len(c.permits) {
+		return matchUnknown
+	}
+	return address
+}
+
+// approvedAddress intersects the IP and MAC filters using the same treatment
+// of missing addresses as firewall rules.
+func approvedAddress(ap config.ApprovedPath, ip, mac, fam string) triMatch {
+	if len(ap.SourceIPs)+len(ap.SourceMACs) == 0 {
+		return matchYes
+	}
+	match, _ := matchesEndpoint(unifi.PolicyEndpoint{AnyPort: true, IPs: ap.SourceIPs, MACs: ap.SourceMACs}, "", "", "", ip, mac, 0, fam)
+	return match
+}
+
+// isTransitProbeApproved checks the full permitting witness against port-scoped
+// exceptions, resolving role-based destinations from the inventory.
+func isTransitProbeApproved(snap *unifi.Snapshot, rawFindings []checks.Finding, paths []config.ApprovedPath, cell IsolationCell) triMatch {
+	if len(paths) == 0 {
+		return matchNo
+	}
+	canonDstIP := canonicalIsolationIP(cell.DestIP)
 	var dstClient unifi.Client
 	hasDstClient := false
 	if canonDstIP != "" && snap != nil {
@@ -1658,29 +1768,13 @@ func isTransitProbeApproved(
 		}
 	}
 
+	result := matchNo
 	for _, ap := range paths {
-		if ap.SourceZone != "" && !strings.EqualFold(ap.SourceZone, srcZone) && !strings.EqualFold(ap.SourceZone, srcNet) {
+		if !approvalScope(ap, cell.SourceZone, cell.SourceNetwork, cell.DestZone, cell.DestNetwork, cell.Transport, cell.IPFamily) ||
+			ap.Port <= 0 || ap.Port != cell.Port {
 			continue
 		}
-		if ap.DestZone != "" && !strings.EqualFold(ap.DestZone, dstNet.ZoneName) && !strings.EqualFold(ap.DestZone, dstNet.Name) {
-			continue
-		}
-		if ap.DestIP != "" {
-			if canonDstIP == "" || canonicalIsolationIP(ap.DestIP) != canonDstIP {
-				continue
-			}
-		}
-		if ap.Port <= 0 {
-			// A port-less approval cannot suppress arbitrary ports in transit evaluation.
-			continue
-		}
-		if ap.Port != port {
-			continue
-		}
-		if ap.Transport != "" && !matchesProtocol(ap.Transport, proto) {
-			continue
-		}
-		if ap.IPVersion != "" && !matchesIPFamily(ap.IPVersion, fam) {
+		if ap.DestIP != "" && canonicalIsolationIP(ap.DestIP) != canonDstIP {
 			continue
 		}
 		// When an approval sets DestRole, or sets Function without a fixed DestIP
@@ -1692,9 +1786,14 @@ func isTransitProbeApproved(
 				continue
 			}
 		}
-		return true
+		switch cell.approvedSource(ap) {
+		case matchYes:
+			return matchYes
+		case matchUnknown:
+			result = matchUnknown
+		}
 	}
-	return false
+	return result
 }
 
 var gatewayAdminPorts = []int{443, 22, 80, 8443}
@@ -1932,19 +2031,7 @@ func approvedHostIPsFor(
 	}
 	wholeNet := false
 	for _, ap := range paths {
-		if ap.SourceZone != "" && !strings.EqualFold(ap.SourceZone, srcZone) && !strings.EqualFold(ap.SourceZone, srcNet) {
-			continue
-		}
-		if ap.DestZone != "" && !strings.EqualFold(ap.DestZone, dstNet.ZoneName) && !strings.EqualFold(ap.DestZone, dstNet.Name) {
-			continue
-		}
-		if ap.Port <= 0 || ap.Port != port {
-			continue
-		}
-		if ap.Transport != "" && !matchesProtocol(ap.Transport, proto) {
-			continue
-		}
-		if ap.IPVersion != "" && !matchesIPFamily(ap.IPVersion, fam) {
+		if !approvalScope(ap, srcZone, srcNet, dstNet.ZoneName, dstNet.Name, proto, fam) || ap.Port <= 0 || ap.Port != port {
 			continue
 		}
 		if strings.TrimSpace(ap.DestIP) != "" {
@@ -2093,10 +2180,6 @@ const (
 	// hitting a concrete violation, UniBlue returns IsolationUnknown rather than
 	// issuing a potentially false IsolationBlockedOK.
 	maxExactBoundaryEvals = 16384
-
-	// syntheticOtherMAC represents an arbitrary host MAC on a network not
-	// explicitly listed in any MAC-based policy selector.
-	syntheticOtherMAC = "02:ff:ff:ff:ff:fe"
 )
 
 type ipInterval struct {
@@ -2147,6 +2230,21 @@ func parseSelectorInterval(sel, fam string) (ipInterval, bool) {
 		return ipInterval{lo: a1, hi: a2}, true
 	}
 	return ipInterval{}, false
+}
+
+// macRepresentatives covers each named address and one outside every selector.
+// Choosing an unused address keeps a real configured MAC from hiding the residual class.
+func macRepresentatives(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return []string{""}
+	}
+	macs := slices.Sorted(maps.Keys(set))
+	for i := 0; ; i++ {
+		other := fmt.Sprintf("02:ff:%02x:%02x:%02x:%02x", byte(i>>24), byte(i>>16), byte(i>>8), byte(i))
+		if _, used := set[other]; !used {
+			return append(macs, other)
+		}
+	}
 }
 
 // partitionIPIntervals splits the known address space at policy and approval
@@ -2430,19 +2528,7 @@ func collectApprovedPointsFor(
 	}
 
 	for _, ap := range paths {
-		if ap.SourceZone != "" && !strings.EqualFold(ap.SourceZone, srcZone) && !strings.EqualFold(ap.SourceZone, srcNet) {
-			continue
-		}
-		if ap.DestZone != "" && !strings.EqualFold(ap.DestZone, dstNet.ZoneName) && !strings.EqualFold(ap.DestZone, dstNet.Name) {
-			continue
-		}
-		if ap.Port <= 0 {
-			continue
-		}
-		if ap.Transport != "" && !matchesProtocol(ap.Transport, proto) {
-			continue
-		}
-		if ap.IPVersion != "" && !matchesIPFamily(ap.IPVersion, fam) {
+		if !approvalScope(ap, srcZone, srcNet, dstNet.ZoneName, dstNet.Name, proto, fam) || ap.Port <= 0 {
 			continue
 		}
 		addPort(ap.Port)
@@ -2660,10 +2746,26 @@ func (o *Oracle) builtinDNS(cell IsolationCell) bool {
 	return found
 }
 
-// boundaryWithApproval searches the full (protocol, source IP/MAC/port,
+// boundaryWithApproval searches past approved permits to find an isolation violation.
+func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent config.IsolationIntent,
+	srcNet, dstNet unifi.Network, srcZone, dstZone, fam, expected string, peers *peerEndpoints, approve func(IsolationCell) bool) IsolationCell {
+	return o.searchBoundary(rawFindings, intent, srcNet, dstNet, srcZone, dstZone, fam, expected, peers, func(c IsolationCell) IsolationVerdict {
+		if approve != nil && approve(c) {
+			return IsolationApproved
+		}
+		switch isTransitProbeApproved(o.snap, rawFindings, intent.ApprovedPaths, c) {
+		case matchYes:
+			return IsolationBlockedOK
+		case matchUnknown:
+			return IsolationUnknown
+		}
+		return IsolationViolation
+	})
+}
+
+// searchBoundary searches the full (protocol, source IP/MAC/port,
 // destination IP/MAC/port) domain between srcNet and dstNet for a counterexample
-// to expected ("deny" or "allow") while continuing past flows accepted by
-// intent.ApprovedPaths or approve.
+// to expected. The caller decides which permits are relevant to its query.
 //
 // Evaluation runs in four phases:
 //  1. Fast-path baseline probes (TCP 443 and UDP 53) to catch missing telemetry,
@@ -2677,8 +2779,8 @@ func (o *Oracle) builtinDNS(cell IsolationCell) bool {
 //  4. Bounded counterexample search across the partitioned classes, returning
 //     the first unapproved counterexample or IsolationUnknown if coverage hits
 //     maxExactBoundaryEvals.
-func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent config.IsolationIntent,
-	srcNet, dstNet unifi.Network, srcZone, dstZone, fam, expected string, peers *peerEndpoints, approve func(IsolationCell) bool) IsolationCell {
+func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.IsolationIntent,
+	srcNet, dstNet unifi.Network, srcZone, dstZone, fam, expected string, peers *peerEndpoints, permitVerdict func(IsolationCell) IsolationVerdict) IsolationCell {
 	var approvedCell *IsolationCell
 	srcIPSample := sampleNetworkIPForFamily(srcNet, o.snap, fam)
 	dstIPSample := sampleNetworkIPForFamily(dstNet, o.snap, fam)
@@ -2732,6 +2834,9 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 		}
 	}
 	baseDstIP := func(proto string, port int) string {
+		if len(fixedDst) != 0 {
+			return dstIPSample
+		}
 		if approvedIPs, _ := approvedHostIPsFor(o.snap, rawFindings, intent.ApprovedPaths, srcZone, srcNet.Name, dstNet, proto, port, fam); len(approvedIPs) > 0 {
 			if outside := sampleIPOutsideSelectors(dstNet, o.snap, fam, approvedIPs); outside != "" {
 				return outside
@@ -2751,15 +2856,11 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 	}
 	evaluated := make(map[evalKey]struct{})
 	var firstCell IsolationCell
+	var skippedPermit IsolationCell
 	hasFirst := false
 	var unknownCell *IsolationCell
 
-	evaluate := o.evaluateRoutedPath
-	if peers != nil && peers.concrete && len(fixedSrc) != 0 {
-		// A missing address on an identified client cannot stand in for the whole VLAN.
-		evaluate = o.routedCell
-	}
-	evalOne := func(proto string, port, srcPort int, srcIP, srcMAC, dstIP, dstMAC string, allowSkipApproved bool) (IsolationCell, bool) {
+	evalOne := func(proto string, port, srcPort int, srcIP, srcMAC, dstIP, dstMAC string) (IsolationCell, bool) {
 		if len(externalExclusions) > 0 {
 			ip, err := netip.ParseAddr(dstIP)
 			if err != nil {
@@ -2785,10 +2886,8 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 		}
 		evaluated[k] = struct{}{}
 
-		if expected == "deny" && allowSkipApproved && isTransitProbeApproved(o.snap, rawFindings, intent.ApprovedPaths, srcZone, srcNet.Name, dstNet, k.dstIP, k.proto, k.port, fam) {
-			return IsolationCell{}, false
-		}
-		cell := evaluate(
+		// Each probe represents one source class, including an unknown address.
+		cell := o.routedCell(
 			srcNet, dstNet,
 			pathQuery{
 				srcZone:    srcZone,
@@ -2808,15 +2907,28 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 				state:      "new",
 			}, dstNet.Name, "trusted-lan-transit", expected,
 		)
-		if cell.Verdict == IsolationViolation && approve != nil && approve(cell) {
-			cell.Expected, cell.Verdict = "allow", IsolationApproved
-			approvedCell = &cell
+		if cell.Verdict == IsolationViolation {
+			switch permitVerdict(cell) {
+			case IsolationViolation:
+				return cell, true
+			case IsolationApproved:
+				cell.Expected, cell.Verdict = "allow", IsolationApproved
+				approvedCell = &cell
+			case IsolationUnknown:
+				if unknownCell == nil {
+					cell.Verdict = IsolationUnknown
+					cell.MissingInput = "The source or decisive policy of this permit could not be verified against the approved workflow"
+					unknownCell = &cell
+				}
+			case IsolationBlockedOK:
+				if skippedPermit.Verdict == "" {
+					cell.Expected, cell.Verdict = "allow", IsolationApproved
+					skippedPermit = cell
+				}
+			}
 			return IsolationCell{}, false
 		}
-		if cell.Verdict == IsolationViolation || cell.Verdict == IsolationBrokenDependency {
-			if expected == "deny" && isTransitProbeApproved(o.snap, rawFindings, intent.ApprovedPaths, srcZone, srcNet.Name, dstNet, k.dstIP, k.proto, k.port, fam) {
-				return IsolationCell{}, false
-			}
+		if cell.Verdict == IsolationBrokenDependency {
 			return cell, true
 		}
 		if !hasFirst {
@@ -2833,7 +2945,11 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 	// Run baseline TCP 443 and UDP 53 probes first so missing telemetry,
 	// unresolved zones, or wide allow rules fail fast and firstCell captures the
 	// decisive baseline block rule.
-	if viol, ok := evalOne("tcp", 443, 49152, srcIPSample, fixedSrcMAC, baseDstIP("tcp", 443), fixedDstMAC, false); ok {
+	sampleMAC := fixedSrcMAC
+	if sampleMAC == "" && (peers == nil || !peers.concrete || len(fixedSrc) == 0) {
+		sampleMAC = o.sampleApprovedMAC(intent.ApprovedPaths)
+	}
+	if viol, ok := evalOne("tcp", 443, 49152, srcIPSample, sampleMAC, baseDstIP("tcp", 443), fixedDstMAC); ok {
 		return viol
 	}
 	path := routingOwners(srcNet, dstNet, srcZone, dstZone)
@@ -2842,7 +2958,7 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 	if !useGateway && !useSwitch {
 		return firstCell
 	}
-	if viol, ok := evalOne("udp", 53, 49152, srcIPSample, fixedSrcMAC, baseDstIP("udp", 53), fixedDstMAC, true); ok {
+	if viol, ok := evalOne("udp", 53, 49152, srcIPSample, sampleMAC, baseDstIP("udp", 53), fixedDstMAC); ok {
 		return viol
 	}
 
@@ -2942,8 +3058,6 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 		sawIndeterminateRule := false
 		srcMACSet := make(map[string]struct{})
 		dstMACSet := make(map[string]struct{})
-		hasSrcMAC := false
-		hasDstMAC := false
 
 		isFullPortBlock := func(merged []portInterval) bool {
 			return len(merged) == 1 && merged[0].lo == 1 && merged[0].hi == 65535
@@ -3042,7 +3156,6 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 				for _, m := range srcEP.MACs {
 					ml := strings.ToLower(strings.TrimSpace(m))
 					if ml != "" {
-						hasSrcMAC = true
 						srcMACSet[ml] = struct{}{}
 					}
 				}
@@ -3056,7 +3169,6 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 				for _, m := range dstEP.MACs {
 					ml := strings.ToLower(strings.TrimSpace(m))
 					if ml != "" {
-						hasDstMAC = true
 						dstMACSet[ml] = struct{}{}
 					}
 				}
@@ -3159,6 +3271,17 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 			}
 		}
 
+		// Approval boundaries can split a rule that treats every source alike.
+		var sourceIPApproval bool
+		for _, ap := range intent.ApprovedPaths {
+			if approvalScope(ap, srcZone, srcNet.Name, dstZone, dstNet.Name, pr, fam) {
+				sourceIPApproval = sourceIPApproval || len(ap.SourceIPs) > 0
+				srcPosSelectors = append(srcPosSelectors, ap.SourceIPs...)
+				for _, mac := range ap.SourceMACs {
+					srcMACSet[mac] = struct{}{}
+				}
+			}
+		}
 		srcNeg := srcNegSelectors
 		if strings.EqualFold(srcZone, "External") {
 			srcNeg = append(append([]string(nil), srcNegSelectors...), nonRoutableExternalCIDRs(fam)...)
@@ -3178,6 +3301,10 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 		if len(srcReps) == 0 && srcIPSample != "" {
 			srcReps = []string{srcIPSample}
 		}
+		if len(srcPrefixes) == 0 && sourceIPApproval {
+			// Observed clients cannot establish the extent of a subnet-less VLAN.
+			srcReps = append(srcReps, "")
+		}
 
 		var dstReps []string
 		for _, iv := range dstIntervals {
@@ -3195,27 +3322,7 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 			return ep.AnyTarget || ep.NegateTarget || !allSelectorsOppositeFamily(ep.IPs, fam)
 		}
 
-		var srcMACs []string
-		if hasSrcMAC {
-			for m := range srcMACSet {
-				srcMACs = append(srcMACs, m)
-			}
-			sort.Strings(srcMACs)
-			srcMACs = append(srcMACs, syntheticOtherMAC)
-		} else {
-			srcMACs = []string{""}
-		}
-
-		var dstMACs []string
-		if hasDstMAC {
-			for m := range dstMACSet {
-				dstMACs = append(dstMACs, m)
-			}
-			sort.Strings(dstMACs)
-			dstMACs = append(dstMACs, syntheticOtherMAC)
-		} else {
-			dstMACs = []string{""}
-		}
+		srcMACs, dstMACs := macRepresentatives(srcMACSet), macRepresentatives(dstMACSet)
 
 		if len(fixedSrc) > 0 {
 			srcReps = fixedSrc
@@ -3306,7 +3413,7 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 								incompleteCoverage = true
 								goto nextProto
 							}
-							if viol, ok := evalOne(pr, p, sport, sc.ip, sc.mac, dc.ip, dc.mac, true); ok {
+							if viol, ok := evalOne(pr, p, sport, sc.ip, sc.mac, dc.ip, dc.mac); ok {
 								if pr == unnamedProtocol {
 									viol.Transport = ""
 									viol.Effective = "unknown"
@@ -3355,7 +3462,29 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 	if approvedCell != nil {
 		return *approvedCell
 	}
+	if !hasFirst {
+		return skippedPermit
+	}
 	return firstCell
+}
+
+// sampleApprovedMAC gives baseline probes a concrete source when an approval
+// names a hardware address directly or through a controller group.
+func (o *Oracle) sampleApprovedMAC(paths []config.ApprovedPath) string {
+	for _, ap := range paths {
+		if len(ap.SourceMACs) > 0 {
+			return ap.SourceMACs[0]
+		}
+		if ap.SourceGroup == "" {
+			continue
+		}
+		for _, p := range o.sortedPolicies {
+			if len(p.Source.MACs) > 0 && containsFold(p.Source.GroupNames, ap.SourceGroup) {
+				return p.Source.MACs[0]
+			}
+		}
+	}
+	return ""
 }
 
 // evaluateGatewayAdminBoundary evaluates Untrusted -> Gateway management access

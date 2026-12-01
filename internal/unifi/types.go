@@ -1145,6 +1145,9 @@ type PolicyEndpoint struct {
 	// IPs holds explicit IPv4/IPv6 addresses or CIDRs targeted by this endpoint, if filtered.
 	IPs []string `json:"ips,omitempty" yaml:"ips,omitempty"`
 
+	// GroupNames identifies the named address or MAC groups resolved on this endpoint.
+	GroupNames []string `json:"group_names,omitempty" yaml:"group_names,omitempty"`
+
 	// NetworkIDs holds explicit UniFi network IDs or names matched by this endpoint.
 	NetworkIDs []string `json:"network_ids,omitempty" yaml:"network_ids,omitempty"`
 
@@ -1284,6 +1287,25 @@ func (p PortForward) ExposesPort(port int) bool {
 		return false
 	}
 	return portMatchesSpec(p.FwdPort, port)
+}
+
+// SingleBackendPort returns the translated listener when both sides specify a single port.
+func (p PortForward) SingleBackendPort() (int, bool) {
+	backend := strings.TrimSpace(p.FwdPort)
+	if backend == "" {
+		backend = strings.TrimSpace(p.DstPort)
+	}
+	port, err := strconv.Atoi(backend)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, false
+	}
+	if wan := strings.TrimSpace(p.DstPort); wan != "" {
+		n, err := strconv.Atoi(wan)
+		if err != nil || n < 1 || n > 65535 {
+			return 0, false
+		}
+	}
+	return port, true
 }
 
 // OnlyBackendPort reports whether every internal backend port targeted by the
@@ -1865,8 +1887,10 @@ type integrationNetworkFilter struct {
 // be emitted either as a single MAC string ("aa:bb:cc:dd:ee:ff") or as a
 // structured object ({macAddresses: [...], matchOpposite: bool}).
 type flexMACFilter struct {
-	MatchOpposite bool     `json:"matchOpposite"`
-	MACAddresses  []string `json:"macAddresses"`
+	// TrafficMatchingListID references a named MAC address list.
+	TrafficMatchingListID string   `json:"trafficMatchingListId"`
+	MatchOpposite         bool     `json:"matchOpposite"`
+	MACAddresses          []string `json:"macAddresses"`
 }
 
 // UnmarshalJSON decodes macAddressFilter from either a single MAC address

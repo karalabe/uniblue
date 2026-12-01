@@ -215,6 +215,8 @@ type v2Endpoint struct {
 	IPs []string `json:"ips"`
 	// IPGroup references a legacy address group.
 	IPGroup string `json:"ip_group_id"`
+	// MACGroup references a legacy MAC address group.
+	MACGroup string `json:"mac_group_id"`
 	// NetworkID identifies a single network scope.
 	NetworkID string `json:"network_id"`
 	// NetworkIDs lists the referenced network configurations.
@@ -449,9 +451,16 @@ func canonicalMAC(v string) string {
 	return m.String()
 }
 
-// addressGroup returns a complete, validated address list or an unresolved result.
-func (g groupIndex) addressGroup(id string) ([]string, bool) {
-	r := g.rows[g.ids[id]]
+// lookup leaves missing and ambiguous aliases unresolved, even if a row lacks an ID.
+func (g groupIndex) lookup(id string) firewallGroup {
+	if idx, ok := g.ids[id]; ok && idx != "" {
+		return g.rows[idx]
+	}
+	return firewallGroup{}
+}
+
+// addresses returns a complete, validated address list or an unresolved result.
+func (r firewallGroup) addresses() ([]string, bool) {
 	if (r.Type != "address-group" && r.Type != "ipv6-address-group") || len(r.Members) == 0 {
 		return nil, false
 	}
@@ -482,7 +491,11 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		case "SPECIFIC":
 			out.IPs = e.IPs
 		case "OBJECT":
-			out.IPs, _ = groups.addressGroup(e.IPGroup)
+			group := groups.lookup(e.IPGroup)
+			out.IPs, _ = group.addresses()
+			if group.Name != "" && len(out.IPs) != 0 {
+				out.GroupNames = []string{group.Name}
+			}
 		default:
 			out.UnsupportedSelector = "matching_target_type"
 		}
@@ -490,6 +503,9 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 			out.UnsupportedSelector = "ips/ip_group_id"
 		}
 	case "NETWORK":
+		if e.Subtype != "" && e.Subtype != "SPECIFIC" {
+			out.UnsupportedSelector = "matching_target_type"
+		}
 		ids := e.NetworkIDs
 		if e.NetworkID != "" {
 			if len(ids) > 0 && !slices.Contains(ids, e.NetworkID) {
@@ -503,7 +519,15 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		}
 		out.NegateTarget = e.OppositeNetworks
 	case "CLIENT", "MAC":
-		if e.Target == "CLIENT" {
+		if e.Subtype == "OBJECT" {
+			group := groups.lookup(e.MACGroup)
+			if group.Type == "mac-group" {
+				out.MACs = slices.Clone(group.Members)
+				if group.Name != "" {
+					out.GroupNames = []string{group.Name}
+				}
+			}
+		} else if e.Target == "CLIENT" {
 			out.MACs = slices.Clone(e.ClientMACs)
 		} else {
 			out.MACs = slices.Clone(e.MACs)
@@ -511,17 +535,14 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 				out.MACs = append(out.MACs, e.MAC)
 			}
 		}
+		if e.Subtype != "" && e.Subtype != "SPECIFIC" && e.Subtype != "OBJECT" {
+			out.UnsupportedSelector = "matching_target_type"
+		}
 		if len(out.MACs) == 0 {
 			out.UnsupportedSelector = "mac selector"
 		}
 	default:
 		out.UnsupportedSelector = "matching_target"
-	}
-	// Non-IP, non-ANY targets (NETWORK, CLIENT, MAC) only support inline
-	// values ("" or "SPECIFIC"); reject any other matching_target_type such as
-	// an unmodeled object reference.
-	if e.Target != "IP" && e.Target != "ANY" && e.Subtype != "" && e.Subtype != "SPECIFIC" {
-		out.UnsupportedSelector = "matching_target_type"
 	}
 	if e.MatchMAC && e.Target != "CLIENT" && e.Target != "MAC" {
 		out.MACs = append(out.MACs, e.MAC)
@@ -550,7 +571,7 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 	case "SPECIFIC":
 		specs = []string{e.Port}
 	case "OBJECT":
-		g := groups.rows[groups.ids[e.PortGroup]]
+		g := groups.lookup(e.PortGroup)
 		if g.Type == "port-group" {
 			specs = g.Members
 		}
