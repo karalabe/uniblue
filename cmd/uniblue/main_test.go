@@ -1028,3 +1028,93 @@ overrides:
 		t.Fatal("invalid standalone probe policy was accepted")
 	}
 }
+
+func TestOverrideQueueOutput(t *testing.T) {
+	r := blast.Report{Actions: []blast.Action{{Title: "Update service", Lane: blast.LaneFixNow, HighestTierReduced: blast.P2, OverrideID: "patch", DriftReasons: []string{"New CVE detected: CVE-2026-1234"}}},
+		SuppressedActions: []blast.SuppressedAction{{Disposition: "accept"}, {Disposition: "false_positive"}},
+		Simulation:        &blast.Simulation{ExcludedFalsePositiveCount: 2}}
+	for _, full := range []bool{false, true} {
+		var out bytes.Buffer
+		if full {
+			printBlast(&out, r)
+		} else {
+			printReport(&out, &unifi.Snapshot{}, risk.Report{}, &r, nil, nil, nil, false)
+		}
+		for _, want := range []string{"1 accepted, 1 false positive, 1 drifted", "[DRIFTED] Update service", "New CVE detected: CVE-2026-1234"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("missing %q in %s", want, out.String())
+			}
+		}
+		if full && !strings.Contains(out.String(), "2 excluded Blast edges") {
+			t.Fatal(out.String())
+		}
+	}
+	r.Actions = nil
+	var out bytes.Buffer
+	printReport(&out, &unifi.Snapshot{}, risk.Report{}, &r, nil, nil, nil, false)
+	if !strings.Contains(out.String(), "1 accepted, 1 false positive, 0 drifted") {
+		t.Fatal("missing all-suppressed summary")
+	}
+}
+
+func TestWatchSessionRiskOverrides(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:10", IP: "10.0.10.10", Hostname: "web", NetworkID: "lan", NetworkName: "LAN"}
+	pfRestricted := unifi.PortForward{ID: "web", Name: "web", Enabled: true, Proto: "tcp", DstPort: "443", FwdIP: cl.IP, FwdPort: "443", Src: "203.0.113.1"}
+	pfPublic := pfRestricted
+	pfPublic.Src = "any"
+	rules := []overrides.RiskOverride{{ID: "act:wan-pf:web", Disposition: overrides.DispositionAccept, Source: overrides.SourceConfig}}
+	makeCycle := func(pf unifi.PortForward, prev *risk.State) *scanResult {
+		snap := &unifi.Snapshot{Site: "default", Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}}
+		finding := checks.Finding{CheckID: "UB-UNIFI-PORTFWD", Property: "portfwd:web", Client: cl, Port: 443, EffectiveSeverity: checks.SeverityHigh}
+		report := risk.Report{Findings: []checks.Finding{finding}}
+		b := blast.Report{Actions: []blast.Action{{ID: "act:wan-pf:web", Title: "Close web forward", Lane: blast.LaneFixNow, HighestTierReduced: blast.P2}}}
+		ev := overrides.ApplyRisks(&b, prev, overrides.EvaluateInput{
+			Merged: overrides.Merged{Risks: rules}, Snapshot: snap, Findings: report.Findings, Report: report,
+		})
+		return &scanResult{snap: snap, report: report, blast: &b, riskEval: ev}
+	}
+
+	var saved *risk.State
+	var alerts []risk.Diff
+	cycleNum := 0
+	var session *watchSession
+	session = &watchSession{
+		cfg:    &config.Config{State: config.StateConfig{Path: filepath.Join(t.TempDir(), "state.json")}},
+		minSev: checks.SeverityLow,
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		loadFn: func(string) (*risk.State, error) {
+			return &risk.State{ScoringVersion: risk.CurrentScoringVersion, Findings: map[string]checks.Severity{}, PortForwards: map[string]string{}, Actions: map[string]string{}}, nil
+		},
+		saveFn: func(_ string, st *risk.State) error { saved = st; return nil },
+		sendFn: func(_ context.Context, _ string, diff risk.Diff) error { alerts = append(alerts, diff); return nil },
+		scanFn: func(context.Context) (*scanResult, error) {
+			cycleNum++
+			if cycleNum == 1 {
+				return makeCycle(pfRestricted, session.prevState), nil
+			}
+			return makeCycle(pfPublic, session.prevState), nil
+		},
+	}
+
+	// Cycle 1: active override suppresses findings, port forwards, and actions while saving its baseline.
+	if err := session.runCycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(alerts) != 0 {
+		t.Fatalf("active override alerted on cycle 1: %+v", alerts)
+	}
+	if saved == nil || saved.RiskOverrideBaselines["act:wan-pf:web"].ExposureScope != "wan-restricted" {
+		t.Fatalf("watch did not persist risk override baseline: %+v", saved)
+	}
+	if len(saved.Findings) != 0 || len(saved.PortForwards) != 0 || len(saved.Actions) != 0 {
+		t.Fatalf("suppressed keys leaked into watch state: %+v", saved)
+	}
+
+	// Cycle 2: widening the forward drifts the override and alerts with [DRIFTED] + drift reason.
+	if err := session.runCycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(alerts) != 1 || len(alerts[0].NewActions) != 1 || !strings.Contains(alerts[0].NewActions[0].Title, "[DRIFTED]") || !strings.Contains(alerts[0].NewActions[0].Reason, "Exposure widened from wan-restricted to wan") {
+		t.Fatalf("drifted override alert missing details: %+v", alerts)
+	}
+}

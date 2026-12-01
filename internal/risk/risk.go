@@ -95,9 +95,45 @@ type Report struct {
 	Isolation *IsolationMatrix `json:"isolation,omitempty"`
 }
 
+// OverrideBaseline preserves the evidence used to detect drift across scans and restarts.
+type OverrideBaseline struct {
+	// Priority is the action priority at the time of assessment.
+	Priority string `json:"priority,omitempty"`
+	// Severity is the severity of the underlying finding.
+	Severity string `json:"severity,omitempty"`
+	// ExposureScope identifies who could reach the affected service.
+	ExposureScope string `json:"exposure_scope,omitempty"`
+	// CVEIDs lists vulnerabilities covered by the decision.
+	CVEIDs []string `json:"cve_ids,omitempty"`
+	// MTLSEnforced records whether client certificates were required, when known.
+	MTLSEnforced *bool `json:"mtls_enforced,omitempty"`
+	// Version is the observed software version.
+	Version string `json:"version,omitempty"`
+	// MemberIDs lists the individual actions covered by a bundle.
+	MemberIDs []string `json:"member_ids,omitempty"`
+	// Targets lists the canonical backend endpoints or firewall destinations
+	// published by a WAN rule so retargeting or adding ports triggers drift.
+	Targets []string `json:"targets,omitempty"`
+}
+
+// Clone returns an independent copy of the captured evidence.
+func (b OverrideBaseline) Clone() OverrideBaseline {
+	b.CVEIDs = slices.Clone(b.CVEIDs)
+	b.MemberIDs = slices.Clone(b.MemberIDs)
+	b.Targets = slices.Clone(b.Targets)
+	if b.MTLSEnforced != nil {
+		required := *b.MTLSEnforced
+		b.MTLSEnforced = &required
+	}
+	return b
+}
+
 // State captures the minimal baseline persisted to disk between consecutive
 // scans so `uniblue watch` only alerts on new issues or posture regressions.
 type State struct {
+	// RiskOverrideBaselines holds first-seen evidence for rules without a sidecar baseline.
+	RiskOverrideBaselines map[string]OverrideBaseline `json:"risk_override_baselines,omitempty"`
+
 	// ScoringVersion identifies the scoring rules used to build this baseline.
 	ScoringVersion int `json:"scoring_version,omitempty"`
 
@@ -160,7 +196,7 @@ type State struct {
 	// to their last known status ("high", "critical", "high|kev", etc.) so only
 	// newly matched or newly KEV-promoted exact CVEs trigger outbound webhooks.
 	// A nil map indicates the CVE baseline has not been seeded yet.
-	ExactCVEs map[string]string `json:"exact_cves,omitempty"`
+	ExactCVEs map[string]string `json:"exact_cves,omitzero"`
 
 	// ExactCVELastSeen records when each exact-version CVE key was last actively
 	// observed (UTC) so transient banner misses or offline hosts do not cause
@@ -711,6 +747,10 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 	// Carry forward previously known trusted clients so a household phone or
 	// rebooting NAS is never re-alerted as a brand-new trusted device.
 	if prev != nil {
+		st.RiskOverrideBaselines = maps.Clone(prev.RiskOverrideBaselines)
+		for id, baseline := range st.RiskOverrideBaselines {
+			st.RiskOverrideBaselines[id] = baseline.Clone()
+		}
 		st.Actions = maps.Clone(prev.Actions)
 		st.ActionLastSeen = maps.Clone(prev.ActionLastSeen)
 		st.ActionPeakAt = maps.Clone(prev.ActionPeakAt)
@@ -746,7 +786,7 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 		if f.IsInventoryOnly() {
 			continue
 		}
-		k := stateFindingKey(f)
+		k := StateFindingKey(f)
 		for _, legacyKey := range legacyBaseFindingKeys(k) {
 			migratedLegacyKeys[legacyKey] = struct{}{}
 		}
@@ -831,7 +871,7 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 		}
 		for _, pf := range snap.PortForwards {
 			if pf.Enabled {
-				st.PortForwards[portForwardKey(pf)] = fmt.Sprintf("%s (%s:%s -> %s:%s)", pf.Name, pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort)
+				st.PortForwards[PortForwardKey(pf)] = fmt.Sprintf("%s (%s:%s -> %s:%s)", pf.Name, pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort)
 			}
 		}
 	}
@@ -952,10 +992,10 @@ func knownClientIPs(prev *State, online map[string]string) map[string]string {
 	return known
 }
 
-// stateFindingKey returns the persisted state key for f. For WAN port forwards,
+// StateFindingKey returns the persisted state key for f. For WAN port forwards,
 // the key is anchored to the stable port-forward identifier rather than the
 // target client's MAC/IP so an offline host never flips the key and re-alerts.
-func stateFindingKey(f checks.Finding) string {
+func StateFindingKey(f checks.Finding) string {
 	if f.CheckID == "UB-UNIFI-PORTFWD" && strings.HasPrefix(f.Property, "portfwd:") {
 		return fmt.Sprintf("%s|%s|%d", f.CheckID, f.Property, f.Port)
 	}
@@ -1093,7 +1133,7 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 		if f.IsInventoryOnly() {
 			continue
 		}
-		key := stateFindingKey(f)
+		key := StateFindingKey(f)
 		currentKeys[key] = struct{}{}
 		oldSev, existed := prev.Findings[key]
 		if existed {
@@ -1142,7 +1182,7 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 		if !pf.Enabled {
 			continue
 		}
-		if _, known := prev.PortForwards[portForwardKey(pf)]; !known {
+		if _, known := prev.PortForwards[PortForwardKey(pf)]; !known {
 			diff.NewPortForwards = append(diff.NewPortForwards, pf)
 		}
 	}
@@ -2129,8 +2169,8 @@ func matchesVLAN(cl unifi.Client, set map[string]struct{}) bool {
 	return isNetworkInSet(cl.NetworkName, set) || isNetworkInSet(cl.VLAN, set)
 }
 
-// portForwardKey creates a stable key for tracking enabled port-forward rules.
-func portForwardKey(pf unifi.PortForward) string {
+// PortForwardKey creates a stable key for tracking enabled port-forward rules.
+func PortForwardKey(pf unifi.PortForward) string {
 	return fmt.Sprintf("%s|%s|%s|%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort)
 }
 

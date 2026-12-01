@@ -51,6 +51,7 @@ type builder struct {
 	nets            map[string]unifi.Network   // populated in inventory: network ID and lowercase name -> Network
 	sockets         map[socket]bool            // populated in services/publications/routes: all known service listeners
 	positions       map[risk.Position]fact     // populated in entries/services: interned Oracle query positions
+	policyPositions map[fact]bool              // populated in entries: VLAN-wide positions that only seed policy scopes
 	cloud           []ClientEgress             // populated in entries: worst-case per-host cloud egress summaries
 	wanEdges        []SimEdge                  // populated in routes/internet: WAN simulation edges
 	unknownPhysical bool                       // populated in entries/outdoor: true if any outdoor port VLAN config or isolation is unknown
@@ -88,6 +89,7 @@ func (b *builder) inventory() {
 	b.nets = map[string]unifi.Network{}
 	b.byIP = map[string][]string{}
 	b.positions = map[risk.Position]fact{}
+	b.policyPositions = map[fact]bool{}
 	b.sockets = map[socket]bool{}
 	b.roles = classify.ClientRoles(b.Snapshot, b.Profiles)
 	// Findings can reveal an out-of-band BMC (for example via an IPMI or iKVM

@@ -9,6 +9,7 @@ package server
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -582,8 +583,18 @@ func ActionAlertsFromBlast(actions []blast.Action) []risk.ActionAlert {
 			continue
 		}
 		priority := string(a.HighestTierReduced)
+		title, reason := a.Title, a.Reason
+		if a.OverrideID != "" && len(a.DriftReasons) > 0 {
+			title = "[DRIFTED] " + title
+			drift := "Override drifted: " + strings.Join(a.DriftReasons, "; ")
+			if reason != "" {
+				reason = drift + " (" + reason + ")"
+			} else {
+				reason = drift
+			}
+		}
 		alerts = append(alerts, risk.ActionAlert{
-			ID: a.ID, Title: a.Title, Reason: a.Reason, Lane: string(a.Lane),
+			ID: a.ID, Title: title, Reason: reason, Lane: string(a.Lane),
 			Priority: priority, Severity: risk.ActionPrioritySeverity(priority),
 			Benefits: a.Benefits, AffectedAssets: a.AffectedAssets, HighProfile: a.HighProfile, BundledActions: a.BundledActions,
 		})
@@ -600,6 +611,26 @@ func ActionAlertsFromBlast(actions []blast.Action) []risk.ActionAlert {
 // action history keeps its finding alerts for the cycle in which actions are
 // first seeded.
 func ApplyBlastActionsToDiff(diff *risk.Diff, prev *risk.State, snap *unifi.Snapshot, blastRep blast.Report, probedHostKeys map[string]struct{}, newCVEs []risk.CVEAlert, cveMatched bool) (map[string]string, map[string]time.Time, map[string]time.Time, map[string]bool, map[string]map[string]time.Time, map[string]string) {
+	// A silenced remedy must also leave the retained action history. In particular,
+	// patch actions would otherwise survive the transient banner grace period.
+	if prev != nil && len(blastRep.SuppressedActions) > 0 {
+		visible := make(map[string]bool, len(blastRep.Actions))
+		for _, action := range blastRep.Actions {
+			visible[action.ID] = true
+		}
+		prior := *prev
+		prior.Actions = maps.Clone(prev.Actions)
+		for _, row := range blastRep.SuppressedActions {
+			delete(prior.Actions, row.Action.ID)
+			for _, member := range row.Action.BundledActions {
+				// A member with its own drifted decision stays in the queue.
+				if !visible[member] {
+					delete(prior.Actions, member)
+				}
+			}
+		}
+		prev = &prior
+	}
 	alerts := ActionAlertsFromBlast(blastRep.Actions)
 	newActions, escalated, resolved, next, seen, peakAt, carried, assets, owners := risk.ComputeActionDiff(prev, snap, alerts, probedHostKeys, cveMatched)
 	// Drop new patch actions that duplicate an exact CVE alert at equal or

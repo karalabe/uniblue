@@ -1427,3 +1427,17 @@ func TestMTLSExposureClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildStatePreservesOverrideEvidence(t *testing.T) {
+	required := true
+	prev := &State{RiskOverrideBaselines: map[string]OverrideBaseline{
+		"bundle": {MTLSEnforced: &required, CVEIDs: []string{"CVE-A"}, MemberIDs: []string{"member"}},
+	}}
+	next := BuildStateWithPrev(prev, &unifi.Snapshot{}, Report{}, config.NetworkConfig{}, nil)
+	b := next.RiskOverrideBaselines["bundle"]
+	b.CVEIDs[0], b.MemberIDs[0], *b.MTLSEnforced = "other", "another", false
+	delete(next.RiskOverrideBaselines, "bundle")
+	if original := prev.RiskOverrideBaselines["bundle"]; original.CVEIDs[0] != "CVE-A" || original.MemberIDs[0] != "member" || !*original.MTLSEnforced {
+		t.Fatalf("building a new state mutated previous evidence: %+v", original)
+	}
+}

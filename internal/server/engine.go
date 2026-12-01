@@ -2296,7 +2296,7 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 	sort.Slice(profiles, func(i, j int) bool {
 		return profiles[i].Client.PrimaryIP() < profiles[j].Client.PrimaryIP()
 	})
-	netCfg, _ := e.effectiveNetworkConfig(snap)
+	netCfg, merged := e.effectiveNetworkConfig(snap)
 	devChildren := attachConfiguredEnrichments(snap, profiles, netCfg)
 
 	keys := prevRisk.CompareSSHHostKeys(profiles)
@@ -2420,6 +2420,9 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 	}
 	blastProfiles := AppendDeviceChildProfiles(snap, profiles, devChildren)
 	blastRep, infraReps := EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, e.checkList, allCVEMatches, targetSignals, ctrlHost)
+	riskEval := overrides.ApplyRisks(&blastRep, prevRisk, overrides.EvaluateInput{
+		Merged: merged, Snapshot: snap, Profiles: blastProfiles, Findings: rawFindings, Report: report, CVEMatches: allCVEMatches,
+	})
 
 	// Diff against previous baseline for webhook alerting and live finding events
 	// ONLY after the initial baseline probe has completed, so restarting `serve`
@@ -2437,15 +2440,17 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 			e.logger.Info("upgrading scoring baseline silently", "version", risk.CurrentScoringVersion)
 		}
 		diff := risk.ComputeDiffWithProbed(prevRisk, snap, report, netCfg, probedHostKeys)
-		var nextExactCVEs map[string]string
-		var nextExactCVELastSeen map[string]time.Time
+		nextState = risk.BuildStateWithPrev(prevRisk, snap, report, netCfg, probedHostKeys)
 		if cveMatched {
 			var newCVEs []risk.CVEAlert
-			newCVEs, nextExactCVEs, nextExactCVELastSeen = diffExactCVEs(prevRisk, snap, probedHostKeys, rawExactMatches, exactCVEs)
+			newCVEs, nextState.ExactCVEs, nextState.ExactCVELastSeen = diffExactCVEs(prevRisk, snap, probedHostKeys, rawExactMatches, exactCVEs)
 			if !rebaselining {
 				diff.NewCVEs = newCVEs
 			}
 		}
+		riskEval.SuppressDiff(&diff, nextState, snap)
+		nextState.RiskOverrideBaselines = riskEval.NextBaselines
+		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prevRisk, snap, blastRep, probedHostKeys, diff.NewCVEs, cveMatched)
 		if prevRisk != nil && !rebaselining {
 			for _, nf := range diff.NewFindings {
 				postEvents = append(postEvents, LiveEvent{
@@ -2458,8 +2463,6 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 				})
 			}
 		}
-		nextState = risk.BuildStateWithPrev(prevRisk, snap, report, netCfg, probedHostKeys)
-		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prevRisk, snap, blastRep, probedHostKeys, diff.NewCVEs, cveMatched)
 		if prevRisk != nil && e.notifier != nil {
 			pushEvents := selectPushWorthyEvents(extraEvents, snap, netCfg, e.minNotify)
 			if diff.HasAlerts(e.minNotify) {
@@ -2468,10 +2471,6 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 			} else if len(pushEvents) > 0 {
 				liveEventsToPush = pushEvents
 			}
-		}
-		if cveMatched {
-			nextState.ExactCVEs = nextExactCVEs
-			nextState.ExactCVELastSeen = nextExactCVELastSeen
 		}
 		// Persist any outbound alert batches to disk BEFORE advancing the
 		// saved state baseline so a crash or disk write failure never loses

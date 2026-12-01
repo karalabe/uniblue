@@ -102,14 +102,16 @@ func (b *builder) entries() {
 		}
 	}
 	// A compromised device can originate traffic from every interface it owns.
+	// Every concrete attachment is an ephemeralStart: it drives Blast reach,
+	// while policy exposure scopes start from the VLAN-wide positions below.
 	for _, a := range b.clients {
 		if compromised[a.host] {
-			b.link(root(AssumeBreach), b.position(risk.PositionForClient(a.client)), trivial, 0, 0)
+			b.link(root(AssumeBreach), b.position(risk.PositionForClient(a.client)), trivial, 0, 0).ephemeralStart = true
 			// Only emit a control consequence when controlling this host cascades to
 			// downstream assets (such as managed servers, VMs, or child devices).
 			owner := fact{consequence, a.host, "control"}
 			if i, ok := b.ids[owner]; ok && len(b.edges[i]) > 0 {
-				b.link(root(AssumeBreach), owner, trivial, 0, 0)
+				b.link(root(AssumeBreach), owner, trivial, 0, 0).ephemeralStart = true
 			}
 		}
 	}
@@ -127,8 +129,17 @@ func (b *builder) entries() {
 	for _, n := range b.Snapshot.Networks {
 		k := networkKey(n)
 		role := roles[k]
-		if !occupied[k] && (role == "iot" || role == "guest" || role == "camera" || role == "isolated") {
-			b.link(root(AssumeBreach), b.position(risk.Position{NetworkID: n.ID, NetworkName: n.Name}), trivial, 0, 0)
+		// Untrusted VLANs always get a VLAN-wide start. When clients occupy the
+		// VLAN it feeds policy exposure scopes only so concrete attachments keep
+		// driving Blast reach and actions.
+		if role == "iot" || role == "guest" || role == "camera" || role == "isolated" {
+			rp := risk.Position{NetworkID: n.ID, NetworkName: n.Name}
+			_, shared := b.positions[rp]
+			pos := b.position(rp)
+			b.link(root(AssumeBreach), pos, trivial, 0, 0).policyOnly = occupied[k]
+			if occupied[k] && !shared {
+				b.policyPositions[pos] = true
+			}
 		}
 	}
 	for _, w := range b.Snapshot.WLANs {

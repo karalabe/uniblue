@@ -665,7 +665,7 @@ func (b *builder) routes() {
 				}
 				// Annotate BreaksApproved on both the lateral boundary cut and any
 				// physical outdoor-port cuts that feed `from`.
-				if hasApproved {
+				if hasApproved && !b.policyPositions[from] {
 					for _, ap := range b.Oracle.ApprovedServices(pos, a.client, b.Findings, fam) {
 						if cell, ok := b.Oracle.ApprovedService(pos, a.client, fam, ap); ok {
 							if a.client.NetworkID != risk.GatewayNetworkID || ((ap.Transport == "" || strings.EqualFold(ap.Transport, "tcp")) && (ap.Port == 0 || slices.Contains(gatewayManagementPorts, ap.Port))) {
@@ -763,7 +763,7 @@ func (b *builder) linkEgressBundles(links []egressLink) {
 
 // boundaryFact records explicit deny evidence without allowing permissions to propagate.
 func (b *builder) boundaryFact(pos risk.Position, from fact, host, dstID, label string, c risk.IsolationCell, deferred *[]egressLink) {
-	if c.Effective == "deny" {
+	if c.Effective == "deny" && !b.policyPositions[from] {
 		b.link(from, fact{blocked, host, label}, trivial, 0, 0)
 		return
 	}
@@ -859,6 +859,18 @@ func (b *builder) missing(from fact, c risk.IsolationCell, host string) {
 // destinations reachable from two or more source VLANs receive a shared
 // destination-ingress bundle cut across all feeding edges.
 func (b *builder) lateral(pos risk.Position, from, to fact, dstID string, c risk.IsolationCell, deferred *[]egressLink) {
+	if b.policyPositions[from] {
+		// Policy-scope starts record reach only; actions, bundles, and targets
+		// stay derived from the concrete client attachments.
+		switch c.Effective {
+		case "allow":
+			b.link(from, to, trivial, 0, 0)
+		case "deny":
+		default:
+			b.link(from, to, unknown, 0, 0)
+		}
+		return
+	}
 	switch c.Effective {
 	case "deny":
 		return
@@ -1086,6 +1098,7 @@ func (b *builder) linkPublications(groups map[fact][]publication) {
 			}
 			bundle = b.action("act:wan-service:"+host+":"+service, verb+" all public routes to "+b.assets[host].name+" on "+service, "Multiple routes publish this same service. Closing only one leaves it reachable through the others.", lane, 2)
 			for _, r := range routes {
+				b.addBundleMember(bundle, r.action)
 				for _, name := range b.actions[r.action].BreaksApproved {
 					b.approved(bundle, name)
 				}

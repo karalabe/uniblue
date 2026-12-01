@@ -19,6 +19,7 @@ import (
 
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/probe"
+	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/unifi"
 	"gopkg.in/yaml.v3"
 )
@@ -43,21 +44,8 @@ const (
 	DispositionFalsePositive Disposition = "false_positive"
 )
 
-// DriftBaseline captures the evidence available when the operator assessed a risk.
-type DriftBaseline struct {
-	// Priority is the action priority at the time of assessment.
-	Priority string `json:"priority,omitempty"`
-	// Severity is the severity of the underlying finding.
-	Severity string `json:"severity,omitempty"`
-	// ExposureScope identifies who could reach the affected service.
-	ExposureScope string `json:"exposure_scope,omitempty"`
-	// CVEIDs lists vulnerabilities covered by the decision.
-	CVEIDs []string `json:"cve_ids,omitempty"`
-	// MTLSEnforced records whether client certificates were required, when known.
-	MTLSEnforced *bool `json:"mtls_enforced,omitempty"`
-	// Version is the observed software version.
-	Version string `json:"version,omitempty"`
-}
+// DriftBaseline records the evidence available when the operator assessed a risk.
+type DriftBaseline = risk.OverrideBaseline
 
 // RiskOverride records the disposition of an individual remediation action.
 type RiskOverride struct {
@@ -360,6 +348,8 @@ func Merge(cfg *config.Config, ui File, aliases Aliases) Merged {
 	}
 	for _, c := range cfg.Overrides.Risks {
 		r := RiskOverride{ID: c.ID, Disposition: cmp.Or(Disposition(c.Disposition), DispositionAccept), Reason: c.Reason, Source: SourceConfig}
+		// A declaration can adopt the evidence from the original dashboard decision.
+		r.Baseline = risks[r.key(nil)].Baseline
 		risks[r.key(nil)] = r
 	}
 	m.Risks = sortedRules(risks)
@@ -479,12 +469,7 @@ func putUIRule[T keyed](rules map[string]T, r T, aliases map[string]string) {
 // clone isolates the mutable evidence captured for a dashboard decision.
 func (r RiskOverride) clone() RiskOverride {
 	if r.Baseline != nil {
-		b := *r.Baseline
-		b.CVEIDs = slices.Clone(b.CVEIDs)
-		if b.MTLSEnforced != nil {
-			v := *b.MTLSEnforced
-			b.MTLSEnforced = &v
-		}
+		b := r.Baseline.Clone()
 		r.Baseline = &b
 	}
 	return r

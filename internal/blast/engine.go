@@ -72,6 +72,14 @@ type edge struct {
 	level                   uint8
 	// sameNetwork limits a listener grant to peers on its own network.
 	sameNetwork bool
+	// ephemeralStart marks AssumeBreach starts seeded from a concrete client
+	// attachment. Blast reach uses them, while policy exposure scopes skip them
+	// so devices joining, sleeping, or holding an excepted IP never flap drift.
+	ephemeralStart bool
+	// policyOnly marks the VLAN-wide AssumeBreach start of an occupied untrusted
+	// network. Blast reach skips it (concrete clients seed the VLAN instead),
+	// while policy exposure scopes start from it so they never depend on presence.
+	policyOnly bool
 	// finding identifies the source of a conditional grant, which has no remedy ID.
 	// A one-based index leaves zero available for edges without a finding.
 	finding uint32
@@ -267,6 +275,12 @@ func (g *graph) solve(cuts []bool) [][]uint8 {
 // solveRoot runs the monotone fixpoint from a single starting root r into the
 // caller-supplied dist slice (which must have length len(g.facts)).
 func (g *graph) solveRoot(r int, cuts []bool, dist []uint8, queue []int) {
+	g.solveRootMode(r, cuts, dist, queue, false)
+}
+
+// solveRootMode executes the monotone fixpoint from root r, optionally skipping
+// ephemeral client-presence starts when deriving policy-only exposure scopes.
+func (g *graph) solveRootMode(r int, cuts []bool, dist []uint8, queue []int, skipEphemeral bool) {
 	for k := range dist {
 		dist[k] = unreachable
 	}
@@ -275,6 +289,9 @@ func (g *graph) solveRoot(r int, cuts []bool, dist []uint8, queue []int) {
 	for head := 0; head < len(queue); head++ {
 		n := queue[head]
 		for _, e := range g.edges[n] {
+			if (skipEphemeral && e.ephemeralStart) || (!skipEphemeral && e.policyOnly) {
+				continue
+			}
 			if cuts != nil && (cuts[e.cut] || cuts[e.bundle] || cuts[e.tagCut]) {
 				continue
 			}

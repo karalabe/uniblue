@@ -2785,3 +2785,95 @@ func TestActionsPreventWebhookCoalescing(t *testing.T) {
 		}
 	}
 }
+
+// TestOverrideWebhookDiff follows a previously reported CVE through acceptance,
+// a restart, drift, and removal. Each return to the queue must alert exactly once.
+func TestOverrideWebhookDiff(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:07", IP: "192.0.2.7"}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	match := cve.Match{Record: cve.Record{ID: "CVE-2026-1234", Severity: checks.SeverityHigh},
+		Product: cve.Product{Label: "Example", Version: "1", HostIP: cl.IP}, Confidence: cve.ConfidenceExact}
+	id := "act:patch:" + match.Record.ID + ":" + cl.MAC
+	rules := []overrides.RiskOverride{{ID: id, Source: overrides.SourceConfig, Disposition: overrides.DispositionAccept}}
+	prev := &risk.State{ScoringVersion: risk.CurrentScoringVersion, Actions: map[string]string{id: "P2"}, ExactCVEs: map[string]string{}}
+	path := filepath.Join(t.TempDir(), "state.json")
+	cycle := func(wantAlert bool) {
+		t.Helper()
+		report := blast.Report{Actions: []blast.Action{{ID: id, Lane: blast.LaneFixNow, HighestTierReduced: blast.P2}}}
+		e := overrides.ApplyRisks(&report, prev, overrides.EvaluateInput{Merged: overrides.Merged{Risks: rules}, Snapshot: snap, CVEMatches: []cve.Match{match}})
+		next := risk.BuildStateWithPrev(prev, snap, risk.Report{}, config.NetworkConfig{}, nil)
+		var diff risk.Diff
+		diff.NewCVEs, next.ExactCVEs, next.ExactCVELastSeen = diffExactCVEs(prev, snap, nil, []cve.Match{match}, nil)
+		e.SuppressDiff(&diff, next, snap)
+		next.Actions, next.ActionLastSeen, next.ActionPeakAt, next.CarriedActions, next.ActionAssets, next.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prev, snap, report, nil, diff.NewCVEs, true)
+		next.RiskOverrideBaselines = e.NextBaselines
+		if diff.HasAlerts(checks.SeverityHigh) != wantAlert || (wantAlert && len(diff.NewCVEs) != 1) || len(diff.NewActions) != 0 {
+			t.Fatalf("want alert=%t, got %+v", wantAlert, diff)
+		}
+		if err := risk.SaveState(path, next); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		prev, err = risk.LoadState(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rules) > 0 && prev.RiskOverrideBaselines[overrides.RiskKey(id)].Version != "1" {
+			t.Fatal("lost original version after restart")
+		}
+	}
+	cycle(false)
+	if len(prev.Actions) != 0 || prev.ExactCVEs == nil || len(prev.ExactCVEs) != 0 {
+		t.Fatalf("suppressed keys survived: %+v", prev)
+	}
+	match.Product.Version = "2"
+	cycle(true)
+	cycle(false)
+	match.Product.Version = "1"
+	cycle(false)
+	rules = nil
+	cycle(true)
+	cycle(false)
+}
+
+// TestOverrideFindingEvents checks the live publication path when an unresolved
+// listener has a scored finding but no independently ranked remediation.
+func TestOverrideFindingEvents(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cl := unifi.Client{MAC: "02:00:00:00:00:07", IP: "192.0.2.7"}
+	id := "act:check:UB-0001:" + cl.MAC + ":23"
+	cfg.Overrides.Risks = []config.RiskOverrideConfig{{ID: id, Disposition: "accept"}}
+	eng, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	eng.baselineComplete = true
+	eng.prevRiskState = &risk.State{ScoringVersion: risk.CurrentScoringVersion}
+	eng.profilesByMAC[clientKey(cl)] = probe.HostProfile{Client: cl}
+	f := checks.Finding{CheckID: "UB-0001", Client: cl, Port: 23, ObservedIPs: []string{}}
+	cycle := func(sev checks.Severity, wantEvents int, wantActive bool) {
+		t.Helper()
+		f.BaseSeverity = sev
+		eng.findingsByMAC[clientKey(cl)] = []checks.Finding{f}
+		eng.recomputeAndPublish(t.Context(), false, nil)
+		count := 0
+		for _, ev := range eng.Snapshot().Events {
+			if ev.Type == "finding_new" && ev.IP == cl.IP && strings.Contains(ev.Summary, f.CheckID) {
+				count++
+			}
+		}
+		_, active := eng.prevRiskState.Findings[f.Key()]
+		if count != wantEvents || active != wantActive {
+			t.Fatalf("severity %s: %d live events, finding retained=%t", sev, count, active)
+		}
+	}
+	cycle(checks.SeverityMedium, 0, false)
+	cycle(checks.SeverityHigh, 1, true)
+	cycle(checks.SeverityHigh, 1, true)
+	cycle(checks.SeverityMedium, 1, false)
+	cfg.Overrides.Risks = nil
+	cycle(checks.SeverityMedium, 2, true)
+}

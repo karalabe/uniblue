@@ -121,6 +121,13 @@ type Exposure struct {
 
 // Action describes a single proposed change and its marginal value in queue order.
 type Action struct {
+	// OverrideID identifies the decision that drifted and returned this action to the queue.
+	OverrideID string `json:"override_id,omitempty"`
+	// DriftReasons explains which observations changed since the decision.
+	DriftReasons []string `json:"drift_reasons,omitempty"`
+	// ExposureScope records the widest policy-level entry scope ("lan", "iot",
+	// "physical", "guest", "wan-restricted", or "wan") reaching this action.
+	ExposureScope string `json:"exposure_scope,omitempty"`
 	// ID identifies the control independently of scan order.
 	ID string `json:"id"`
 	// Title describes the change in everyday language.
@@ -182,8 +189,24 @@ type ClientEgress struct {
 	Reason string `json:"reason"`
 }
 
+// SuppressedAction preserves a queued remedy and the decision that silenced it.
+type SuppressedAction struct {
+	// Action is the remedy as ranked before suppression.
+	Action Action `json:"action"`
+	// OverrideID identifies the covering decision when a single rule accounts for the remedy.
+	OverrideID string `json:"override_id"`
+	// Disposition records whether the risk was accepted or judged a false positive.
+	Disposition string `json:"disposition"`
+	// Source identifies the owner of the decision.
+	Source string `json:"source"`
+	// Reason is the operator's explanation.
+	Reason string `json:"reason,omitempty"`
+}
+
 // Report contains the deterministic result of evaluating a single scan.
 type Report struct {
+	// SuppressedActions lists remedies covered by active risk overrides.
+	SuppressedActions []SuppressedAction `json:"suppressed_actions,omitempty"`
 	// Exposures records reachable consequences and network boundary assessments.
 	Exposures []Exposure `json:"exposures"`
 	// Actions orders changes by their additional benefit after earlier changes.

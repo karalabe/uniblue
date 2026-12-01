@@ -1480,11 +1480,11 @@ func TestSimulationConditionalGrants(t *testing.T) {
 		{Client: dst, CheckID: "UB-2026-0022", Port: 51826},
 		{Client: dst, CheckID: "UB-2026-0063", Title: "Unauthenticated Roku External Control Protocol (ECP)", Port: 8060},
 	}
-	want := map[string]bool{
-		"Conditional control (Zehnder ComfoConnect) - tcp/56747": true,
-		"Conditional control (IPMI) - udp/623":                   true,
-		"Conditional control (MegaRAC) - tcp/443":                true,
-		"Conditional control (Roku ECP) - tcp/8060":              true,
+	want := map[string]string{
+		"Conditional control (Zehnder ComfoConnect) - tcp/56747": "act:check:UB-2026-0039:service:56747",
+		"Conditional control (IPMI) - udp/623":                   "act:check:UB-0019:service:623:udp",
+		"Conditional control (MegaRAC) - tcp/443":                "act:check:UB-2026-0001:service:443",
+		"Conditional control (Roku ECP) - tcp/8060":              "act:check:UB-2026-0063:service:8060",
 	}
 	r := Evaluate(in)
 	if !slices.ContainsFunc(r.Simulation.Edges, func(e SimEdge) bool {
@@ -1498,7 +1498,7 @@ func TestSimulationConditionalGrants(t *testing.T) {
 		if e.From != src.ID || e.To != dst.ID || e.Tier == "pivot" {
 			continue
 		}
-		if e.Tier != "likely" || !want[e.Label] || !slices.Equal(e.CutIDs, []string{boundary}) {
+		if e.Tier != "likely" || !slices.Equal(e.RiskIDs, []string{want[e.Label]}) || !slices.Equal(e.CutIDs, []string{boundary}) {
 			t.Errorf("unexpected conditional path: %+v", e)
 		}
 		delete(want, e.Label)
@@ -1652,7 +1652,14 @@ func TestSimulationPotentialCVEs(t *testing.T) {
 					if strings.Contains(e.Label, "(OpenSSH)") {
 						tier = "likely"
 					}
-					if e.Tier != tier {
+					ids := []string{"act:patch-product:hp-laserjet-m453:" + dst.ID}
+					switch {
+					case strings.Contains(e.Label, "(OpenSSH)"):
+						ids = []string{"act:patch-product:openssh:" + web.ID, "act:patch:CVE-ssh:" + web.ID}
+					case strings.Contains(e.Label, "(Nginx)"):
+						ids = []string{"act:patch-product:nginx:" + web.ID, "act:patch:CVE-web:" + web.ID}
+					}
+					if e.Tier != tier || !slices.Equal(e.RiskIDs, ids) {
 						t.Fatal(e)
 					}
 					got = append(got, e.Label)
@@ -2689,5 +2696,35 @@ func TestApprovedVLANInternetCut(t *testing.T) {
 	}
 	if a := action(t, r, "act:vlan-egress:Lab->internet"); len(a.BreaksApproved) != 0 {
 		t.Fatalf("workflows on another VLAN: %+v", a)
+	}
+}
+
+// TestDispositionTraversal exercises competing evidence for the same destination.
+func TestDispositionTraversal(t *testing.T) {
+	s := Simulation{
+		Nodes: []SimNode{{ID: "src"}, {ID: "dst", LocalExposure: "Local LAN", EntryExposure: "WAN TCP/443"}, {ID: "peer"}},
+		Edges: []SimEdge{
+			{From: "src", To: "dst", Tier: "likely", RiskIDs: []string{"accepted"}},
+			{From: "src", To: "dst", Tier: "likely", Label: "independent"},
+			{From: "dst", To: "peer", Tier: "likely", CutIDs: []string{"also-accepted", "accepted"}, RiskIDs: []string{"accepted"}},
+			{From: "internet", To: "dst", Tier: "wan", Label: "WAN TCP/443", CutIDs: []string{"accepted", "excluded"}},
+			{From: "src", To: "peer", Tier: "takeover", RiskIDs: []string{"excluded"}},
+		},
+	}
+	s.ApplyRiskDispositions(func(id string) (string, string) {
+		if id == "excluded" {
+			return "false_positive", id
+		}
+		return "accept", id
+	})
+	host, ok := s.SimulateHost("src", ModeRealistic, nil)
+	if !ok || len(host.Paths) != 2 || host.Paths[0].Label != "independent" || host.Paths[0].OverrideState != "" || host.Paths[0].Target.EntryExposure != "Local LAN" {
+		t.Fatalf("independent route or local entry lost: %+v", host)
+	}
+	if p := host.Paths[1]; p.Hop != 2 || p.OverrideState != "accepted" || !slices.Equal(p.OverrideIDs, []string{"accepted", "also-accepted"}) {
+		t.Fatalf("expected accepted second hop, got %+v", p)
+	}
+	if s.AcceptedEdgeCount != 2 || s.ExcludedFalsePositiveCount != 2 || !slices.Equal(s.ExcludedFalsePositiveIDs, []string{"excluded"}) || slices.Contains(host.RelevantFixes, "excluded") {
+		t.Fatalf("unexpected projected simulation: %+v", s)
 	}
 }

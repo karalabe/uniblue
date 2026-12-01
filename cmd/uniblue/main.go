@@ -154,7 +154,8 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 
-	cycle, err := executeCycle(ctx, cfg, checkList, nil, nil, !*noCVE)
+	prev, _ := risk.LoadState(cfg.State.Path)
+	cycle, err := executeCycle(ctx, cfg, checkList, nil, prev, !*noCVE)
 	if err != nil {
 		return err
 	}
@@ -163,17 +164,15 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		if !cfg.State.ExplicitPath {
 			warnLegacyCWDState(slog.New(slog.NewTextHandler(stderr, nil)), cfg.State.Path)
 		}
-		prev, _ := risk.LoadState(cfg.State.Path)
-		probedKeys := probedHostKeys(cycle.profiles)
-		st := risk.BuildStateWithPrev(prev, cycle.snap, cycle.report, cycle.netCfg, probedKeys)
-		_, _, _, st.Actions, st.ActionLastSeen, st.ActionPeakAt, st.CarriedActions, st.ActionAssets, st.KnownClientIPs = risk.ComputeActionDiff(prev, cycle.snap, server.ActionAlertsFromBlast(cycle.blast.Actions), probedKeys, cycle.cveLoaded)
+		var diff risk.Diff
+		st := buildCycleState(prev, cycle.snap, cycle.report, cycle, &diff)
 		if err := risk.SaveState(cfg.State.Path, st); err != nil {
 			return err
 		}
 	}
 
 	if *jsonOut {
-		return writeJSON(stdout, map[string]any{
+		out := map[string]any{
 			"report":           cycle.report,
 			"blast":            cycle.blast,
 			"profiles":         cycle.profiles,
@@ -181,7 +180,11 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			"cve_correlated":   cycle.cveLoaded,
 			"exact_cves":       cycle.exactCVEs,
 			"potential_cves":   cycle.potentialCVEs,
-		})
+		}
+		if len(cycle.riskEval.Rules) > 0 {
+			out["risk_overrides"] = cycle.riskEval
+		}
+		return writeJSON(stdout, out)
 	}
 	printReport(stdout, cycle.snap, cycle.report, cycle.blast, cycle.profiles, cycle.exactCVEs, cycle.potentialCVEs, cycle.cveLoaded)
 	printLocalSSHKeyAudit(stdout, cycle.profiles)
@@ -286,6 +289,9 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		fmt.Fprintln(stderr, msg)
 	}
 	result := blast.Evaluate(in)
+	overrides.ApplyRisks(&result, prev, overrides.EvaluateInput{
+		Merged: merged, Snapshot: snap, Profiles: profiles, Findings: findings, Report: base, CVEMatches: in.CVEMatches,
+	})
 	if *asJSON {
 		return writeJSON(stdout, result)
 	}
@@ -442,11 +448,50 @@ func humanPriority(a blast.Action) string {
 	}
 }
 
+// printOverrideSummary counts dispositions in the displayed action queue.
+func printOverrideSummary(w io.Writer, r blast.Report, graph bool) {
+	var accepted, falsePos, drifted, acceptedEdges, excluded int
+	for _, row := range r.SuppressedActions {
+		if row.Disposition == string(overrides.DispositionFalsePositive) {
+			falsePos++
+		} else {
+			accepted++
+		}
+	}
+	for _, a := range r.Actions {
+		if a.OverrideID != "" {
+			drifted++
+		}
+	}
+	if graph && r.Simulation != nil {
+		acceptedEdges, excluded = r.Simulation.AcceptedEdgeCount, r.Simulation.ExcludedFalsePositiveCount
+	}
+	if accepted+falsePos+drifted+acceptedEdges+excluded > 0 {
+		fmt.Fprintf(w, "Risk overrides: %d accepted, %d false positive, %d drifted", accepted, falsePos, drifted)
+		if graph {
+			if acceptedEdges > 0 {
+				fmt.Fprintf(w, ", %d accepted Blast edges", acceptedEdges)
+			}
+			fmt.Fprintf(w, ", %d excluded Blast edges", excluded)
+		}
+		fmt.Fprintln(w)
+	}
+}
+
+// actionTitle keeps the reason for re-escalation beside the ranked remedy.
+func actionTitle(a blast.Action) string {
+	if a.OverrideID != "" {
+		return "[DRIFTED] " + a.Title + " - " + strings.Join(a.DriftReasons, ". ")
+	}
+	return a.Title
+}
+
 // printBlast formats the counterfactual exposure report: a top-3 summary of
 // highest-impact changes, each action lane capped at 5 rows (pointing to -json
 // for the full list), and the Device internet access (r.Cloud) egress section.
 func printBlast(w io.Writer, r blast.Report) {
 	fmt.Fprintln(w, "Network exposure review")
+	printOverrideSummary(w, r, true)
 	var top []blast.Action
 	for _, a := range r.Actions {
 		if a.HighestTierReduced == "" {
@@ -465,9 +510,9 @@ func printBlast(w io.Writer, r blast.Report) {
 				hp = " [frequently targeted]"
 			}
 			if len(a.Benefits) > 0 {
-				fmt.Fprintf(w, "  %-6s  %s%s (helps protect %s)\n", humanPriority(a), a.Title, hp, strings.Join(a.Benefits, ", "))
+				fmt.Fprintf(w, "  %-6s  %s%s (helps protect %s)\n", humanPriority(a), actionTitle(a), hp, strings.Join(a.Benefits, ", "))
 			} else {
-				fmt.Fprintf(w, "  %-6s  %s%s\n", humanPriority(a), a.Title, hp)
+				fmt.Fprintf(w, "  %-6s  %s%s\n", humanPriority(a), actionTitle(a), hp)
 			}
 		}
 	}
@@ -478,7 +523,7 @@ func printBlast(w io.Writer, r blast.Report) {
 		fmt.Fprintf(w, "\n%s\n", group.name)
 		items := summaryLaneActions(r.Actions, group.lane)
 		for _, a := range items[:min(5, len(items))] {
-			fmt.Fprintf(w, "  [%s] %s", humanPriority(a), a.Title)
+			fmt.Fprintf(w, "  [%s] %s", humanPriority(a), actionTitle(a))
 			if a.HighProfile {
 				fmt.Fprint(w, " [frequently targeted]")
 			}
@@ -693,10 +738,7 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 	}
 	probedKeys := probedHostKeys(cycle.profiles)
 	diff := risk.ComputeDiffWithProbed(w.prevState, snap, report, cycle.netCfg, probedKeys)
-	nextState := risk.BuildStateWithPrev(w.prevState, snap, report, cycle.netCfg, probedKeys)
-	if cycle.blast != nil {
-		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = server.ApplyBlastActionsToDiff(&diff, w.prevState, snap, *cycle.blast, probedKeys, nil, cycle.cveLoaded)
-	}
+	nextState := buildCycleState(w.prevState, snap, report, cycle, &diff)
 	w.logger.Info("scan cycle complete",
 		"new_actions", len(diff.NewActions),
 		"escalated_actions", len(diff.EscalatedActions),
@@ -1216,9 +1258,27 @@ func reportUnevaluableCheckHints(stderr io.Writer, list []*checks.Check, target 
 	}
 }
 
+// buildCycleState prepares the next persisted scan baseline for both
+// `uniblue scan -save-state` and `uniblue watch`, suppressing overridden keys
+// and retaining risk override baselines alongside Blast action history.
+func buildCycleState(prev *risk.State, snap *unifi.Snapshot, report risk.Report, cycle *scanResult, diff *risk.Diff) *risk.State {
+	probedKeys := probedHostKeys(cycle.profiles)
+	nextState := risk.BuildStateWithPrev(prev, snap, report, cycle.netCfg, probedKeys)
+	if cycle.riskEval != nil {
+		cycle.riskEval.SuppressDiff(diff, nextState, snap)
+		nextState.RiskOverrideBaselines = cycle.riskEval.NextBaselines
+	}
+	if cycle.blast != nil {
+		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = server.ApplyBlastActionsToDiff(diff, prev, snap, *cycle.blast, probedKeys, diff.NewCVEs, cycle.cveLoaded)
+	}
+	return nextState
+}
+
 // A scanResult keeps the evaluated snapshot and its effective configuration
 // together so reporting, notifications, and baseline updates use the same rules.
 type scanResult struct {
+	merged        overrides.Merged
+	riskEval      *overrides.RiskEvaluation
 	snap          *unifi.Snapshot
 	netCfg        config.NetworkConfig
 	profiles      []probe.HostProfile
@@ -1273,9 +1333,6 @@ var watchAuditedSSHHostKeys = new(probe.SSHKeyAuditCache)
 // executeCycle evaluates findings and blast radius from one snapshot and one
 // set of overrides, preserving unavailable telemetry from the previous scan.
 func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.Check, prevSnap *unifi.Snapshot, prev *risk.State, includeCVE bool) (*scanResult, error) {
-	if prev == nil {
-		prev, _ = risk.LoadState(cfg.State.Path)
-	}
 	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -1349,8 +1406,11 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	}
 	blastProfiles := server.AppendDeviceChildProfiles(snap, profiles, devChildren)
 	blastRep, _ := server.EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, checkList, rawCVEMatches, targetSignals, ctrlHost)
+	riskEval := overrides.ApplyRisks(&blastRep, prev, overrides.EvaluateInput{
+		Merged: merged, Snapshot: snap, Profiles: blastProfiles, Findings: rawFindings, Report: report, CVEMatches: rawCVEMatches,
+	})
 	return &scanResult{
-		snap: snap, netCfg: netCfg, profiles: profiles, report: report, blast: &blastRep,
+		snap: snap, netCfg: netCfg, profiles: profiles, report: report, blast: &blastRep, merged: merged, riskEval: riskEval,
 		exactCVEs: exactCVEs, potentialCVEs: potentialCVEs, cveLoaded: cveLoaded,
 	}, nil
 }
@@ -1637,7 +1697,7 @@ func summaryLaneActions(actions []blast.Action, lane blast.Lane) []blast.Action 
 	}
 	var items []blast.Action
 	for _, a := range actions {
-		if a.Lane == lane && (a.HighestTierReduced != "" || !bundled[a.ID]) {
+		if a.Lane == lane && (a.HighestTierReduced != "" || a.OverrideID != "" || !bundled[a.ID]) {
 			items = append(items, a)
 		}
 	}
@@ -1648,6 +1708,7 @@ func summaryLaneActions(actions []blast.Action, lane blast.Lane) []blast.Action 
 // top of `uniblue scan` while keeping all detailed check sections intact below.
 func printActionQueueSummary(w io.Writer, r blast.Report) {
 	fmt.Fprintln(w, "0. Recommended Action Queue (highest-impact changes first):")
+	printOverrideSummary(w, r, false)
 	for _, group := range []struct {
 		lane  blast.Lane
 		title string
@@ -1670,7 +1731,7 @@ func printActionQueueSummary(w io.Writer, r blast.Report) {
 			if a.HighProfile {
 				extra += " [frequently targeted]"
 			}
-			fmt.Fprintf(w, "    %s %s%s\n", prefix, a.Title, extra)
+			fmt.Fprintf(w, "    %s %s%s\n", prefix, actionTitle(a), extra)
 			if len(a.BreaksApproved) > 0 {
 				fmt.Fprintf(w, "      Note: would interrupt approved path(s): %s.\n", strings.Join(a.BreaksApproved, ", "))
 			}
@@ -1689,7 +1750,7 @@ func printReport(w io.Writer, snap *unifi.Snapshot, report risk.Report, blastRep
 	fmt.Fprintf(w, "UniBlue Security Summary | Site: %s (%s) | Clients: %d | UniFi Gear: %d | Networks: %d\n\n",
 		snap.Site, snap.ControllerType, report.ClientCount, report.UniFiDeviceCount, len(snap.Networks))
 
-	if blastRep != nil && len(blastRep.Actions) > 0 {
+	if blastRep != nil && (len(blastRep.Actions) > 0 || len(blastRep.SuppressedActions) > 0) {
 		printActionQueueSummary(w, *blastRep)
 		fmt.Fprintln(w)
 	}
@@ -2631,6 +2692,10 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		}
 		blastProfiles := server.AppendDeviceChildProfiles(snap, profiles, devChildren)
 		blastRep, infraReps := server.EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, checkList, exportCVEs, exportSignals, ctrlHost)
+		prev, _ := risk.LoadState(cfg.State.Path)
+		overrides.ApplyRisks(&blastRep, prev, overrides.EvaluateInput{
+			Merged: merged, Snapshot: snap, Profiles: blastProfiles, Findings: rawFindings, Report: report, CVEMatches: exportCVEs,
+		})
 		server.AttachBlast(viewModel, blastRep, infraReps)
 		stateSnap := server.StateSnapshot{
 			StartedAt:      now,
@@ -2666,6 +2731,9 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	// Print a compact terminal topology placement summary when -out is omitted.
 	fmt.Fprintf(stdout, "UniFi Topology | Site: %s | VLANs: %d | Clients: %d | Devices: %d\n\n",
 		model.Site, len(model.VLANs), model.ClientCount, model.DeviceCount)
+	if len(merged.Risks)+len(merged.PhysicalLocations)+len(merged.ProbeOptOuts)+len(merged.AssetTiers) > 0 {
+		fmt.Fprintf(stdout, "Overrides: %d risk, %d physical location, %d probe opt-out, %d asset tier\n", len(merged.Risks), len(merged.PhysicalLocations), len(merged.ProbeOptOuts), len(merged.AssetTiers))
+	}
 	for _, vg := range model.VLANs {
 		fmt.Fprintf(stdout, "%s (VLAN %s · %s · zone=%s · %d client(s))\n",
 			vg.Name, vg.VLAN, vg.Subnet, vg.ZoneName, len(vg.Clients))

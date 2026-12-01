@@ -187,6 +187,49 @@ func (g *graph) rank(states [][]uint8) []Action {
 	}
 	cuts := make([]bool, len(g.actions))
 	byRoot, notices := g.activeByRoot(states, cuts)
+	// Derive policy-only exposure scopes by re-solving AssumeBreach without
+	// ephemeral same-LAN appliance starts, so sleeping IoT/printer devices on an
+	// ordinary LAN do not flap an accepted risk between "lan" and "iot".
+	policyByRoot := byRoot
+	for r, s := range starts {
+		if s.entry != AssumeBreach {
+			continue
+		}
+		dist := make([]uint8, len(g.facts))
+		g.solveRootMode(g.roots[r], cuts, dist, make([]int, 0, len(g.facts)), true)
+		row := make([]bool, len(g.actions))
+		for n, d := range dist {
+			if d >= unknown {
+				continue
+			}
+			for _, e := range g.edges[n] {
+				if !e.ephemeralStart && e.level < unknown && !cuts[e.cut] && !cuts[e.bundle] && !cuts[e.tagCut] {
+					row[e.cut] = true
+					row[e.bundle] = true
+					row[e.tagCut] = true
+				}
+			}
+		}
+		policyByRoot[r] = row
+	}
+	entryScope := func(entry Entry) string {
+		switch entry {
+		case Internet:
+			return "wan"
+		case InternetSource:
+			return "wan-restricted"
+		case WiFi:
+			return "guest"
+		case Physical:
+			return "physical"
+		case AssumeBreach:
+			return "iot"
+		case TrustedLAN:
+			return "lan"
+		default:
+			return ""
+		}
+	}
 	var remaining, verify []int
 	for i := 1; i < len(g.actions); i++ {
 		if g.actions[i].Lane == LaneVerify {
@@ -200,7 +243,9 @@ func (g *graph) rank(states [][]uint8) []Action {
 		for r := range byRoot {
 			if byRoot[r][i] {
 				touched = true
-				break
+			}
+			if policyByRoot[r][i] && g.actions[i].ExposureScope == "" {
+				g.actions[i].ExposureScope = entryScope(starts[r].entry)
 			}
 		}
 		if touched {

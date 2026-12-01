@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/karalabe/uniblue/internal/checks"
@@ -53,6 +54,12 @@ type SimNode struct {
 
 // SimEdge describes a potential route between assets.
 type SimEdge struct {
+	// RiskIDs identifies underlying evidence that has no counterfactual cut.
+	RiskIDs []string `json:"risk_ids,omitempty"`
+	// OverrideState is "accepted" when an operator accepted the risk on this edge.
+	OverrideState string `json:"override_state,omitempty"`
+	// OverrideIDs identifies the decisions covering this edge.
+	OverrideIDs []string `json:"override_ids,omitempty"`
 	// From identifies the source asset or the internet.
 	From string `json:"from"`
 	// To identifies the destination asset.
@@ -71,6 +78,12 @@ type SimEdge struct {
 
 // Simulation contains the policy graph shared by the live and offline dashboards.
 type Simulation struct {
+	// AcceptedEdgeCount counts traversable edges covered by an accept decision.
+	AcceptedEdgeCount int `json:"accepted_edge_count,omitempty"`
+	// ExcludedFalsePositiveCount counts routes removed from traversal.
+	ExcludedFalsePositiveCount int `json:"excluded_false_positive_count,omitempty"`
+	// ExcludedFalsePositiveIDs identifies the decisions that removed those routes.
+	ExcludedFalsePositiveIDs []string `json:"excluded_false_positive_ids,omitempty"`
 	// PolicyCount counts the policies, ACLs and forwards in the snapshot.
 	PolicyCount int `json:"policy_count"`
 	// InventoryCount includes assets outside the interactive map's size limit.
@@ -107,6 +120,10 @@ func ParseSimulationMode(raw string) (SimulationMode, error) {
 
 // HostBlastPath describes the last edge of a shortest path from Patient Zero.
 type HostBlastPath struct {
+	// OverrideState is "accepted" when an operator accepted the risk on this edge.
+	OverrideState string `json:"override_state,omitempty"`
+	// OverrideIDs identifies the decisions covering this edge.
+	OverrideIDs []string `json:"override_ids,omitempty"`
 	// Target is the peer reached by this edge.
 	Target SimNode `json:"target"`
 	// From identifies the predecessor on the path.
@@ -193,7 +210,8 @@ func (s *Simulation) hostGraph(indices map[string]int, mode SimulationMode, cuts
 		route := &rows[from][to]
 		if strings.HasPrefix(e.Tier, "unknown") {
 			route.unknown = true
-		} else if route.edge == nil || rank[e.Tier] < rank[route.edge.Tier] {
+		} else if route.edge == nil || rank[e.Tier] < rank[route.edge.Tier] ||
+			e.Tier == route.edge.Tier && e.OverrideState == "" && route.edge.OverrideState != "" {
 			route.edge = e
 		}
 	}
@@ -300,6 +318,7 @@ func (s *Simulation) SimulateHost(hostID string, mode SimulationMode, appliedCut
 		from := indices[e.From]
 		hops[to] = hops[from] + 1
 		path := HostBlastPath{Target: n, From: e.From, FromName: s.Nodes[from].Name, Hop: hops[to],
+			OverrideState: e.OverrideState, OverrideIDs: slices.Clone(e.OverrideIDs),
 			Tier: e.Tier, Label: e.Label, Via: e.Via, TerminalL2: e.Tier == "l2", CutIDs: e.CutIDs}
 		result.Paths = append(result.Paths, path)
 		if n.Tier == "high" || n.Tier == "crown" {
@@ -354,7 +373,7 @@ type simListener struct {
 }
 
 // add preserves parallel remedies until the operator applies a hypothetical fix.
-func (listeners simListenerIndex) add(s socket, tier, label string, sameNetwork bool, cuts ...string) {
+func (listeners simListenerIndex) add(s socket, tier, label string, sameNetwork bool, riskIDs []string, cuts ...string) {
 	if s.host == "" || s.ip == "" || s.port <= 0 || s.port > 65535 {
 		return
 	}
@@ -362,7 +381,7 @@ func (listeners simListenerIndex) add(s socket, tier, label string, sameNetwork 
 		listeners[s.host] = make(map[socket][]simListener)
 	}
 	listeners[s.host][s] = append(listeners[s.host][s], simListener{
-		edge:        SimEdge{To: s.host, Tier: tier, Label: label + " - " + serviceName(s.proto, s.port), CutIDs: cuts},
+		edge:        SimEdge{To: s.host, Tier: tier, Label: label + " - " + serviceName(s.proto, s.port), CutIDs: cuts, RiskIDs: riskIDs},
 		sameNetwork: sameNetwork,
 	})
 }
@@ -447,7 +466,11 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 		product string
 		tier    string
 	}
-	critical := map[witness]bool{}
+	type advisories struct {
+		critical bool
+		ids      map[string]bool
+	}
+	witnesses := map[witness]advisories{}
 	disruptionOnly := map[string]bool{}
 	for _, m := range b.CVEMatches {
 		if m.ClientOnly {
@@ -500,18 +523,34 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 		}
 		for _, s := range sockets {
 			key := witness{s, m.Product.Label, tier}
-			critical[key] = critical[key] || r.Severity >= checks.SeverityCritical
+			a := witnesses[key]
+			if a.ids == nil {
+				a.ids = make(map[string]bool)
+			}
+			a.critical = a.critical || r.Severity >= checks.SeverityCritical
+			a.ids[r.ID] = true
+			witnesses[key] = a
 		}
 	}
-	for key, isCritical := range critical {
+	for key, a := range witnesses {
 		label := "Potential critical CVEs"
-		if !isCritical {
+		if !a.critical {
 			label = "Potential known-exploited CVEs"
 		}
 		if key.product != "" {
 			label += " (" + key.product + ")"
 		}
-		listeners.add(key.socket, key.tier, label, false)
+		var riskIDs []string
+		if slug := ProductSlug(key.product); slug != "" {
+			riskIDs = append(riskIDs, "act:patch-product:"+slug+":"+key.socket.host)
+		}
+		// A single advisory cannot dismiss a route supported by other advisories.
+		if len(a.ids) == 1 {
+			for id := range a.ids {
+				riskIDs = append(riskIDs, "act:patch:"+id+":"+key.socket.host)
+			}
+		}
+		listeners.add(key.socket, key.tier, label, false, riskIDs)
 	}
 	return disruptionOnly
 }
@@ -547,9 +586,9 @@ func (b *builder) simListeners() simListenerIndex {
 				s := socket{host, address(ip), "tcp", ssh.Port}
 				switch {
 				case slices.Contains(ssh.AuthMethods, "password"):
-					out.add(s, "likely", "SSH password auth", false)
+					out.add(s, "likely", "SSH password auth", false, nil)
 				case slices.Contains(ssh.AuthMethods, "keyboard-interactive"):
-					out.add(s, "likely", "SSH interactive auth", false)
+					out.add(s, "likely", "SSH interactive auth", false, nil)
 				}
 			}
 		}
@@ -602,7 +641,15 @@ func (b *builder) simListeners() simListenerIndex {
 				if e.bundle != 0 {
 					cuts = append(cuts, b.actions[e.bundle].ID)
 				}
-				out.add(s, tier, label, e.sameNetwork, cuts...)
+				var riskIDs []string
+				if e.cut == 0 && e.finding != 0 {
+					id := "act:check:" + b.Findings[e.finding-1].CheckID + ":" + s.host + ":" + strconv.Itoa(s.port)
+					if s.proto != "tcp" {
+						id += ":" + s.proto
+					}
+					riskIDs = []string{id}
+				}
+				out.add(s, tier, label, e.sameNetwork, riskIDs, cuts...)
 			}
 		}
 	}
@@ -611,13 +658,13 @@ func (b *builder) simListeners() simListenerIndex {
 	for s := range observed {
 		switch s.port {
 		case 22, 80, 443, 445, 623, 3389, 5900, 8006, 8443:
-			out.add(s, "pivot", "Management service", false)
+			out.add(s, "pivot", "Management service", false, nil)
 		}
 	}
 	for _, d := range b.Snapshot.Devices {
 		if b.Oracle.DeviceClient(d).NetworkID == risk.GatewayNetworkID {
 			for _, port := range []int{22, 443} {
-				out.add(socket{canonicalMAC(d.MAC), address(d.IP), "tcp", port}, "pivot", "Management service", false)
+				out.add(socket{canonicalMAC(d.MAC), address(d.IP), "tcp", port}, "pivot", "Management service", false, nil)
 			}
 		}
 	}
@@ -882,12 +929,13 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 		}
 	}
 	add := func(src attachment, pos risk.Position, dstID string, cell risk.IsolationCell, e SimEdge) {
+		e.RiskIDs = slices.Clone(e.RiskIDs)
 		if cell.Effective == "unknown" {
 			tier := "unknown"
 			if e.Tier == "takeover" || e.Tier == "likely" {
 				tier = "unknown-" + e.Tier
 			}
-			sim.Edges = append(sim.Edges, SimEdge{From: src.host, To: e.To, Tier: tier, Label: "Reachability unverified", Via: cell.MissingInput, CutIDs: slices.Clone(e.CutIDs)})
+			sim.Edges = append(sim.Edges, SimEdge{From: src.host, To: e.To, Tier: tier, Label: "Reachability unverified", Via: cell.MissingInput, CutIDs: slices.Clone(e.CutIDs), RiskIDs: e.RiskIDs})
 			return
 		}
 		if cell.Effective != "allow" {
@@ -963,7 +1011,7 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 			label = compareWANLabels(a.Label, b.Label)
 		}
 		return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.To, b.To), cmp.Compare(a.Tier, b.Tier),
-			label, slices.Compare(a.CutIDs, b.CutIDs), cmp.Compare(a.Via, b.Via))
+			label, slices.Compare(a.CutIDs, b.CutIDs), slices.Compare(a.RiskIDs, b.RiskIDs), cmp.Compare(a.Via, b.Via))
 	}
 	slices.SortFunc(sim.Edges, compare)
 	sim.Edges = slices.CompactFunc(sim.Edges, func(a, b SimEdge) bool { return compare(a, b) == 0 })
@@ -976,4 +1024,48 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 		}
 	}
 	return sim
+}
+
+// ApplyRiskDispositions projects active decisions onto a freshly evaluated graph.
+// False positives remove a route even when another decision accepts it.
+func (s *Simulation) ApplyRiskDispositions(lookup func(actionID string) (disposition, overrideID string)) {
+	wan := make(map[string]string)
+	excluded := make(map[string]bool)
+	s.AcceptedEdgeCount, s.ExcludedFalsePositiveCount = 0, 0
+	edges := s.Edges[:0]
+	for _, e := range s.Edges {
+		var accepted []string
+		remove := false
+		for _, ids := range [][]string{e.CutIDs, e.RiskIDs} {
+			for _, id := range ids {
+				switch disposition, rule := lookup(id); disposition {
+				case "false_positive":
+					excluded[rule] = true
+					remove = true
+				case "accept":
+					accepted = append(accepted, rule)
+				}
+			}
+		}
+		if remove {
+			s.ExcludedFalsePositiveCount++
+			continue
+		}
+		e.OverrideState, e.OverrideIDs = "", nil
+		if len(accepted) > 0 {
+			slices.Sort(accepted)
+			e.OverrideState, e.OverrideIDs = "accepted", slices.Compact(accepted)
+			s.AcceptedEdgeCount++
+		}
+		if e.Tier == "wan" && (wan[e.To] == "" || compareWANLabels(e.Label, wan[e.To]) < 0) {
+			wan[e.To] = e.Label
+		}
+		edges = append(edges, e)
+	}
+	clear(s.Edges[len(edges):])
+	s.Edges = edges
+	s.ExcludedFalsePositiveIDs = sortedKeys(excluded)
+	for i, n := range s.Nodes {
+		s.Nodes[i].EntryExposure = cmp.Or(wan[n.ID], n.LocalExposure)
+	}
 }
