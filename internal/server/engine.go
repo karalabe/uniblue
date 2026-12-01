@@ -1544,25 +1544,23 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	if cl.PrimaryIP() == "" {
 		return
 	}
-	if isClientExcluded(cl, e.cfg.Network.ExcludedSet()) {
-		return
-	}
 
 	e.activeScans.Add(1)
 	defer e.activeScans.Add(-1)
 
 	e.mu.RLock()
-	hints := e.snap.PortHintsByIP()
-	sitePrefixes := snapshotSubnets(e.snap)
+	snap := e.snap
+	hints := snap.PortHintsByIP()
+	sitePrefixes := snapshotSubnets(snap)
 	var prevSSHKeys map[string]string
 	if e.prevRiskState != nil {
 		prevSSHKeys = e.prevRiskState.SSHHostKeys
 	}
 	var devices []unifi.Device
-	if e.snap != nil {
-		devices = e.snap.Devices
+	if snap != nil {
+		devices = snap.Devices
 	}
-	reflectorIPs := snapshotReflectorIPs(e.snap)
+	reflectorIPs := snapshotReflectorIPs(snap)
 	cacheTTL := e.opts.ReconcileInterval
 	if cacheTTL <= 0 {
 		cacheTTL = 30 * time.Minute
@@ -1573,7 +1571,13 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	}
 	e.mu.RUnlock()
 
-	fp := probe.NewFingerprinter(e.scanPorts, 1, e.cfg.Scan.Timeout, e.cfg.Network.ExcludedSet())
+	netCfg, merged := e.effectiveNetworkConfig(snap)
+	excluded := netCfg.ExcludedSet()
+	if isClientExcluded(cl, excluded) {
+		return
+	}
+	fp := probe.NewFingerprinter(e.scanPorts, 1, e.cfg.Scan.Timeout, excluded)
+	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
 	if err := fp.SetSSHKeyAudit(e.cfg.Scan.SSHKeyAudit); err != nil {
 		e.logger.Warn("ssh key audit disabled due to key load error", "err", err)
 	}
@@ -1601,7 +1605,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	}
 	hp := profiles[0]
 	enrichedSingle := []probe.HostProfile{hp.Clone()}
-	attachConfiguredEnrichments(nil, enrichedSingle, e.cfg.Network)
+	attachConfiguredEnrichments(nil, enrichedSingle, netCfg)
 	runner := checks.NewRunner(e.checkList, 1)
 	hostCheckFindings := runner.RunHost(ctx, enrichedSingle[0])
 
@@ -1909,12 +1913,13 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	}
 	observedAt := time.Now().UTC()
 	preserveUnavailableTelemetry(prevSnapHint, snap)
-	netCfg, _ := e.effectiveNetworkConfig(snap)
+	netCfg, merged := e.effectiveNetworkConfig(snap)
 	currPorts := snapshotPortStates(snap, netCfg)
 	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 	totalClients := len(snap.Clients)
 
 	fp := probe.NewFingerprinter(e.scanPorts, e.cfg.Scan.Concurrency, e.cfg.Scan.Timeout, netCfg.ExcludedSet())
+	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
 	if err := fp.SetSSHKeyAudit(e.cfg.Scan.SSHKeyAudit); err != nil {
 		e.logger.Warn("ssh key audit disabled due to key load error", "err", err)
 	}

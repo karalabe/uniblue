@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/karalabe/uniblue/internal/config"
 	"github.com/praetorian-inc/nerva/pkg/plugins"
 	// Ensure Nerva's plugin registry is initialized when auditing coverage.
 	_ "github.com/praetorian-inc/nerva/pkg/scan"
@@ -51,6 +52,9 @@ type ServiceCoverageReport struct {
 
 	// ConnectOnlyPorts is the total count of open sink ports kept strictly connect-only (zero bytes written).
 	ConnectOnlyPorts int `json:"connect_only_ports,omitempty"`
+
+	// ProbeOptOutPorts counts distinct transport and port pairs with a probe restriction on each host.
+	ProbeOptOutPorts int `json:"probe_opt_out_ports,omitempty"`
 
 	// OutboundDependencies is the total count of external internet dependencies tracked separately from hosted services.
 	OutboundDependencies int `json:"outbound_dependencies"`
@@ -172,6 +176,15 @@ func ComputeServiceCoverage(profiles []HostProfile) ServiceCoverageReport {
 	}
 
 	for _, hp := range profiles {
+		if len(hp.ProbeOptOuts) > 0 {
+			optOutPorts := make(map[probePort]bool, len(hp.ProbeOptOuts))
+			for _, r := range hp.ProbeOptOuts {
+				if r.Port >= 1 && r.Port <= 65535 && config.ValidProbeOptOutMode(strings.ToLower(strings.TrimSpace(r.Mode))) {
+					optOutPorts[normalizedProbePort(r.Transport, r.Port)] = true
+				}
+			}
+			rep.ProbeOptOutPorts += len(optOutPorts)
+		}
 		rep.ConnectOnlyPorts += len(hp.ConnectOnlyPorts)
 		rep.OutboundDependencies += len(hp.OutboundDependencies)
 		// Default to "ipv4" when a host profile has no parseable primary IP so

@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -342,6 +344,79 @@ probe:
 	findings := NewRunner([]*Check{chk}, 2).RunAll(context.Background(), []probe.HostProfile{hp})
 	if len(findings) != 1 || findings[0].CheckID != "UB-HVAC-001" {
 		t.Fatalf("expected 1 finding for UB-HVAC-001, got %+v", findings)
+	}
+}
+
+// TestRunHostProbeOptOut checks active and passive checks on the same host,
+// including a TCP service whose verification also sends UDP traffic.
+func TestRunHostProbeOptOut(t *testing.T) {
+	var requests atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	first, second := httptest.NewServer(handler), httptest.NewServer(handler)
+	defer first.Close()
+	defer second.Close()
+	blocked, allowed := first.Listener.Addr().(*net.TCPAddr).Port, second.Listener.Addr().(*net.TCPAddr).Port
+	hp := probe.HostProfile{
+		Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{blocked, allowed},
+		ProbeOptOuts: []probe.ProbeOptOut{
+			{Transport: "tcp", Port: blocked, Mode: probe.ProbeOptOutSkipActiveProbe},
+			{Transport: "udp", Port: allowed, Mode: probe.ProbeOptOutSkipActiveProbe},
+		},
+	}
+	runner := NewRunner([]*Check{
+		{ID: "http", Preconditions: Preconditions{PortsAny: hp.OpenPorts}, Probe: ProbeSpec{Type: "http", Scheme: "http", Timeout: time.Second,
+			HTTPStepSpec: HTTPStepSpec{Method: "GET", Path: "/", Match: MatchSpec{Status: []int{200}}}}},
+		{ID: "comfo", Probe: ProbeSpec{Type: "comfoconnect", Port: allowed, Timeout: time.Second}},
+		{ID: "passive", Preconditions: Preconditions{PortsAny: []int{blocked}}, Probe: ProbeSpec{Type: "observe"}},
+	}, 1)
+	got := runner.RunHost(t.Context(), hp)
+	if len(got) != 2 || got[0].CheckID != "http" || got[0].Port != allowed ||
+		got[1].CheckID != "passive" || got[1].Port != blocked || requests.Load() != 1 {
+		t.Fatalf("findings %+v, HTTP requests %d", got, requests.Load())
+	}
+}
+
+// TestDefaultUDPProbeOptOut exercises a check triggered without a precondition port.
+func TestDefaultUDPProbeOptOut(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:5683")
+	if errors.Is(err, syscall.EADDRINUSE) {
+		t.Skip("loopback CoAP port is in use")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	var requests atomic.Int32
+	go func() {
+		var b [512]byte
+		for {
+			n, addr, err := pc.ReadFrom(b[:])
+			if err != nil {
+				return
+			}
+			requests.Add(1)
+			if n >= 4 {
+				pc.WriteTo([]byte{0x60, 0x45, b[2], b[3]}, addr)
+			}
+		}
+	}()
+	r := NewRunner([]*Check{{ID: "coap", Probe: ProbeSpec{Type: "coap", Timeout: time.Second}}}, 1)
+	hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"},
+		ProbeOptOuts: []probe.ProbeOptOut{{Transport: "tcp", Port: 5683, Mode: probe.ProbeOptOutSkipActiveProbe}}}
+	if got := r.RunHost(t.Context(), hp); len(got) != 1 || requests.Load() != 1 {
+		t.Fatalf("TCP opt-out suppressed UDP discovery: %+v, %d requests", got, requests.Load())
+	}
+	hp.ProbeOptOuts[0].Transport = "udp"
+	if got := r.RunHost(t.Context(), hp); len(got) != 0 || requests.Load() != 1 {
+		t.Fatalf("UDP opt-out allowed discovery: %+v, %d requests", got, requests.Load())
+	}
+	for pt := range probeCapabilities {
+		if pt != "observe" && isNonTCPProbe(pt) && defaultUDPProbePorts[pt] <= 0 {
+			t.Errorf("UDP probe type %q is missing a default port in defaultUDPProbePorts", pt)
+		}
 	}
 }
 

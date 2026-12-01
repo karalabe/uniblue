@@ -1064,9 +1064,37 @@ func TestSSDPFetchRefusesPublicRespondersUnlessAllowed(t *testing.T) {
 
 	// Explicit site subnet allows the fetch.
 	allowed := []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}
-	_ = fetchSSDPDescriptionsWithSubnets(context.Background(), client, hits, nil, nil, nil, allowed)
+	_ = fetchSSDPDescriptionsWithSubnets(context.Background(), client, hits, nil, nil, nil, allowed, nil)
 	if len(rt.reqs) != 1 || rt.reqs[0] != "http://203.0.113.7:8080/desc.xml" {
 		t.Fatalf("expected explicitly allowed subnet SSDP fetch to proceed, got %v", rt.reqs)
+	}
+}
+
+// TestSSDPProbeOptOut keeps announcements from target and infrastructure IPs
+// while fetching descriptions only on listeners that allow active probing.
+func TestSSDPProbeOptOut(t *testing.T) {
+	cl := unifi.Client{ID: "target", IP: "127.0.0.1", IPv6: []string{"0:0:0:0:0:0:0:1"}}
+	fp := NewFingerprinter(nil, 1, time.Second, nil)
+	fp.SetProbeOptOuts(func(client unifi.Client) []ProbeOptOut {
+		if client.ID == cl.ID || client.IP == "127.0.0.2" {
+			return []ProbeOptOut{{Port: 8080, Mode: ProbeOptOutSkipActiveProbe}}
+		}
+		return nil
+	})
+	skip := fp.skipActiveTCPForDiscovery([]unifi.Client{cl})
+	for _, tc := range []struct {
+		ip        string
+		port      int
+		wantFetch bool
+	}{{"127.0.0.1", 8080, false}, {"::1", 8080, false}, {"127.0.0.2", 8080, false}, {"127.0.0.1", 8000, true}} {
+		h := ssdpHit{ip: tc.ip, st: "upnp:rootdevice", server: "fixture",
+			location: "http://" + net.JoinHostPort(tc.ip, strconv.Itoa(tc.port)) + "/desc.xml"}
+		rt := new(recordingRoundTripper)
+		devs := fetchSSDPDescriptionsWithSubnets(t.Context(), &http.Client{Transport: rt}, []ssdpHit{h}, nil, nil, nil, nil, skip)[tc.ip]
+		if len(devs) != 1 || devs[0].ST != h.st || devs[0].Server != h.server || devs[0].Port != tc.port ||
+			(len(rt.reqs) > 0) != tc.wantFetch {
+			t.Errorf("%s: devices %+v, requests %v", h.location, devs, rt.reqs)
+		}
 	}
 }
 

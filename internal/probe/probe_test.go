@@ -79,6 +79,78 @@ func TestFingerprintHostAndExclusions(t *testing.T) {
 	}
 }
 
+// TestActiveProbeOptOut counts connections and bytes on a protected web port
+// while a second listener on the host completes normal TLS fingerprinting.
+func TestActiveProbeOptOut(t *testing.T) {
+	var ln net.Listener
+	// Prefer a port that normally gets a dedicated HTTP banner request.
+	for _, p := range []string{"8081", "8123", "8000", "8080", "0"} {
+		var err error
+		ln, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", p))
+		if err == nil {
+			break
+		}
+	}
+	if ln == nil {
+		t.Fatal("could not listen on loopback")
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	var connections, bytesRead int
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connections++
+			c.SetReadDeadline(time.Now().Add(time.Second))
+			var b [1]byte
+			n, _ := c.Read(b[:])
+			bytesRead += n
+			c.Close()
+		}
+	}()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	sibling := srv.Listener.Addr().(*net.TCPAddr).Port
+	fp := NewFingerprinter([]int{port, sibling}, 1, time.Second, nil)
+	fp.SetProbeOptOuts(func(unifi.Client) []ProbeOptOut {
+		return []ProbeOptOut{
+			{Transport: " UDP ", Port: port, Mode: ProbeOptOutSkipActiveProbe},
+			{Transport: " TCP ", Port: port, Mode: " SKIP-ACTIVE-PROBE "},
+			{Port: port, Mode: ProbeOptOutSkipSSHAuth},
+			{Port: sibling, Mode: "invalid"}, {Port: 65536, Mode: ProbeOptOutSkipActiveProbe},
+		}
+	})
+	hp := fp.FingerprintAll(t.Context(), []unifi.Client{{IP: "127.0.0.1"}})[0]
+	ln.Close()
+	<-done
+	if connections != 1 || bytesRead != 0 || !hp.HasPort(port) || len(hp.ConnectOnlyPorts) != 0 || len(hp.RawPrintPorts) != 0 {
+		t.Fatalf("protected port %d: connections %d, bytes %d, profile %+v", port, connections, bytesRead, hp)
+	}
+	if !slices.ContainsFunc(hp.Services, func(s Service) bool { return s.Port == sibling && s.TLS }) {
+		t.Fatalf("missing sibling TLS observation on port %d: %+v", sibling, hp.Services)
+	}
+	want := []ProbeOptOut{{"tcp", port, ProbeOptOutSkipActiveProbe}, {"udp", port, ProbeOptOutSkipActiveProbe}}
+	if !slices.Equal(hp.ProbeOptOuts, want) {
+		t.Fatalf("profile opt-outs = %+v, want %+v", hp.ProbeOptOuts, want)
+	}
+	clone := hp.Clone()
+	clone.ProbeOptOuts[0] = ProbeOptOut{"", port, ProbeOptOutSkipSSHAuth}
+	clone.ProbeOptOuts = append(clone.ProbeOptOuts, ProbeOptOut{" TCP ", port, ProbeOptOutSkipActiveProbe})
+	if !clone.IsActiveProbeOptedOut(" TcP ", port) || hp.ProbeOptOuts[0].Transport != "tcp" {
+		t.Fatal("cloned or duplicate restrictions changed the effective policy")
+	}
+	if coverage := ComputeServiceCoverage([]HostProfile{hp, clone}); coverage.ProbeOptOutPorts != 4 || coverage.ConnectOnlyPorts != 0 {
+		t.Fatalf("coverage counted duplicate restrictions or sink ports: %+v", coverage)
+	}
+}
+
 // TestShouldKeepNervaFindingFiltersSyntheticHTTPAnonAccess verifies that
 // Nerva's synthetic HTTP product-detection anon-access notices are dropped while
 // real protocol misconfigurations (such as SMBv1) are kept.
@@ -593,6 +665,139 @@ func TestSSHAuthDiscovery(t *testing.T) {
 		if none.Load() != int32(i+1) || other.Load() != 0 {
 			t.Fatalf("%s: none=%d other=%d", method, none.Load(), other.Load())
 		}
+	}
+}
+
+// TestSSHAuthOptOut checks both SSH discovery paths at the authentication handler.
+func TestSSHAuthOptOut(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const banner = "SSH-2.0-optout_fixture"
+	listen := func(requests *atomic.Int32) int {
+		t.Helper()
+		cfg := &ssh.ServerConfig{
+			Config:        ssh.Config{MACs: []string{"hmac-sha2-256", "hmac-sha1"}},
+			ServerVersion: banner, NoClientAuth: true,
+			AuthLogCallback: func(ssh.ConnMetadata, string, error) { requests.Add(1) },
+		}
+		cfg.AddHostKey(signer)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.SetDeadline(time.Now().Add(time.Second))
+				ssh.NewServerConn(c, cfg)
+				c.Close()
+			}
+		}()
+		t.Cleanup(func() { ln.Close(); <-done })
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	var restricted, sibling atomic.Int32
+	port, siblingPort := listen(&restricted), listen(&sibling)
+	cl := unifi.Client{ID: "fixture", IP: "127.0.0.1"}
+	hostKey := ssh.FingerprintSHA256(signer.PublicKey())
+	configure := func(p int, advertised bool) *Fingerprinter {
+		fp := NewFingerprinter([]int{p}, 1, time.Second, nil)
+		fp.SetProbeOptOuts(func(unifi.Client) []ProbeOptOut {
+			return []ProbeOptOut{{Port: port, Mode: ProbeOptOutSkipSSHAuth}}
+		})
+		if advertised {
+			fp.SetCachedDiscovery(&LANDiscovery{MDNS: map[string][]MDNSService{
+				cl.IP: {{Type: "_ssh._tcp", Port: p, TargetIPs: []string{cl.IP}}},
+			}})
+		}
+		enabled := true
+		fp.sshKeyAudit = &config.SSHKeyAuditConfig{Enabled: &enabled, Usernames: []string{"fixture"}}
+		fp.sshAuditKeys = []SSHPublicKey{{Key: signer.PublicKey(), Fingerprint: hostKey}}
+		return fp
+	}
+	for _, advertised := range []bool{false, true} {
+		fp := configure(port, advertised)
+		baseline := sshBaselineKey(HostProfile{Client: cl}, port)
+		if advertised {
+			// A previous unrestricted scan's evidence must stay in the cache.
+			addr := net.JoinHostPort(cl.IP, strconv.Itoa(port))
+			fp.auditedSSHHosts.entries.Store(struct{ host, listener string }{baseline, addr}, &SSHKeyAuditCacheEntry{
+				methodsQueried: true, keysAudited: true, expiresAt: time.Now().Add(time.Hour),
+				result: SSHInfo{HostKeyFingerprint: hostKey, NoneAuthAccepted: true,
+					AuthMethods: []string{"publickey"}, AcceptedKeys: []SSHAcceptedKey{{Username: "fixture"}}},
+			})
+		}
+		fp.SetProgressFunc(func(phase string, _, _ int, _ string) {
+			if phase == "fingerprinting" {
+				t.Error("opted-out SSH listener was sent to Nerva")
+			}
+		})
+		hp := fp.FingerprintAll(t.Context(), []unifi.Client{cl})[0]
+		s := hp.SSH
+		if s == nil || hp.SSHBanner != banner || s.HostKeyFingerprint != hostKey || !slices.Contains(s.WeakMACs, "hmac-sha1") ||
+			len(s.AuthMethods) != 0 || s.NoneAuthAccepted || len(s.AcceptedKeys) != 0 || restricted.Load() != 0 {
+			t.Fatalf("advertised=%t: SSH %+v, authentication requests %d", advertised, s, restricted.Load())
+		}
+		fp.SetPreviousSSHHostKeys(map[string]string{baseline: "previous key"})
+		fp.auditSSH(t.Context(), &hp)
+		if !s.HostKeyChanged || restricted.Load() != 0 {
+			t.Fatal("host-key rotation was not recorded locally")
+		}
+	}
+	fp := configure(siblingPort, true)
+	fp.SetHostPortHints(map[string][]int{cl.IP: {port}})
+	hp := fp.FingerprintAll(t.Context(), []unifi.Client{cl})[0]
+	if !hp.HasPort(port) || restricted.Load() != 0 || hp.SSH == nil || hp.SSH.Port != siblingPort ||
+		!hp.SSH.NoneAuthAccepted || len(hp.SSH.AcceptedKeys) == 0 || sibling.Load() == 0 {
+		t.Fatalf("sibling SSH audit: %+v, authentication requests %d", hp.SSH, sibling.Load())
+	}
+
+	// Verify skip-active-probe on an advertised SSH port writes zero bytes (not even SSH KEX).
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPort := rawLn.Addr().(*net.TCPAddr).Port
+	var rawBytes atomic.Int32
+	rawDone := make(chan struct{})
+	go func() {
+		defer close(rawDone)
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.SetReadDeadline(time.Now().Add(time.Second))
+			var b [1]byte
+			if n, _ := c.Read(b[:]); n > 0 {
+				rawBytes.Add(int32(n))
+			}
+			_ = c.Close()
+		}
+	}()
+	rawFP := NewFingerprinter([]int{rawPort}, 1, time.Second, nil)
+	rawFP.SetCachedDiscovery(&LANDiscovery{MDNS: map[string][]MDNSService{
+		cl.IP: {{Type: "_ssh._tcp", Port: rawPort, TargetIPs: []string{cl.IP}}},
+	}})
+	rawFP.SetProbeOptOuts(func(unifi.Client) []ProbeOptOut {
+		return []ProbeOptOut{{Transport: "tcp", Port: rawPort, Mode: ProbeOptOutSkipActiveProbe}}
+	})
+	rawHP := rawFP.FingerprintAll(t.Context(), []unifi.Client{cl})[0]
+	_ = rawLn.Close()
+	<-rawDone
+	if !rawHP.HasPort(rawPort) || rawHP.SSH != nil || rawBytes.Load() != 0 {
+		t.Fatalf("skip-active-probe SSH listener sent %d bytes (SSH=%+v)", rawBytes.Load(), rawHP.SSH)
 	}
 }
 

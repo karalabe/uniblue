@@ -39,6 +39,57 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
+// TestEngineProbeOptOuts checks the stored profile and check traffic from
+// both a full inventory scan and a subsequent targeted rescan.
+func TestEngineProbeOptOuts(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "127.0.0.1"}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/proxy/network/api/s/default/stat/sta", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"data":[{"mac":%q,"ip":%q}]}`, cl.MAC, cl.IP)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"data":[]}`) })
+	ctrl := httptest.NewServer(mux)
+	defer ctrl.Close()
+
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = ctrl.URL, "fixture", "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cfg.Overrides.ProbeOptOuts = []config.ProbeOptOutConfig{{Host: cl.MAC, Transport: "tcp", Port: 22, Mode: "skip-ssh-auth"}}
+	if err := overrides.SaveFile(overrides.SidecarPath(cfg.State.Path), overrides.File{ProbeOptOuts: []overrides.ProbeOptOut{
+		{Host: cl.IP, Transport: "tcp", Port: port, Mode: "skip-active-probe"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	check := &checks.Check{ID: "web", Probe: checks.ProbeSpec{Type: "http", Port: port, Scheme: "http", Timeout: time.Second,
+		HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/", Match: checks.MatchSpec{Status: []int{200}}}}}
+	e, err := NewEngine(cfg, []*checks.Check{check}, []int{port}, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.runFullScan(t.Context(), "reconcile"); err != nil {
+		t.Fatal(err)
+	}
+	verify := func() {
+		t.Helper()
+		hp := e.profilesByMAC[cl.MAC]
+		if !hp.HasPort(port) || !hp.IsActiveProbeOptedOut("tcp", port) || !hp.IsSSHAuthOptedOut(22) ||
+			requests.Load() != 0 || len(e.findingsByMAC[cl.MAC]) != 0 {
+			t.Fatalf("engine profile %+v, requests %d, findings %+v", hp, requests.Load(), e.findingsByMAC[cl.MAC])
+		}
+	}
+	verify()
+	delete(e.profilesByMAC, cl.MAC)
+	e.scanSingleHost(t.Context(), hostScanTask{client: cl})
+	verify()
+}
+
 // TestEngineNetworkOverrides follows a sidecar and YAML policy through the
 // published port report, physical blueprint, wireless clients, and blast tiers.
 func TestEngineNetworkOverrides(t *testing.T) {

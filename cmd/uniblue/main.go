@@ -212,7 +212,7 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	snap, netCfg, err := fetchConfiguredSnapshot(ctx, cfg)
+	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -221,7 +221,7 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	activeChecks := list
 	var profiles []probe.HostProfile
 	if !*noProbe {
-		fp := newSiteFingerprinter(mergePorts(cfg.Scan.Ports, list), cfg.Scan, netCfg.ExcludedSet(), snap)
+		fp := newSiteFingerprinter(mergePorts(cfg.Scan.Ports, list), cfg.Scan, netCfg.ExcludedSet(), snap, merged)
 		if err := fp.SetSSHKeyAudit(cfg.Scan.SSHKeyAudit); err != nil {
 			return err
 		}
@@ -923,14 +923,7 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	ctrl, err := unifi.New(cfg.UniFi)
-	if err != nil {
-		return err
-	}
-	if err := ctrl.Login(ctx); err != nil {
-		return err
-	}
-	snap, err := ctrl.FetchSnapshot(ctx)
+	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -942,7 +935,7 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			return err
 		}
 		scanPorts := mergePorts(cfg.Scan.Ports, checkList)
-		fp := newSiteFingerprinter(scanPorts, cfg.Scan, cfg.Network.ExcludedSet(), snap)
+		fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
 		fp.SetHostPortHints(snap.PortHintsByIP())
 		profiles = fp.FingerprintAll(ctx, snap.Clients)
 	} else {
@@ -952,7 +945,7 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			profiles[i] = probe.HostProfile{Client: cl}
 		}
 	}
-	enrichSiteAndProfiles(snap, profiles, cfg.Network)
+	enrichSiteAndProfiles(snap, profiles, netCfg)
 
 	ouiDB := oui.New("")
 	_ = ouiDB.Load()
@@ -1111,8 +1104,9 @@ func runCheckTest(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return nil
 }
 
-// checkTestFingerprinter applies the standalone scan settings without requiring
-// a controller login or issuing network-wide discovery requests.
+// checkTestFingerprinter applies standalone scan settings and per-port probe
+// opt-outs from cfgPath and its companion overrides sidecar without requiring
+// controller credentials or issuing LAN-wide discovery requests.
 func checkTestFingerprinter(cfgPath string, ports []int, timeout time.Duration) (*probe.Fingerprinter, error) {
 	cfg := config.Default()
 	raw, err := os.ReadFile(cfgPath)
@@ -1120,10 +1114,24 @@ func checkTestFingerprinter(cfgPath string, ports []int, timeout time.Duration) 
 		if err := yaml.Unmarshal(raw, cfg); err != nil {
 			return nil, fmt.Errorf("parse scan settings: %w", err)
 		}
+		if err := cfg.Overrides.Validate(cfg.Network); err != nil {
+			return nil, err
+		}
+		if cfg.State.Path == "" {
+			cfg.State.Path = config.Default().State.Path
+		}
+		if !filepath.IsAbs(cfg.State.Path) {
+			cfg.State.Path = filepath.Join(filepath.Dir(cfgPath), cfg.State.Path)
+		}
 	} else if !errors.Is(err, os.ErrNotExist) || cfgPath != "config.yaml" {
 		return nil, err
 	}
+	_, merged, err := loadEffectiveNetworkConfig(cfg, nil)
+	if err != nil {
+		return nil, err
+	}
 	fp := probe.NewFingerprinter(ports, 1, timeout, nil)
+	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
 	fp.DisableSSHAuthProbe = cfg.Scan.DisableSSHAuthProbe
 	fp.SetCachedDiscovery(&probe.LANDiscovery{})
 	return fp, nil
@@ -1239,22 +1247,22 @@ func loadEffectiveNetworkConfig(cfg *config.Config, snap *unifi.Snapshot) (confi
 	return overrides.EffectiveNetworkConfig(cfg.Network, merged), merged, nil
 }
 
-// fetchConfiguredSnapshot pairs the freshly fetched inventory with its location
-// and asset rules before any CLI consumer starts probing or reporting.
-func fetchConfiguredSnapshot(ctx context.Context, cfg *config.Config) (*unifi.Snapshot, config.NetworkConfig, error) {
+// fetchConfiguredSnapshot pairs the freshly fetched inventory with its effective
+// network configuration and per-host overrides before any CLI consumer starts probing or reporting.
+func fetchConfiguredSnapshot(ctx context.Context, cfg *config.Config) (*unifi.Snapshot, config.NetworkConfig, overrides.Merged, error) {
 	ctrl, err := unifi.New(cfg.UniFi)
 	if err != nil {
-		return nil, config.NetworkConfig{}, err
+		return nil, config.NetworkConfig{}, overrides.Merged{}, err
 	}
 	snap, err := ctrl.FetchSnapshot(ctx)
 	if err != nil {
-		return nil, config.NetworkConfig{}, err
+		return nil, config.NetworkConfig{}, overrides.Merged{}, err
 	}
-	netCfg, _, err := loadEffectiveNetworkConfig(cfg, snap)
+	netCfg, merged, err := loadEffectiveNetworkConfig(cfg, snap)
 	if err != nil {
-		return nil, config.NetworkConfig{}, err
+		return nil, config.NetworkConfig{}, overrides.Merged{}, err
 	}
-	return snap, netCfg, nil
+	return snap, netCfg, merged, nil
 }
 
 // watchAuditedSSHHostKeys caches opt-in SSH key audit outcomes for unchanged
@@ -1268,7 +1276,7 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	if prev == nil {
 		prev, _ = risk.LoadState(cfg.State.Path)
 	}
-	snap, netCfg, err := fetchConfiguredSnapshot(ctx, cfg)
+	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -1278,7 +1286,7 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	// community checks so dropping a YAML check into checks/ works automatically.
 	scanPorts := mergePorts(cfg.Scan.Ports, checkList)
 
-	fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap)
+	fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
 	if err := fp.SetSSHKeyAudit(cfg.Scan.SSHKeyAudit); err != nil {
 		return nil, err
 	}
@@ -1403,10 +1411,11 @@ func siteGatewayReflectorIPs(snap *unifi.Snapshot) []string {
 	return out
 }
 
-// newSiteFingerprinter constructs a Fingerprinter pre-populated with all site
-// IPv4/IPv6 subnets and gateway mDNS reflector IPs from snap.
-func newSiteFingerprinter(ports []int, scan config.ScanConfig, excluded map[string]struct{}, snap *unifi.Snapshot) *probe.Fingerprinter {
+// newSiteFingerprinter constructs a Fingerprinter pre-populated with site
+// IPv4/IPv6 subnets, gateway mDNS reflector IPs, and merged per-port probe opt-outs.
+func newSiteFingerprinter(ports []int, scan config.ScanConfig, excluded map[string]struct{}, snap *unifi.Snapshot, merged overrides.Merged) *probe.Fingerprinter {
 	fp := probe.NewFingerprinter(ports, scan.Concurrency, scan.Timeout, excluded)
+	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
 	fp.DisableSSHAuthProbe = scan.DisableSSHAuthProbe
 	if snap != nil {
 		fp.SetInfrastructure(snap.Devices)
@@ -2105,19 +2114,12 @@ func runCVEExplore(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return fmt.Errorf("cve cache not ready at %q (run `uniblue cve sync` first): %w", cache.Dir(), err)
 	}
 
-	ctrl, err := unifi.New(cfg.UniFi)
-	if err != nil {
-		return err
-	}
-	if err := ctrl.Login(ctx); err != nil {
-		return err
-	}
-	snap, err := ctrl.FetchSnapshot(ctx)
+	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}
 
-	fp := newSiteFingerprinter(cfg.Scan.Ports, cfg.Scan, cfg.Network.ExcludedSet(), snap)
+	fp := newSiteFingerprinter(cfg.Scan.Ports, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
 	profiles := fp.FingerprintAll(ctx, snap.Clients)
 
 	identifier, err := cve.LoadFingerprinter(fingerprints.BuiltinFS)
@@ -2505,7 +2507,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	snap, netCfg, err := fetchConfiguredSnapshot(ctx, cfg)
+	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -2519,7 +2521,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 	if !*noProbe {
 		scanPorts := mergePorts(cfg.Scan.Ports, checkList)
-		fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap)
+		fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
 		fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, checkList, snap.PortHintsByIP()))
 		profiles = fp.FingerprintAll(ctx, snap.Clients)
 		if err := ctx.Err(); err != nil {
@@ -2795,7 +2797,7 @@ func runPorts(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	snap, netCfg, err := fetchConfiguredSnapshot(ctx, cfg)
+	snap, netCfg, _, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}

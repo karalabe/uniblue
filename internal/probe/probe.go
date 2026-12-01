@@ -11,6 +11,7 @@ package probe
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -21,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -69,6 +71,37 @@ const (
 
 // titleRegex extracts the text inside an HTML <title>...</title> tag.
 var titleRegex = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+
+const (
+	// ProbeOptOutSkipSSHAuth allows pre-auth SSH observations and skips authentication queries.
+	ProbeOptOutSkipSSHAuth = "skip-ssh-auth"
+	// ProbeOptOutSkipActiveProbe suppresses application probes while retaining TCP connect discovery.
+	ProbeOptOutSkipActiveProbe = "skip-active-probe"
+)
+
+// ProbeOptOut records one per-port probing opt-out active on a host.
+type ProbeOptOut struct {
+	// Transport identifies the listener's transport and defaults to TCP.
+	Transport string `json:"transport"`
+	// Port is the service port covered by this opt-out.
+	Port int `json:"port"`
+	// Mode selects which probes to suppress.
+	Mode string `json:"mode"`
+}
+
+// ProbeOptOutFunc returns the per-port probe opt-outs applicable to a client.
+type ProbeOptOutFunc func(cl unifi.Client) []ProbeOptOut
+
+// probePort identifies a listener consistently across profile lookup and coverage reporting.
+type probePort struct {
+	transport string
+	port      int
+}
+
+// normalizedProbePort treats an omitted transport as TCP, including in saved profiles.
+func normalizedProbePort(transport string, port int) probePort {
+	return probePort{cmp.Or(strings.ToLower(strings.TrimSpace(transport)), "tcp"), port}
+}
 
 // HTTPBanner summarizes the lightweight metadata gathered from a single
 // read-only GET / request on an open HTTP(S) port.
@@ -208,6 +241,9 @@ type HostProfile struct {
 	// OpenPorts lists the TCP ports from the scan list that accepted a connection.
 	OpenPorts []int `json:"open_ports,omitempty"`
 
+	// ProbeOptOuts lists the per-port probing restrictions in effect for this scan.
+	ProbeOptOuts []ProbeOptOut `json:"probe_opt_outs,omitempty"`
+
 	// HTTP maps open HTTP/HTTPS port numbers to their observed landing-page banner.
 	HTTP map[int]HTTPBanner `json:"http,omitempty"`
 
@@ -293,6 +329,42 @@ func (h HostProfile) ServiceIP(s Service) string {
 	return ip
 }
 
+// ProbeOptOutMode returns the normalized opt-out mode for a (transport, port)
+// listener. If a manually constructed or stored profile contains duplicate
+// entries for the same listener, skip-active-probe takes precedence.
+func (h HostProfile) ProbeOptOutMode(transport string, port int) (mode string, found bool) {
+	if len(h.ProbeOptOuts) == 0 {
+		return "", false
+	}
+	key := normalizedProbePort(transport, port)
+	for _, r := range h.ProbeOptOuts {
+		if normalizedProbePort(r.Transport, r.Port) != key {
+			continue
+		}
+		m := strings.ToLower(strings.TrimSpace(r.Mode))
+		if !config.ValidProbeOptOutMode(m) {
+			continue
+		}
+		mode, found = m, true
+		if mode == ProbeOptOutSkipActiveProbe {
+			break
+		}
+	}
+	return mode, found
+}
+
+// IsActiveProbeOptedOut reports whether the listener should receive no application probes.
+func (h HostProfile) IsActiveProbeOptedOut(transport string, port int) bool {
+	mode, _ := h.ProbeOptOutMode(transport, port)
+	return mode == ProbeOptOutSkipActiveProbe
+}
+
+// IsSSHAuthOptedOut reports whether authentication queries are suppressed on this TCP port.
+func (h HostProfile) IsSSHAuthOptedOut(port int) bool {
+	mode, _ := h.ProbeOptOutMode("tcp", port)
+	return mode == ProbeOptOutSkipSSHAuth || mode == ProbeOptOutSkipActiveProbe
+}
+
 // IsRawPrintPort reports whether port on this host is protected by the raw
 // print or raw serial sink zero-byte guard. Self-announced sinks are always
 // honored. Configured reflectors can identify JetDirect and serial bridge ports.
@@ -360,6 +432,7 @@ func (h HostProfile) Clone() HostProfile {
 		cp.SSH = &info
 	}
 	cp.ConnectOnlyPorts = slices.Clone(h.ConnectOnlyPorts)
+	cp.ProbeOptOuts = slices.Clone(h.ProbeOptOuts)
 	if len(h.Client.IPv6) > 0 {
 		cp.Client.IPv6 = append([]string(nil), h.Client.IPv6...)
 	}
@@ -455,6 +528,9 @@ type Fingerprinter struct {
 	// excludeIPs contains IP addresses skipped without sending any packets.
 	excludeIPs map[string]struct{}
 
+	// probeOptOuts resolves owner-defined restrictions for each target and SSDP responder.
+	probeOptOuts ProbeOptOutFunc
+
 	// allowedSubnets lists explicitly configured site prefixes (in addition to
 	// RFC1918/ULA, CGNAT, link-local, and loopback) that are allowed to be probed.
 	allowedSubnets []netip.Prefix
@@ -493,6 +569,65 @@ type Fingerprinter struct {
 	auditedSSHHosts *SSHKeyAuditCache
 	// DisableSSHAuthProbe disables the credential-free SSH method query.
 	DisableSSHAuthProbe bool
+}
+
+// SetProbeOptOuts supplies the per-client probe policy for subsequent scans.
+func (f *Fingerprinter) SetProbeOptOuts(fn ProbeOptOutFunc) {
+	f.probeOptOuts = fn
+}
+
+// resolveProbeOptOuts takes a normalized copy so scan results remain independent
+// of the policy source and conflicting entries retain the stronger restriction.
+func (f *Fingerprinter) resolveProbeOptOuts(cl unifi.Client) []ProbeOptOut {
+	if f.probeOptOuts == nil {
+		return nil
+	}
+	rules := make(map[probePort]ProbeOptOut)
+	for _, r := range f.probeOptOuts(cl) {
+		r.Mode = strings.ToLower(strings.TrimSpace(r.Mode))
+		if r.Port < 1 || r.Port > 65535 || !config.ValidProbeOptOutMode(r.Mode) {
+			continue
+		}
+		key := normalizedProbePort(r.Transport, r.Port)
+		if rules[key].Mode != ProbeOptOutSkipActiveProbe {
+			r.Transport = key.transport
+			rules[key] = r
+		}
+	}
+	return slices.SortedFunc(maps.Values(rules), func(a, b ProbeOptOut) int {
+		return cmp.Or(strings.Compare(a.Transport, b.Transport), cmp.Compare(a.Port, b.Port))
+	})
+}
+
+// skipActiveTCPForDiscovery indexes every address of each target. SSDP can also
+// reach devices outside the target list, whose policy is resolved by responder IP.
+func (f *Fingerprinter) skipActiveTCPForDiscovery(targets []unifi.Client) func(string, int) bool {
+	if f.probeOptOuts == nil {
+		return nil
+	}
+	byIP := make(map[string]map[int]bool)
+	for _, cl := range targets {
+		rules := f.resolveProbeOptOuts(cl)
+		for _, addr := range cl.AllIPs() {
+			ip := canonicalIPKey(addr)
+			if byIP[ip] == nil {
+				byIP[ip] = make(map[int]bool)
+			}
+			for _, r := range rules {
+				if r.Transport == "tcp" && r.Mode == ProbeOptOutSkipActiveProbe {
+					byIP[ip][r.Port] = true
+				}
+			}
+		}
+	}
+	return func(ip string, port int) bool {
+		ip = canonicalIPKey(ip)
+		if ports, ok := byIP[ip]; ok {
+			return ports[port]
+		}
+		hp := HostProfile{ProbeOptOuts: f.resolveProbeOptOuts(unifi.Client{IP: ip})}
+		return hp.IsActiveProbeOptedOut("tcp", port)
+	}
 }
 
 // SetPreviousSSHHostKeys provides saved host-key fingerprints from the prior
@@ -767,7 +902,7 @@ func (f *Fingerprinter) FingerprintAll(ctx context.Context, clients []unifi.Clie
 	// service metadata enrich every matching HostProfile with zero blind dials.
 	if f.discovery == nil && !f.skipDiscovery && f.hasNonLoopbackTarget(targets) {
 		f.reportProgress("discovery", 0, len(targets), "")
-		f.discovery = discoverLANWithOptions(ctx, f.httpClient, f.excludeIPs, f.allowedSubnets, f.trustedReflectors)
+		f.discovery = discoverLANWithOptions(ctx, f.httpClient, f.excludeIPs, f.allowedSubnets, f.trustedReflectors, f.skipActiveTCPForDiscovery(targets))
 	}
 	return f.collectProfiles(ctx, targets, workers)
 }
@@ -844,10 +979,11 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 	targetIP := f.selectAllowedProbeIP(cl)
 	allIPs := cl.AllIPs()
 	profile := HostProfile{
-		Client:    cl,
-		ProbeIP:   targetIP,
-		HTTP:      make(map[int]HTTPBanner),
-		ScannedAt: time.Now().UTC(),
+		Client:       cl,
+		ProbeOptOuts: f.resolveProbeOptOuts(cl),
+		ProbeIP:      targetIP,
+		HTTP:         make(map[int]HTTPBanner),
+		ScannedAt:    time.Now().UTC(),
 	}
 	if f.discovery != nil {
 		rawSeen := make(map[int]struct{})
@@ -948,9 +1084,10 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 		consecutiveTimeouts = 0
 
 		rawPrint := profile.recordOpenPort(port)
+		activeOptOut := profile.IsActiveProbeOptedOut("tcp", port)
 		sshPort := profile.sshPort(port)
 
-		if !rawPrint {
+		if !rawPrint && !activeOptOut {
 			switch {
 			case sshPort:
 				if !f.isInfrastructure(profile) {
@@ -1002,9 +1139,7 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 		}
 		_ = conn.Close()
 
-		// Skip HTTP banner probing on raw print/serial sinks (strict zero-byte
-		// guard) and on SSH or SMB ports already handled by dedicated probes above.
-		if rawPrint || sshPort || port == 445 {
+		if rawPrint || activeOptOut || sshPort || port == 445 {
 			continue
 		}
 

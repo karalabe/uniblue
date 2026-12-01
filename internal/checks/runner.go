@@ -304,6 +304,31 @@ func (r *Runner) RunAll(ctx context.Context, profiles []probe.HostProfile) []Fin
 	return all
 }
 
+// defaultUDPProbePorts maps UDP probe types that can run with port == 0 to
+// their protocol default port so per-port opt-outs apply even when a check
+// omits an explicit port.
+var defaultUDPProbePorts = map[string]int{
+	"coap":          5683,
+	"dns-recursion": 53,
+	"ipmi":          623,
+	"lifx":          56700,
+	"natpmp":        5351,
+	"nbns":          137,
+	"ntp":           123,
+	"pcp":           5351,
+	"snmp":          161,
+	"stun":          3478,
+}
+
+// effectiveProbePort returns port when explicit, or the default UDP port for
+// UDP probe types that fall back to a well-known destination when port == 0.
+func effectiveProbePort(probeType string, port int) int {
+	if port > 0 {
+		return port
+	}
+	return defaultUDPProbePorts[strings.ToLower(strings.TrimSpace(probeType))]
+}
+
 // RunHost evaluates all checks whose preconditions match hp and executes
 // their verification probes sequentially against that host.
 func (r *Runner) RunHost(ctx context.Context, hp probe.HostProfile) []Finding {
@@ -334,15 +359,19 @@ func (r *Runner) RunHost(ctx context.Context, hp probe.HostProfile) []Finding {
 					obs.Level = ObsIdentity
 				}
 			} else {
-				// Hard zero-byte sink guard: never send active bytes to raw print or raw serial/Zigbee sinks.
-				if hp.IsRawPrintPort(port) {
+				effPort := effectiveProbePort(chk.Probe.Type, port)
+				if hp.IsRawPrintPort(effPort) || hp.IsActiveProbeOptedOut(chk.DefaultTransport(), effPort) {
+					continue
+				}
+				// ComfoConnect also sends a UDP discovery request to its TCP service port.
+				if chk.Probe.Type == "comfoconnect" && hp.IsActiveProbeOptedOut("udp", effPort) {
 					continue
 				}
 				targetIP := hp.EffectiveProbeIP()
 				if targetIP == "" {
 					continue
 				}
-				evidence, matched = r.executeProbeProfile(ctx, chk, hp, targetIP, port, &obs)
+				evidence, matched = r.executeProbeProfile(ctx, chk, hp, targetIP, effPort, &obs)
 			}
 			if matched {
 				for _, supID := range chk.Supersedes {

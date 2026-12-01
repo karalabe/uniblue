@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -961,5 +962,69 @@ func TestCheckTestScanSettings(t *testing.T) {
 	fp, err = checkTestFingerprinter(path, nil, time.Second)
 	if err != nil || !fp.DisableSSHAuthProbe {
 		t.Fatal("SSH opt-out", err)
+	}
+}
+
+// TestCheckTestProbeOptOuts loads both policy sources relative to a standalone
+// config and exercises them on a target with only an IP address.
+func TestCheckTestProbeOptOuts(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	dir := t.TempDir()
+	path := filepath.Join(dir, "standalone.yaml")
+	data := `state: {path: baseline.json}
+overrides:
+  probe_opt_outs:
+    - {host: "::ffff:127.0.0.1", transport: tcp, port: 22, mode: skip-ssh-auth}
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sidecar := overrides.SidecarPath(filepath.Join(dir, "baseline.json"))
+	if err := overrides.SaveFile(sidecar, overrides.File{ProbeOptOuts: []overrides.ProbeOptOut{
+		{Host: "02:00:00:00:00:99", IP: "127.0.0.1", Transport: "tcp", Port: port, Mode: "skip-active-probe"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := checkTestFingerprinter(path, []int{port}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp := fp.FingerprintAll(t.Context(), []unifi.Client{{IP: "127.0.0.1"}})[0]
+	if !hp.HasPort(port) || !hp.IsActiveProbeOptedOut("tcp", port) || !hp.IsSSHAuthOptedOut(22) || hp.IsActiveProbeOptedOut("tcp", 22) {
+		t.Fatalf("standalone probe policy: %+v", hp)
+	}
+	r := checks.NewRunner([]*checks.Check{{ID: "tcp", Probe: checks.ProbeSpec{Type: "tcp", Port: port, Timeout: time.Second}}}, 1)
+	if got := r.RunHost(t.Context(), hp); len(got) != 0 {
+		t.Fatalf("standalone check reached opted-out listener: %+v", got)
+	}
+	// Verify newSiteFingerprinter wires merged probe opt-outs across CLI commands.
+	merged := overrides.Merge(nil, overrides.File{ProbeOptOuts: []overrides.ProbeOptOut{
+		{Host: "127.0.0.1", Transport: "tcp", Port: port, Mode: "skip-active-probe"},
+	}}, overrides.Aliases{})
+	siteFP := newSiteFingerprinter([]int{port}, config.Default().Scan, nil, nil, merged)
+	siteHP := siteFP.FingerprintHost(t.Context(), unifi.Client{IP: "127.0.0.1"})
+	if !siteHP.IsActiveProbeOptedOut("tcp", port) {
+		t.Fatalf("newSiteFingerprinter did not apply probe opt-out: %+v", siteHP.ProbeOptOuts)
+	}
+	// Without a config file, the sidecar beside the default state path still applies.
+	t.Chdir(t.TempDir())
+	if err := overrides.SaveFile(overrides.SidecarPath(config.Default().State.Path), overrides.File{ProbeOptOuts: []overrides.ProbeOptOut{
+		{Host: "02:00:00:00:00:99", IP: "127.0.0.1", Transport: "tcp", Port: port, Mode: "skip-active-probe"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if fp, err = checkTestFingerprinter("config.yaml", []int{port}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if hp := fp.FingerprintAll(t.Context(), []unifi.Client{{IP: "127.0.0.1"}})[0]; !hp.IsActiveProbeOptedOut("tcp", port) {
+		t.Fatalf("check test without a config file ignored the sidecar: %+v", hp.ProbeOptOuts)
+	}
+	if err := os.WriteFile(path, []byte(strings.ReplaceAll(data, "skip-ssh-auth", "typo")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkTestFingerprinter(path, nil, time.Second); err == nil {
+		t.Fatal("invalid standalone probe policy was accepted")
 	}
 }

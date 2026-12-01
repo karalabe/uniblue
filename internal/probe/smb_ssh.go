@@ -523,6 +523,9 @@ func (f *Fingerprinter) auditSSH(ctx context.Context, hp *HostProfile) {
 	if prev := f.prevSSHHostKeys[key]; prev != "" && prev != info.HostKeyFingerprint {
 		info.HostKeyChanged = true
 	}
+	if hp.IsSSHAuthOptedOut(info.Port) {
+		return
+	}
 	auditKeys := !info.HostKeyChanged && f.matchesSSHKeyAuditTarget(*hp)
 	if f.DisableSSHAuthProbe && !auditKeys {
 		return

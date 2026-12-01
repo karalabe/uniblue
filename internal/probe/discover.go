@@ -1629,13 +1629,13 @@ func DiscoverLAN(ctx context.Context, httpClient *http.Client) *LANDiscovery {
 // sweep while ensuring that any IP in excluded never receives unicast SSDP
 // description HTTP GETs or discovery-derived port hints.
 func DiscoverLANWithExclusions(ctx context.Context, httpClient *http.Client, excluded map[string]struct{}) *LANDiscovery {
-	return discoverLANWithOptions(ctx, httpClient, excluded, nil, nil)
+	return discoverLANWithOptions(ctx, httpClient, excluded, nil, nil, nil)
 }
 
 // discoverLANWithOptions runs bounded concurrent mDNS, SSDP, and WS-Discovery
 // sweeps, then fetches same-host UPnP XML descriptions only after mDNS
 // completes so zero-byte print and serial sink ports are already known and protected.
-func discoverLANWithOptions(ctx context.Context, httpClient *http.Client, excluded map[string]struct{}, allowedSubnets []netip.Prefix, trustedReflectors []string) *LANDiscovery {
+func discoverLANWithOptions(ctx context.Context, httpClient *http.Client, excluded map[string]struct{}, allowedSubnets []netip.Prefix, trustedReflectors []string, skipActiveTCP func(ip string, port int) bool) *LANDiscovery {
 	res := &LANDiscovery{
 		MDNS:        make(map[string][]MDNSService),
 		UPnP:        make(map[string][]UPnPDevice),
@@ -1712,7 +1712,7 @@ func discoverLANWithOptions(ctx context.Context, httpClient *http.Client, exclud
 	fetchCtx, cancelFetch := context.WithTimeout(ctx, ssdpFetchBudget)
 	defer cancelFetch()
 
-	upnpRes := fetchSSDPDescriptionsWithSubnets(fetchCtx, httpClient, ssdpHits, ssdpNoLoc, res.RawPrintIPs, excluded, allowedSubnets)
+	upnpRes := fetchSSDPDescriptionsWithSubnets(fetchCtx, httpClient, ssdpHits, ssdpNoLoc, res.RawPrintIPs, excluded, allowedSubnets, skipActiveTCP)
 	for ip, devs := range upnpRes {
 		if isExcludedIP(ip, excluded) {
 			continue
@@ -2423,13 +2423,13 @@ func mergedSSDPSTs(h ssdpHit) (string, []string) {
 // description per unique location while enforcing excluded IPs, allowed LAN
 // subnets, and the zero-byte sink guard across raw print and serial sinks.
 func fetchSSDPDescriptions(ctx context.Context, httpClient *http.Client, hits []ssdpHit, noLocHits map[string][]ssdpHit, rawPrintIPs map[string]map[int]struct{}, excluded map[string]struct{}) map[string][]UPnPDevice {
-	return fetchSSDPDescriptionsWithSubnets(ctx, httpClient, hits, noLocHits, rawPrintIPs, excluded, nil)
+	return fetchSSDPDescriptionsWithSubnets(ctx, httpClient, hits, noLocHits, rawPrintIPs, excluded, nil, nil)
 }
 
 // fetchSSDPDescriptionsWithSubnets concurrently fetches validated same-host
 // UPnP XML descriptions (up to 8 in flight) for allowed, non-excluded hosts,
-// skipping any port protected as a raw print or serial sink.
-func fetchSSDPDescriptionsWithSubnets(ctx context.Context, httpClient *http.Client, hits []ssdpHit, noLocHits map[string][]ssdpHit, rawPrintIPs map[string]map[int]struct{}, excluded map[string]struct{}, allowedSubnets []netip.Prefix) map[string][]UPnPDevice {
+// retaining the advertisement alone when the listener is protected from probes.
+func fetchSSDPDescriptionsWithSubnets(ctx context.Context, httpClient *http.Client, hits []ssdpHit, noLocHits map[string][]ssdpHit, rawPrintIPs map[string]map[int]struct{}, excluded map[string]struct{}, allowedSubnets []netip.Prefix, skipActiveTCP func(ip string, port int) bool) map[string][]UPnPDevice {
 	out := make(map[string][]UPnPDevice)
 	for ip, list := range noLocHits {
 		if isExcludedIP(ip, excluded) || !isAllowedProbeIPWithSubnets(ip, allowedSubnets) {
@@ -2477,7 +2477,7 @@ func fetchSSDPDescriptionsWithSubnets(ctx context.Context, httpClient *http.Clie
 			defer wg.Done()
 			defer func() { <-sem }()
 			dev := UPnPDevice{ST: mergedST, Server: h.server, Port: port, ServiceTypes: stServices, AddressFamily: ipFamilyOf(h.ip)}
-			if httpClient != nil && !isProtectedRawPrint(h.ip, port) {
+			if httpClient != nil && !isProtectedRawPrint(h.ip, port) && (skipActiveTCP == nil || !skipActiveTCP(h.ip, port)) {
 				fetchUPnPXML(ctx, httpClient, safeURL, &dev)
 			}
 			mu.Lock()

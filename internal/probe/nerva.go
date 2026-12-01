@@ -50,15 +50,21 @@ type nervaMetaSubset struct {
 	ResponseHeaders map[string][]string `json:"response_headers"`
 }
 
-// enrichWithNerva runs Praetorian's Nerva fingerprinter in FastMode across all
-// confirmed-open TCP ports discovered during the gentle port sweep. Using
-// FastMode + MaxHostConn=1 ensures Nerva only tests port-relevant protocols
-// sequentially per host instead of spraying 170 fallback probes at fragile IoT gear.
+// enrichWithNerva runs FastMode and alternate-port identification. Each pass
+// applies its own restrictions so a listener can allow pre-auth SSH alone.
 func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProfile) {
 	if ctx.Err() != nil || len(profiles) == 0 {
 		return
 	}
 
+	nervaTimeout := min(f.timeout, 2*time.Second)
+	f.enrichWithNervaFastMode(ctx, profiles, nervaTimeout)
+	f.enrichAlternatePorts(ctx, profiles, nervaTimeout)
+}
+
+// enrichWithNervaFastMode runs protocol plugins only on eligible listeners.
+// Other open ports can still contribute observations during the fallback pass.
+func (f *Fingerprinter) enrichWithNervaFastMode(ctx context.Context, profiles []HostProfile, nervaTimeout time.Duration) {
 	idxByIP := make(map[string]int, len(profiles))
 	var targets []plugins.Target
 	for i, hp := range profiles {
@@ -81,6 +87,13 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 			if hp.sshPort(port) || port == 445 || hp.IsRawPrintPort(port) || isRawPrintSinkPortAny(port, f.discovery, allIPs) {
 				continue
 			}
+			// Defense-in-depth: skip Nerva FastMode for any SSH-auth-opted-out port so
+			// Nerva's password-probing SSH plugin never touches it. Alternate SSH ports
+			// with skip-ssh-auth still get passive banner and pre-auth KEX observation
+			// in enrichAlternatePorts without sending authentication queries.
+			if hp.IsSSHAuthOptedOut(port) {
+				continue
+			}
 			targets = append(targets, plugins.Target{
 				Address:    netip.AddrPortFrom(addr, uint16(port)),
 				Host:       canonIP,
@@ -90,11 +103,6 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 	}
 	if len(targets) == 0 {
 		return
-	}
-
-	nervaTimeout := f.timeout
-	if nervaTimeout > 2*time.Second {
-		nervaTimeout = 2 * time.Second
 	}
 
 	// Report live per-port service identification progress as Nerva workers
@@ -162,12 +170,11 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 			}
 		}
 	}
+}
 
-	// Alternate-port & TLS fallback: for open non-raw-print TCP ports that Nerva
-	// FastMode did not classify (because FastMode prioritizes default ports),
-	// reuse observed HTTP/TLS metadata first, then queue remaining ports per host
-	// so bounded fallback banner/TLS probes run concurrently across hosts while
-	// keeping at most one active connection per host for IoT safety.
+// enrichAlternatePorts reuses existing HTTP observations before trying banner
+// and TLS probes, keeping at most one connection active per host.
+func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []HostProfile, nervaTimeout time.Duration) {
 	type fallbackHostJob struct {
 		idx           int
 		ip            string
@@ -201,6 +208,9 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 		var pendingPorts []int
 		for _, port := range hp.OpenPorts {
 			if hp.sshPort(port) || port == 445 || hp.IsRawPrintPort(port) || isRawPrintSinkPortAny(port, f.discovery, allIPs) {
+				continue
+			}
+			if hp.IsActiveProbeOptedOut("tcp", port) {
 				continue
 			}
 			if covered[port] {

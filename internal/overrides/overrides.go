@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/karalabe/uniblue/internal/config"
+	"github.com/karalabe/uniblue/internal/probe"
+	"github.com/karalabe/uniblue/internal/unifi"
 	"gopkg.in/yaml.v3"
 )
 
@@ -520,6 +522,80 @@ func (m Merged) FindLocation(device string, port int) (LocationOverride, bool) {
 // FindProbeOptOut looks up the exact host, transport, and port.
 func (m Merged) FindProbeOptOut(host, transport string, port int) (ProbeOptOut, bool) {
 	return findRule(m.ProbeOptOuts, ProbeOptOut{Host: host, Transport: transport, Port: port}, m.aliases.HostMACBySelector)
+}
+
+// ProbeOptOutsForClient resolves per-port probe opt-outs across all inventory
+// identities of cl (MAC, controller ID, and IPv4/IPv6 addresses). When cl has
+// no MAC and an address is not mapped to a device in the snapshot aliases
+// (such as `check test -target <ip>` or an unlisted SSDP responder), it also
+// falls back to matching rules by their recorded last-seen IP.
+func (m Merged) ProbeOptOutsForClient(cl unifi.Client) []ProbeOptOut {
+	if len(m.ProbeOptOuts) == 0 {
+		return nil
+	}
+	aliases := m.aliases.HostMACBySelector
+	keys := make(map[string]bool)
+	for _, s := range append(cl.AllIPs(), cl.MAC, cl.ID) {
+		if strings.TrimSpace(s) != "" {
+			keys[hostKey(s, aliases)] = true
+		}
+	}
+	var fallbackIPs map[string]bool
+	if strings.TrimSpace(cl.MAC) == "" {
+		for _, raw := range cl.AllIPs() {
+			if ip := hostKey(raw, nil); ip != "" && aliases[ip] == "" {
+				if fallbackIPs == nil {
+					fallbackIPs = make(map[string]bool)
+				}
+				fallbackIPs[ip] = true
+			}
+		}
+	}
+	type listener struct {
+		transport string
+		port      int
+	}
+	matches := make(map[listener]ProbeOptOut)
+	for _, r := range m.ProbeOptOuts {
+		if !keys[hostKey(r.Host, aliases)] && (r.IP == "" || !fallbackIPs[hostKey(r.IP, nil)]) {
+			continue
+		}
+		r.Transport = cmp.Or(normalizeEnum(r.Transport), "tcp")
+		key := listener{r.Transport, r.Port}
+		// Same-key ownership was already resolved by Merge. When distinct keys
+		// match the same listener (for example a shared-IP rule and a MAC rule),
+		// keep the stricter opt-out mode, preferring config over UI on ties.
+		if prev, ok := matches[key]; ok {
+			prevStrict := prev.Mode == "skip-active-probe"
+			curStrict := r.Mode == "skip-active-probe"
+			if (prevStrict && !curStrict) || (prevStrict == curStrict && prev.Source == SourceConfig) {
+				continue
+			}
+		}
+		matches[key] = r
+	}
+	return slices.SortedFunc(maps.Values(matches), func(a, b ProbeOptOut) int {
+		return cmp.Or(strings.Compare(a.Transport, b.Transport), cmp.Compare(a.Port, b.Port))
+	})
+}
+
+// ProbeOptOutLookup adapts the merged probe opt-outs into a callback for
+// probe.Fingerprinter.SetProbeOptOuts, returning nil when no opt-outs exist.
+func (m Merged) ProbeOptOutLookup() probe.ProbeOptOutFunc {
+	if len(m.ProbeOptOuts) == 0 {
+		return nil
+	}
+	return func(cl unifi.Client) []probe.ProbeOptOut {
+		rules := m.ProbeOptOutsForClient(cl)
+		if len(rules) == 0 {
+			return nil
+		}
+		out := make([]probe.ProbeOptOut, len(rules))
+		for i, r := range rules {
+			out[i] = probe.ProbeOptOut{Transport: r.Transport, Port: r.Port, Mode: r.Mode}
+		}
+		return out
+	}
 }
 
 // FindAssetTier looks up a host's tier by MAC or controller ID.

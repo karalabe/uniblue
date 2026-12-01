@@ -56,6 +56,60 @@ func TestAliasesFromSnapshot(t *testing.T) {
 	}
 }
 
+// TestProbeOptOutsForClient resolves partial identities and keeps shared-IP rules
+// effective for each owner even when the snapshot cannot assign that IP to a MAC.
+func TestProbeOptOutsForClient(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", ID: "Host-A", IP: "192.0.2.1", IPv6: []string{"2001:db8::1", "2001:db8::2"}}
+	other := unifi.Client{MAC: "02:00:00:00:00:02", IP: cl.IPv6[1]}
+	aliases := AliasesFromSnapshot(&unifi.Snapshot{Clients: []unifi.Client{cl, other}})
+	cfg := config.Default()
+	cfg.Overrides.ProbeOptOuts = []config.ProbeOptOutConfig{
+		{Host: cl.ID, Port: 22, Transport: "tcp", Mode: "skip-ssh-auth"},
+		{Host: cl.IPv6[0], Port: 53, Transport: "udp", Mode: "skip-active-probe"},
+	}
+	m := Merge(cfg, File{}, aliases)
+	for _, partial := range []unifi.Client{
+		{MAC: cl.MAC}, {ID: cl.ID}, {IP: "::ffff:" + cl.IP}, {IPv6: []string{"2001:0db8::1"}},
+	} {
+		if got := m.ProbeOptOutsForClient(partial); !slices.Equal(got, m.ProbeOptOuts) {
+			t.Errorf("lookup for %+v = %+v, want %+v", partial, got, m.ProbeOptOuts)
+		}
+	}
+	ui := File{ProbeOptOuts: []ProbeOptOut{
+		{Host: other.IP, Port: 22, Transport: "tcp", Mode: "skip-active-probe"},
+		{Host: other.IP, Port: 2222, Transport: "tcp", Mode: "skip-ssh-auth"},
+		{Host: cl.MAC, Port: 2222, Transport: "tcp", Mode: "skip-active-probe"},
+		{Host: cl.MAC, IP: "192.0.2.55", Port: 8080, Transport: "tcp", Mode: "skip-active-probe"},
+	}}
+	m = Merge(cfg, ui, aliases)
+	got := m.ProbeOptOutsForClient(cl)
+	// Across distinct keys (cl.MAC vs shared other.IP), skip-active-probe wins
+	// fail-safely in either key order, even when the weaker rule came from config.yaml.
+	if len(got) != 4 || got[0].Port != 22 || got[0].Mode != "skip-active-probe" ||
+		got[1].Port != 2222 || got[1].Mode != "skip-active-probe" ||
+		got[2].Port != 8080 || got[2].Mode != "skip-active-probe" ||
+		got[3].Transport != "udp" || got[3].Port != 53 {
+		t.Fatalf("shared-IP precedence or ordering: %+v", got)
+	}
+	// Verify MAC-less lookup (e.g. `check test -target <ip>`): falls back to
+	// recorded rule IP when no snapshot alias maps that IP, but does NOT match
+	// a reassigned IP that aliases already bind to a different host.
+	noAlias := Merge(nil, ui, Aliases{})
+	if fb := noAlias.ProbeOptOutsForClient(unifi.Client{IP: "192.0.2.55"}); len(fb) != 1 || fb[0].Port != 8080 {
+		t.Fatalf("MAC-less fallback lookup = %+v, want port 8080", fb)
+	}
+	reassigned := AliasesFromSnapshot(&unifi.Snapshot{Clients: []unifi.Client{{MAC: other.MAC, IP: "192.0.2.55"}}})
+	if stale := Merge(nil, ui, reassigned).ProbeOptOutsForClient(unifi.Client{IP: "192.0.2.55"}); len(stale) != 0 {
+		t.Fatalf("reassigned IP matched stale rule IP: %+v", stale)
+	}
+	for _, partial := range []unifi.Client{other, {IP: other.IP}} {
+		got := m.ProbeOptOutsForClient(partial)
+		if len(got) != 2 || got[0].Host != other.IP || got[1].Host != other.IP {
+			t.Errorf("lookup for %+v = %+v, want both shared-IP rules", partial, got)
+		}
+	}
+}
+
 // TestMergeAndExport checks ownership, ordering, and the portable YAML seen by another controller.
 func TestMergeAndExport(t *testing.T) {
 	const mac = "02:00:00:00:00:01"
