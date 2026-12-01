@@ -1,0 +1,401 @@
+// uniblue: blue-team security engine for UniFi networks
+// Copyright 2026 Péter Szilágyi. All rights reserved.
+//
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package overrides
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/karalabe/uniblue/internal/config"
+	"gopkg.in/yaml.v3"
+)
+
+// TestMergeAndExport checks ownership, ordering, and the portable YAML seen by another controller.
+func TestMergeAndExport(t *testing.T) {
+	const mac = "02:00:00:00:00:01"
+	aliases := Aliases{DeviceByName: map[string]string{"garage": mac}, HostMACBySelector: map[string]string{"192.0.2.1": mac}}
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+	cfg.Network = config.NetworkConfig{
+		ExternalDevices: []string{"Garden"}, InternalDevices: []string{"Garage"},
+		PhysicalPorts: []config.PhysicalPortRule{{Device: "Garage", Port: 1, Zone: "external"}, {Device: "Garage", Port: 2, Zone: "unused"}},
+		Assets:        []config.AssetOverride{{ID: "NAS", MAC: mac, Tier: "high"}},
+	}
+	cfg.Overrides = config.OverridesConfig{
+		Risks:             []config.RiskOverrideConfig{{ID: "act:patch:Example:NAS", Disposition: "false_positive", Reason: "vendor backport"}},
+		PhysicalLocations: []config.PhysicalLocationOverrideConfig{{Device: "garage", Location: "indoor", Reason: "locked"}},
+		ProbeOptOuts:      []config.ProbeOptOutConfig{{Host: "::ffff:192.0.2.1", Transport: "tcp", Port: 22, Mode: "skip-ssh-auth"}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ui := File{
+		Risks: []RiskOverride{{ID: "act:wan-pf:Web", Title: "Historical title"}, {ID: "act:patch:example:nas"}},
+		PhysicalLocations: []LocationOverride{{Device: mac, Port: 2, Location: "outdoor"}, {Device: mac, Port: 1, Location: "indoor"}, {Device: mac, Location: "outdoor"},
+			{Device: "garden", Location: "indoor"}, {Device: "Office", Location: "indoor"}},
+		ProbeOptOuts: []ProbeOptOut{{Host: mac, Transport: "tcp", Port: 22, Mode: "skip-active-probe"},
+			{Host: "192.0.2.1", Transport: "udp", Port: 22, Mode: "skip-active-probe"}},
+		AssetTiers: []AssetTierOverride{{Host: "NAS", Tier: "low"}, {Host: "nas", Tier: "medium"}},
+	}
+	if err := ui.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	m := Merge(cfg, ui, aliases)
+	if r, ok := m.FindRisk(" ACT:PATCH:example:nas "); !ok || r.ID != cfg.Overrides.Risks[0].ID || r.Disposition != DispositionFalsePositive || !m.IsConfigRisk(r.ID) {
+		t.Fatalf("config risk lost: %+v", r)
+	}
+	if r, ok := m.FindRisk("act:wan-pf:web"); !ok || r.Source != SourceUI || r.Title == "" || m.IsConfigRisk(r.ID) {
+		t.Fatalf("UI risk lost: %+v", r)
+	}
+	for _, device := range []string{"GarAge", mac} {
+		if r, ok := m.FindLocation(device, 0); !ok || r.Reason != "locked" || r.Location != "indoor" || !m.IsConfigLocation(device, 0) {
+			t.Fatalf("config location lost for %s: %+v", device, r)
+		}
+		if r, ok := m.FindLocation(device, 1); !ok || r.Location != "outdoor" || !m.IsConfigLocation(device, 1) {
+			t.Fatalf("config jack lost for %s: %+v", device, r)
+		}
+		if _, ok := m.FindLocation(device, 2); ok || !m.IsConfigLocation(device, 2) {
+			t.Fatalf("UI assignment displaced an unused port on %s", device)
+		}
+	}
+	for _, host := range []string{"::ffff:192.0.2.1", mac} {
+		if r, ok := m.FindProbeOptOut(host, "tcp", 22); !ok || r.Mode != "skip-ssh-auth" ||
+			!m.IsConfigProbe(host, "tcp", 22) || m.IsConfigProbe(host, "udp", 22) {
+			t.Fatalf("incorrect probe assignment for %s: %+v", host, r)
+		}
+	}
+	if r, ok := m.FindAssetTier("NAS"); !ok || r.Host != mac || r.Tier != "high" || !m.IsConfigTier("0200.0000.0001") || m.IsConfigTier("nas") {
+		t.Fatalf("incorrect tier ownership: %+v", r)
+	}
+	if len(m.Risks) != 2 || len(m.PhysicalLocations) != 4 || len(m.ProbeOptOuts) != 2 || len(m.AssetTiers) != 2 {
+		t.Fatalf("unexpected merged categories: %+v", m)
+	}
+	effective, err := ExportYAML(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiOnly, err := ExportUIYAML(ui)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, doc := range map[string]string{"effective": effective, "dashboard": uiOnly} {
+		t.Run(name, func(t *testing.T) {
+			reloaded := config.Default()
+			reloaded.UniFi = cfg.UniFi
+			dec := yaml.NewDecoder(strings.NewReader(doc))
+			dec.KnownFields(true)
+			if err := dec.Decode(reloaded); err != nil {
+				t.Fatal(err)
+			}
+			if err := reloaded.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			again, err := ExportYAML(Merge(reloaded, File{}, Aliases{}))
+			if err != nil || again != doc {
+				t.Fatalf("YAML round trip changed: %v\n%s", err, again)
+			}
+			if strings.Contains(doc, "Historical title") || strings.Contains(doc, "source:") ||
+				strings.Contains(doc, "vendor backport") != (name == "effective") || strings.Contains(doc, "port: 2\n") != (name == "dashboard") {
+				t.Fatalf("incorrect exported fields:\n%s", doc)
+			}
+		})
+	}
+	slices.Reverse(ui.Risks)
+	slices.Reverse(ui.PhysicalLocations)
+	slices.Reverse(ui.ProbeOptOuts)
+	slices.Reverse(ui.AssetTiers)
+	if again, err := ExportYAML(Merge(cfg, ui, aliases)); err != nil || again != effective {
+		t.Fatalf("merge depends on sidecar order: %v\n%s", err, again)
+	}
+	if empty, err := ExportUIYAML(File{}); err != nil || strings.TrimSpace(empty) != "overrides: {}" {
+		t.Fatalf("empty export = %q, %v", empty, err)
+	}
+}
+
+// TestAssetTierAliases keeps the selected sidecar entry editable even when a host gains a known MAC.
+func TestAssetTierAliases(t *testing.T) {
+	const mac = "da:00:00:00:00:01"
+	cfg := &config.Config{Network: config.NetworkConfig{Assets: []config.AssetOverride{{ID: "NAS", MAC: mac}}}}
+	ui := File{AssetTiers: []AssetTierOverride{{Host: "NAS", Tier: "high"}}}
+	m := Merge(cfg, ui, Aliases{})
+	if r, ok := m.FindAssetTier(mac); !ok || r.Host != "NAS" || r.Source != SourceUI {
+		t.Fatalf("lost original sidecar selector: %+v", r)
+	}
+	ui.AssetTiers = append(ui.AssetTiers, AssetTierOverride{Host: mac, Tier: "low"})
+	cfg.Network.Assets[0].MAC = ""
+	aliases := Aliases{HostMACBySelector: map[string]string{"NAS": mac}}
+	for range 2 {
+		m = Merge(cfg, ui, aliases)
+		if r, ok := m.FindAssetTier("NAS"); !ok || r.Host != mac || r.Tier != "low" || len(m.AssetTiers) != 1 {
+			t.Fatalf("ambiguous dashboard tier for known asset: %+v", m.AssetTiers)
+		}
+		slices.Reverse(ui.AssetTiers)
+	}
+	cfg.Network.Assets[0].Tier = "high"
+	m = Merge(cfg, ui, aliases)
+	if r, ok := m.FindAssetTier(mac); !ok || r.Tier != "high" || r.Host != "NAS" || !m.IsConfigTier(mac) || len(m.AssetTiers) != 1 {
+		t.Fatalf("ID-only network asset lost its tier: %+v", m.AssetTiers)
+	}
+	cfg.Network.Assets[0].Tier = ""
+	cfg.Overrides.AssetTiers = []config.AssetTierOverrideConfig{{Host: "NAS", Tier: "crown", Reason: "backup"}}
+	m = Merge(cfg, ui, aliases)
+	if r, ok := m.FindAssetTier(mac); !ok || r.Host != "NAS" || r.Reason != "backup" || !m.IsConfigTier(mac) {
+		t.Fatalf("lost explicit YAML tier: %+v", r)
+	}
+	if n := EffectiveNetworkConfig(cfg.Network, m); len(n.Assets) != 1 || n.Assets[0].Tier != "crown" {
+		t.Fatalf("failed to fold aliased assignment: %+v", n.Assets)
+	}
+}
+
+// TestUIAliasCollisions checks which editable sidecar selector survives a snapshot alias collision.
+func TestUIAliasCollisions(t *testing.T) {
+	const mac = "da:00:00:00:00:01"
+	aliases := Aliases{
+		DeviceByName:      map[string]string{"annex": mac, "workshop": mac},
+		HostMACBySelector: map[string]string{"ControllerID": mac, "192.0.2.1": mac},
+	}
+	ui := File{
+		Risks:             []RiskOverride{{ID: "act:wan-pf:Web", Disposition: " FaLSe_PoSiTive ", Reason: "retired"}},
+		PhysicalLocations: []LocationOverride{{Device: "Annex", Port: 1, Location: " INDOOR "}, {Device: "Workshop", Port: 1, Location: "outdoor"}},
+		ProbeOptOuts: []ProbeOptOut{{Host: "ControllerID", Transport: "tcp", Port: 22, Mode: "skip-active-probe"},
+			{Host: "192.0.2.1", Transport: " TCP ", Port: 22, Mode: " Skip-SSH-Auth "}},
+	}
+	for _, withMAC := range []bool{false, true} {
+		device, host := "Annex", "192.0.2.1"
+		if withMAC {
+			device, host = mac, mac
+			ui.PhysicalLocations = append(ui.PhysicalLocations, LocationOverride{Device: mac, Port: 1, Location: " INDOOR "})
+			ui.ProbeOptOuts = append(ui.ProbeOptOuts, ProbeOptOut{Host: mac, Transport: " TCP ", Port: 22, Mode: " Skip-SSH-Auth "})
+		}
+		for range 2 {
+			m := Merge(nil, ui, aliases)
+			if r, ok := m.FindLocation("Workshop", 1); !ok || r.Device != device || r.Location != "indoor" || len(m.PhysicalLocations) != 1 {
+				t.Fatalf("location collision: %+v", m.PhysicalLocations)
+			}
+			if r, ok := m.FindProbeOptOut("ControllerID", "tcp", 22); !ok || r.Host != host || r.Mode != "skip-ssh-auth" || r.Transport != "tcp" || len(m.ProbeOptOuts) != 1 {
+				t.Fatalf("probe collision: %+v", m.ProbeOptOuts)
+			}
+			if m.Risks[0].Disposition != DispositionFalsePositive {
+				t.Fatalf("unnormalized disposition %q", m.Risks[0].Disposition)
+			}
+			slices.Reverse(ui.PhysicalLocations)
+			slices.Reverse(ui.ProbeOptOuts)
+		}
+	}
+}
+
+// TestEffectiveNetworkConfig checks location moves, retained port and asset details, and deep copies.
+func TestEffectiveNetworkConfig(t *testing.T) {
+	const mac = "02:00:00:00:00:01"
+	aliases := Aliases{DeviceByName: map[string]string{"garage": mac}, HostMACBySelector: map[string]string{"NAS": mac}}
+	base := config.NetworkConfig{
+		ExternalDevices: []string{"Garage"}, InternalDevices: []string{"Garden"},
+		PhysicalPorts: []config.PhysicalPortRule{{Device: "Garage", Port: 1, Zone: "external", Label: "jack", AllowedMACs: []string{mac}},
+			{Device: "Garage", Port: 2, Zone: "unused"}},
+		Assets:          []config.AssetOverride{{ID: "NAS", Label: "backups", Consequences: []string{"data"}, Hosts: []string{"VM"}, Manages: []string{"Agent"}}},
+		IsolationPolicy: config.IsolationIntent{GuestVLANs: []string{"guest"}, ApprovedPaths: []config.ApprovedPath{{SourceIPs: []string{"192.0.2.8"}}}},
+	}
+	ui := File{
+		PhysicalLocations: []LocationOverride{{Device: mac, Location: " InDoor "}, {Device: "garden", Location: "outdoor"},
+			{Device: mac, Port: 1, Location: "indoor"}, {Device: mac, Port: 2, Location: "outdoor"}, {Device: "garden", Port: 2, Location: "outdoor"}},
+		AssetTiers: []AssetTierOverride{{Host: mac, Tier: " Crown "}, {Host: "020000000002", Tier: "low"}, {Host: "Guest", Tier: "medium"}},
+	}
+	m := Merge(nil, ui, aliases)
+	n := EffectiveNetworkConfig(base, m)
+	if !slices.Equal(n.InternalDevices, []string{mac}) || !slices.Equal(n.ExternalDevices, []string{"garden"}) ||
+		len(n.PhysicalPorts) != 3 || n.PhysicalPorts[0].Zone != "internal" || n.PhysicalPorts[0].Label != "jack" ||
+		!slices.Equal(n.PhysicalPorts[0].AllowedMACs, []string{mac}) || n.PhysicalPorts[1].Zone != "unused" || n.PhysicalPorts[2].Zone != "external" {
+		t.Fatalf("unexpected device or port assignments: %+v", n)
+	}
+	if len(n.Assets) != 3 || n.Assets[0].Tier != "crown" || n.Assets[0].Label != "backups" ||
+		n.Assets[1].MAC != "02:00:00:00:00:02" || n.Assets[2].ID != "Guest" {
+		t.Fatalf("unexpected assets: %+v", n.Assets)
+	}
+	if again := EffectiveNetworkConfig(n, m); !reflect.DeepEqual(n, again) {
+		t.Fatal("folding overrides twice changed the network configuration")
+	}
+	n.PhysicalPorts[0].AllowedMACs[0] = ""
+	n.Assets[0].Consequences[0], n.Assets[0].Manages[0], n.Assets[0].Hosts[0] = "", "", ""
+	n.IsolationPolicy.GuestVLANs[0], n.IsolationPolicy.ApprovedPaths[0].SourceIPs[0] = "", ""
+	if base.PhysicalPorts[0].Zone != "external" || base.PhysicalPorts[0].AllowedMACs[0] == "" || base.Assets[0].Tier != "" ||
+		base.Assets[0].Consequences[0] == "" || base.Assets[0].Manages[0] == "" || base.Assets[0].Hosts[0] == "" ||
+		base.IsolationPolicy.GuestVLANs[0] == "" || base.IsolationPolicy.ApprovedPaths[0].SourceIPs[0] == "" {
+		t.Fatal("effective network aliased the base configuration")
+	}
+}
+
+// TestStorePersistence exercises canonical updates, audit evidence, deletes, and retry after a failed rename.
+func TestStorePersistence(t *testing.T) {
+	path := SidecarPath(filepath.Join(t.TempDir(), "state", "scan.json"))
+	if filepath.Base(path) != "scan.json.overrides.json" || SidecarPath("") != "" {
+		t.Fatalf("incorrect sidecar path %q", path)
+	}
+	s, err := OpenStore(path)
+	if err != nil || s.Snapshot().Version != CurrentSchemaVersion {
+		t.Fatalf("new store: %v", err)
+	}
+	deletes := []func() (bool, error){
+		func() (bool, error) { return s.DeleteRisk("act:wan-pf:WEB") },
+		func() (bool, error) { return s.DeleteLocation("edge", 3) },
+		func() (bool, error) { return s.DeleteProbeOptOut("192.0.2.1", "tcp", 22) },
+		func() (bool, error) { return s.DeleteAssetTier("02-00-00-00-00-01") },
+	}
+	for _, del := range deletes {
+		if deleted, err := del(); deleted || err != nil {
+			t.Fatalf("deleting missing rule = %t, %v", deleted, err)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("deleting missing rules created a sidecar: %v", err)
+	}
+	mtls := false
+	r := RiskOverride{ID: " act:wan-pf:Web ", Baseline: &DriftBaseline{CVEIDs: []string{"CVE-example"}, MTLSEnforced: &mtls}, Title: "Web"}
+	if err := s.UpsertRisk(r); err != nil {
+		t.Fatal(err)
+	}
+	original := s.Snapshot().Risks[0]
+	r.Baseline.CVEIDs[0], mtls = "changed", true
+	snap := s.Snapshot()
+	snap.Risks[0].Baseline.CVEIDs[0], *snap.Risks[0].Baseline.MTLSEnforced = "also changed", true
+	if got := s.Snapshot().Risks[0]; got.Baseline.CVEIDs[0] != "CVE-example" || *got.Baseline.MTLSEnforced || got.CreatedAt.IsZero() ||
+		got.ID != "act:wan-pf:Web" || got.Disposition != DispositionAccept || got.Source != SourceUI {
+		t.Fatalf("stored evidence or defaults changed: %+v", got)
+	}
+	original.ID, original.Reason, original.Disposition = "act:wan-pf:web", " reviewed ", " FALSE_POSITIVE "
+	stamp := original.CreatedAt
+	original.CreatedAt = time.Time{}
+	if err := s.UpsertRisk(original); err != nil {
+		t.Fatal(err)
+	}
+	if rows := s.Snapshot().Risks; len(rows) != 1 || rows[0].CreatedAt != stamp || rows[0].Reason != "reviewed" || rows[0].Disposition != DispositionFalsePositive {
+		t.Fatalf("upsert lost original timestamp or duplicated the action: %+v", rows)
+	}
+	if err := s.UpsertLocation(LocationOverride{Device: " EDGE ", Port: 3, Location: " OutDoor ", PortLabel: "drop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertProbeOptOut(ProbeOptOut{Host: "::ffff:192.0.2.1", Transport: " TCP ", Port: 22, Mode: " Skip-SSH-Auth "}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertAssetTier(AssetTierOverride{Host: "0200.0000.0001", Tier: " Low "}); err != nil {
+		t.Fatal(err)
+	}
+	before := s.Snapshot()
+	if before.PhysicalLocations[0].Device != "EDGE" || before.PhysicalLocations[0].Location != "outdoor" ||
+		before.ProbeOptOuts[0].Host != "192.0.2.1" || before.ProbeOptOuts[0].Transport != "tcp" || before.ProbeOptOuts[0].Mode != "skip-ssh-auth" ||
+		before.AssetTiers[0].Host != "02:00:00:00:00:01" || before.AssetTiers[0].Tier != "low" {
+		t.Fatalf("stored unnormalized rules: %+v", before)
+	}
+	disk, err := LoadFile(path)
+	if err != nil || !reflect.DeepEqual(before, disk) {
+		t.Fatalf("persisted overrides differ: %+v, %v", disk, err)
+	}
+	for path, mode := range map[string]os.FileMode{path: 0o600, filepath.Dir(path): 0o700} {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("unexpected permissions for %s: %v, %v", path, info, err)
+		}
+	}
+	if err := s.UpsertAssetTier(AssetTierOverride{Host: "020000000001", Tier: "invalid"}); err == nil {
+		t.Fatal("invalid update succeeded")
+	}
+	// A directory at the destination forces rename to fail even under privileged test users.
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := s.DeleteRisk(original.ID); deleted || err == nil || !reflect.DeepEqual(s.Snapshot(), before) {
+		t.Fatalf("failed deletion = %t, %v, snapshot %+v", deleted, err, s.Snapshot())
+	}
+	if tmp, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".uniblue-overrides-*.tmp")); err != nil || len(tmp) != 0 {
+		t.Fatalf("temporary files after failed save: %v, %v", tmp, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	for _, del := range deletes {
+		if deleted, err := del(); !deleted || err != nil {
+			t.Fatalf("deleting existing rule = %t, %v", deleted, err)
+		}
+	}
+	if disk, err := LoadFile(path); err != nil || !reflect.DeepEqual(disk, File{Version: CurrentSchemaVersion}) {
+		t.Fatalf("deleted rules persisted: %+v, %v", disk, err)
+	}
+}
+
+// TestInvalidSidecar checks that corrupt or unsupported decisions never become an empty writable store.
+func TestInvalidSidecar(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sidecar")
+	for _, raw := range []string{"{", "null", "{} {}", `{"version":2}`, `{"risk":[]}`,
+		`{"risks":[{"id":"act:check:rule:host","disposition":"false_positive"}]}`,
+		`{"physical_locations":[{"device":"Office","location":"indoor"},{"device":"office","location":"outdoor"}]}`,
+		`{"probe_opt_outs":[{"host":"Host","transport":"tcp","mode":"skip-active-probe"}]}`,
+		`{"asset_tiers":[{"host":"Host","tier":"unknown"}]}`} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := OpenStore(path); err == nil || s != nil {
+			t.Fatalf("opened invalid sidecar %s", raw)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != raw {
+			t.Fatalf("corrupt sidecar changed: %q, %v", got, err)
+		}
+	}
+	path = filepath.Join(t.TempDir(), "bounded")
+	f := File{}
+	for i := range MaxRulesPerCategory {
+		f.AssetTiers = append(f.AssetTiers, AssetTierOverride{Host: fmt.Sprint(i), Tier: "medium"})
+	}
+	if err := SaveFile(path, f); err != nil {
+		t.Fatal(err)
+	}
+	f.AssetTiers = append(f.AssetTiers, AssetTierOverride{Host: "one more", Tier: "medium"})
+	if err := SaveFile(path, f); err == nil {
+		t.Fatal("saved more than the maximum number of rules")
+	}
+	if disk, err := LoadFile(path); err != nil || len(disk.AssetTiers) != MaxRulesPerCategory {
+		t.Fatalf("invalid replacement damaged the previous save: %v", err)
+	}
+}
+
+// TestConcurrentStoreEdits checks that overlapping readers and writers see complete sidecars.
+func TestConcurrentStoreEdits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "overrides.json")
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writers = 16
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			if err := s.UpsertAssetTier(AssetTierOverride{Host: fmt.Sprintf("host-%d", i), Tier: "high"}); err != nil {
+				t.Error(err)
+			}
+			if _, err := LoadFile(path); err != nil {
+				t.Error(err)
+			}
+			if len(s.Snapshot().AssetTiers) == 0 {
+				t.Error("empty snapshot after write")
+			}
+		})
+	}
+	wg.Wait()
+	if disk, err := LoadFile(path); err != nil || len(disk.AssetTiers) != writers || !reflect.DeepEqual(s.Snapshot(), disk) {
+		t.Fatalf("lost concurrent edits: %d tiers, %v", len(disk.AssetTiers), err)
+	}
+}

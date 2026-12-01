@@ -487,3 +487,141 @@ func TestApprovedPathScope(t *testing.T) {
 		}
 	}
 }
+
+// TestOverrideYAML exercises all four categories through the strict configuration loader.
+func TestOverrideYAML(t *testing.T) {
+	const document = `
+network:
+  internal_devices: ["0200.0000.0001", "Garage AP"]
+  physical_ports: [{device: "Garage AP", port: 4, zone: external}]
+  assets: [{id: Backup, tier: high}]
+overrides:
+  risks:
+    - {id: " act:check:Rule:Backup:22 ", disposition: " AcCePt ", reason: " accepted "}
+  physical_locations:
+    - {device: "02-00-00-00-00-01", location: indoor}
+    - {device: " garage AP ", port: 4, location: " OutDoor ", reason: " driveway "}
+  probe_opt_outs:
+    - {host: "::ffff:192.0.2.1", transport: " TCP ", port: 2222, mode: " Skip-SSH-Auth "}
+    - {host: "2001:0db8::abcd", transport: udp, port: 53, mode: skip-active-probe}
+  asset_tiers:
+    - {host: " Backup ", tier: " High "}
+    - {host: "backup", tier: low}
+`
+	t.Setenv("UNIBLUE_UNIFI_URL", "https://controller.example")
+	t.Setenv("UNIBLUE_UNIFI_API_KEY", "test")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(document), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := cfg.Overrides
+	if cfg.Network.InternalDevices[0] != "02:00:00:00:00:01" || o.PhysicalLocations[0].Device != cfg.Network.InternalDevices[0] ||
+		o.PhysicalLocations[1].Device != "garage AP" || o.PhysicalLocations[1].Location != "outdoor" || o.PhysicalLocations[1].Reason != "driveway" {
+		t.Fatal("location selectors", cfg.Network.InternalDevices, o.PhysicalLocations)
+	}
+	if o.Risks[0] != (RiskOverrideConfig{ID: "act:check:Rule:Backup:22", Disposition: "accept", Reason: "accepted"}) ||
+		o.ProbeOptOuts[0] != (ProbeOptOutConfig{Host: "192.0.2.1", Transport: "tcp", Port: 2222, Mode: "skip-ssh-auth"}) ||
+		o.ProbeOptOuts[1].Host != "2001:db8::abcd" || o.AssetTiers[0] != (AssetTierOverrideConfig{Host: "Backup", Tier: "high"}) {
+		t.Fatalf("unexpected normalized overrides: %+v", o)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(document, "mode:", "modes:", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "modes") {
+		t.Fatalf("unknown override field: %v", err)
+	}
+}
+
+// TestIndividualRiskIDs covers the action shapes emitted by the remediation queue.
+func TestIndividualRiskIDs(t *testing.T) {
+	for _, id := range []string{
+		"act:wan-pf:pf-web", "act:gateway-local:r1", "act:published-tunnel:relay:files.example",
+		"act:gateway-local:Secure Shell", "act:gateway-routed:Allow Web",
+		"act:dynamic-mapping:pcp:udp:5300:192.0.2.8:53:", "act:dynamic-mapping:upnp:tcp:8080:192.0.2.8:80:203.0.113.5",
+		"act:service:host:tcp/502", "act:proxy-route:caddy:nextcloud", "act:proxy-route:Web Proxy:Next Cloud",
+		"act:proxy-route:caddy:*.example.com", "act:published-tunnel:cloudflare:*.example.com",
+		"act:published-tunnel:Home Tunnel:files.example",
+		"act:check:UB-EXAMPLE:02:00:00:00:00:01:5000", "act:check-service:2001:db8::1:tcp/445",
+		"act:wan-service:host:tcp/443", "act:patch:CVE-example:host", "act:patch-product:web:host",
+		"act:port-ext:switch:3", "act:port-tags:switch:3", "act:wan-pf:" + strings.Repeat("x", 245),
+	} {
+		if !ValidRiskActionID(id) {
+			t.Errorf("rejected individual action %q", id)
+		}
+	}
+	for _, id := range []string{
+		"", "act:patch:", "act:check:rule", "act:port-ext::1", "act:patch:rule:",
+		"act:wan-pf:abc*", "act:wan-pf:a\u2003b", "act:wan-pf:a\x00b", "act:wan-pf:" + strings.Repeat("x", 246),
+		"act:dynamic-mapping:upnp-1", "act:dynamic-mapping:pcp:udp:5300:", "act:dynamic-mapping:pcp:udp:5300:192.0.2.8:53:*",
+		"act:published-tunnel:cloudflare:*", "act:proxy-route:caddy:*.", "act:proxy-route:*:example.com",
+		"act:vlan-egress:guest", "act:vlan-ingress:guest", "act:l2-peers:office", "act:move-iot:office",
+		"act:port-ext-switch:garage", "act:verify:thing", "act:check-host:rule:host",
+		" act:wan-pf:Web", "act:wan-pf:Web ", "act:gateway-local: ", "act:gateway-routed:Allow\tWeb",
+		"act:proxy-route:caddy:\nweb", "act:wan-pf:a\rb", "act:service:my host:tcp/502", "act:proxy-route:caddy",
+	} {
+		if ValidRiskActionID(id) {
+			t.Errorf("accepted invalid action %q", id)
+		}
+	}
+}
+
+// TestOverrideValidation rejects ambiguous selectors and conflicting declarations across sections.
+func TestOverrideValidation(t *testing.T) {
+	n := NetworkConfig{
+		ExternalDevices: []string{"Garden AP"}, InternalDevices: []string{"02:00:00:00:00:01"},
+		PhysicalPorts: []PhysicalPortRule{{Device: "Switch", Port: 1, Zone: "unused"}, {Device: "Switch", Port: 2, Zone: "internal"}},
+		Assets:        []AssetOverride{{ID: "Backup", MAC: "02:00:00:00:00:01", Tier: "high"}},
+	}
+	risk := RiskOverrideConfig{ID: "act:wan-pf:Web"}
+	loc := PhysicalLocationOverrideConfig{Device: "switch", Port: 3, Location: "indoor"}
+	probe := ProbeOptOutConfig{Host: "192.0.2.1", Port: 22, Transport: "tcp", Mode: "skip-ssh-auth"}
+	tier := AssetTierOverrideConfig{Host: "Backup", Tier: "high"}
+	long := strings.Repeat("é", 257)
+	for _, tc := range []struct {
+		name string
+		o    OverridesConfig
+	}{
+		{"duplicate risk", OverridesConfig{Risks: []RiskOverrideConfig{risk, {ID: "act:wan-pf:web"}}}},
+		{"invalid disposition", OverridesConfig{Risks: []RiskOverrideConfig{{ID: risk.ID, Disposition: "ignore"}}}},
+		{"missing reason", OverridesConfig{Risks: []RiskOverrideConfig{{ID: risk.ID, Disposition: "false_positive", Reason: " "}}}},
+		{"long reason", OverridesConfig{Risks: []RiskOverrideConfig{{ID: risk.ID, Reason: long}}}},
+		{"empty device", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: " ", Location: "indoor"}}}},
+		{"negative port", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: "Switch", Port: -1, Location: "indoor"}}}},
+		{"invalid location", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: "Switch", Location: "unused"}}}},
+		{"duplicate jack", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{loc, {Device: " SWITCH ", Port: 3, Location: "outdoor"}}}},
+		{"external conflict", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: "garden ap", Location: "indoor"}}}},
+		{"internal conflict", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: "0200.0000.0001", Location: "outdoor"}}}},
+		{"unused jack", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: "switch", Port: 1, Location: "indoor"}}}},
+		{"indoor jack", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: "switch", Port: 2, Location: "outdoor"}}}},
+		{"duplicate service", OverridesConfig{ProbeOptOuts: []ProbeOptOutConfig{probe, {Host: "::ffff:192.0.2.1", Port: 22, Transport: "tcp", Mode: "skip-active-probe"}}}},
+		{"invalid probe host", OverridesConfig{ProbeOptOuts: []ProbeOptOutConfig{{Port: 22, Transport: "tcp", Mode: probe.Mode}}}},
+		{"invalid transport", OverridesConfig{ProbeOptOuts: []ProbeOptOutConfig{{Host: probe.Host, Port: 22, Transport: "sctp", Mode: "skip-active-probe"}}}},
+		{"zero port", OverridesConfig{ProbeOptOuts: []ProbeOptOutConfig{{Host: probe.Host, Transport: "tcp", Mode: probe.Mode}}}},
+		{"large port", OverridesConfig{ProbeOptOuts: []ProbeOptOutConfig{{Host: probe.Host, Port: 65536, Transport: "tcp", Mode: probe.Mode}}}},
+		{"invalid probe mode", OverridesConfig{ProbeOptOuts: []ProbeOptOutConfig{{Host: probe.Host, Port: 22, Transport: "tcp", Mode: "skip"}}}},
+		{"SSH on UDP", OverridesConfig{ProbeOptOuts: []ProbeOptOutConfig{{Host: probe.Host, Port: 22, Transport: "udp", Mode: probe.Mode}}}},
+		{"duplicate asset", OverridesConfig{AssetTiers: []AssetTierOverrideConfig{tier, {Host: "0200.0000.0001", Tier: "high"}}}},
+		{"conflicting asset", OverridesConfig{AssetTiers: []AssetTierOverrideConfig{{Host: "0200.0000.0001", Tier: "low"}}}},
+		{"invalid tier", OverridesConfig{AssetTiers: []AssetTierOverrideConfig{{Host: "server", Tier: "critical"}}}},
+		{"empty tier host", OverridesConfig{AssetTiers: []AssetTierOverrideConfig{{Tier: "high"}}}},
+		{"IPv4 tier host", OverridesConfig{AssetTiers: []AssetTierOverrideConfig{{Host: "192.0.2.10", Tier: "high"}}}},
+		{"IPv6 tier host", OverridesConfig{AssetTiers: []AssetTierOverrideConfig{{Host: "2001:db8::10", Tier: "high"}}}},
+		{"mapped IP tier host", OverridesConfig{AssetTiers: []AssetTierOverrideConfig{{Host: "::ffff:192.0.2.10", Tier: "high"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.o.Validate(n); err == nil {
+				t.Fatalf("accepted invalid overrides %+v", tc.o)
+			}
+		})
+	}
+	for _, device := range []string{" gArDen AP ", "02-00-00-00-00-01"} {
+		conflict := NetworkConfig{ExternalDevices: []string{"Garden AP", "0200.0000.0001"}, InternalDevices: []string{device}}
+		if err := (&OverridesConfig{}).Validate(conflict); err == nil {
+			t.Fatalf("accepted conflicting internal and external assignments for %q", device)
+		}
+	}
+}

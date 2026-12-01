@@ -10,6 +10,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/net/idna"
@@ -45,6 +47,9 @@ type Config struct {
 	// Network describes VLAN trust tiers and exclusions used for blast-radius
 	// scoring and scan scoping.
 	Network NetworkConfig `yaml:"network"`
+
+	// Overrides records operator decisions about individual findings and assets.
+	Overrides OverridesConfig `yaml:"overrides,omitempty"`
 
 	// Scan tunes how aggressively UniBlue probes hosts on the local network.
 	Scan ScanConfig `yaml:"scan"`
@@ -118,6 +123,17 @@ type PhysicalPortRule struct {
 	AllowedMACs []string `yaml:"allowed_macs,omitempty"`
 }
 
+// Location returns the exposure assigned by the port zone. An unused port has no location.
+func (p PhysicalPortRule) Location() string {
+	switch strings.ToLower(strings.TrimSpace(p.Zone)) {
+	case "external":
+		return "outdoor"
+	case "internal":
+		return "indoor"
+	}
+	return ""
+}
+
 // NetworkConfig defines local network segmentation hints so UniBlue can weigh
 // findings by where a device actually lives.
 type NetworkConfig struct {
@@ -139,6 +155,9 @@ type NetworkConfig struct {
 	// is treated as "external", and the indoor parent switch port feeding it via
 	// LLDP is automatically audited as "external_uplink".
 	ExternalDevices []string `yaml:"external_devices,omitempty"`
+
+	// InternalDevices names switches and APs confirmed to be inside the secured perimeter.
+	InternalDevices []string `yaml:"internal_devices,omitempty"`
 
 	// PhysicalPorts assigns explicit physical-perimeter zones ("external",
 	// "internal", or "unused") and optional allowed MACs to specific switch ports.
@@ -181,6 +200,64 @@ type AssetOverride struct {
 	Manages []string `yaml:"manages,omitempty"`
 	// Hosts lists the MACs or IDs of guests running on this device.
 	Hosts []string `yaml:"hosts,omitempty"`
+}
+
+// OverridesConfig holds the operator decisions that can also be exported from the dashboard.
+type OverridesConfig struct {
+	// Risks records dispositions for individual remediation actions.
+	Risks []RiskOverrideConfig `yaml:"risks,omitempty"`
+	// PhysicalLocations declares the exposure of devices and individual switch ports.
+	PhysicalLocations []PhysicalLocationOverrideConfig `yaml:"physical_locations,omitempty"`
+	// ProbeOptOuts limits active probing of specific services.
+	ProbeOptOuts []ProbeOptOutConfig `yaml:"probe_opt_outs,omitempty"`
+	// AssetTiers assigns an impact tier to individual hosts.
+	AssetTiers []AssetTierOverrideConfig `yaml:"asset_tiers,omitempty"`
+}
+
+// RiskOverrideConfig records an operator's assessment of an action.
+type RiskOverrideConfig struct {
+	// ID is the individual remediation action ID.
+	ID string `yaml:"id"`
+	// Disposition defaults to "accept" and can also be "false_positive".
+	Disposition string `yaml:"disposition,omitempty"`
+	// Reason explains the decision and is required for a false positive.
+	Reason string `yaml:"reason,omitempty"`
+}
+
+// PhysicalLocationOverrideConfig declares where a device or cable drop is installed.
+type PhysicalLocationOverrideConfig struct {
+	// Device is a switch or AP name or MAC address.
+	Device string `yaml:"device"`
+	// Port is the physical port number, or zero for the whole device.
+	Port int `yaml:"port,omitempty"`
+	// Location is "indoor" or "outdoor".
+	Location string `yaml:"location"`
+	// Reason explains the location assignment.
+	Reason string `yaml:"reason,omitempty"`
+}
+
+// ProbeOptOutConfig limits probing on one host, transport, and port.
+type ProbeOptOutConfig struct {
+	// Host identifies a device by MAC, IP, or controller ID.
+	Host string `yaml:"host"`
+	// Transport is "tcp" or "udp".
+	Transport string `yaml:"transport"`
+	// Port is the service port in the range 1 through 65535.
+	Port int `yaml:"port"`
+	// Mode selects which probe to skip.
+	Mode string `yaml:"mode"`
+	// Reason explains why probing is limited.
+	Reason string `yaml:"reason,omitempty"`
+}
+
+// AssetTierOverrideConfig sets the impact tier for one host.
+type AssetTierOverrideConfig struct {
+	// Host is a MAC address or case-sensitive controller ID.
+	Host string `yaml:"host"`
+	// Tier is the operator-assigned asset value tier.
+	Tier string `yaml:"tier"`
+	// Reason explains the tier assignment.
+	Reason string `yaml:"reason,omitempty"`
 }
 
 // BridgeInventoryConfig points to one owner-supplied bridge/recorder inventory file.
@@ -518,9 +595,11 @@ func Load(path string) (*Config, error) {
 
 	// Canonicalize configured MAC addresses (supporting dash, dot, and bare hex forms)
 	// so comparisons against UniFi colon-form MACs always match reliably.
-	for i, dev := range cfg.Network.ExternalDevices {
-		if mac, ok := ParseCanonicalMAC(dev); ok {
-			cfg.Network.ExternalDevices[i] = mac
+	for _, devices := range [][]string{cfg.Network.ExternalDevices, cfg.Network.InternalDevices} {
+		for i, dev := range devices {
+			if mac, ok := ParseCanonicalMAC(dev); ok {
+				devices[i] = mac
+			}
 		}
 	}
 	for i := range cfg.Network.PhysicalPorts {
@@ -629,8 +708,8 @@ func defaultFallbackStatePath(baseName string) string {
 	return baseName
 }
 
-// Validate checks that required fields are present and well-formed before any
-// network calls are attempted and normalizes asset and approved path selectors.
+// Validate checks required fields and normalizes network and override selectors
+// before any network calls are attempted.
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.UniFi.URL) == "" {
 		return errors.New("config: unifi.url is required")
@@ -712,7 +791,10 @@ func (c *Config) Validate() error {
 			ap.SourceMACs[j] = mac
 		}
 	}
-	return validateAssets(c.Network.Assets)
+	if err := validateAssets(c.Network.Assets); err != nil {
+		return err
+	}
+	return c.Overrides.Validate(c.Network)
 }
 
 // ValidAssetTier reports whether tier names a supported asset value tier.
@@ -722,6 +804,219 @@ func ValidAssetTier(tier string) bool {
 		return true
 	}
 	return false
+}
+
+// ValidRiskDisposition reports whether d is an explicit risk disposition.
+func ValidRiskDisposition(d string) bool {
+	return d == "accept" || d == "false_positive"
+}
+
+// ValidRiskActionID reports whether id addresses an individual remediation target.
+func ValidRiskActionID(id string) bool {
+	if len(id) > 256 || strings.TrimSpace(id) != id || strings.ContainsFunc(id, func(r rune) bool {
+		return unicode.IsControl(r) || (r != ' ' && unicode.IsSpace(r))
+	}) {
+		return false
+	}
+	rest, ok := strings.CutPrefix(id, "act:")
+	kind, target, _ := strings.Cut(rest, ":")
+	if !ok || target == "" || target[0] == ' ' || target[0] == ':' {
+		return false
+	}
+	switch kind {
+	case "wan-pf", "gateway-local", "gateway-routed":
+		// Controller rules may be identified by ID or display name.
+		return target[len(target)-1] != ':' && !strings.Contains(target, "*")
+	case "dynamic-mapping":
+		// Lease IDs use protocol:transport:ext-port:ip:int-port:source and end
+		// with ":" when source is unrestricted.
+		return !strings.Contains(target, "*") && !strings.Contains(target, " ") && strings.Count(target, ":") >= 5
+	case "proxy-route", "published-tunnel":
+		// Enforcer and route/hostname; allow wildcard hostnames like "*.example.com"
+		// without allowing bare "*" selectors.
+		if target[len(target)-1] == ':' || !strings.Contains(target, ":") {
+			return false
+		}
+		_, route, _ := strings.Cut(target, ":")
+		if strings.Contains(target, "*") {
+			if strings.Count(target, "*") != 1 || !strings.HasPrefix(route, "*.") || len(route) <= 2 {
+				return false
+			}
+		}
+		return route != ""
+	case "check", "check-service", "service", "wan-service", "patch", "patch-product", "port-ext", "port-tags":
+		// Compound targets can contain colons in MACs and IPv6 addresses.
+		return target[len(target)-1] != ':' && strings.Contains(target, ":") && !strings.Contains(target, " ") && !strings.Contains(target, "*")
+	}
+	return false
+}
+
+// ValidLocationOverride reports whether loc is a physical location an operator can assign.
+func ValidLocationOverride(loc string) bool {
+	return loc == "indoor" || loc == "outdoor"
+}
+
+// ValidProbeOptOutMode reports whether mode names a supported per-service opt-out.
+func ValidProbeOptOutMode(mode string) bool {
+	return mode == "skip-ssh-auth" || mode == "skip-active-probe"
+}
+
+// CanonicalHostSelector normalizes address spellings and preserves the case of controller IDs.
+func CanonicalHostSelector(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("empty host selector")
+	}
+	if ip, err := netip.ParseAddr(raw); err == nil && ip.Zone() == "" {
+		return ip.Unmap().String(), nil
+	}
+	if mac, ok := ParseCanonicalMAC(raw); ok {
+		return mac, nil
+	}
+	return raw, nil
+}
+
+// AssetTierAliases maps controller IDs to MAC selectors when network.assets identifies both.
+func (n NetworkConfig) AssetTierAliases() map[string]string {
+	aliases := make(map[string]string)
+	for _, a := range n.Assets {
+		if a.ID != "" && a.MAC != "" {
+			id, _ := CanonicalHostSelector(a.ID)
+			aliases[id] = CanonicalMAC(a.MAC)
+		}
+	}
+	return aliases
+}
+
+// Validate normalizes overrides and checks them against existing network declarations.
+// The sidecar uses an empty network because configuration precedence is applied at merge time.
+func (o *OverridesConfig) Validate(n NetworkConfig) error {
+	risks := make(map[string]bool)
+	for i := range o.Risks {
+		r := &o.Risks[i]
+		r.ID = strings.TrimSpace(r.ID)
+		r.Disposition = strings.ToLower(strings.TrimSpace(r.Disposition))
+		if r.Disposition == "" {
+			r.Disposition = "accept"
+		}
+		if !ValidRiskActionID(r.ID) || !ValidRiskDisposition(r.Disposition) {
+			return fmt.Errorf("config: overrides.risks[%d] has invalid action ID %q or disposition %q", i, r.ID, r.Disposition)
+		}
+		if err := recordOverride(risks, strings.ToLower(r.ID), true, &r.Reason); err != nil {
+			return fmt.Errorf("config: overrides.risks[%d]: %w", i, err)
+		}
+		if r.Disposition == "false_positive" && r.Reason == "" {
+			return fmt.Errorf("config: overrides.risks[%d] requires a reason for false_positive", i)
+		}
+	}
+	if err := o.validateLocations(n); err != nil {
+		return err
+	}
+	type service struct {
+		host, transport string
+		port            int
+	}
+	probes := make(map[service]bool)
+	for i := range o.ProbeOptOuts {
+		r := &o.ProbeOptOuts[i]
+		r.Transport = strings.ToLower(strings.TrimSpace(r.Transport))
+		r.Mode = strings.ToLower(strings.TrimSpace(r.Mode))
+		host, err := CanonicalHostSelector(r.Host)
+		if err != nil || (r.Transport != "tcp" && r.Transport != "udp") || r.Port < 1 || r.Port > 65535 {
+			return fmt.Errorf("config: overrides.probe_opt_outs[%d] requires a host, tcp or udp transport, and port in 1..65535", i)
+		}
+		if !ValidProbeOptOutMode(r.Mode) || (r.Mode == "skip-ssh-auth" && r.Transport != "tcp") {
+			return fmt.Errorf("config: overrides.probe_opt_outs[%d] has invalid mode %q for %s", i, r.Mode, r.Transport)
+		}
+		r.Host = host
+		if err := recordOverride(probes, service{host, r.Transport, r.Port}, true, &r.Reason); err != nil {
+			return fmt.Errorf("config: overrides.probe_opt_outs[%d]: %w", i, err)
+		}
+	}
+	return o.validateTiers(n)
+}
+
+// recordOverride bounds the audit reason and collects unique declarations for conflict checks.
+func recordOverride[K comparable, V any](seen map[K]V, key K, value V, reason *string) error {
+	*reason = strings.TrimSpace(*reason)
+	if len(*reason) > 512 {
+		return errors.New("reason exceeds 512 bytes")
+	}
+	if _, ok := seen[key]; ok {
+		return fmt.Errorf("duplicate override for %v", key)
+	}
+	seen[key] = value
+	return nil
+}
+
+// validateLocations permits repeated declarations across YAML sections only when they agree.
+func (o *OverridesConfig) validateLocations(n NetworkConfig) error {
+	type jack struct {
+		device string
+		port   int
+	}
+	locations := make(map[jack]string)
+	for i := range o.PhysicalLocations {
+		r := &o.PhysicalLocations[i]
+		r.Device = strings.TrimSpace(r.Device)
+		r.Location = strings.ToLower(strings.TrimSpace(r.Location))
+		if mac, ok := ParseCanonicalMAC(r.Device); ok {
+			r.Device = mac
+		}
+		if r.Device == "" || r.Port < 0 || !ValidLocationOverride(r.Location) {
+			return fmt.Errorf("config: overrides.physical_locations[%d] requires a device, non-negative port, and indoor or outdoor location", i)
+		}
+		key := jack{strings.ToLower(r.Device), r.Port}
+		if err := recordOverride(locations, key, r.Location, &r.Reason); err != nil {
+			return fmt.Errorf("config: overrides.physical_locations[%d]: %w", i, err)
+		}
+	}
+	for _, device := range n.ExternalDevices {
+		key := jack{CanonicalMAC(device), 0}
+		if locations[key] == "indoor" {
+			return fmt.Errorf("config: network.external_devices conflicts with indoor location for %q", device)
+		}
+		locations[key] = "outdoor"
+	}
+	for _, device := range n.InternalDevices {
+		if locations[jack{CanonicalMAC(device), 0}] == "outdoor" {
+			return fmt.Errorf("config: network.internal_devices conflicts with outdoor location for %q", device)
+		}
+	}
+	for _, p := range n.PhysicalPorts {
+		if loc := locations[jack{CanonicalMAC(p.Device), p.Port}]; loc != "" && loc != p.Location() {
+			return fmt.Errorf("config: network.physical_ports zone %q conflicts with %s location for %q port %d", p.Zone, loc, p.Device, p.Port)
+		}
+	}
+	return nil
+}
+
+// validateTiers resolves known MAC/ID aliases before comparing tier assignments.
+func (o *OverridesConfig) validateTiers(n NetworkConfig) error {
+	aliases := n.AssetTierAliases()
+	tiers := make(map[string]string)
+	for i := range o.AssetTiers {
+		r := &o.AssetTiers[i]
+		r.Tier = strings.ToLower(strings.TrimSpace(r.Tier))
+		host, err := CanonicalHostSelector(r.Host)
+		if _, ipErr := netip.ParseAddr(host); err != nil || ipErr == nil || !ValidAssetTier(r.Tier) {
+			return fmt.Errorf("config: overrides.asset_tiers[%d] requires a MAC or controller ID and a valid tier", i)
+		}
+		r.Host = host
+		if mac, ok := aliases[host]; ok {
+			host = mac
+		}
+		if err := recordOverride(tiers, host, r.Tier, &r.Reason); err != nil {
+			return fmt.Errorf("config: overrides.asset_tiers[%d]: %w", i, err)
+		}
+	}
+	for _, a := range n.Assets {
+		host, _ := CanonicalHostSelector(cmp.Or(a.MAC, a.ID))
+		if tier := tiers[host]; tier != "" && a.Tier != "" && tier != a.Tier {
+			return fmt.Errorf("config: overrides.asset_tiers tier %q conflicts with network.assets tier %q for %q", tier, a.Tier, host)
+		}
+	}
+	return nil
 }
 
 // ValidConsequence reports whether dimension names a supported kind of impact.
