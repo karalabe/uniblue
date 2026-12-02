@@ -2950,3 +2950,83 @@ func TestOverrideFindingEvents(t *testing.T) {
 	cfg.Overrides.Risks = nil
 	cycle(checks.SeverityMedium, 2, true)
 }
+
+// TestDeviceLockPolls follows a port through binding, replacement, a profile
+// outage and recovery so only meaningful changes reach the activity feed.
+func TestDeviceLockPolls(t *testing.T) {
+	const sw, first, second = "00:00:5e:00:53:01", "00:00:5e:00:53:ab", "00:00:5e:00:53:cd"
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := unifi.SwitchPort{PortIdx: 1, Name: "Camera", NativeNetworkName: "Cameras", TaggedVLANMgmt: "block_all", Enabled: true, Up: true, ProfileManaged: true}
+	snapshot := func(profilesOK bool) *unifi.Snapshot {
+		return &unifi.Snapshot{Devices: []unifi.Device{{Type: "usw", MAC: sw, Name: "Switch", Ports: []unifi.SwitchPort{p}}},
+			Visibility: &unifi.SiteVisibility{PortProfilesAvailable: profilesOK}}
+	}
+	e.snap = snapshot(true)
+	e.lastPorts = snapshotPortStates(e.snap, cfg.Network)
+	e.anomalies.Seed(e.snap, e.lastPorts, time.Now())
+	poll := func(profilesOK bool, wantChange string) *Entity {
+		t.Helper()
+		lastID := e.eventSeq.Load()
+		e.applySnapshotDelta(t.Context(), snapshot(profilesOK), time.Now())
+		state := e.Snapshot()
+		var events []LiveEvent
+		for _, ev := range state.Events {
+			if ev.ID > lastID && ev.Type == "port_config_changed" {
+				events = append(events, ev)
+			}
+		}
+		pid := portEntityID(sw, 1)
+		if wantChange == "" {
+			if len(events) != 0 {
+				t.Fatalf("unexpected lock alert: %+v", events)
+			}
+		} else if len(events) != 1 || !strings.Contains(events[0].Summary, "lock="+wantChange) || events[0].SubjectID != pid {
+			t.Fatalf("lock change %q: %+v", wantChange, events)
+		}
+		return state.View.Entities[pid]
+	}
+	p.PortSecurityEnabled = true
+	poll(true, "off->on")
+	p.PortSecurityEnabled, p.TrustedPortMAC = false, first
+	poll(true, "on->unifi("+first+")")
+	p.TrustedPortStatus = "trusted"
+	if pe := poll(true, ""); pe.TrustedPortStatus != "trusted" {
+		t.Fatalf("missing runtime status in dashboard: %+v", pe)
+	}
+	p.TrustedPortStatus = "untrusted"
+	pe := poll(true, "unifi("+first+")->unifi("+first+", untrusted)")
+	if pe.State != VerdictExposed || pe.MaxSeverity != "critical" {
+		t.Fatalf("missing mismatch finding on port: %+v", pe)
+	}
+	poll(true, "")
+	p.TrustedPortStatus = ""
+	if pe := poll(false, ""); pe.TrustedPortStatus != "" || pe.State == VerdictExposed {
+		t.Fatalf("stale mismatch during profile outage: %+v", pe)
+	}
+	p.TrustedPortMAC = ""
+	p.PortSecurityUnknown = true
+	if pe := poll(false, "unifi("+first+")->unknown"); pe.TrustedPortMAC != "" || pe.PortSecurity {
+		t.Fatalf("removed lock survived profile outage: %+v", pe)
+	}
+	p.TrustedPortMAC = second
+	p.PortSecurityUnknown = false
+	if pe := poll(false, "unknown->unifi("+second+")"); pe.TrustedPortStatus != "" {
+		t.Fatalf("new device inherited previous device's status: %+v", pe)
+	}
+	p.TrustedPortStatus = "untrusted"
+	poll(true, "unifi("+second+")->unifi("+second+", untrusted)")
+	p.TrustedPortStatus = "trusted"
+	if pe := poll(true, "unifi("+second+", untrusted)->unifi("+second+")"); pe.State != VerdictOK {
+		t.Fatalf("mismatch finding survived recovery: %+v", pe)
+	}
+	p.Up, p.TrustedPortStatus = false, "untrusted"
+	poll(true, "")
+	p.TrustedPortMAC, p.TrustedPortStatus = "", ""
+	poll(true, "unifi("+second+", untrusted)->off")
+}

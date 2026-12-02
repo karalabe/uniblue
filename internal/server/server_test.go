@@ -1589,3 +1589,64 @@ func TestDashboardHeaderAndServiceChips(t *testing.T) {
 		}
 	}
 }
+
+// TestDashboardDeviceLock renders the evaluated ports so the wire field names,
+// finding ownership, wall cable severity, and port drawer are exercised together.
+func TestDashboardDeviceLock(t *testing.T) {
+	sw := unifi.Device{Type: "usw", MAC: "00:00:5e:00:53:01", Name: "Switch", Ports: []unifi.SwitchPort{
+		{PortIdx: 1, Name: "Porch", Enabled: true, Up: true, NativeNetworkName: "Cameras", TaggedVLANMgmt: "block_all", TrustedPortMAC: "00:00:5e:00:53:ab", TrustedPortStatus: "trusted"},
+		{PortIdx: 2, Name: "Gate", Enabled: true, Up: true, NativeNetworkName: "Cameras", TaggedVLANMgmt: "block_all", TrustedPortMAC: "00:00:5e:00:53:cd", TrustedPortStatus: "untrusted"},
+	}}
+	snap := &unifi.Snapshot{Devices: []unifi.Device{sw}}
+	cfg := config.NetworkConfig{}
+	ports, findings, _ := risk.AnalyzeSwitchPorts(snap, cfg, nil, nil)
+	vm := BuildPresentationModel(snap, risk.Report{SwitchPorts: ports, Findings: findings}, cfg, nil, nil, nil, nil, nil)
+	data, err := json.Marshal(vm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runDashboardScript(t, "state = {view: "+string(data)+"};"+`
+const vm = state.view, gates = vm.wall_gates;
+assert.equal(gates.length, 2);
+const healthy = vm.entities[gates[0].port_id], mismatch = vm.entities[gates[1].port_id];
+assert.equal(healthy.state, "ok");
+assert.equal(mismatch.state, "exposed");
+assert.equal(mismatch.max_severity, "critical");
+assert.equal(gates[1].state, mismatch.state);
+assert.match(gates[0].inline_fact, /UniFi device lock/);
+renderHouse();
+const house = document.getElementById("view-house").innerHTML;
+assert.match(house, /Locked to Cameras/);
+assert.match(house, /cable-pill crit [^"]*" data-entity-id="port:00:00:5e:00:53:01\/2"/);
+assert.match(house, /Device lock reports untrusted/);
+function body(ent) {
+  drawerStack = [ent.id];
+  renderDrawer();
+  return document.getElementById("drawer-body").innerHTML;
+}
+assert.match(body(healthy), /Device Lock<\/div><div class="v">UniFi Device Lock \(00:00:5e:00:53:ab · trusted\) \(0 MACs\)/);
+const reason = mismatch.reasons.find(r => r.ref === "UB-UNIFI-PORT-UNTRUSTED-DEVICE");
+assert.ok(reason);
+assert.match(reason.observed, /Device-lock=unifi\(00:00:5e:00:53:cd, untrusted\)/);
+const hr = humanReason(reason, mismatch);
+assert.match(hr.title, /Switch does not trust/);
+assert.match(hr.why, /expects a specific UniFi device/);
+assert.match(hr.fix, /Port Manager/);
+assert.ok(body(mismatch).includes(hr.title));
+const feeder = {ref: "UB-UNIFI-PORT-EXT-UPLINK"};
+const locked = humanReason(feeder, healthy).why;
+assert.match(locked, /compromised switch/);
+assert.doesNotMatch(locked, /connect a laptop/);
+const unlocked = humanReason(feeder, {port_security: false}).why;
+assert.match(unlocked, /someone could unplug it and connect a laptop/);
+assert.doesNotMatch(unlocked, /device lock|compromised switch/i);
+healthy.trusted_port_status = "<pending>";
+assert.match(body(healthy), / · &lt;pending&gt;\)/);
+healthy.trusted_port_mac = ""; healthy.port_security_unknown = true;
+assert.match(body(healthy), /Unknown \(0 MACs\)/);
+healthy.port_security_unknown = false; healthy.mac_table_count = 1;
+assert.match(body(healthy), /MAC Restriction \(1 MAC\)/);
+healthy.port_security = false; healthy.mac_table_count = 0; healthy.peer_ids = ["camera"];
+assert.match(body(healthy), /Off \(MAC count unavailable\)/);
+`)
+}

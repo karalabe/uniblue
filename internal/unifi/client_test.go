@@ -47,7 +47,9 @@ func TestFetchSnapshotUniFiOS(t *testing.T) {
 		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"mac":"AA:BB:CC:DD:EE:FF","ip":"192.168.20.42","hostname":"ventilation","oui":"AcmeHVAC","network_id":"net-iot","is_wired":true}]}`))
 	})
 	mux.HandleFunc("/proxy/network/api/s/default/stat/device", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"mac":"11:22:33:44:55:66","ip":"192.168.1.1","name":"UDM-Pro","model":"UDMPRO","type":"udm","version":"4.0.6","upgradable":true}]}`))
+		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"mac":"11:22:33:44:55:66","ip":"192.168.1.1","name":"UDM-Pro","model":"UDMPRO","type":"udm","version":"4.0.6","upgradable":true,
+			"port_table":[{"port_idx":1,"trusted_port_status":"trusted"}],
+			"port_overrides":[{"port_idx":1,"trusted_port_mac":"00:00:5E:00:53:AB"}]}]}`))
 	})
 	mux.HandleFunc("/proxy/network/api/s/default/rest/networkconf", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"_id":"net-iot","name":"IoT","purpose":"corporate","vlan":20,"ip_subnet":"192.168.20.1/24"}]}`))
@@ -77,6 +79,12 @@ func TestFetchSnapshotUniFiOS(t *testing.T) {
 	}
 	if snap.ControllerType != controllerUniFiOS {
 		t.Fatalf("controller type = %q, want %q", snap.ControllerType, controllerUniFiOS)
+	}
+	if len(snap.Devices) != 1 || len(snap.Devices[0].Ports) != 1 {
+		t.Fatalf("expected one switch port, got %+v", snap.Devices)
+	}
+	if p := snap.Devices[0].Ports[0]; p.TrustedPortMAC != "00:00:5e:00:53:ab" || p.TrustedPortStatus != "trusted" || !p.DeviceLocked() {
+		t.Fatalf("missing UniFi device lock in session snapshot: %+v", p)
 	}
 	if len(snap.Clients) != 1 {
 		t.Fatalf("clients = %d, want 1", len(snap.Clients))
@@ -1926,5 +1934,67 @@ func TestMergeSparseVPNSessions(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("merged sessions = %+v, want %+v", got, want)
+	}
+}
+
+// TestSwitchPortDeviceLock checks that overrides can change the binding while
+// the switch supplies the live trust status, even when a port profile is missing.
+func TestSwitchPortDeviceLock(t *testing.T) {
+	const mac = "00:00:5e:00:53:ab"
+	var rd rawDevice
+	err := json.Unmarshal([]byte(`{
+		"port_table": [
+			{"port_idx":1,"trusted_port_mac":" 00-00-5E-00-53-AB ","trusted_port_status":" Trusted ","port_security_enabled":false},
+			{"port_idx":2,"trusted_port_mac":"00:00:5e:00:53:ff","trusted_port_status":"untrusted","portconf_id":"missing"},
+			{"port_idx":3,"trusted_port_mac":"00:00:5e:00:53:ab","trusted_port_status":"trusted","portconf_id":"missing"},
+			{"port_idx":4,"trusted_port_status":"trusted","portconf_id":"missing"},
+			{"port_idx":5,"trusted_port_status":"untrusted","port_security_enabled":true},
+			{"port_idx":6,"portconf_id":"missing"},
+			{"port_idx":7,"trusted_port_mac":"00:00:5e:00:53:ab"}
+		],
+		"port_overrides": [
+			{"port_idx":1,"name":"Renamed"},
+			{"port_idx":2,"trusted_port_mac":"00:00:5E:00:53:AB","trusted_port_status":"trusted"},
+			{"port_idx":3,"trusted_port_mac":""},
+			{"port_idx":4,"trusted_port_mac":"pending"},
+			{"port_idx":7,"trusted_port_status":"trusted"}
+		]
+	}`), &rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ports := convertSwitchPorts(rd, nil, nil, "")
+	want := []struct {
+		mac, status     string
+		manual, unknown bool
+	}{
+		{mac, "trusted", false, false},
+		{mac, "untrusted", false, false},
+		{"", "", false, true},
+		{"", "", false, true},
+		{"", "", true, false},
+		{"", "", false, true},
+		{mac, "", false, false},
+	}
+	if len(ports) != len(want) {
+		t.Fatalf("got %d ports, want %d", len(ports), len(want))
+	}
+	for i, w := range want {
+		p := ports[i]
+		if p.TrustedPortMAC != w.mac || p.TrustedPortStatus != w.status || p.PortSecurityEnabled != w.manual ||
+			p.PortSecurityUnknown != w.unknown || p.DeviceLocked() != (w.mac != "" || w.manual) {
+			t.Errorf("port %d: %+v", p.PortIdx, p)
+		}
+	}
+}
+
+// TestSwitchPortInvalidDeviceLock rejects addresses that cannot identify a single Ethernet device.
+func TestSwitchPortInvalidDeviceLock(t *testing.T) {
+	for _, mac := range []string{"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "01:00:5e:00:00:01", "02:00:5e:00:53:ab:cd:ef"} {
+		rd := rawDevice{PortTable: []rawPort{{PortIdx: 1, TrustedPortMAC: &mac, TrustedPortStatus: "untrusted"}}}
+		port := convertSwitchPorts(rd, nil, nil, "")[0]
+		if port.DeviceLocked() || port.TrustedPortMAC != "" || port.TrustedPortStatus != "" {
+			t.Errorf("accepted device lock for %s: %+v", mac, port)
+		}
 	}
 }

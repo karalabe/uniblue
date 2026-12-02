@@ -268,8 +268,12 @@ type Entity struct {
 	TaggedPolicy string `json:"tagged_policy,omitempty"`
 	// PortSecurityUnknown is true when the controller did not report MAC restriction state for this port.
 	PortSecurityUnknown bool `json:"port_security_unknown,omitempty"`
-	// PortSecurity reports whether MAC-address port security locking is enabled on this port.
+	// PortSecurity reports whether manual MAC restriction or UniFi Device Lock is configured.
 	PortSecurity bool `json:"port_security,omitempty"`
+	// TrustedPortMAC identifies the device bound to this port by UniFi Device Lock.
+	TrustedPortMAC string `json:"trusted_port_mac,omitempty"`
+	// TrustedPortStatus is the switch's runtime status for the bound device.
+	TrustedPortStatus string `json:"trusted_port_status,omitempty"`
 	// PortIsolation reports whether switch port isolation is enabled on this port.
 	PortIsolation bool `json:"port_isolation,omitempty"`
 	// PortIsolationUnknown is true when the controller did not report port isolation state.
@@ -327,7 +331,7 @@ type WallGate struct {
 	State VerdictState `json:"state"`
 	// PinNumber mirrors the backing port entity's Fix-Next pin number, if any.
 	PinNumber int `json:"pin_number,omitempty"`
-	// InlineFact summarizes the port's native VLAN, tagged policy, and MAC-lock status.
+	// InlineFact summarizes the port's native VLAN, tagged policy, and device lock.
 	InlineFact string `json:"inline_fact,omitempty"`
 }
 
@@ -1521,6 +1525,8 @@ func BuildPresentationModel(
 				TaggedPolicy:         p.TaggedPolicy,
 				PortSecurity:         p.PortSecurity,
 				PortSecurityUnknown:  p.PortSecurityUnknown,
+				TrustedPortMAC:       p.TrustedPortMAC,
+				TrustedPortStatus:    p.TrustedPortStatus,
 				PortIsolation:        p.Isolation,
 				PortIsolationUnknown: p.IsolationUnknown,
 				MACTableCount:        p.MACTableCount,
@@ -1563,7 +1569,9 @@ func BuildPresentationModel(
 					kind = "feeder"
 				}
 				inlineFact := fmt.Sprintf("%s · %s", p.NativeVLAN, p.TaggedPolicy)
-				if p.PortSecurity && !p.PortSecurityUnknown {
+				if p.TrustedPortMAC != "" {
+					inlineFact += " · UniFi device lock"
+				} else if p.PortSecurity && !p.PortSecurityUnknown {
 					inlineFact += " · MAC lock"
 				}
 				pm.WallGates = append(pm.WallGates, WallGate{
@@ -1739,7 +1747,7 @@ func BuildPresentationModel(
 					}
 				}
 			} else {
-				expected := "Isolated VLAN + Block All + MAC Port Security"
+				expected := "Isolated VLAN + Block All + device lock"
 				switch f.CheckID {
 				case "UB-UNIFI-PORT-EXT-UPLINK":
 					expected = "Custom/Block All (isolated VLANs only)"
@@ -1747,20 +1755,27 @@ func BuildPresentationModel(
 					expected = "1 learned MAC on exterior drop"
 				case "UB-UNIFI-PORT-UNAUTHORIZED-MAC":
 					expected = "Authorized MAC address in allowed_macs"
+				case "UB-UNIFI-PORT-UNTRUSTED-DEVICE":
+					expected = "UniFi Device Lock reports trusted"
 				case "UB-UNIFI-PORT-STP-BLOCKED":
 					expected = "STP Forwarding (no L2 loop)"
 				}
 				attached := false
 				if pe, ok := pm.Entities[pid]; ok {
+					lockKind := "MAC-lock"
+					if pe.TrustedPortMAC != "" {
+						lockKind = "Device-lock"
+					}
 					pe.Reasons = append(pe.Reasons, reasonFor(Reason{
 						ID:       fid,
 						State:    VerdictExposed,
 						Kind:     "policy",
 						Title:    f.Title,
 						Expected: expected,
-						Observed: fmt.Sprintf("VLAN=%s, Tagged=%s, MAC-lock=%s", pe.NativeVLAN, pe.TaggedPolicy, portSecurityLabel(pe.PortSecurity, pe.PortSecurityUnknown)),
-						Source:   "unifi-port",
-						Port:     portIdx,
+						Observed: fmt.Sprintf("VLAN=%s, Tagged=%s, %s=%s", pe.NativeVLAN, pe.TaggedPolicy, lockKind,
+							deviceLockLabel(pe.TrustedPortMAC, pe.TrustedPortStatus, pe.PortSecurity, pe.PortSecurityUnknown)),
+						Source: "unifi-port",
+						Port:   portIdx,
 					}))
 					attached = true
 				}
@@ -2289,12 +2304,16 @@ func primaryExposedReason(ent *Entity) (Reason, bool) {
 // ent.MaxSeverity, and ent.StateLabel, preserving VerdictUnknown for skipped or
 // unscanned hosts unless concrete Exposed evidence already applies.
 func finalizeEntityVerdict(ent *Entity) {
-	// Sort reasons worst-first so the highest-priority reason appears first in the inspector.
+	// At equal rank, show a live device-lock mismatch before configuration findings.
 	sort.SliceStable(ent.Reasons, func(i, j int) bool {
-		if verdictRank(ent.Reasons[i].State) != verdictRank(ent.Reasons[j].State) {
-			return verdictRank(ent.Reasons[i].State) > verdictRank(ent.Reasons[j].State)
+		a, b := &ent.Reasons[i], &ent.Reasons[j]
+		if av, bv := verdictRank(a.State), verdictRank(b.State); av != bv {
+			return av > bv
 		}
-		return sevStrRank(ent.Reasons[i].Severity) > sevStrRank(ent.Reasons[j].Severity)
+		if as, bs := sevStrRank(a.Severity), sevStrRank(b.Severity); as != bs {
+			return as > bs
+		}
+		return a.Ref == "UB-UNIFI-PORT-UNTRUSTED-DEVICE" && b.Ref != a.Ref
 	})
 
 	isUnscannedHost := ent.Kind == "host" && (ent.ScannedAt == nil || ent.ScannedAt.IsZero())
@@ -2477,13 +2496,11 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 				// Already aggregated once per switch device above so each unused port is counted once.
 				continue
 			}
-			if ent.PortZone == "external_uplink" {
+			if ent.PortZone == "external_uplink" && top.Ref == "UB-UNIFI-PORT-EXT-UPLINK" {
 				peer := strings.TrimPrefix(ent.Subtitle, "Feeds ")
 				sentence = fmt.Sprintf("%s carries %s VLANs to external %s", ent.Label, ent.TaggedPolicy, strings.TrimPrefix(peer, "external "))
 			} else if ent.PortZone == "external" && top.Ref == "UB-UNIFI-PORT-EXT-UNRESTRICTED" {
 				sentence = fmt.Sprintf("%s (external) is unrestricted (%s / %s)", ent.Label, ent.NativeVLAN, ent.TaggedPolicy)
-			} else {
-				sentence = fmt.Sprintf("%s: %s", ent.Label, top.Title)
 			}
 			if ent.DeviceID != "" {
 				related = append(related, ent.DeviceID)
@@ -3511,10 +3528,19 @@ func pluralS(n int) string {
 	return "s"
 }
 
-// portSecurityLabel keeps missing controller settings visible in observations and change events.
-func portSecurityLabel(enabled, unknown bool) string {
-	if unknown {
+// deviceLockLabel identifies the binding and includes a reported mismatch in port observations and events.
+func deviceLockLabel(mac, status string, enabled, unknown bool) string {
+	switch {
+	case mac != "":
+		if status != "" && status != "trusted" {
+			return fmt.Sprintf("unifi(%s, %s)", mac, status)
+		}
+		return fmt.Sprintf("unifi(%s)", mac)
+	case unknown:
 		return "unknown"
+	case enabled:
+		return "on"
+	default:
+		return "off"
 	}
-	return strconv.FormatBool(enabled)
 }

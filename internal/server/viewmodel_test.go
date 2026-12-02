@@ -165,3 +165,32 @@ func TestUplinkQueueSentence(t *testing.T) {
 		}
 	}
 }
+
+// TestUntrustedFeederQueue keeps the live alert first on both unrestricted and isolated feeders.
+func TestUntrustedFeederQueue(t *testing.T) {
+	const sw = "00:00:5e:00:53:01"
+	const mismatch = "UB-UNIFI-PORT-UNTRUSTED-DEVICE"
+	cfg := config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{{Device: sw, Port: 6, Zone: "external_uplink"}}}
+	for _, policy := range []string{"all", "block_all"} {
+		t.Run(policy, func(t *testing.T) {
+			p := unifi.SwitchPort{PortIdx: 6, Enabled: true, Up: true, NativeNetworkName: "Cameras", TaggedVLANMgmt: policy,
+				TrustedPortMAC: "00:00:5e:00:53:ab", TrustedPortStatus: "untrusted"}
+			snap := &unifi.Snapshot{Devices: []unifi.Device{{Type: "usw", MAC: sw, Name: "Switch", Ports: []unifi.SwitchPort{p}}}}
+			ports, findings, _ := risk.AnalyzeSwitchPorts(snap, cfg, nil, map[string]struct{}{"cameras": {}})
+			pm := BuildPresentationModel(snap, risk.Report{SwitchPorts: ports, Findings: findings}, cfg, nil, nil, nil, nil, nil)
+			ent := pm.Entities[portEntityID(sw, 6)]
+			if ent == nil || len(ent.Reasons) == 0 || ent.Reasons[0].Ref != mismatch {
+				t.Fatalf("expected untrusted device first in inspector: %+v", ent)
+			}
+			if policy == "all" && (len(ent.Reasons) != 2 || ent.Reasons[1].Ref != "UB-UNIFI-PORT-EXT-UPLINK") {
+				t.Errorf("expected feeder configuration finding second: %+v", ent.Reasons)
+			}
+			if policy == "block_all" && len(ent.Reasons) != 1 {
+				t.Errorf("unexpected findings on isolated feeder: %+v", ent.Reasons)
+			}
+			if len(pm.Queue) != 1 || pm.Queue[0].ReasonRef != mismatch || pm.Queue[0].Sentence != ent.Label+": "+ent.Reasons[0].Title {
+				t.Errorf("unexpected feeder queue: %+v", pm.Queue)
+			}
+		})
+	}
+}

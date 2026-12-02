@@ -2297,8 +2297,10 @@ function humanReason(r, ent) {
       fix: r.remediation || "Place streaming media devices on an isolated Smart Home / Media network."
     },
     "UB-UNIFI-PORT-EXT-UPLINK": {
-      title: "Outdoor cable carries all of your home networks",
-      why: "Because this cable runs outside your house, someone could unplug it and connect a laptop to reach your main home network and servers.",
+      title: "Outdoor equipment can reach home networks",
+      why: ent?.port_security
+        ? "The outdoor equipment can reach home networks over this cable. A device lock still leaves those networks reachable from a compromised switch."
+        : "Because this cable runs outside your house, someone could unplug it and connect a laptop to reach your main home network and servers.",
       fix: r.remediation || "In UniFi → Ports, select this port and change Tagged VLAN Management from 'Allow All' to only the specific network needed outside (like Cameras or Smart Home)."
     },
     "UB-UNIFI-PORT-EXT-UNUSED-OPEN": {
@@ -2307,14 +2309,19 @@ function humanReason(r, ent) {
       fix: r.remediation || "In UniFi → Ports, select each unused socket on this outdoor switch and turn its Operation to 'Disabled'."
     },
     "UB-UNIFI-PORT-EXT-UNRESTRICTED": {
-      title: "Outdoor cable socket isn't locked to one device",
-      why: "If someone unplugs this outdoor device and plugs in their own laptop, the socket will let them onto your network.",
-      fix: r.remediation || "In UniFi → Ports, put this socket on an isolated network, block extra tagged networks, and enable MAC Address Restriction."
+      title: "Outdoor socket has unrestricted access",
+      why: "The socket allows unexpected devices or carries networks that the outdoor device does not need.",
+      fix: r.remediation || "In UniFi → Ports, put this socket on an isolated network, block extra tagged networks, and use Lock Port to UniFi Device or MAC Address Restriction (Port Security)."
+    },
+    "UB-UNIFI-PORT-UNTRUSTED-DEVICE": {
+      title: "Switch does not trust the device on this locked socket",
+      why: "The switch expects a specific UniFi device on this cable and reports that it cannot verify the connected device.",
+      fix: r.remediation || "Check the cable and the expected device in UniFi Port Manager. Reconnect that device, or update the lock after verifying an authorized replacement."
     },
     "UB-UNIFI-PORT-UNAUTHORIZED-MAC": {
       title: "Unauthorized device plugged into a restricted switch port",
       why: "A device whose hardware address is not on this port's allowed list is currently connected.",
-      fix: r.remediation || "Verify the physical cable drop immediately and enforce UniFi Port Security MAC allowlisting."
+      fix: r.remediation || "Verify the connected device and use Lock Port to UniFi Device or MAC Address Restriction (Port Security)."
     },
     "PORT-TRUNK-ACCESS": {
       title: "Single-device socket carries extra hidden networks",
@@ -4325,7 +4332,9 @@ function renderHouse() {
           const pe = vm.entities[g.port_id];
           const isRisk = g.state === "exposed" || g.state === "review";
           const tone = g.state === "exposed" ? humanStateTone(pe) : (g.state === "review" ? "warn" : "");
-          const plainFact = pe?.tagged_policy === "all"
+          const lockMismatch = pe?.port_state === "active" && pe.trusted_port_mac && pe.trusted_port_status && pe.trusted_port_status !== "trusted";
+          const plainFact = lockMismatch ? "Device lock reports " + pe.trusted_port_status
+            : pe?.tagged_policy === "all"
             ? "Carries all home networks"
             : pe?.port_security_unknown ? "Device lock setting unknown"
             : (pe?.port_security ? `Locked to ${pe.native_vlan || "1 network"}` : `${pe?.native_vlan || "Network"} · no device lock`);
@@ -5955,10 +5964,15 @@ function renderDrawer() {
     <div class="tech-body">
       <div class="kv-grid">`;
   if (ent.kind === "port") {
+    const deviceLock = ent.trusted_port_mac
+      ? `UniFi Device Lock (${ent.trusted_port_mac}${ent.trusted_port_status ? " · " + ent.trusted_port_status : ""})`
+      : ent.port_security_unknown ? "Unknown" : ent.port_security ? "MAC Restriction" : "Off";
+    const macCountLabel = !ent.mac_table_count && ent.peer_ids?.length ? "MAC count unavailable"
+      : (ent.mac_table_count || 0) + (ent.mac_table_count === 1 ? " MAC" : " MACs");
     b += `<div class="kv"><div class="k">Link State</div><div class="v">${esc(ent.port_state)} ${fmtSpeed(ent.speed)}</div></div>
       <div class="kv"><div class="k">Native VLAN</div><div class="v">${esc(ent.native_vlan || "-")}</div></div>
       <div class="kv"><div class="k">Tagged VLANs</div><div class="v mono">${esc(ent.tagged_policy || "-")}</div></div>
-      <div class="kv"><div class="k">MAC Security</div><div class="v">${ent.port_security_unknown ? "Unknown" : ent.port_security ? "Enabled" : "Off"} (${!ent.mac_table_count && ent.peer_ids?.length ? "MAC count unavailable" : (ent.mac_table_count || 0) + (ent.mac_table_count === 1 ? " MAC" : " MACs")})</div></div>
+      <div class="kv"><div class="k">Device Lock</div><div class="v">${esc(deviceLock)} (${macCountLabel})</div></div>
       <div class="kv"><div class="k">Port Isolation</div><div class="v">${ent.port_isolation_unknown ? "Unknown" : (ent.port_isolation ? "Enabled" : "Off")}</div></div>
       <div class="kv"><div class="k">PoE Power</div><div class="v mono">${ent.poe_enabled ? "⚡ " + esc(ent.poe_power || "ON") + "W" : "Off"}</div></div>
       <div class="kv"><div class="k">STP State</div><div class="v mono">${esc(ent.stp_state || "-")}</div></div>`;

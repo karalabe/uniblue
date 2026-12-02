@@ -342,7 +342,9 @@ func (b *builder) outdoor() {
 				title += " (" + subject + ")"
 			}
 			reason := "Anyone who can unplug or tap this outdoor cable can reach the networks assigned to this port."
-			if !p.PortSecurityUnknown && (p.PortSecurity || len(p.PortSecurityMACs) > 0) {
+			if !p.PortSecurityUnknown && p.TrustedPortMAC != "" {
+				reason += " UniFi Device Lock restricts casual swaps to " + p.TrustedPortMAC + ", but the outdoor cable still reaches these networks if the outdoor device is compromised or the lock is bypassed."
+			} else if !p.PortSecurityUnknown && (p.PortSecurity || len(p.PortSecurityMACs) > 0) {
 				reason += " MAC pinning is only a speed bump because the connected device's MAC address can be copied."
 			}
 			targets := make([]string, 0, 1+len(p.Peers))

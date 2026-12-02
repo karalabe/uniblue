@@ -8,6 +8,7 @@ package risk
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/karalabe/uniblue/internal/checks"
@@ -294,6 +295,10 @@ func TestAnalyzeSwitchPortsExternalDeviceAndFeederTracing(t *testing.T) {
 	seen := make(map[string]checks.Severity)
 	for _, f := range findings {
 		seen[f.CheckID] = f.EffectiveSeverity
+		if f.CheckID == "UB-UNIFI-PORT-EXT-UPLINK" && (!strings.Contains(f.Remediation.Summary, "Unplugging the outdoor switch grants direct Ethernet access") ||
+			strings.Contains(f.Remediation.Summary, "compromised outdoor switch")) {
+			t.Errorf("unexpected unlocked feeder explanation: %s", f.Remediation.Summary)
+		}
 	}
 	wantFindings := map[string]checks.Severity{
 		"UB-UNIFI-PORT-EXT-UPLINK":       checks.SeverityCritical,
@@ -377,5 +382,61 @@ func TestAnalyzeSwitchPortsUnauthorizedMACAndAutoExternal(t *testing.T) {
 	}
 	if !foundUnauth {
 		t.Fatalf("expected CRITICAL UB-UNIFI-PORT-UNAUTHORIZED-MAC finding, got %+v", findings)
+	}
+}
+
+// TestUniFiDeviceLock checks that a trusted peer satisfies device restriction,
+// while VLAN exposure and the switch's actual trust verdict remain independent.
+func TestUniFiDeviceLock(t *testing.T) {
+	const mac = "00:00:5e:00:53:ab"
+	const mismatch = "UB-UNIFI-PORT-UNTRUSTED-DEVICE"
+	const trunk = "UB-UNIFI-PORT-EXT-UPLINK"
+	for _, tc := range []struct {
+		name, zone, status string
+		enabled, up        bool
+		wantStatus         string
+		findings           []string
+	}{
+		{"trusted camera", "external", "trusted", true, true, "ok", nil},
+		{"no runtime status", "external", "", true, true, "ok", nil},
+		{"untrusted camera", "external", "untrusted", true, true, "critical", []string{mismatch}},
+		{"indoor mismatch", "internal", "mismatch", true, true, "critical", []string{mismatch}},
+		{"inactive", "internal", "untrusted", true, false, "ok", nil},
+		{"disabled", "external", "untrusted", false, true, "ok", nil},
+		{"trusted outdoor trunk", "external_uplink", "trusted", true, true, "critical", []string{trunk}},
+		{"untrusted outdoor trunk", "external_uplink", "untrusted", true, true, "critical", []string{trunk, mismatch}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := unifi.SwitchPort{PortIdx: 6, Enabled: tc.enabled, Up: tc.up, NativeNetworkName: "Cameras", TaggedVLANMgmt: "block_all", TrustedPortMAC: mac, TrustedPortStatus: tc.status}
+			if tc.zone == "external_uplink" {
+				p.NativeNetworkName, p.TaggedVLANMgmt, p.Forward = "Default", "", "all"
+			}
+			sw := unifi.Device{Name: "Switch", MAC: "00:00:5e:00:53:01", Ports: []unifi.SwitchPort{p}}
+			cfg := config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{{Device: sw.MAC, Port: 6, Zone: tc.zone}}}
+			views, findings, _ := AnalyzeSwitchPorts(&unifi.Snapshot{Devices: []unifi.Device{sw}}, cfg, map[string]struct{}{"default": {}}, map[string]struct{}{"cameras": {}})
+			pv := views[0].Ports[0]
+			if pv.Status != tc.wantStatus || !pv.PortSecurity || pv.TrustedPortMAC != mac || pv.TrustedPortStatus != tc.status {
+				t.Fatalf("unexpected port view: %+v", pv)
+			}
+			if views[0].AtRiskPorts != min(1, len(tc.findings)) {
+				t.Errorf("at-risk port count = %d for %v", views[0].AtRiskPorts, tc.findings)
+			}
+			var ids []string
+			for _, f := range findings {
+				ids = append(ids, f.CheckID)
+				if f.CheckID == trunk && (!strings.Contains(f.Remediation.Summary, "compromised outdoor switch") ||
+					strings.Contains(f.Remediation.Summary, "Unplugging the outdoor switch")) {
+					t.Errorf("unexpected locked feeder explanation: %s", f.Remediation.Summary)
+				}
+				if f.CheckID == mismatch && (f.EffectiveSeverity != checks.SeverityCritical || f.BaseSeverity != checks.SeverityCritical ||
+					f.Category != "physical-port" || f.Port != 6 || f.Client.MAC != sw.MAC || !slices.Contains(pv.Issues, f.Evidence) ||
+					!strings.Contains(f.Evidence, mac) || !strings.Contains(f.Evidence, tc.status)) {
+					t.Errorf("unexpected mismatch finding: %+v", f)
+				}
+			}
+			if !slices.Equal(ids, tc.findings) {
+				t.Errorf("findings = %v, want %v", ids, tc.findings)
+			}
+		})
 	}
 }

@@ -97,7 +97,7 @@ type SwitchPortView struct {
 	// ("all", "block_all", "custom", "disabled", or "unknown").
 	TaggedPolicy string `json:"tagged_policy"`
 
-	// PortSecurity reports whether MAC address allowlisting is enabled on this port.
+	// PortSecurity reports whether manual MAC restriction or UniFi Device Lock is configured.
 	PortSecurity bool `json:"port_security"`
 
 	// PortSecurityUnknown reports when the controller omitted the effective setting.
@@ -105,6 +105,12 @@ type SwitchPortView struct {
 
 	// PortSecurityMACs lists explicitly permitted MAC addresses when PortSecurity is enabled.
 	PortSecurityMACs []string `json:"port_security_macs,omitempty"`
+
+	// TrustedPortMAC identifies the device bound to this port by UniFi Device Lock.
+	TrustedPortMAC string `json:"trusted_port_mac,omitempty"`
+
+	// TrustedPortStatus is the switch's runtime status for the bound device.
+	TrustedPortStatus string `json:"trusted_port_status,omitempty"`
 
 	// Isolation reports whether L2 Switch Port Isolation is enabled on this port.
 	Isolation bool `json:"isolation,omitempty"`
@@ -179,9 +185,8 @@ type SwitchDeviceView struct {
 	// ExternalPorts counts ports classified as "external" or "external_uplink".
 	ExternalPorts int `json:"external_ports"`
 
-	// AtRiskPorts counts selected risk detections across the device's ports (one
-	// port can increment it multiple times, and an error-counter warning alone
-	// does not increment it).
+	// AtRiskPorts counts distinct ports with physical security or STP issues.
+	// Advisory notes about indoor trunks or link errors alone do not count.
 	AtRiskPorts int `json:"at_risk_ports"`
 
 	// Ports holds the per-port security and link views sorted by port index.
@@ -404,9 +409,11 @@ func AnalyzeSwitchPorts(
 				PoEPowerWatts:       sp.PoEPowerWatts,
 				NativeVLAN:          sp.NativeNetworkName,
 				TaggedPolicy:        taggedPolicy,
-				PortSecurity:        sp.PortSecurityEnabled,
+				PortSecurity:        sp.DeviceLocked(),
 				PortSecurityUnknown: sp.PortSecurityUnknown,
 				PortSecurityMACs:    sp.PortSecurityMACs,
+				TrustedPortMAC:      sp.TrustedPortMAC,
+				TrustedPortStatus:   sp.TrustedPortStatus,
 				Isolation:           sp.Isolation,
 				IsolationUnknown:    sp.IsolationUnknown,
 				MACTableCount:       sp.MACTableCount,
@@ -417,7 +424,7 @@ func AnalyzeSwitchPorts(
 				Status:              "ok",
 			}
 
-			// Evaluate physical-layer security rules for this port.
+			atRisk := false
 			switch zone {
 			case "external_uplink":
 				if sp.Enabled && (isTrunkAll || nativeIsTrusted) {
@@ -430,7 +437,11 @@ func AnalyzeSwitchPorts(
 						problems = append(problems, fmt.Sprintf("Native VLAN %q is Trusted/Internal", sp.NativeNetworkName))
 					}
 					pv.Issues = append(pv.Issues, problems...)
-					dv.AtRiskPorts++
+					atRisk = true
+					threat := "Unplugging the outdoor switch grants direct Ethernet access to everything forwarded on this cable. Enable MAC restriction where supported."
+					if sp.DeviceLocked() {
+						threat = "Even with the device lock, a compromised outdoor switch can reach the networks forwarded on this cable."
+					}
 					findings = append(findings, checks.Finding{
 						CheckID:           "UB-UNIFI-PORT-EXT-UPLINK",
 						Title:             fmt.Sprintf("Unrestricted Feeder Cable to External Equipment (%s Port %d)", dev.Name, sp.PortIdx),
@@ -448,8 +459,8 @@ func AnalyzeSwitchPorts(
 						Evidence: fmt.Sprintf("%s Port %d (%s): %s", dev.Name, sp.PortIdx, label, strings.Join(problems, "; ")),
 						Remediation: checks.Remediation{
 							Summary: fmt.Sprintf(
-								"This indoor switch port feeds physical equipment outside the secured perimeter (%s). Unplugging the outdoor switch grants direct Ethernet access to everything forwarded on this cable. Restrict Tagged VLAN Management to Custom (or Block All) carrying ONLY isolated external VLANs, move Native VLAN off %q, and enable MAC restriction where supported.",
-								label, sp.NativeNetworkName,
+								"This indoor switch port feeds physical equipment outside the secured perimeter (%s). %s Restrict Tagged VLAN Management to Custom (or Block All) carrying only isolated external VLANs and move Native VLAN off %q.",
+								label, threat, sp.NativeNetworkName,
 							),
 							UniFiActions: []string{
 								"restrict_tagged_vlans_on_external_uplink",
@@ -464,9 +475,9 @@ func AnalyzeSwitchPorts(
 						pv.Issues = append(pv.Issues, "Tagged VLAN membership unknown (verify port profile)")
 					}
 					if sp.PortSecurityUnknown {
-						pv.Issues = append(pv.Issues, "MAC Port Security setting unknown (verify port profile)")
+						pv.Issues = append(pv.Issues, "Device lock setting unknown (verify port profile)")
 					}
-					dv.AtRiskPorts++
+					atRisk = true
 				}
 
 			case "external":
@@ -479,7 +490,7 @@ func AnalyzeSwitchPorts(
 					if isTrunkAll {
 						pv.Issues = append(pv.Issues, "Carries All tagged VLANs")
 					}
-					dv.AtRiskPorts++
+					atRisk = true
 					extUnusedPorts = append(extUnusedPorts, sp.PortIdx)
 				} else {
 					// Active external port: verify VLAN isolation, trunking, and MAC lock.
@@ -490,8 +501,8 @@ func AnalyzeSwitchPorts(
 					if nativeIsTrusted {
 						problems = append(problems, fmt.Sprintf("Native VLAN %q is Trusted/Internal", sp.NativeNetworkName))
 					}
-					if !sp.PortSecurityUnknown && !sp.PortSecurityEnabled {
-						problems = append(problems, "MAC Port Security disabled")
+					if !sp.PortSecurityUnknown && !sp.DeviceLocked() {
+						problems = append(problems, "Device lock disabled")
 					}
 					if len(problems) > 0 {
 						sev := checks.SeverityHigh
@@ -501,7 +512,7 @@ func AnalyzeSwitchPorts(
 							pv.Status = "critical"
 						}
 						pv.Issues = append(pv.Issues, problems...)
-						dv.AtRiskPorts++
+						atRisk = true
 						peerDesc := formatPeers(peers)
 						findings = append(findings, checks.Finding{
 							CheckID:           "UB-UNIFI-PORT-EXT-UNRESTRICTED",
@@ -519,7 +530,7 @@ func AnalyzeSwitchPorts(
 							Port:     sp.PortIdx,
 							Evidence: fmt.Sprintf("%s Port %d (peer: %s): %s", dev.Name, sp.PortIdx, peerDesc, strings.Join(problems, "; ")),
 							Remediation: checks.Remediation{
-								Summary: "A cable extending outside the secured physical perimeter is plugged into an unrestricted port. Assign this port to an isolated VLAN, set Tagged VLAN Management to Block All, and enable MAC Address Restriction (Port Security) pinned to the authorized device MAC.",
+								Summary: "A cable extending outside the secured physical perimeter is plugged into an unrestricted port. Assign this port to an isolated VLAN, set Tagged VLAN Management to Block All, and bind the authorized device using Lock Port to UniFi Device or MAC Address Restriction (Port Security).",
 								UniFiActions: []string{
 									"assign_isolated_native_vlan",
 									"set_tagged_vlan_mgmt_block_all",
@@ -533,9 +544,9 @@ func AnalyzeSwitchPorts(
 							pv.Issues = append(pv.Issues, "Tagged VLAN membership unknown (verify port profile)")
 						}
 						if sp.PortSecurityUnknown {
-							pv.Issues = append(pv.Issues, "MAC Port Security setting unknown (verify port profile)")
+							pv.Issues = append(pv.Issues, "Device lock setting unknown (verify port profile)")
 						}
-						dv.AtRiskPorts++
+						atRisk = true
 					}
 				}
 
@@ -543,7 +554,7 @@ func AnalyzeSwitchPorts(
 				if sp.Enabled {
 					pv.Status = "warn"
 					pv.Issues = append(pv.Issues, "Port marked unused in policy is still enabled")
-					dv.AtRiskPorts++
+					atRisk = true
 					extUnusedPorts = append(extUnusedPorts, sp.PortIdx)
 				}
 
@@ -558,7 +569,7 @@ func AnalyzeSwitchPorts(
 					if nativeIsIsolated && isTrunkAll {
 						pv.Status = "critical"
 						pv.Issues = append(pv.Issues, "Isolated-VLAN access port still allows All tagged VLANs (VLAN-hopping risk)")
-						dv.AtRiskPorts++
+						atRisk = true
 						findings = append(findings, checks.Finding{
 							CheckID:           "UB-UNIFI-PORT-VLAN-HOP",
 							Title:             fmt.Sprintf("Isolated Access Port Allows All Tagged VLANs (%s Port %d)", dev.Name, sp.PortIdx),
@@ -599,7 +610,7 @@ func AnalyzeSwitchPorts(
 				}
 				pv.Status = "critical"
 				pv.Issues = append(pv.Issues, fmt.Sprintf("Multiple MACs (%d) detected on external access port (possible inline hub/tap)", macCount))
-				dv.AtRiskPorts++
+				atRisk = true
 				findings = append(findings, checks.Finding{
 					CheckID:           "UB-UNIFI-PORT-EXT-MULTI-MAC",
 					Title:             fmt.Sprintf("Multiple MACs on External Access Port (%s Port %d)", dev.Name, sp.PortIdx),
@@ -615,7 +626,7 @@ func AnalyzeSwitchPorts(
 					Port:     sp.PortIdx,
 					Evidence: fmt.Sprintf("%s Port %d (zone=external) has %d learned MACs (%s); single-device exterior cable drop should only present 1 MAC", dev.Name, sp.PortIdx, macCount, formatPeers(peers)),
 					Remediation: checks.Remediation{
-						Summary: "An exterior single-device cable drop is presenting multiple MAC addresses, which can indicate an unauthorized mini-switch, travel router, or inline hardware tap. Inspect the physical run and enable MAC Port Security locked to the authorized device MAC.",
+						Summary: "An exterior single-device cable drop is presenting multiple MAC addresses, which can indicate an unauthorized mini-switch, travel router, or inline hardware tap. Inspect the physical run and verify the attached device, then use Lock Port to UniFi Device or MAC Address Restriction (Port Security).",
 						UniFiActions: []string{
 							"inspect_physical_cable_run",
 							"enable_port_security_mac_restrict",
@@ -630,7 +641,7 @@ func AnalyzeSwitchPorts(
 					pv.Status = "warn"
 				}
 				pv.Issues = append(pv.Issues, fmt.Sprintf("STP state=%s (L2 loop blocked)", sp.STPState))
-				dv.AtRiskPorts++
+				atRisk = true
 				findings = append(findings, checks.Finding{
 					CheckID:           "UB-UNIFI-PORT-STP-BLOCKED",
 					Title:             fmt.Sprintf("Switch Port Blocked by Spanning Tree (%s Port %d)", dev.Name, sp.PortIdx),
@@ -675,7 +686,7 @@ func AnalyzeSwitchPorts(
 					if _, ok := allowSet[config.CanonicalMAC(peer.MAC)]; !ok {
 						pv.Status = "critical"
 						pv.Issues = append(pv.Issues, fmt.Sprintf("Unauthorized MAC %s (%s)", peer.MAC, peer.Name))
-						dv.AtRiskPorts++
+						atRisk = true
 						findings = append(findings, checks.Finding{
 							CheckID:           "UB-UNIFI-PORT-UNAUTHORIZED-MAC",
 							Title:             fmt.Sprintf("Unauthorized Device Connected to %s Port %d", dev.Name, sp.PortIdx),
@@ -694,7 +705,7 @@ func AnalyzeSwitchPorts(
 							Port:     sp.PortIdx,
 							Evidence: fmt.Sprintf("MAC %s (%s) connected on %s Port %d is not in configured allowed_macs %v", peer.MAC, peer.Name, dev.Name, sp.PortIdx, rule.AllowedMACs),
 							Remediation: checks.Remediation{
-								Summary: "An unexpected physical device is plugged into a restricted switch port. Verify the physical cable drop immediately and enforce UniFi Port Security MAC allowlisting.",
+								Summary: "An unexpected physical device is plugged into a restricted switch port. Verify the physical cable drop immediately and bind the authorized device using Lock Port to UniFi Device or MAC Address Restriction (Port Security).",
 								UniFiActions: []string{
 									"verify_physical_cable_drop",
 									"enable_port_security_mac_restrict",
@@ -705,6 +716,34 @@ func AnalyzeSwitchPorts(
 				}
 			}
 
+			if state == "active" && sp.TrustedPortMAC != "" && sp.TrustedPortStatus != "" && sp.TrustedPortStatus != "trusted" {
+				issue := fmt.Sprintf("UniFi Device Lock reports %q (expected %s)", sp.TrustedPortStatus, sp.TrustedPortMAC)
+				pv.Status = "critical"
+				pv.Issues = append(pv.Issues, issue)
+				atRisk = true
+				findings = append(findings, checks.Finding{
+					CheckID:           "UB-UNIFI-PORT-UNTRUSTED-DEVICE",
+					Title:             fmt.Sprintf("UniFi Device Lock Reports an Untrusted Device (%s Port %d)", dev.Name, sp.PortIdx),
+					Category:          "physical-port",
+					BaseSeverity:      checks.SeverityCritical,
+					EffectiveSeverity: checks.SeverityCritical,
+					Client: unifi.Client{
+						MAC:         devMAC,
+						IP:          dev.IP,
+						Name:        fmt.Sprintf("%s Port %d", dev.Name, sp.PortIdx),
+						NetworkName: sp.NativeNetworkName,
+					},
+					Port:     sp.PortIdx,
+					Evidence: issue,
+					Remediation: checks.Remediation{
+						Summary:      "Inspect the cable and verify the connected device against the MAC address in Port Manager. Reconnect the expected device, or update Lock Port to UniFi Device after verifying an authorized replacement.",
+						UniFiActions: []string{"verify_physical_cable_drop"},
+					},
+				})
+			}
+			if atRisk {
+				dv.AtRiskPorts++
+			}
 			dv.Ports = append(dv.Ports, pv)
 		}
 

@@ -373,10 +373,14 @@ type portLiveState struct {
 	PortSecurity bool
 	// PortSecurityUnknown suppresses change alerts until both scans have a confirmed setting.
 	PortSecurityUnknown bool
-	PoEPowerWatts       float64
-	MACTableCount       int
-	STPState            string
-	HasUniFiPeer        bool
+	// TrustedPortMAC identifies the configured binding so a replacement is visible between polls.
+	TrustedPortMAC string
+	// TrustedPortStatus is the last operational status reported for the binding.
+	TrustedPortStatus string
+	PoEPowerWatts     float64
+	MACTableCount     int
+	STPState          string
+	HasUniFiPeer      bool
 }
 
 type hostRescanStatus int
@@ -1454,20 +1458,27 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 					Summary:   fmt.Sprintf("Physical link DOWN on %s Port %d (%s, zone=%s)", curr.DeviceName, curr.PortIdx, curr.PortName, curr.Zone),
 				})
 			}
-			// Compare Enabled unconditionally, compare PortSecurity only when both
-			// sides are known (!PortSecurityUnknown), guard non-empty NativeVLAN
-			// changes directly, and gate profile-derived changes (known TaggedPolicy
-			// and cleared NativeVLAN) on PortProfilesAvailable so transient
-			// port-profile fetch outages never fire false config alerts.
+			// Missing profile settings and routine telemetry updates should not
+			// generate alerts. A reported mismatch or recovery on a live link should.
 			portProfilesOK := snap.Visibility == nil || snap.Visibility.PortProfilesAvailable
+			statusChanged := prev.TrustedPortStatus != curr.TrustedPortStatus
+			if statusChanged {
+				changed = true
+			}
+			activeLock := curr.Enabled && curr.Up && curr.TrustedPortMAC != ""
+			untrusted := activeLock && curr.TrustedPortStatus != "" && curr.TrustedPortStatus != "trusted"
+			lockAlert := activeLock && statusChanged && (untrusted || curr.TrustedPortStatus == "trusted" && prev.TrustedPortStatus != "")
 			directChanged := prev.Enabled != curr.Enabled ||
+				prev.TrustedPortMAC != curr.TrustedPortMAC || lockAlert ||
 				(!prev.PortSecurityUnknown && !curr.PortSecurityUnknown && prev.PortSecurity != curr.PortSecurity) ||
 				(curr.NativeVLAN != "" && prev.NativeVLAN != curr.NativeVLAN)
 			profileChanged := portProfilesOK && ((prev.TaggedPolicy != "unknown" && curr.TaggedPolicy != "unknown" && prev.TaggedPolicy != curr.TaggedPolicy) || (curr.NativeVLAN == "" && prev.NativeVLAN != curr.NativeVLAN))
 			if directChanged || profileChanged {
 				changed = true
 				sev := "medium"
-				if isSensitive {
+				if untrusted {
+					sev = "critical"
+				} else if isSensitive {
 					sev = "high"
 				}
 				pendingEvents = append(pendingEvents, LiveEvent{
@@ -1476,12 +1487,13 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 					Host:      fmt.Sprintf("%s Port %d", curr.DeviceName, curr.PortIdx),
 					IP:        curr.DeviceIP,
 					SubjectID: pid,
-					Summary: fmt.Sprintf("Port config changed on %s Port %d (zone=%s): enabled=%v->%v, VLAN=%s->%s, tagged=%s->%s, mac_lock=%v->%v",
+					Summary: fmt.Sprintf("Port config changed on %s Port %d (zone=%s): enabled=%v->%v, VLAN=%s->%s, tagged=%s->%s, lock=%s->%s",
 						curr.DeviceName, curr.PortIdx, curr.Zone,
 						prev.Enabled, curr.Enabled,
 						fallbackVLAN(prev.NativeVLAN), fallbackVLAN(curr.NativeVLAN),
 						prev.TaggedPolicy, curr.TaggedPolicy,
-						portSecurityLabel(prev.PortSecurity, prev.PortSecurityUnknown), portSecurityLabel(curr.PortSecurity, curr.PortSecurityUnknown)),
+						deviceLockLabel(prev.TrustedPortMAC, prev.TrustedPortStatus, prev.PortSecurity, prev.PortSecurityUnknown),
+						deviceLockLabel(curr.TrustedPortMAC, curr.TrustedPortStatus, curr.PortSecurity, curr.PortSecurityUnknown)),
 				})
 			}
 		}
@@ -4026,6 +4038,8 @@ func snapshotPortStates(snap *unifi.Snapshot, netCfg config.NetworkConfig) map[s
 				TaggedPolicy:        p.TaggedPolicy,
 				PortSecurity:        p.PortSecurity,
 				PortSecurityUnknown: p.PortSecurityUnknown,
+				TrustedPortMAC:      p.TrustedPortMAC,
+				TrustedPortStatus:   p.TrustedPortStatus,
 				PoEPowerWatts:       p.PoEPowerWatts,
 				MACTableCount:       p.MACTableCount,
 				STPState:            p.STPState,

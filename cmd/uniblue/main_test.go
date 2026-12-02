@@ -1154,3 +1154,42 @@ func TestWatchSessionRiskOverrides(t *testing.T) {
 		t.Fatalf("drifted override alert missing details: %+v", alerts)
 	}
 }
+
+// TestWatchDeviceLock checks that a profile outage cannot restore a removed binding.
+func TestWatchDeviceLock(t *testing.T) {
+	prev := &unifi.Snapshot{Devices: []unifi.Device{{MAC: "00:00:5e:00:53:01", Ports: []unifi.SwitchPort{{
+		PortIdx: 1, ProfileManaged: true, TrustedPortMAC: "00:00:5e:00:53:ab", TrustedPortStatus: "untrusted",
+	}}}}}
+	next := &unifi.Snapshot{Devices: []unifi.Device{{MAC: prev.Devices[0].MAC, Ports: []unifi.SwitchPort{{PortIdx: 1, ProfileManaged: true}}}}, Visibility: &unifi.SiteVisibility{}}
+	changed := preserveUnavailableWatchTelemetry(prev, next)
+	if port := next.Devices[0].Ports[0]; changed || port.DeviceLocked() || port.TrustedPortStatus != "" {
+		t.Fatalf("watch restored device-lock telemetry during a profile outage: %+v", port)
+	}
+}
+
+// TestPortsDeviceLockColumn distinguishes the two lock types and a reported mismatch.
+func TestPortsDeviceLockColumn(t *testing.T) {
+	const mac = "00:00:5e:00:53:ab"
+	ports := []risk.SwitchPortView{
+		{PortIdx: 1, PortSecurity: true, TrustedPortMAC: mac, TrustedPortStatus: "trusted"},
+		{PortIdx: 2, PortSecurity: true, TrustedPortMAC: mac, TrustedPortStatus: "untrusted"},
+		{PortIdx: 3, PortSecurityUnknown: true},
+		{PortIdx: 4, PortSecurity: true},
+		{PortIdx: 5},
+	}
+	var out bytes.Buffer
+	printSwitchPorts(&out, "test", []risk.SwitchDeviceView{{Ports: ports}}, nil)
+	if !strings.Contains(out.String(), "DEVICE LOCK") {
+		t.Fatal(out.String())
+	}
+	var locks []string
+	for line := range strings.SplitSeq(out.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 3 && strings.HasPrefix(fields[0], "#") {
+			locks = append(locks, fields[3])
+		}
+	}
+	if !slices.Equal(locks, []string{"UNIFI", "UNIFI!", "unknown", "MAC", "off"}) {
+		t.Fatal(out.String())
+	}
+}

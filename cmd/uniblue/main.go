@@ -2932,7 +2932,7 @@ func printSwitchPorts(w io.Writer, site string, switches []risk.SwitchDeviceView
 			sw.Name, sw.Model, sw.IP, extTag, uplink, sw.ActivePorts, sw.InactiveEnabledPorts, sw.DisabledPorts)
 
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "  PORT\tSTATE\tZONE\tNATIVE VLAN\tTAGGED\tMAC LOCK\tPOE\tPEER(S)\tSTATUS")
+		fmt.Fprintln(tw, "  PORT\tSTATE\tZONE\tNATIVE VLAN\tTAGGED\tDEVICE LOCK\tPOE\tPEER(S)\tSTATUS")
 		for _, p := range sw.Ports {
 			state := "INACTIVE"
 			switch p.State {
@@ -2951,9 +2951,17 @@ func printSwitchPorts(w io.Writer, site string, switches []risk.SwitchDeviceView
 			if vlan == "" {
 				vlan = "-"
 			}
-			macLock := "off"
-			if p.PortSecurity {
-				macLock = "ON"
+			deviceLock := "off"
+			switch {
+			case p.TrustedPortMAC != "":
+				deviceLock = "UNIFI"
+				if p.TrustedPortStatus != "" && p.TrustedPortStatus != "trusted" {
+					deviceLock = "UNIFI!"
+				}
+			case p.PortSecurityUnknown:
+				deviceLock = "unknown"
+			case p.PortSecurity:
+				deviceLock = "MAC"
 			}
 			poe := "-"
 			if p.PoEEnabled {
@@ -2982,7 +2990,7 @@ func printSwitchPorts(w io.Writer, site string, switches []risk.SwitchDeviceView
 				status = fmt.Sprintf("%s: %s", status, strings.Join(p.Issues, "; "))
 			}
 			fmt.Fprintf(tw, "  #%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				p.PortIdx, state, strings.ToUpper(p.Zone), vlan, p.TaggedPolicy, macLock, poe, peerStr, status)
+				p.PortIdx, state, strings.ToUpper(p.Zone), vlan, p.TaggedPolicy, deviceLock, poe, peerStr, status)
 		}
 		_ = tw.Flush()
 		fmt.Fprintln(w)

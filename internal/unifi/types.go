@@ -635,6 +635,12 @@ type SwitchPort struct {
 	// PortSecurityMACs lists explicitly allowed MAC addresses when port security is enabled.
 	PortSecurityMACs []string `json:"port_security_macs,omitempty"`
 
+	// TrustedPortMAC is the canonical MAC address bound by UniFi Device Lock.
+	TrustedPortMAC string `json:"trusted_port_mac,omitempty"`
+
+	// TrustedPortStatus is the switch's lowercase runtime status for the bound device.
+	TrustedPortStatus string `json:"trusted_port_status,omitempty"`
+
 	// Isolation reports whether L2 port isolation is enabled on this port.
 	Isolation bool `json:"isolation,omitempty"`
 
@@ -663,6 +669,11 @@ type SwitchPort struct {
 
 	// TXDropped counts dropped outbound packets on this port.
 	TXDropped int64 `json:"tx_dropped,omitempty"`
+}
+
+// DeviceLocked reports whether manual MAC restriction or UniFi Device Lock is configured.
+func (p SwitchPort) DeviceLocked() bool {
+	return p.PortSecurityEnabled || p.TrustedPortMAC != ""
 }
 
 // TaggedPolicy returns the port's normalized tagged-VLAN forwarding policy:
@@ -1613,6 +1624,10 @@ type rawPort struct {
 	TXErrors            int64        `json:"tx_errors"`
 	RXDropped           int64        `json:"rx_dropped"`
 	TXDropped           int64        `json:"tx_dropped"`
+	// TrustedPortMAC distinguishes an omitted binding from an explicit unlock.
+	TrustedPortMAC *string `json:"trusted_port_mac"`
+	// TrustedPortStatus is the operational device-lock state reported by the switch.
+	TrustedPortStatus string `json:"trusted_port_status"`
 }
 
 // rawPortConf maps a UniFi switch port profile from /api/s/<site>/rest/portconf.

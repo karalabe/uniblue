@@ -140,6 +140,15 @@ func TestOutdoorPortMembershipAndRecorder(t *testing.T) {
 	if a := action(t, r, "act:port-tags:"+s.Devices[0].MAC+":3"); a.HighestTierReduced != "" {
 		t.Fatal("removing tags received credit for the native camera path", a)
 	}
+	const bound = "00:00:5e:00:53:ab"
+	in.SwitchPorts[0].Ports[0].TrustedPortMAC = bound
+	r = Evaluate(in)
+	if a := action(t, r, "act:port-ext:"+s.Devices[0].MAC+":3"); !strings.Contains(a.Reason, "UniFi Device Lock restricts casual swaps to "+bound) || strings.Contains(a.Reason, "MAC pinning") {
+		t.Errorf("unexpected device-lock explanation: %s", a.Reason)
+	}
+	if got := exposure(t, r, Physical, "Protect", "network access"); got.State != x.State {
+		t.Errorf("device lock changed the outdoor cable's network exposure: %+v", got)
+	}
 	// Only the recorded custom member may contribute traffic.
 	s.FirewallPolicies = []unifi.FirewallPolicy{allow("guests", "recorders")}
 	if x := exposure(t, Evaluate(in), Physical, "Protect", "network access"); x.State != "contained" {

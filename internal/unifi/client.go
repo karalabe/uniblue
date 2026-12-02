@@ -1761,6 +1761,10 @@ func convertSwitchPorts(rd rawDevice, netByID map[string]Network, portConfByID m
 			if len(ov.PortSecurityMACs) > 0 {
 				rp.PortSecurityMACs = ov.PortSecurityMACs
 			}
+			if ov.TrustedPortMAC != nil {
+				// Overrides configure the binding. The switch reports its status in port_table.
+				rp.TrustedPortMAC = ov.TrustedPortMAC
+			}
 			if ov.Isolation != nil {
 				rp.Isolation = ov.Isolation
 			}
@@ -1861,6 +1865,15 @@ func convertSwitchPorts(rd rawDevice, netByID map[string]Network, portConfByID m
 			nativeID = n.ID
 		}
 		psec := rp.PortSecurityEnabled != nil && *rp.PortSecurityEnabled
+		var trustedMAC, trustedStatus string
+		if rp.TrustedPortMAC != nil {
+			// A lock must identify one Ethernet device, so group and placeholder addresses are invalid.
+			mac, err := net.ParseMAC(strings.TrimSpace(*rp.TrustedPortMAC))
+			if err == nil && len(mac) == 6 && mac[0]&1 == 0 && [6]byte(mac) != [6]byte{} {
+				trustedMAC = mac.String()
+				trustedStatus = strings.ToLower(strings.TrimSpace(rp.TrustedPortStatus))
+			}
+		}
 		iso := rp.Isolation != nil && *rp.Isolation
 		var psecMACs []string
 		for _, m := range rp.PortSecurityMACs {
@@ -1896,8 +1909,10 @@ func convertSwitchPorts(rd rawDevice, netByID map[string]Network, portConfByID m
 			PoEPower:            poeStr,
 			PoEPowerWatts:       poeWatts,
 			PortSecurityEnabled: psec,
-			PortSecurityUnknown: missingProfile,
+			PortSecurityUnknown: missingProfile && trustedMAC == "",
 			PortSecurityMACs:    psecMACs,
+			TrustedPortMAC:      trustedMAC,
+			TrustedPortStatus:   trustedStatus,
 			Isolation:           iso,
 			IsolationUnknown:    profileManaged && !profileFound,
 			MACTableCount:       rp.MACTableCount,
