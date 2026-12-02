@@ -14,6 +14,7 @@
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
 <style>
   :root {
+    color-scheme: light;
     --bg: #f5f7fa;
     --l2: #7045c5;
     --l2-bg: #f5f0ff;
@@ -75,6 +76,7 @@
 
   @media (prefers-color-scheme: dark) {
     :root {
+      color-scheme: dark;
       --bg: #0b101b;
       --l2: #b59aff;
       --l2-bg: #251e39;
@@ -165,6 +167,7 @@
     justify-content: space-between;
     gap: 12px;
   }
+  .hdr-inner.has-status { max-width: 1320px; }
   .brand { display: flex; align-items: center; flex-shrink: 0; gap: 10px; cursor: pointer; }
   .brand img { height: 28px; display: block; }
 
@@ -173,7 +176,7 @@
     flex-shrink: 0;
     min-width: 0;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     padding: 4px;
     background: var(--surface-2);
     border: 1px solid var(--border);
@@ -184,7 +187,7 @@
     border: 0;
     background: transparent;
     color: var(--muted);
-    padding: 7px 10px;
+    padding: 7px 9px;
     border-radius: 9px;
     font-size: 13px;
     white-space: nowrap;
@@ -232,10 +235,8 @@
     border: 1px solid var(--border);
     color: var(--muted);
   }
-  .status-pill.live { color: var(--text-2); }
   .status-pill.scanning { background: var(--blue-bg); border-color: var(--blue-bd); color: var(--blue); }
   .sdot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-  .status-pill.live .sdot { background: var(--ok-solid); }
   @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.85); } }
   .status-pill.scanning .sdot { animation: pulse 1.2s infinite; }
 
@@ -261,6 +262,8 @@
   .btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
   .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
   .btn.ghost:hover { background: var(--surface-2); color: var(--text); }
+
+  .btn.icon-only { width: 32px; height: 32px; padding: 0; justify-content: center; flex-shrink: 0; }
 
   /* Main canvas */
   main {
@@ -517,7 +520,8 @@
   .whatif-blind li { margin: 3px 0; }
 
   .priority-row { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px; align-items: start; padding: 13px 20px; border-top: 1px solid var(--border); }
-  .priority-row > .tag { width: 100%; justify-content: center; text-align: center; margin-top: 1px; }
+  .priority-badges { display: grid; gap: 4px; }
+  .priority-badges > .tag { width: 100%; justify-content: center; text-align: center; margin-top: 1px; }
   .priority-row .aq-meta:not(:empty) { margin-top: 4px; }
   .priority-copy { min-width: 0; }
   .priority-reason { color: var(--muted); font-size: 12px; line-height: 1.45; margin-top: 2px; overflow-wrap: anywhere; }
@@ -651,7 +655,16 @@
   .br-radius meter::-webkit-meter-bar { background: var(--surface-3); border: 0; height: 6px; }
   .br-radius meter::-webkit-meter-optimum-value { background: var(--br-line); border-radius: 4px; }
   .br-radius meter::-moz-meter-bar { background: var(--br-line); }
+  @media (max-width: 1340px) {
+    .hdr-inner.has-status { flex-wrap: wrap; row-gap: 6px; padding-block: 6px; }
+    .hdr-inner.has-status .nav-pills { order: 3; width: 100%; justify-content: safe center; overflow-x: auto; }
+    body:has(.hdr-inner.has-status) .br-inspector { top: 100px; }
+  }
   @media (max-width: 1240px) {
+    .hdr-inner { padding-inline: 16px; }
+    .nav-btn { padding-inline: 7px; }
+  }
+  @media (max-width: 1120px) {
     .hdr-inner { flex-wrap: wrap; row-gap: 6px; padding-block: 6px; }
     .nav-pills { order: 3; width: 100%; justify-content: safe center; overflow-x: auto; }
     .br-inspector { top: 100px; }
@@ -671,7 +684,7 @@
     .hdr-inner { padding-inline: 10px; column-gap: 6px; }
     .brand img { height: 22px; }
     .hdr-r { max-width: calc(100% - 88px); gap: 4px; }
-    .hdr-r .btn, .hdr-r .status-pill { padding-inline: 6px; }
+    .hdr-r .btn:not(.icon-only), .hdr-r .status-pill { padding-inline: 6px; }
     .br-map { grid-template-columns: minmax(0, 1fr); }
   }
 
@@ -1356,6 +1369,237 @@
     font-size: 12.5px;
   }
   .auth-err.show { display: block; }
+  .ov-queue-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 11px 20px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .ov-queue-strip strong { color: var(--text); }
+
+  /* Full-page Overrides tab (#view-overrides) */
+  .ov-page-hero {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 20px 24px;
+    margin-bottom: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .ov-page-title { margin: 0; font-size: 20px; font-weight: 800; letter-spacing: -.02em; }
+  .ov-page-sub { margin: 4px 0 0; font-size: 13px; color: var(--text-2); max-width: 680px; }
+  .ov-page-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .ov-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .ov-toolbar-l { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .ov-search {
+    min-width: 220px;
+    padding: 7px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+  }
+  .ov-search:focus { outline: 2px solid var(--blue-bd); border-color: var(--blue); }
+
+  .ov-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 900px) {
+    .ov-grid { grid-template-columns: 1fr; }
+  }
+
+  .ov-tradeoff {
+    margin-top: 9px;
+    padding: 9px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--warn-bd);
+    background: var(--warn-bg);
+    font-size: 12px;
+    color: var(--text-2);
+    line-height: 1.45;
+  }
+  .ov-tradeoff strong { color: var(--warn); }
+
+  /* Rule cards (used inside #view-overrides) */
+  .ov-rule-card {
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px 18px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+  }
+  .ov-rule-card.from-config { background: var(--surface-2); box-shadow: var(--shadow-sm); }
+  .ov-rule-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 7px;
+  }
+  .ov-rule-scope {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin: 7px 0 8px;
+  }
+  .ov-rule-quote {
+    padding: 7px 10px;
+    border-left: 3px solid var(--blue-bd);
+    background: var(--surface-2);
+    border-radius: 0 8px 8px 0;
+    font-size: 12.5px;
+    color: var(--text);
+    margin: 7px 0;
+  }
+  .ov-rule-card.from-config .ov-rule-quote { background: var(--surface); }
+  .ov-rule-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: auto;
+    padding-top: 11px;
+    border-top: 1px solid var(--border);
+  }
+  .ov-rule-body { margin-bottom: 10px; }
+
+  /* Modals (native auth-overlay visual family) */
+  .ov-modal-card {
+    width: 100%;
+    max-width: 540px;
+    max-height: calc(100vh - 48px);
+    overflow-y: auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 22px 24px;
+    box-shadow: var(--shadow-lg);
+  }
+  .ov-modal-card h2 { margin: 0 0 5px; font-size: 18px; font-weight: 800; letter-spacing: -.015em; }
+  .ov-modal-card h2:focus { outline: none; }
+  .ov-scope-box {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    margin: 12px 0;
+  }
+  .ov-scope-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .ov-realert-box {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--blue-bd);
+    background: var(--blue-bg);
+    font-size: 12.5px;
+    color: var(--text-2);
+    margin: 10px 0 14px;
+  }
+  .ov-realert-box ul { margin: 5px 0 0 18px; padding: 0; }
+  .ov-realert-box li { margin: 2px 0; }
+  .ov-textarea {
+    width: 100%;
+    min-height: 64px;
+    resize: vertical;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    margin: 6px 0 14px;
+  }
+  .ov-yaml-pre {
+    margin: 12px 0 16px;
+    padding: 13px 14px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    max-height: 56vh;
+    overflow: auto;
+    white-space: pre;
+  }
+
+  .priority-row:has(.ov-row-btn) { grid-template-columns: 72px minmax(0, 1fr) auto; }
+  .ov-row-btn { justify-self: end; }
+  .priority-drift { margin-top: 4px; font-size: 12px; color: var(--crit); }
+  .ov-sidebar { margin-top: 16px; }
+  .ov-sidebar .chk-row { width: 100%; background: transparent; color: inherit; border: 0; border-bottom: 1px solid var(--border); text-align: left; font: inherit; }
+  .ov-sidebar .chk-row:last-child { border-bottom: 0; }
+  .ov-rule-card, .ov-scope-box { min-width: 0; overflow-wrap: anywhere; }
+  .ov-rule-card.ov-drifted { border-color: var(--crit-solid); }
+  .ov-rule-head time, .ov-rule-controls { margin-left: auto; }
+  .ov-rule-controls, .ov-modal-buttons, .ov-head-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .ov-rule-card .tag, .ov-scope-grid .tag { white-space: normal; max-width: 100%; }
+  .ov-rule-body h2 { font-size: 14.5px; margin: 0; }
+  .ov-rule-quote { white-space: pre-wrap; }
+  .ov-drift-box, .ov-tradeoff.strong { background: var(--crit-bg); border: 1px solid var(--crit-bd); border-radius: 9px; }
+  .ov-drift-box { color: var(--crit); padding: 9px 11px; font-size: 12.5px; }
+  .ov-drift-box ul { margin: 4px 0 0; padding-left: 18px; }
+  .ov-tradeoff.strong strong { color: var(--crit); }
+  .ov-toolbar-l { min-width: 0; }
+  .ov-toolbar .seg { flex-wrap: wrap; }
+  .ov-toolbar .seg-b { white-space: nowrap; }
+  .ov-modal-head, .ov-modal-foot { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .ov-modal-head .ov-head-tags { margin-bottom: 6px; }
+  .ov-modal-foot { align-items: center; flex-wrap: wrap; }
+  .ov-modal-buttons { justify-content: flex-end; margin-left: auto; }
+  .ov-scope-box p { margin: 6px 0 0; }
+  .ov-disp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .ov-disp-grid label { padding: 10px; border: 1px solid var(--border-strong); border-radius: 10px; cursor: pointer; font-size: 12.5px; }
+  .ov-disp-grid label:has(:checked) { background: var(--blue-bg); border-color: var(--blue); }
+  .ov-disp-grid input { margin: 0 4px 0 0; vertical-align: middle; accent-color: var(--blue); }
+  .ov-disp-grid .small { display: block; margin-top: 4px; color: var(--text-2); }
+  .ov-modal-card label[for="ov-risk-reason"] { font-size: 12.5px; font-weight: 700; }
+  body:has(.ov-overlay.open) { overflow: hidden; }
+  body:has(#ov-yaml-modal.open) .toast-stack { z-index: 91; }
+  @media (prefers-color-scheme: dark) {
+    .ov-modal-card .btn.primary { color: var(--bg); }
+  }
+  @media (max-width: 760px) {
+    .ov-page-hero, .ov-modal-card { padding: 16px; }
+    .ov-search { width: 100%; min-width: 0; }
+    .ov-toolbar .seg-b { padding: 6px 9px; }
+  }
+  @media (max-width: 500px) {
+    .priority-row, .priority-row:has(.ov-row-btn) { grid-template-columns: 1fr auto; gap: 6px 8px; padding: 12px 16px; }
+    .priority-badges { display: flex; flex-wrap: wrap; }
+    .priority-badges > .tag { width: auto; }
+    .priority-copy { grid-column: 1 / -1; grid-row: 2; }
+    .ov-row-btn { grid-column: 2; grid-row: 1; }
+    .ov-disp-grid { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -1390,6 +1634,10 @@
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
         Activity <span id="nb-ac" class="nav-cnt">0</span>
       </button>
+      <button class="nav-btn" data-tab="overrides">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+        Overrides <span id="nb-ov" class="nav-cnt blue">0</span>
+      </button>
     </nav>
 
     <div class="hdr-r">
@@ -1398,7 +1646,9 @@
         <svg class="icon" style="width:14px;height:14px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         Scan
       </button>
-      <button id="logout-btn" class="btn sm ghost" type="button" style="display:none" title="Sign out of dashboard session">Sign out</button>
+      <button id="logout-btn" class="btn sm ghost icon-only" type="button" style="display:none" title="Sign out of dashboard session" aria-label="Sign out">
+        <svg class="icon" style="width:15px;height:15px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+      </button>
       <span id="logout-error" role="status"></span>
     </div>
   </div>
@@ -1412,6 +1662,7 @@
   <section id="view-blast" class="view"></section>
   <section id="view-devices" class="view"></section>
   <section id="view-activity" class="view"></section>
+  <section id="view-overrides" class="view"></section>
 </main>
 
 <div id="backdrop" class="backdrop" data-action="close-drawer"></div>
@@ -1425,6 +1676,62 @@
 
 <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
+<div id="ov-risk-modal" class="auth-overlay ov-overlay" role="dialog" aria-modal="true" aria-labelledby="ov-risk-title">
+  <form id="ov-risk-form" class="ov-modal-card" novalidate>
+    <div class="ov-modal-head">
+      <div>
+        <div class="ov-head-tags"><span class="tag warn">Individual Risk Override</span><span class="tag blue">Saves to .overrides.json</span></div>
+        <h2 id="ov-risk-title" tabindex="-1">Override Individual Risk</h2>
+      </div>
+      <button class="btn sm ghost" type="button" data-action="ov-close" aria-label="Close">✕</button>
+    </div>
+    <div class="ov-scope-box">
+      <div class="br-overline">Pinned scope</div>
+      <strong id="ov-scope-title"></strong>
+      <div id="ov-scope-chips" class="ov-scope-grid"></div>
+      <div id="ov-scope-detail" class="small mono" style="margin-top:6px;color:var(--text-2);display:none"></div>
+      <p class="small">Strictly individual - new open ports or other findings on this device still alert immediately.</p>
+    </div>
+    <div class="ov-disp-grid" role="radiogroup" aria-label="Disposition">
+      <label><input type="radio" name="disposition" value="accept" checked><strong>Accept risk (real, intentional)</strong>
+        <span class="small">Silences Checkup priorities &amp; webhooks until drift. Stays visible (dashed) on Blast Radius.</span></label>
+      <label><input type="radio" name="disposition" value="false_positive"><strong>False positive / Already mitigated</strong>
+        <span class="small">Excludes from Blast Radius traversal, Checkup priorities, and webhooks until drift. Reason required.</span></label>
+    </div>
+    <div id="ov-risk-tradeoff" class="ov-tradeoff" aria-live="polite"></div>
+    <div class="ov-realert-box">
+      <strong>Automatic drift re-escalation</strong>
+      <ul><li>Severity or priority increases.</li><li>Exposure widens to Guest or WAN.</li>
+        <li>A service stops requiring mutual TLS (mTLS).</li><li>A new CVE appears or the software version changes.</li>
+        <li>The published target changes.</li></ul>
+    </div>
+    <label for="ov-risk-reason"></label>
+    <textarea id="ov-risk-reason" class="ov-textarea" aria-describedby="ov-risk-error"></textarea>
+    <div id="ov-risk-error" class="auth-err" role="alert"></div>
+    <div class="ov-modal-foot">
+      <span class="small">Reversible anytime in 1 click from Overrides.</span>
+      <div class="ov-modal-buttons">
+        <button class="btn" type="button" data-action="ov-close">Cancel</button>
+        <button class="btn primary" type="submit">Save risk override</button>
+      </div>
+    </div>
+  </form>
+</div>
+<div id="ov-yaml-modal" class="auth-overlay ov-overlay" role="dialog" aria-modal="true" aria-labelledby="ov-yaml-title">
+  <div class="ov-modal-card">
+    <div class="ov-modal-head">
+      <div><div class="ov-head-tags"><span class="tag blue">YAML export</span><span class="tag neutral">config.yaml</span></div>
+        <h2 id="ov-yaml-title" tabindex="-1">Export Overrides as YAML</h2></div>
+      <button class="btn sm ghost" type="button" data-action="ov-close" aria-label="Close">✕</button>
+    </div>
+    <p class="small">UniBlue never rewrites config.yaml automatically. Copy these rules into your configuration to manage them there.</p>
+    <pre id="ov-yaml-code" class="ov-yaml-pre" tabindex="0"></pre>
+    <div class="ov-modal-buttons">
+      <button class="btn" type="button" data-action="ov-close">Close</button>
+      <button class="btn primary" type="button" data-action="ov-copy-yaml">Copy YAML</button>
+    </div>
+  </div>
+</div>
 <div id="auth-overlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-title">
   <div class="auth-card">
     <h2 id="auth-title">Sign in to UniBlue</h2>
@@ -1454,7 +1761,16 @@ let portFilter = "all";       // "all" | "risk" | "external"
 let deviceFilter = "all";     // "all" | "issues" | "bmc" | "cve" | "wan" | "checking"
 let deviceSearch = "";
 let activityFilter = "all";
-const dashboardTabs = ["checkup", "house", "blast", "devices", "activity"];
+const dashboardTabs = ["checkup", "house", "blast", "devices", "activity", "overrides"];
+let ovCategoryFilter = "all";
+let ovSourceFilter = "all";
+let ovSearch = "";
+let ovRiskCandidate = null;
+let ovRiskFingerprint = "";
+let ovRiskScopeChanged = false;
+let ovModalTrigger = null;
+let ovOverlayPointerDown = null;
+const ovPendingDeletes = new Set();
 let checkupLane = "all";
 let checkupPage = 0;
 const checkupPageSize = 5;
@@ -1470,6 +1786,9 @@ let drawerStack = [];
 let bypassInitialSplash = false;
 let fetchInFlight = false;
 let fetchQueued = false;
+let fetchQueuedProgressOnly = true;
+let fetchCurrentResolvers = [];
+let fetchNextResolvers = [];
 let initialHashApplied = false;
 const lastRenderedHTML = Object.create(null);
 let sseSource = null;
@@ -1972,6 +2291,7 @@ function humanReason(r, ent) {
 
 function humanEventType(t) {
   const l = (t || "").toLowerCase();
+  if (l === "override_updated") return { label: "Overrides", tone: "blue" };
   if (l === "scanner_ips_blocked") return { label: "Scan blocked by IPS", tone: "neutral" };
   if (l === "firewall_block") return { label: "Firewall block", tone: "neutral" };
   if (l === "controller_log") return { label: "Controller log", tone: "neutral" };
@@ -2022,6 +2342,12 @@ function navStateSnapshot() {
 function setActiveTabDOM(tab) {
   activeTab = tab;
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  const active = document.querySelector(".nav-btn.active");
+  const nav = active.parentElement;
+  if (nav.scrollWidth > nav.clientWidth) {
+    const button = active.getBoundingClientRect(), bar = nav.getBoundingClientRect();
+    if (button.left < bar.left || button.right > bar.right) nav.scrollLeft += button.left - bar.left - 4;
+  }
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
 }
 
@@ -2044,6 +2370,7 @@ function switchTab(tab, updateHash = true) {
   const mapOld = { overview: "checkup", physical: "house", logical: "devices" };
   tab = mapOld[tab] || tab;
   if (!dashboardTabs.includes(tab)) tab = "checkup";
+  closeAllOverrideModals();
   drawerStack = [];
   setDrawerOpenDOM(false);
   setActiveTabDOM(tab);
@@ -2171,11 +2498,47 @@ function applyHash(histState) {
 }
 
 document.querySelectorAll(".nav-btn").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
-document.addEventListener("keydown", e => { if (e.key === "Escape" && drawerStack.length) closeDrawer(true); });
-window.addEventListener("popstate", e => { applyHash(e.state); renderActiveTab(); });
-window.addEventListener("hashchange", () => { applyHash(history.state); renderActiveTab(); });
+document.addEventListener("keydown", e => {
+  const authEl = document.getElementById("auth-overlay");
+  const authOpen = Boolean(authEl?.classList.contains("open"));
+  const modal = authOpen ? authEl : document.querySelector(".ov-overlay.open");
+  if (e.key === "Escape") {
+    if (authOpen) return;
+    if (modal) closeOverrideModal(modal);
+    else if (drawerStack.length) closeDrawer(true);
+  } else if (modal && e.key === "Tab") {
+    const controls = Array.from(modal.querySelectorAll('button:enabled, input:not([type="radio"]):enabled, input[type="radio"]:checked:enabled, textarea:enabled, [tabindex="0"]'));
+    if (!controls.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = controls[0], last = controls[controls.length - 1];
+    const active = document.activeElement;
+    if (!controls.includes(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+});
+window.addEventListener("popstate", e => { closeAllOverrideModals(); applyHash(e.state); renderActiveTab(); });
+window.addEventListener("hashchange", () => { closeAllOverrideModals(); applyHash(history.state); renderActiveTab(); });
+document.addEventListener("pointerdown", e => {
+  ovOverlayPointerDown = e.target.matches(".ov-overlay") ? e.target : null;
+});
 // Safe delegated click handler for entity/panel/action navigation (eliminates inline JS string handlers).
 document.addEventListener("click", e => {
+  const downTarget = ovOverlayPointerDown;
+  ovOverlayPointerDown = null;
+  if (e.target.matches(".ov-overlay")) {
+    if (downTarget === e.target) closeOverrideModal(e.target);
+    return;
+  }
   const stopEntEl = e.target.closest("[data-stop-entity-id]");
   if (stopEntEl) {
     e.stopPropagation();
@@ -2209,6 +2572,29 @@ document.addEventListener("click", e => {
         checkupPage += Number(actEl.dataset.value);
       }
       renderCheckup();
+    } else if (act === "open-overrides") {
+      ovCategoryFilter = actEl.dataset.ovFilter;
+      ovSourceFilter = "all";
+      ovSearch = "";
+      switchTab("overrides");
+    } else if (act === "ov-category" || act === "ov-source") {
+      if (act === "ov-category") ovCategoryFilter = actEl.dataset.value;
+      else ovSourceFilter = actEl.dataset.value;
+      renderOverridesTab();
+    } else if (act === "ov-open-action-modal") {
+      const a = state.view.blast?.actions?.find(a => a.id === actEl.dataset.value);
+      if (a) openRiskOverrideModal(riskCandidateFromAction(state.view, a));
+    } else if (act === "ov-reoverride-risk") {
+      openRiskOverrideModal(resolveLiveRiskCandidate(state.view, actEl.dataset.value));
+    } else if (act.startsWith("ov-delete-")) {
+      deleteOverride(actEl);
+    } else if (act === "ov-export-yaml") {
+      updateOverrideYAML();
+      openOverrideModal("ov-yaml-modal");
+    } else if (act === "ov-copy-yaml") {
+      copyOverrideYAML();
+    } else if (act === "ov-close") {
+      closeOverrideModal(actEl.closest(".ov-overlay"));
     } else if (act.startsWith("blast-")) {
       const value = actEl.dataset.value;
       switch (act) {
@@ -2239,6 +2625,13 @@ document.addEventListener("click", e => {
   const panEl = e.target.closest("[data-panel-id]");
   if (panEl) {
     openEntity(panEl.getAttribute("data-panel-id"));
+  }
+});
+
+document.getElementById("view-overrides").addEventListener("input", e => {
+  if (e.target.id === "ov-search-input") {
+    ovSearch = e.target.value;
+    renderOverridesTab();
   }
 });
 
@@ -2422,9 +2815,11 @@ function renderInitialSplash() {
 function setStatus(text, mode = "") {
   const pill = document.getElementById("status-pill");
   if (pill) {
+    pill.style.display = text ? "inline-flex" : "none";
     pill.className = mode ? "status-pill " + mode : "status-pill";
     pill.title = text;
   }
+  document.querySelector(".hdr-inner")?.classList.toggle("has-status", Boolean(text));
   const lbl = document.getElementById("status-lbl");
   if (lbl) lbl.textContent = text;
 }
@@ -2440,9 +2835,12 @@ function renderHeader() {
   const checking = Boolean(state.scanning || (state.scan_progress && state.scan_progress.initial));
   const sp = state.scan_progress;
 
+  const updated = fmtTime(state.updated_at);
+  const scanBtn = document.getElementById("rescan-btn");
+  scanBtn.title = updated === "-" ? "Check all devices again" : `Check all devices again (last updated ${updated})`;
   if (isStaticMode) {
-    setStatus("Saved Snapshot · " + fmtTime(state.updated_at));
-    document.getElementById("rescan-btn").style.display = "none";
+    setStatus("Saved Snapshot · " + updated);
+    scanBtn.style.display = "none";
   } else if (sseDisconnected) {
     setStatus(sseSource ? "Reconnecting..." : "Offline (reconnecting...)");
   } else if (checking) {
@@ -2455,7 +2853,7 @@ function renderHeader() {
   } else if (state.last_scan_error) {
     setStatus("Scan error");
   } else {
-    setStatus("Live · " + fmtTime(state.updated_at), "live");
+    setStatus("");
   }
 
   const q = vm.queue || [];
@@ -2499,15 +2897,21 @@ function renderHeader() {
 
   document.getElementById("nb-ac").textContent = activityRows().length;
 
+  const ovCounts = vm.overrides?.counts || {};
+  const badge = document.getElementById("nb-ov");
+  badge.textContent = ovCounts.total || 0;
+  badge.className = ovCounts.drifted ? "nav-cnt crit" : "nav-cnt blue";
+  badge.parentElement.title = ovCounts.drifted ? `${ovCounts.drifted} drifted override(s) re-alerting` : "";
+
+  const footer = document.getElementById("app-footer");
+  footer.firstElementChild.innerHTML = `<strong>UniBlue</strong> · Home &amp; UniFi network security checkup${vm.copyright ? ` · Site: <strong>${esc(state.site || "default")}</strong>` : ""}${updated !== "-" ? ` · Updated ${esc(updated)}` : ""}`;
   if (vm.copyright) {
     const authorURL = vm.author_url || "https://x.com/peter_szilagyi";
     const cpHTML = esc(vm.copyright).replace(
       "Péter Szilágyi",
       `<a href="${esc(authorURL)}" target="_blank" rel="noopener noreferrer">Péter Szilágyi</a>`
     );
-    document.getElementById("app-footer").innerHTML = `
-      <span><strong>UniBlue</strong> · Home &amp; UniFi network security checkup · Site: <strong>${esc(state.site || "default")}</strong></span>
-      <span>${cpHTML} · <a href="${esc(vm.repo_url)}/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">${esc(vm.license)}</a> · <a href="${esc(vm.repo_url)}" target="_blank" rel="noopener noreferrer">github.com/karalabe/uniblue</a></span>`;
+    footer.lastElementChild.innerHTML = `${cpHTML} · <a href="${esc(vm.repo_url)}/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">${esc(vm.license)}</a> · <a href="${esc(vm.repo_url)}" target="_blank" rel="noopener noreferrer">github.com/karalabe/uniblue</a>`;
   }
 }
 
@@ -2688,6 +3092,7 @@ function renderCheckup() {
   checkupPage = Math.max(0, Math.min(checkupPage, Math.ceil(priorities.length / checkupPageSize) - 1));
   const start = checkupPage * checkupPageSize;
   const top = priorities.slice(start, start + checkupPageSize);
+  const ovCounts = vm.overrides?.counts || emptyOverrideCounts;
   html += `<div class="story"><div class="card-hd priority-head"><div class="card-title">Top Priorities</div>
     <div class="br-filters" role="group" aria-label="Priority lane">${[["all","All"],["fix-now","Fix now"],["reduce-exposure","Reduce exposure"]].map(([id,label]) =>
       `<button class="br-control" data-action="checkup-lane" data-value="${id}" aria-pressed="${checkupLane === id}">${label}</button>`).join("")}</div></div>`;
@@ -2698,14 +3103,22 @@ function renderCheckup() {
         ? `<button class="aq-chip" data-entity-id="${esc(entity.id)}">${esc(entity.label)}</button>`
         : blastTag("neutral", a.benefits?.[i] || "Associated device");
     });
-    html += `<div class="priority-row">${blastPriority(a)}<div class="priority-copy"><strong>${esc(a.title)}</strong>
+    const drifted = a.override_id || a.drift_reasons?.length;
+    const configOwned = a.override_id && vm.overrides?.risks?.some(r => r.id === a.override_id && r.source === "config.yaml");
+    html += `<div class="priority-row"><div class="priority-badges">${blastPriority(a)}${drifted ? '<span class="tag crit">Drifted</span>' : ""}</div>
+      <div class="priority-copy"><strong>${esc(a.title)}</strong>
       <div class="priority-reason" title="${esc(a.reason)}">${esc(a.reason)}</div>
-      ${chips.length ? `<div class="aq-meta"><span>Helps protect:</span>${chips.join("")}</div>` : ""}</div></div>`;
+      ${drifted ? `<div class="priority-drift">Drifted: ${esc(a.drift_reasons?.join(" · ") || "This override needs review.")}</div>` : ""}
+      ${chips.length ? `<div class="aq-meta"><span>Helps protect:</span>${chips.join("")}</div>` : ""}</div>
+      ${!isStaticMode && vm.overrides?.writable && isIndividualOverrideActionID(a.id)
+        ? `<button class="btn sm ghost ov-row-btn" data-action="ov-open-action-modal" data-value="${esc(a.id)}" ${configOwned ? 'disabled title="Edit in config.yaml"' : ""}>${a.override_id ? "Re-override..." : "Override..."}</button>` : ""}</div>`;
   }
   if (!top.length) html += '<p class="br-empty">No changes with measured risk reduction.</p>';
   if (top.length) html += `<div class="priority-pages"><span>${start + 1}-${start + top.length} of ${priorities.length}</span>
     <button class="btn sm" data-action="checkup-page" data-value="-1" ${start ? "" : "disabled"}>Prev</button>
     <button class="btn sm" data-action="checkup-page" data-value="1" ${start + top.length < priorities.length ? "" : "disabled"}>Next</button></div>`;
+  if (ovCounts.total) html += `<div class="ov-queue-strip"><span><strong>${ovCounts.accepted} accepted</strong> · ${ovCounts.false_positive} false positive · ${ovCounts.drifted} drifted · ${ovCounts.locations + ovCounts.probes + ovCounts.tiers} device/probe overrides</span>
+    <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="risk">Review in Overrides →</button></div>`;
   html += '</div><div class="section-kicker">Details by Category</div>';
 
   // 1. Hardware Remote Controls (BMCs)
@@ -3082,7 +3495,18 @@ function renderCheckup() {
     <div class="checklist">${Array.from(blastEgress, ([key, info]) =>
       `<div class="chk-row"><span class="chk-name">${esc(info.label)}</span><strong>${esc(cloudCounts.get(key) || 0)}</strong></div>`).join("")}</div></div>`;
 
-  html += `</div></div>`;
+  const summaries = [
+    ["risk", "Risk overrides", "Accepted & false positive rules", ovCounts.drifted ? `${ovCounts.risks} (${ovCounts.drifted} drifted)` : ovCounts.risks, ovCounts.drifted ? "crit" : "warn"],
+    ["location", "Physical location overrides", "Indoor / outdoor hardware placement", ovCounts.locations, "blue"],
+    ["probe", "Per-port probe opt-outs", "Fail2ban / fragile port exclusions", ovCounts.probes, "blue"],
+    ["tier", "Asset value tier overrides", "Blast Radius priority weighting", ovCounts.tiers, "ok"]
+  ];
+  html += `<div class="card ov-sidebar"><div class="card-hd"><div class="card-title">Overrides &amp; Accepted Risks</div>
+    <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="all">${ovCounts.total} active →</button></div>
+    <div class="checklist">${summaries.map(([key, title, hint, value, tone]) =>
+      `<button class="chk-row click" data-action="open-overrides" data-ov-filter="${key}">
+        <span class="chk-l"><span class="chk-dot ${value ? tone : "neutral"}"></span><span><span class="chk-name">${esc(title)}</span><br><span class="chk-hint">${esc(hint)}</span></span></span>
+        <span class="chk-val ${value ? tone : "neutral"}">${esc(value)} →</span></button>`).join("")}</div></div></div></div>`;
   patchContainerHTML(document.getElementById("view-checkup"), html);
 }
 
@@ -4122,6 +4546,454 @@ function renderActivity() {
 }
 
 /* ============================================================================
+   TAB 6: OVERRIDES
+   ============================================================================ */
+const emptyOverrideCounts = {total: 0, risks: 0, accepted: 0, false_positive: 0, drifted: 0, locations: 0, probes: 0, tiers: 0, from_ui: 0, from_config: 0};
+
+function isIndividualOverrideActionID(id) {
+  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags):.+/.test(id);
+}
+
+function enrichFirewallCandidate(vm, candidate) {
+  if (!candidate) return candidate;
+  const flow = vm?.wan_flows?.find(f => f.action_id === candidate.id);
+  const isPolicy = flow?.kind === "firewall"
+    || candidate.id.startsWith("act:gateway-routed:")
+    || candidate.id.startsWith("act:gateway-local:");
+  if (!isPolicy) return candidate;
+  const ruleEnt = (flow && vm?.entities?.[flow.id])
+    || Object.values(vm?.entities || {}).find(e => e.kind === "rule" && e.reasons?.some(r => r.action_id === candidate.id));
+  const detail = ruleEnt?.reasons?.[0]?.observed || ruleEnt?.reasons?.[0]?.evidence || "";
+  return {
+    ...candidate,
+    port_label: flow?.label || candidate.port_label || "Inbound WAN firewall rule",
+    is_firewall_policy: true,
+    policy_detail: detail
+  };
+}
+
+// Affected assets include downstream beneficiaries. Pin the scope to the finding
+// or published listener itself so a beneficiary is never recorded as the target.
+function riskCandidateFromAction(vm, a) {
+  const existing = a.override_id ? vm.overrides?.risks?.find(r => r.id === a.override_id) : null;
+  let result = {id: existing?.id || a.id, title: a.title};
+  const service = /^act:(?:check-service|service|wan-service):(.+):((?:tcp|udp)\/\d+)$/.exec(a.id);
+  if (service) {
+    const entity = blastAssetEntity(vm, service[1]);
+    result = {...result, device_name: entity?.label || service[1], ip: entity?.ip || entity?.ipv6?.[0], port_label: service[2]};
+  } else {
+    const flow = vm.wan_flows?.find(f => f.action_id === a.id);
+    if (flow) {
+      const ruleID = flow.id && !/^(?:wanfwd|rule):/.test(flow.id) ? flow.id : "";
+      result = {...result, device_name: flow.target_name, ip: flow.target_ip, port_label: flow.label, rule_id: ruleID};
+    } else {
+      const ids = new Set([a.id, ...(a.bundled_actions || [])]);
+      for (const entity of Object.values(vm.entities || {})) {
+        const reason = entity.reasons?.find(r => {
+          if (!r.action_id || (r.secondary && entity.kind !== "port")) return false;
+          if (ids.has(r.action_id)) return true;
+          // Some check actions qualify their port with the transport in the queue,
+          // while UDP reason action IDs can end in :<port>:udp.
+          const portLabel = (r.transport || "tcp") + "/" + r.port;
+          return r.kind === "check" && r.port && ids.has(r.action_id.replace(/:\d+(?::(?:tcp|udp))?$/i, ":" + portLabel));
+        });
+        if (!reason) continue;
+        const owner = entity.kind === "port" ? vm.entities[entity.device_id] || entity : entity;
+        let portLabel = "";
+        if (entity.kind === "port") portLabel = entity.subtitle || entity.label;
+        else if (reason.port) portLabel = [reason.transport, reason.port].filter(Boolean).join("/");
+        else if (reason.kind === "cve") {
+          const product = entity.exact_cves?.find(c => entity.cve_overrides?.[c.product.label]?.action_id === reason.action_id)?.product;
+          portLabel = (product?.ports || []).map(p => p.transport + "/" + p.port).join(", ");
+        }
+        result = {...result, device_name: owner.label, ip: owner.ip || owner.ipv6?.[0], rule_id: reason.ref, port_label: portLabel};
+        break;
+      }
+    }
+  }
+  if (existing) {
+    result = {
+      ...result,
+      id: existing.id,
+      disposition: existing.disposition,
+      reason: existing.reason,
+      source: existing.source,
+      observed_baseline: existing.observed_baseline,
+      drift_reasons: existing.drift_reasons?.length ? existing.drift_reasons : a.drift_reasons,
+      device_name: result.device_name || existing.device_name,
+      ip: result.ip || existing.ip,
+      port_label: result.port_label || existing.port_label,
+      rule_id: result.rule_id || existing.rule_id,
+      title: result.title || existing.title
+    };
+  } else if (a.drift_reasons?.length) {
+    result.drift_reasons = a.drift_reasons;
+  }
+  return enrichFirewallCandidate(vm, result);
+}
+
+function resolveLiveRiskCandidate(vm, id) {
+  if (!vm || !id) return null;
+  const action = vm.blast?.actions?.find(a => a.id === id || a.override_id === id);
+  if (action) return riskCandidateFromAction(vm, action);
+  const existing = vm.overrides?.risks?.find(r => r.id === id);
+  if (existing) return enrichFirewallCandidate(vm, existing);
+  return null;
+}
+
+function riskScopeFingerprint(c) {
+  if (!c) return "";
+  return JSON.stringify([
+    c.id || "", c.title || "", c.device_name || "", c.ip || "", c.port_label || "",
+    c.policy_detail || "", c.observed_baseline || null, c.drift_reasons || null
+  ]);
+}
+
+function riskTradeoff(disposition) {
+  if (disposition === "false_positive") {
+    return '<strong>False positive tradeoff:</strong> While active, this rule excludes the path from Blast Radius traversal, Top Priorities, and webhooks until drift. If the mitigation fails without detectable drift, UniBlue can understate reachable exposure.';
+  }
+  return '<strong>Accepted risk tradeoff:</strong> While active, this rule silences Top Priorities and webhooks until drift. The path stays visible as dashed on Blast Radius because attackers can still traverse it.';
+}
+
+function overrideRuleCard(vm, category, r) {
+  const name = r.device_name || r.device || r.host || "";
+  const fromConfig = r.source === "config.yaml";
+  const drifted = r.status === "drifted";
+  let kind, headline, scope, note, path, restore;
+  let tradeoffClass = "";
+  switch (category) {
+    case "risk":
+      kind = r.disposition === "false_positive" ? blastTag("blue", "False Positive") : blastTag("warn", "Accepted Risk");
+      headline = [name, r.title].filter(Boolean).join(" - ") || r.id;
+      scope = [r.ip, r.port_label, r.rule_id].filter(Boolean).map(s => blastTag("neutral mono", s)).join("");
+      note = riskTradeoff(r.disposition);
+      if (r.disposition === "false_positive") tradeoffClass = " strong";
+      path = "risks?" + new URLSearchParams({id: r.id});
+      restore = "Restore alert";
+      break;
+    case "location": {
+      kind = blastTag("info", "Physical Location");
+      headline = r.port ? name + " - " + (r.port_label || "Port " + r.port) : name;
+      const auto = {indoor: "Indoor", outdoor: "Outdoor"};
+      scope = blastTag("neutral", "Auto: " + (auto[r.auto_location] || "Unknown")) + blastTag("blue", "Override: " + (r.location === "indoor" ? "Indoor (Secure)" : "Outdoor (External)"));
+      note = r.location === "indoor"
+        ? "<strong>Physical tradeoff:</strong> UniBlue treats this hardware as secure indoors. Outdoor cable alerts can be silenced even if someone can reach the cable from outside."
+        : "<strong>Physical tradeoff:</strong> UniBlue treats this hardware as reachable from outside and evaluates it for exposed cable risks.";
+      path = "locations?" + new URLSearchParams({device: r.device, port: r.port || 0});
+      restore = "Reset to Auto";
+      break;
+    }
+    case "probe": {
+      kind = blastTag("neutral", "Per-Port Probe Opt-Out");
+      headline = name + " - " + (r.mode === "skip-ssh-auth" ? "Skip SSH auth probe" : "Skip active service probe");
+      const listener = r.transport + "/" + r.port;
+      scope = (r.ip ? blastTag("neutral mono", r.ip) : "") + blastTag("blue mono", listener + (r.port_label && r.port_label !== listener ? " (" + r.port_label + ")" : ""));
+      note = "<strong>Blind spot:</strong> " + (r.mode === "skip-ssh-auth" ? "SSH authentication checks are skipped" : "Active service checks are skipped") + " only on this port. Other and newly discovered ports are still probed.";
+      path = "probes?" + new URLSearchParams({host: r.host, transport: r.transport, port: r.port});
+      restore = "Re-enable probe";
+      break;
+    }
+    case "tier":
+      kind = blastTag("ok", "Asset Value Tier");
+      headline = name;
+      scope = (r.auto_tier ? blastTag("neutral", "Auto: " + r.auto_tier.toUpperCase()) : "") + blastTag("blue", "Override: " + r.tier.toUpperCase());
+      note = "<strong>Blast weighting:</strong> Blast Radius uses this tier to prioritize paths that put this device at risk.";
+      path = "tiers?" + new URLSearchParams({host: r.host});
+      restore = "Reset to Auto";
+      break;
+  }
+  let controls;
+  if (fromConfig) controls = '<span class="small">Edit in <span class="mono">config.yaml</span></span>';
+  else if (isStaticMode || !vm.overrides.writable) controls = '<span class="small">Read-only snapshot</span>';
+  else {
+    controls = drifted ? `<button class="btn sm" data-action="ov-reoverride-risk" data-value="${esc(r.id)}">Re-override...</button>` : "";
+    controls += `<button class="btn sm" data-action="ov-delete-${category}" data-path="${esc(path)}" ${ovPendingDeletes.has(path) ? "disabled" : ""}>${restore}</button>`;
+  }
+  const entity = vm.entities?.[r.entity_id];
+  return `<article class="ov-rule-card${fromConfig ? " from-config" : ""}${drifted ? " ov-drifted" : ""}">
+    <div class="ov-rule-body"><div class="ov-rule-head"><div class="ov-head-tags">${kind}
+      ${fromConfig ? blastTag("neutral", "config.yaml · read-only") : blastTag("blue", "UI override")}
+      ${drifted ? blastTag("crit", "Drifted · Re-alerting") : r.status === "inactive" ? blastTag("neutral", "Inactive") : ""}</div>
+      ${r.created_at ? `<time class="small mono" datetime="${esc(r.created_at)}">${esc(r.created_at.slice(0, 10))}</time>` : ""}</div>
+      <h2 title="${esc(r.id || headline)}">${esc(headline)}</h2>
+      ${scope ? `<div class="ov-rule-scope">${scope}</div>` : ""}
+      ${r.reason ? `<blockquote class="ov-rule-quote">${esc(r.reason)}</blockquote>` : ""}
+      ${drifted && r.drift_reasons?.length ? `<div class="ov-drift-box"><strong>Why this risk is alerting again</strong>
+        <ul>${r.drift_reasons.map(s => `<li>${esc(s)}</li>`).join("")}</ul></div>` : ""}
+      <div class="ov-tradeoff${tradeoffClass}">${note}</div></div>
+    <div class="ov-rule-foot">${entity ? `<button class="btn sm ghost" data-entity-id="${esc(r.entity_id)}">Inspect ${esc(name || entity.label)} →</button>` : ""}
+      <div class="ov-rule-controls">${controls}</div></div></article>`;
+}
+
+function renderOverridesTab() {
+  const vm = state.view || {};
+  const ov = vm.overrides || {};
+  const c = ov.counts || emptyOverrideCounts;
+  const segments = (action, selected, options) => options.map(([key, label]) =>
+    `<button id="${action}-${key.replace(/[^a-z0-9_-]/gi, "-")}" class="seg-b${key === selected ? " active" : ""}" data-action="${action}" data-value="${key}" aria-pressed="${key === selected}">${esc(label)}</button>`).join("");
+  const categories = [["all", `All (${c.total})`], ["risk", `Risks (${c.risks})`], ["location", `Locations (${c.locations})`], ["probe", `Probe Opt-Outs (${c.probes})`], ["tier", `Asset Tiers (${c.tiers})`]];
+  const sources = [["all", "All sources"], ["ui", `UI (${c.from_ui})`], ["config.yaml", `config.yaml (${c.from_config})`]];
+  const query = ovSearch.trim().toLowerCase();
+  const statusOrder = {drifted: 0, active: 1, inactive: 2};
+  const risks = (ov.risks || []).slice().sort((a, b) => statusOrder[a.status] - statusOrder[b.status]);
+  const cards = [];
+  for (const [category, rules] of [["risk", risks], ["location", ov.physical_locations], ["probe", ov.probe_opt_outs], ["tier", ov.asset_tiers]]) {
+    if (ovCategoryFilter !== "all" && ovCategoryFilter !== category) continue;
+    for (const r of rules || []) {
+      if (ovSourceFilter !== "all" && ovSourceFilter !== r.source) continue;
+      if (query) {
+        const terms = [r.device_name, r.device, r.host, r.ip, r.port, r.port_label, r.rule_id, r.title, r.id, r.reason, r.location, r.tier,
+          r.mode, r.source, r.status, r.disposition?.replace("_", " "), ...(r.drift_reasons || []), r.transport && r.transport + "/" + r.port];
+        if (!terms.join(" ").toLowerCase().includes(query)) continue;
+      }
+      cards.push(overrideRuleCard(vm, category, r));
+    }
+  }
+  const empty = c.total ? "No active overrides match the current filter." : "No overrides are active. To override an individual risk, open Checkup → Top Priorities. Inspect a device in its drawer for the affected ports and findings.";
+  patchContainerHTML(document.getElementById("view-overrides"), `
+    <div class="ov-page-hero"><div><h1 class="ov-page-title">Overrides &amp; Accepted Risks</h1>
+      <p class="ov-page-sub">Every exception stays visible, individually scoped, and 1-click reversible. UI changes save to the <span class="mono">.overrides.json</span> sidecar alongside <span class="mono">uniblue-state.json</span>; <span class="mono">config.yaml</span> entries appear read-only.</p></div>
+      <div class="ov-page-actions"><span class="tag blue">${c.total} Active</span>${c.drifted ? blastTag("crit", c.drifted + " Drifted") : ""}
+        <span class="tag neutral">${c.from_ui} UI override${c.from_ui === 1 ? "" : "s"}</span><span class="tag neutral">${c.from_config} config.yaml</span>
+        <button class="btn sm" data-action="ov-export-yaml">Export YAML</button></div></div>
+    <div class="ov-toolbar"><div class="ov-toolbar-l"><div class="seg" role="group" aria-label="Filter by override category">${segments("ov-category", ovCategoryFilter, categories)}</div>
+      <div class="seg" role="group" aria-label="Filter by rule source">${segments("ov-source", ovSourceFilter, sources)}</div></div>
+      <input id="ov-search-input" class="ov-search" type="search" aria-label="Search overrides" placeholder="Search device, IP, port, rule..." value="${esc(ovSearch)}"></div>
+    ${cards.length ? `<div class="ov-grid">${cards.join("")}</div>` : `<div class="summary-box ok">${empty}</div>`}`);
+  if (document.getElementById("ov-yaml-modal").classList.contains("open")) updateOverrideYAML();
+}
+
+function openOverrideModal(id) {
+  ovModalTrigger = document.activeElement;
+  const modal = document.getElementById(id);
+  modal.classList.add("open");
+  modal.querySelector("h2").focus();
+}
+
+function closeOverrideModal(modal, restoreFocus = true) {
+  if (!modal) return;
+  modal.classList.remove("open");
+  if (modal.id === "ov-risk-modal") {
+    ovRiskCandidate = null;
+    ovRiskFingerprint = "";
+    ovRiskScopeChanged = false;
+  }
+  // A state refresh may have replaced the opener, or removed a saved priority.
+  const trigger = ovModalTrigger;
+  ovModalTrigger = null;
+  if (!restoreFocus || authRequired) return;
+  let next = trigger?.isConnected ? trigger : null;
+  if (!next && trigger?.dataset.action) {
+    const {action, value} = trigger.dataset;
+    next = document.querySelector(`.view.active [data-action="${CSS.escape(action)}"]${value ? `[data-value="${CSS.escape(value)}"]` : ""}`);
+  }
+  (next || document.querySelector(".nav-btn.active"))?.focus({preventScroll: true});
+}
+
+function closeAllOverrideModals() {
+  document.querySelectorAll(".ov-overlay.open").forEach(m => closeOverrideModal(m, false));
+}
+
+function setRiskOverrideError(message) {
+  const box = document.getElementById("ov-risk-error");
+  box.textContent = message;
+  box.classList.toggle("show", Boolean(message));
+}
+
+function renderRiskScopeBox(candidate) {
+  document.getElementById("ov-scope-title").textContent = candidate.title || candidate.id;
+  const chips = candidate.is_firewall_policy
+    ? [
+      ["Policy Scope", "Entire firewall rule"],
+      ["Route", candidate.port_label || "Inbound WAN"],
+      ["Action ID", candidate.id]
+    ]
+    : [
+      ["Device", candidate.device_name || "Unresolved"],
+      ["IP", candidate.ip || "Unavailable"],
+      ["Port/Proto", candidate.port_label || "Unspecified"],
+      ["Action ID", candidate.id]
+    ];
+  document.getElementById("ov-scope-chips").innerHTML = chips
+    .map(([label, value]) => blastTag("neutral mono", label + ": " + value)).join("");
+  const detailEl = document.getElementById("ov-scope-detail");
+  if (detailEl) {
+    const lines = [];
+    if (candidate.policy_detail) lines.push(candidate.policy_detail);
+    if (candidate.drift_reasons?.length) lines.push("Drifted: " + candidate.drift_reasons.join(" · "));
+    const detailText = lines.join("\n");
+    detailEl.textContent = detailText;
+    detailEl.style.whiteSpace = "pre-line";
+    detailEl.style.display = detailText ? "block" : "none";
+  }
+}
+
+function updateRiskDisposition() {
+  const form = document.getElementById("ov-risk-form");
+  const disposition = form.elements.disposition.value;
+  const fp = disposition === "false_positive";
+  const tradeoff = document.getElementById("ov-risk-tradeoff");
+  tradeoff.classList.toggle("strong", fp);
+  tradeoff.innerHTML = riskTradeoff(disposition);
+  form.querySelector('label[for="ov-risk-reason"]').textContent = fp ? "Reason (required for false positive)" : "Reason (optional, shown in Overrides audit log)";
+  form.elements["ov-risk-reason"].required = fp;
+  if (!ovRiskScopeChanged) setRiskOverrideError("");
+}
+
+function openRiskOverrideModal(candidate) {
+  if (!candidate || !isIndividualOverrideActionID(candidate.id) || candidate.source === "config.yaml" || isStaticMode || !state.view?.overrides?.writable) return;
+  const enriched = enrichFirewallCandidate(state.view, candidate);
+  ovRiskCandidate = {...enriched};
+  ovRiskFingerprint = riskScopeFingerprint(ovRiskCandidate);
+  ovRiskScopeChanged = false;
+  const form = document.getElementById("ov-risk-form");
+  renderRiskScopeBox(ovRiskCandidate);
+  form.elements.disposition.value = enriched.disposition || "accept";
+  form.elements["ov-risk-reason"].value = enriched.reason || "";
+  updateRiskDisposition();
+  openOverrideModal("ov-risk-modal");
+}
+
+function syncOpenRiskOverrideModal() {
+  const modal = document.getElementById("ov-risk-modal");
+  const submitBtn = document.querySelector('#ov-risk-form [type="submit"]');
+  if (!modal?.classList.contains("open") || !ovRiskCandidate || submitBtn?.disabled) return;
+  const fresh = resolveLiveRiskCandidate(state?.view, ovRiskCandidate.id);
+  if (!fresh) return;
+  const nextFP = riskScopeFingerprint(fresh);
+  if (nextFP === ovRiskFingerprint) return;
+  ovRiskCandidate = {...ovRiskCandidate, ...fresh};
+  renderRiskScopeBox(ovRiskCandidate);
+  ovRiskScopeChanged = true;
+  setRiskOverrideError("Live scan updated this target while this dialog was open. Review the updated scope above before saving.");
+}
+
+function updateOverrideYAML() {
+  const pre = document.getElementById("ov-yaml-code");
+  const yaml = state.view?.overrides?.export_yaml || "overrides: {}\n";
+  if (pre.textContent !== yaml) pre.textContent = yaml;
+}
+
+async function copyOverrideYAML() {
+  const yaml = document.getElementById("ov-yaml-code").textContent;
+  try {
+    await navigator.clipboard.writeText(yaml);
+  } catch (_) {
+    // HTTP dashboards can lack the async clipboard API. Keep the selection
+    // inside the visible dialog for browsers that restrict clipboard access.
+    const textarea = document.createElement("textarea");
+    textarea.value = yaml;
+    textarea.readOnly = true;
+    textarea.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+    const trigger = document.activeElement;
+    document.getElementById("ov-yaml-modal").append(textarea);
+    textarea.select();
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch (_) {}
+    textarea.remove();
+    trigger?.focus({preventScroll: true});
+    if (!copied) {
+      overrideToast("Clipboard unavailable. Select and copy the YAML above.", "medium");
+      return;
+    }
+  }
+  overrideToast("Copied overrides YAML to clipboard");
+}
+
+function overrideToast(summary, severity = "info") {
+  showToast({type: "override_updated", time: new Date().toISOString(), summary, severity});
+}
+
+async function apiOverrideRequest(method, path, body) {
+  const resp = await fetch("/api/v1/overrides/" + path, {
+    method, credentials: "same-origin",
+    headers: {"Content-Type": "application/json", "X-UniBlue-Request": "1"},
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  if (resp.status === 401) {
+    showAuthOverlay("");
+    throw new Error("Sign in to save changes, then try again.");
+  }
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(data.message || data.error || `Override request failed (HTTP ${resp.status}).`);
+  }
+}
+
+document.getElementById("ov-risk-form").addEventListener("change", e => {
+  if (e.target.name === "disposition") updateRiskDisposition();
+});
+
+document.getElementById("ov-risk-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const candidate = ovRiskCandidate;
+  const form = e.currentTarget;
+  const button = form.querySelector('[type="submit"]');
+  if (!candidate || button.disabled) return;
+  const fresh = resolveLiveRiskCandidate(state?.view, candidate.id);
+  if (!fresh && !candidate.source) {
+    setRiskOverrideError("This finding is no longer active after the latest scan. Close this dialog to view the updated list.");
+    return;
+  }
+  const freshFP = fresh ? riskScopeFingerprint(fresh) : ovRiskFingerprint;
+  if (ovRiskScopeChanged || (fresh && freshFP !== ovRiskFingerprint)) {
+    if (fresh) {
+      ovRiskCandidate = {...candidate, ...fresh};
+      renderRiskScopeBox(ovRiskCandidate);
+    }
+    ovRiskFingerprint = freshFP;
+    ovRiskScopeChanged = false;
+    setRiskOverrideError("Target scope updated while this dialog was open. Review the updated scope above, then click Save again to confirm.");
+    return;
+  }
+  const disposition = form.elements.disposition.value;
+  const input = form.elements["ov-risk-reason"];
+  const reason = input.value.trim();
+  if (disposition === "false_positive" && !reason) {
+    setRiskOverrideError("Enter a brief reason for marking this risk as a false positive.");
+    input.focus();
+    return;
+  }
+  const {id, title = "", device_name = "", ip = "", port_label = "", rule_id = ""} = candidate;
+  button.disabled = true;
+  setRiskOverrideError("");
+  try {
+    await apiOverrideRequest("PUT", "risks", {id, disposition, reason, device_name, ip, port_label, rule_id, title});
+  } catch (err) {
+    if (ovRiskCandidate?.id === candidate.id) setRiskOverrideError(err.message);
+    else overrideToast(err.message, "medium");
+    button.disabled = false;
+    return;
+  }
+  const refreshed = await fetchState(false);
+  button.disabled = false;
+  if (ovRiskCandidate?.id === candidate.id) closeOverrideModal(document.getElementById("ov-risk-modal"));
+  overrideToast(refreshed ? "Saved risk override" : "Saved risk override (refreshing dashboard...)");
+});
+
+async function deleteOverride(button) {
+  const path = button.dataset.path;
+  if (isStaticMode || !state.view?.overrides?.writable || ovPendingDeletes.has(path)) return;
+  ovPendingDeletes.add(path);
+  button.disabled = true;
+  try {
+    await apiOverrideRequest("DELETE", path);
+  } catch (err) {
+    ovPendingDeletes.delete(path);
+    button.disabled = false;
+    overrideToast(err.message, "medium");
+    if (activeTab === "overrides") renderOverridesTab();
+    return;
+  }
+  const refreshed = await fetchState(false);
+  ovPendingDeletes.delete(path);
+  button.disabled = false;
+  if (activeTab === "overrides") renderOverridesTab();
+  overrideToast(refreshed ? "Removed override" : "Removed override (refreshing dashboard...)");
+}
+
+/* ============================================================================
    SLIDE-OVER INSPECTOR DRAWER (Human First + Collapsible Technical Details)
    ========================================================================== */
 function plainSummaryForEntity(vm, ent) {
@@ -4666,7 +5538,9 @@ function renderActiveTab(progressOnly = false) {
   else if (activeTab === "blast") renderBlast();
   else if (activeTab === "devices") renderDevices();
   else if (activeTab === "activity") renderActivity();
+  else if (activeTab === "overrides") renderOverridesTab();
   if (drawerStack.length) renderDrawer();
+  syncOpenRiskOverrideModal();
 }
 
 function showAuthOverlay(errMsg) {
@@ -4701,7 +5575,10 @@ function showAuthOverlay(errMsg) {
 function hideAuthOverlay() {
   authRequired = false;
   const ov = document.getElementById("auth-overlay");
-  if (ov) ov.classList.remove("open");
+  if (ov?.classList.contains("open")) {
+    ov.classList.remove("open");
+    document.querySelector(".ov-overlay.open h2")?.focus();
+  }
   const errEl = document.getElementById("auth-err");
   if (errEl) {
     errEl.textContent = "";
@@ -4711,7 +5588,7 @@ function hideAuthOverlay() {
 
 function updateLogoutControl(visible) {
   const btn = document.getElementById("logout-btn");
-  if (btn) btn.style.display = (!isStaticMode && visible) ? "" : "none";
+  if (btn) btn.style.display = (!isStaticMode && visible) ? "inline-flex" : "none";
 }
 
 async function refreshSessionControl() {
@@ -4789,59 +5666,81 @@ if (authForm) {
   });
 }
 
-// Single-flight state refresher for /api/v1/state. Coalesces overlapping SSE
-// and timer triggers while upgrading a queued progressOnly tick to a full
-// refresh if any non-progress event arrives, handles 401/429 auth overlays,
-// and reconnects SSE once authenticated.
-let fetchQueuedProgressOnly = true;
-async function fetchState(progressOnly = false) {
-  if (isStaticMode) return;
-  if (fetchInFlight) {
-    fetchQueued = true;
-    if (!progressOnly) fetchQueuedProgressOnly = false;
-    return;
-  }
-  fetchInFlight = true;
-  try {
-    const r = await fetch("/api/v1/state", {cache: "no-store"});
-    if (r.status === 401) {
-      if (!authRequired) showAuthOverlay("");
+// Single-flight state refresher for /api/v1/state. Each caller resolves once
+// its own refresh iteration completes (rather than waiting for subsequent
+// background progress ticks to drain), and a transient network error in one
+// iteration never drops a queued post-mutation refresh.
+function fetchState(progressOnly = false) {
+  if (isStaticMode) return Promise.resolve(true);
+  return new Promise(resolve => {
+    if (fetchInFlight) {
+      fetchQueued = true;
+      if (!progressOnly) fetchQueuedProgressOnly = false;
+      fetchNextResolvers.push(resolve);
       return;
     }
-    if (r.status === 429) {
-      const retrySecs = parseInt(r.headers.get("Retry-After") || "0", 10);
-      const waitText = retrySecs >= 60 ? `${Math.ceil(retrySecs / 60)} minutes` : "a few minutes";
-      showAuthOverlay(`Too many failed sign-in attempts from this address. Please wait ${waitText} and try again.`);
-      return;
-    }
-    if (!r.ok) return;
-    const needReconnectSSE = authRequired || !sseSource;
-    state = await r.json();
-    if (needReconnectSSE) {
-      hideAuthOverlay();
-      if (sseRetryTimer) {
-        clearTimeout(sseRetryTimer);
-        sseRetryTimer = null;
+    fetchInFlight = true;
+    fetchCurrentResolvers.push(resolve);
+    (async () => {
+      try {
+        let curProgressOnly = progressOnly;
+        for (;;) {
+          const resolvers = fetchCurrentResolvers;
+          fetchCurrentResolvers = [];
+          fetchQueued = false;
+          fetchQueuedProgressOnly = true;
+          let ok = false;
+          try {
+            ok = await readDashboardState(curProgressOnly);
+          } catch (err) {
+            console.error(err);
+            ok = false;
+          }
+          for (const done of resolvers) done(ok);
+          if (!fetchQueued && !fetchNextResolvers.length) break;
+          fetchCurrentResolvers = fetchNextResolvers;
+          fetchNextResolvers = [];
+          curProgressOnly = fetchQueuedProgressOnly;
+        }
+      } finally {
+        fetchInFlight = false;
       }
-      sseDisconnected = false;
-      sseRetryMs = 1000;
-      connectSSE();
-    }
-    if (!initialHashApplied) {
-      initialHashApplied = true;
-      applyHash();
-      syncHash(false);
-    }
-    renderActiveTab(progressOnly);
-  } finally {
-    fetchInFlight = false;
-    if (fetchQueued) {
-      const nextProgressOnly = fetchQueuedProgressOnly;
-      fetchQueued = false;
-      fetchQueuedProgressOnly = true;
-      fetchState(nextProgressOnly);
-    }
+    })();
+  });
+}
+
+async function readDashboardState(progressOnly) {
+  const r = await fetch("/api/v1/state", {cache: "no-store"});
+  if (r.status === 401) {
+    if (!authRequired) showAuthOverlay("");
+    return false;
   }
+  if (r.status === 429) {
+    const retrySecs = parseInt(r.headers.get("Retry-After") || "0", 10);
+    const waitText = retrySecs >= 60 ? `${Math.ceil(retrySecs / 60)} minutes` : "a few minutes";
+    showAuthOverlay(`Too many failed sign-in attempts from this address. Please wait ${waitText} and try again.`);
+    return false;
+  }
+  if (!r.ok) return false;
+  const needReconnectSSE = authRequired || !sseSource;
+  state = await r.json();
+  if (needReconnectSSE) {
+    hideAuthOverlay();
+    if (sseRetryTimer) {
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = null;
+    }
+    sseDisconnected = false;
+    sseRetryMs = 1000;
+    connectSSE();
+  }
+  if (!initialHashApplied) {
+    initialHashApplied = true;
+    applyHash();
+    syncHash(false);
+  }
+  renderActiveTab(progressOnly);
+  return true;
 }
 
 async function triggerRescan(target) {
@@ -4966,6 +5865,10 @@ function connectSSE() {
     sseRetryMs = 1000;
     let ev = null;
     try { ev = JSON.parse(msg.data); } catch (_) {}
+    if (ev?.type === "override_updated") {
+      fetchState();
+      return;
+    }
     if (ev && ev.type === "scan_progress") {
       fetchState(true);
       return;
