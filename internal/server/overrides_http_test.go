@@ -44,6 +44,23 @@ func overrideRequest(t *testing.T, h http.Handler, method, path, body string, st
 	}
 }
 
+// riskByID returns the unique assessed rule matching id alongside any pre-seeded risks.
+func riskByID(t *testing.T, view *OverridesView, id string) RiskOverrideView {
+	t.Helper()
+	var found RiskOverrideView
+	matches := 0
+	for _, rule := range view.Risks {
+		if rule.ID == id {
+			found = rule
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("found %d risk overrides for %q, want 1", matches, id)
+	}
+	return found
+}
+
 // TestOverrideRoundTrip checks the sidecar, state and SSE publisher after each edit.
 func TestOverrideRoundTrip(t *testing.T) {
 	e := NewDemoEngineForTest(t)
@@ -88,7 +105,16 @@ func TestOverrideRoundTrip(t *testing.T) {
 		default:
 			t.Fatal("edit returned before SSE publication")
 		}
-		return pm
+		for {
+			select {
+			case ev := <-events:
+				if ev.Type != "finding_new" {
+					t.Fatalf("unexpected trailing edit event: %+v", ev)
+				}
+			default:
+				return pm
+			}
+		}
 	}
 	const mac = "02:11:22:00:01:45"
 	const host = "host:" + mac
@@ -117,7 +143,7 @@ func TestOverrideRoundTrip(t *testing.T) {
 	if r.OverrideID != id || r.OverrideDisposition != "false_positive" || r.OverrideSource != "ui" || r.OverrideStatus != "active" {
 		t.Fatalf("assessed reason: %+v", r)
 	}
-	rule := pm.Overrides.Risks[0]
+	rule := riskByID(t, pm.Overrides, id)
 	if rule.EffectiveBaseline == nil || rule.ObservedBaseline == nil || rule.EntityID != host || rule.IP != ip || rule.RuleID != check || rule.DeviceName == "" || rule.Title == "" || rule.PortLabel != "tcp/8060" {
 		t.Fatalf("risk metadata: %+v", rule)
 	}
@@ -133,16 +159,24 @@ func TestOverrideRoundTrip(t *testing.T) {
 	}
 	// An edit on an already removed edge must still see its original evidence.
 	pm = edit("PUT", "risks", body)
-	if !reflect.DeepEqual(rule.EffectiveBaseline, pm.Overrides.Risks[0].EffectiveBaseline) {
+	if !reflect.DeepEqual(rule.EffectiveBaseline, riskByID(t, pm.Overrides, id).EffectiveBaseline) {
 		t.Fatal("reassessment used suppressed evidence")
 	}
 	e.findingsByMAC[mac][0].BaseSeverity = checks.SeverityCritical
 	e.recomputeAndPublish(t.Context(), false, nil)
+	select {
+	case ev := <-events:
+		if ev.Type != "finding_new" || ev.Severity != "critical" {
+			t.Fatalf("unexpected drift event: %+v", ev)
+		}
+	default:
+		t.Fatal("drift did not emit a live finding_new event")
+	}
 	if r := assessed(state()); r.OverrideStatus != "drifted" || len(r.DriftReasons) == 0 {
 		t.Fatalf("expected drift: %+v", r)
 	}
 	pm = edit("PUT", "risks", body)
-	if v := pm.Overrides.Risks[0]; v.Status != "active" || v.EffectiveBaseline.Severity != "critical" {
+	if v := riskByID(t, pm.Overrides, id); v.Status != "active" || v.EffectiveBaseline.Severity != "critical" {
 		t.Fatalf("reassessment after drift: %+v", v)
 	}
 	pm = edit("DELETE", "risks?id="+url.QueryEscape(id), "")
@@ -238,12 +272,14 @@ func TestDemoOverrideAPI(t *testing.T) {
 // TestOverrideErrors checks ownership, strict input validation and the API's security boundary.
 func TestOverrideErrors(t *testing.T) {
 	e := NewDemoEngineForTest(t)
+	initial := e.overrides.Snapshot()
 	const mac = "02:11:22:00:01:45"
 	e.cfg.Overrides.Risks = []config.RiskOverrideConfig{{ID: "act:wan-pf:test"}}
 	e.cfg.Overrides.ProbeOptOuts = []config.ProbeOptOutConfig{{Host: mac, Transport: "tcp", Port: 22, Mode: "skip-ssh-auth"}}
 	e.cfg.Network.InternalDevices = []string{"Office 24 PoE Switch"}
 	e.cfg.Network.PhysicalPorts = []config.PhysicalPortRule{{Device: "Office 24 PoE Switch", Port: 24, Zone: "unused"}}
 	e.recomputeAndPublish(t.Context(), false, nil)
+	initialFromUI := e.Snapshot().View.Overrides.Counts.FromUI
 	h := e.Handler()
 	for _, tc := range []struct{ category, body, query string }{
 		{"risks", `{"id":"act:wan-pf:test"}`, "id=act:wan-pf:test"},
@@ -292,8 +328,8 @@ func TestOverrideErrors(t *testing.T) {
 			t.Fatalf("%s returned %d", header, rec.Code)
 		}
 	}
-	if e.overrides.Snapshot().Risks != nil || e.Snapshot().View.Overrides.Counts.FromUI != 0 {
-		t.Fatal("rejected edits changed the store")
+	if !reflect.DeepEqual(e.overrides.Snapshot(), initial) || e.Snapshot().View.Overrides.Counts.FromUI != initialFromUI {
+		t.Fatal("rejected edits changed the store or published UI count")
 	}
 }
 
@@ -372,7 +408,7 @@ func TestOverrideRegressions(t *testing.T) {
 	// Edit reason while offline; original medium baseline must survive.
 	var offlineView OverridesView
 	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q,"reason":"updated while offline"}`, rokuID), 200, &offlineView)
-	if len(offlineView.Risks) != 1 || offlineView.Risks[0].EffectiveBaseline == nil || offlineView.Risks[0].EffectiveBaseline.Severity != "medium" {
+	if r := riskByID(t, &offlineView, rokuID); r.EffectiveBaseline == nil || r.EffectiveBaseline.Severity != "medium" {
 		t.Fatalf("offline re-save wiped risk baseline: %+v", offlineView.Risks)
 	}
 	// Host returns with critical severity -> must drift!
@@ -383,22 +419,22 @@ func TestOverrideRegressions(t *testing.T) {
 	e.recomputeAndPublish(t.Context(), false, nil)
 	var driftedView OverridesView
 	getBlastJSON(t, h, "overrides", "", 200, &driftedView)
-	if driftedView.Counts.Drifted != 1 || driftedView.Risks[0].Status != "drifted" {
+	if driftedView.Counts.Drifted != 1 || riskByID(t, &driftedView, rokuID).Status != "drifted" {
 		t.Fatalf("host returning critical after offline re-save did not drift: %+v", driftedView.Risks)
 	}
 	e.findingsByMAC[rokuMAC] = savedFindings
 	overrideRequest(t, h, "DELETE", "overrides/risks?id="+url.QueryEscape(rokuID), "", 200, nil)
 
-	// 3. Socket (tcp/445) and port (445) check spellings share one identity for 409 and DELETE.
+	// Socket and port spellings identify the same rule for ownership and deletion.
 	const nasMAC = "02:11:22:00:10:12"
-	const smbSocket = "act:check:NERVA-SMB-V1-ENABLED:" + nasMAC + ":tcp/445"
-	const smbPort = "act:check:NERVA-SMB-V1-ENABLED:" + nasMAC + ":445"
-	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q}`, smbPort), 200, nil)
-	overrideRequest(t, h, "DELETE", "overrides/risks?id="+url.QueryEscape(smbSocket), "", 200, nil)
-	e.cfg.Overrides.Risks = []config.RiskOverrideConfig{{ID: smbSocket, Disposition: "accept"}}
+	const tlsSocket = "act:check:NERVA-TLS-CERTIFICATE-EXPIRED:" + nasMAC + ":tcp/443"
+	const tlsPort = "act:check:NERVA-TLS-CERTIFICATE-EXPIRED:" + nasMAC + ":443"
+	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q}`, tlsPort), 200, nil)
+	overrideRequest(t, h, "DELETE", "overrides/risks?id="+url.QueryEscape(tlsSocket), "", 200, nil)
+	e.cfg.Overrides.Risks = []config.RiskOverrideConfig{{ID: tlsSocket, Disposition: "accept"}}
 	e.recomputeAndPublish(t.Context(), false, nil)
-	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q,"disposition":"false_positive","reason":"bypass"}`, smbPort), 409, nil)
-	overrideRequest(t, h, "DELETE", "overrides/risks?id="+url.QueryEscape(smbPort), "", 409, nil)
+	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q,"disposition":"false_positive","reason":"bypass"}`, tlsPort), 409, nil)
+	overrideRequest(t, h, "DELETE", "overrides/risks?id="+url.QueryEscape(tlsPort), "", 409, nil)
 	// IP-keyed CVE override resolves onto Entity.CVEOverrides and config AutoTier/AutoSide stay distinct.
 	e.cfg.Overrides.Risks = []config.RiskOverrideConfig{{ID: "act:patch-product:openssh:192.168.10.5", Disposition: "accept"}}
 	e.cfg.Overrides.AssetTiers = []config.AssetTierOverrideConfig{{Host: "02:11:22:00:01:25", Tier: "crown"}}
@@ -418,8 +454,8 @@ func TestOverrideRegressions(t *testing.T) {
 	if shedPort == nil || shedPort.AutoSide != "outside" || shedPort.Side != "inside" || shedPort.LocationOverrideSource != "ui" {
 		t.Fatalf("indoor jack on outdoor switch: %+v", shedPort)
 	}
-	if got := e.overrides.Snapshot().PhysicalLocations[0].DeviceName; len(got) > overrides.MaxAuditLabelLen {
-		t.Fatalf("audit label exceeded cap: %d", len(got))
+	if r, ok := e.lastMerged.FindLocation(shedMAC, 1); !ok || len(r.DeviceName) != overrides.MaxAuditLabelLen {
+		t.Fatalf("unexpected shed port audit label length: %d", len(r.DeviceName))
 	}
 	overrideRequest(t, h, "DELETE", "overrides/locations?device="+shedMAC+"&port=1", "", 200, nil)
 
@@ -453,8 +489,8 @@ func TestOverrideLabelsBounded(t *testing.T) {
 	e := NewDemoEngineForTest(t)
 	label := strings.Repeat("€", 300)
 	overrideRequest(t, e.Handler(), "PUT", "overrides/risks", fmt.Sprintf(`{"id":"act:wan-pf:ghost","device_name":%q}`, label), 200, nil)
-	if got := e.overrides.Snapshot().Risks[0].DeviceName; len(got) > overrides.MaxAuditLabelLen || !utf8.ValidString(got) {
-		t.Fatalf("stored label has %d bytes (valid UTF-8: %v)", len(got), utf8.ValidString(got))
+	if r, ok := e.lastMerged.FindRisk("act:wan-pf:ghost"); !ok || r.DeviceName == "" || len(r.DeviceName) > overrides.MaxAuditLabelLen || !utf8.ValidString(r.DeviceName) {
+		t.Fatalf("stored label has %d bytes (valid UTF-8: %v)", len(r.DeviceName), utf8.ValidString(r.DeviceName))
 	}
 	for _, ev := range e.Snapshot().Events {
 		if ev.Type == "override_updated" {

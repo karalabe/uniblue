@@ -47,10 +47,6 @@ func NewDemoEngine(opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	store, err := overrides.NewMemoryStore(overrides.File{})
-	if err != nil {
-		return nil, err
-	}
 	// Demo mode runs completely offline without a local NVD/KEV cache, so seed
 	// synthetic VelocityHighProfile target signals for representative exposed
 	// services to exercise the same frequently-targeted badges and blast paths.
@@ -75,14 +71,22 @@ func NewDemoEngine(opts Options) (*Engine, error) {
 		}
 	}
 	eng := &Engine{
-		cfg:            &config.Config{Network: netCfg},
+		cfg: &config.Config{
+			Network: netCfg,
+			Overrides: config.OverridesConfig{
+				Risks: []config.RiskOverrideConfig{{
+					ID:          "act:check:NERVA-SMB-V1-ENABLED:02:11:22:00:10:12:tcp/445",
+					Disposition: "accept",
+					Reason:      "Legacy office scanner appliance still requires SMBv1 on the Lab & Storage network.",
+				}},
+			},
+		},
 		opts:           opts,
 		demoMode:       true,
 		demoCVEMatches: demoCVEMatches,
 		demoSignals:    demoSignals,
 		demoCtrlHost:   "192.168.1.1",
 		checkList:      demoChecks,
-		overrides:      store,
 		classifier:     classifier,
 		logger:         opts.Logger,
 		startedAt:      now.Add(-4 * time.Minute),
@@ -104,8 +108,51 @@ func NewDemoEngine(opts Options) (*Engine, error) {
 		k := clientKey(f.Client)
 		eng.findingsByMAC[k] = append(eng.findingsByMAC[k], f)
 	}
-	eng.recomputeAndPublish(context.Background(), false, nil)
+	ctx := context.Background()
+	eng.recomputeAndPublish(ctx, false, nil)
+	eng.overrides, err = newDemoOverrideStore(eng, now)
+	if err != nil {
+		return nil, err
+	}
+	eng.baselineComplete = true
+	eng.recomputeAndPublish(ctx, false, nil)
 	return eng, nil
+}
+
+// newDemoOverrideStore captures the Roku evidence and drawer labels before the
+// false positive removes its paths from the demo graph.
+func newDemoOverrideStore(eng *Engine, now time.Time) (*overrides.Store, error) {
+	const rokuID = "act:check:UB-2026-0063:02:11:22:00:01:45:8060"
+	snap := eng.lastScan.snapshot
+	baseline := overrides.CaptureBaseline(rokuID, overrides.EvaluateInput{
+		Merged: eng.lastMerged, Snapshot: snap, Profiles: eng.lastBlastProfiles, Findings: eng.lastRawFindings,
+		Report: eng.lastReport, Blast: eng.lastRawBlast, CVEMatches: eng.lastCVEMatches,
+	})
+	target := indexOverrideTargets(eng.current.View, snap).assessedTarget(rokuID, baseline)
+	return overrides.NewMemoryStore(overrides.File{
+		Risks: []overrides.RiskOverride{{
+			ID: rokuID, Disposition: overrides.DispositionFalsePositive,
+			Reason:    "Roku ECP control is disabled in device settings; port 8060 only serves read-only device metadata.",
+			CreatedAt: now.Add(-2 * 24 * time.Hour), Baseline: baseline,
+			DeviceName: target.deviceName, IP: target.ip, PortLabel: target.portLabel,
+			RuleID: target.ruleID, Title: target.title,
+		}},
+		PhysicalLocations: []overrides.LocationOverride{{
+			Device: "02:aa:bb:00:00:03", Location: "indoor",
+			Reason:    "Mounted inside main hallway behind locked entry.",
+			CreatedAt: now.Add(-5 * 24 * time.Hour),
+		}},
+		ProbeOptOuts: []overrides.ProbeOptOut{{
+			Host: "02:11:22:00:10:10", Transport: "tcp", Port: 22, Mode: probe.ProbeOptOutSkipSSHAuth,
+			Reason:    "Fail2ban sshd jail blocks repeated unauthenticated SSH authentication probes.",
+			CreatedAt: now.Add(-3 * 24 * time.Hour),
+		}},
+		AssetTiers: []overrides.AssetTierOverride{{
+			Host: "02:11:22:00:01:25", Tier: "crown",
+			Reason:    "Controls smart door locks, alarm panel, and home security automations.",
+			CreatedAt: now.Add(-4 * 24 * time.Hour),
+		}},
+	})
 }
 
 // buildDemoDataset assembles a cohesive, anonymized home and homelab topology

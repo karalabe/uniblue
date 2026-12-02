@@ -8,12 +8,14 @@ package server
 
 import (
 	"bytes"
-	"github.com/karalabe/uniblue/internal/blast"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/karalabe/uniblue/internal/blast"
 )
 
 // TestNewDemoEngineBuildsCompletePresentationModel verifies that NewDemoEngine
@@ -49,6 +51,26 @@ func TestNewDemoEngineBuildsCompletePresentationModel(t *testing.T) {
 	if sim == nil || len(sim.Nodes) < 2 || len(sim.Edges) == 0 {
 		t.Fatal("demo simulator has no selectable paths")
 	}
+	if sim.AcceptedEdgeCount == 0 || sim.ExcludedFalsePositiveCount == 0 {
+		t.Errorf("demo graph has %d accepted edges and %d excluded false positives", sim.AcceptedEdgeCount, sim.ExcludedFalsePositiveCount)
+	}
+	ov := snap.View.Overrides
+	if ov == nil || !ov.Writable || ov.ExportYAML == "" {
+		t.Fatal("demo overrides must be editable and exportable")
+	}
+	c := ov.Counts
+	if c.Risks == 0 || c.Accepted == 0 || c.FalsePositive == 0 || c.Drifted != 0 || c.Inactive != 0 ||
+		c.Locations == 0 || c.Probes == 0 || c.Tiers == 0 || c.FromUI == 0 || c.FromConfig == 0 {
+		t.Errorf("unexpected demo override counts: %+v", c)
+	}
+	for _, rule := range eng.overrides.Snapshot().Risks {
+		if rule.Baseline == nil || !reflect.DeepEqual(rule.Baseline, riskByID(t, ov, rule.ID).ObservedBaseline) {
+			t.Errorf("demo override %s lacks its initial scan evidence", rule.ID)
+		}
+	}
+	if cfgID := eng.cfg.Overrides.Risks[0].ID; eng.prevRiskState == nil || len(eng.prevRiskState.RiskOverrideBaselines) == 0 || riskByID(t, ov, cfgID).EffectiveBaseline == nil {
+		t.Errorf("demo config override %s lacks its persisted in-memory baseline", cfgID)
+	}
 	drawers := make(map[string]bool)
 	for _, n := range sim.Nodes {
 		if snap.View.Entities[n.EntityID] == nil {
@@ -58,7 +80,8 @@ func TestNewDemoEngineBuildsCompletePresentationModel(t *testing.T) {
 	}
 	lanes := map[string]int{}
 	priorities := 0
-	var hasDemoKEV bool
+	var topProxy, topKEV, hasDemoKEV bool
+	isDemoKEV := func(id string) bool { return strings.Contains(id, "CVE-2024-6387") }
 	for _, a := range snap.View.Blast.Actions {
 		if strings.Contains(a.ID, "UB-UNIFI-") {
 			t.Fatalf("synthetic controller posture finding leaked into blast action queue: %+v", a)
@@ -66,6 +89,8 @@ func TestNewDemoEngineBuildsCompletePresentationModel(t *testing.T) {
 		lanes[string(a.Lane)]++
 		if priorities < 5 && a.HighestTierReduced != "" && a.Lane != "verify" {
 			priorities++
+			topProxy = topProxy || a.ID == "act:wan-pf:pf-https"
+			topKEV = topKEV || isDemoKEV(a.ID) || slices.ContainsFunc(a.BundledActions, isDemoKEV)
 			if a.Reason == "" || !slices.ContainsFunc(a.AffectedAssets, func(id string) bool { return drawers[id] }) {
 				t.Errorf("Checkup priority %q needs a reason and a device drawer", a.Title)
 			}
@@ -73,12 +98,15 @@ func TestNewDemoEngineBuildsCompletePresentationModel(t *testing.T) {
 		if a.ID == "act:wan-pf:pf-https" && (a.HighProfile || a.HighestTierReduced != blast.P3) {
 			t.Fatalf("unexpected proxy priority: %+v", a)
 		}
-		if strings.Contains(a.ID, "CVE-2024-6387") {
+		if isDemoKEV(a.ID) {
 			hasDemoKEV = true
 		}
 	}
 	if priorities != 5 {
 		t.Errorf("demo Checkup shows %d top priorities, want 5", priorities)
+	}
+	if !topProxy || !topKEV {
+		t.Errorf("demo top five include HTTPS forward=%t, CVE-2024-6387=%t", topProxy, topKEV)
 	}
 	if lanes["fix-now"] == 0 || lanes["reduce-exposure"] == 0 {
 		t.Fatalf("expected fix-now and reduce-exposure demo actions, got lanes=%+v", lanes)

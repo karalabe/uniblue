@@ -52,10 +52,10 @@ unifi:
 #       tier: "crown"
 #       hosts: ["02:00:00:00:00:03"]
 #
-#   # Assign entire switches/APs outside your secured physical building perimeter
-#   # (by UniFi device name or MAC). UniBlue automatically flags unrestricted
-#   # ports on these devices AND traces their indoor parent-switch feeder cable!
+#   # Place switches and APs by UniFi name or MAC. Outdoor devices also
+#   # expose the feeder cable on their indoor parent switch.
 #   external_devices: ["Garage Switch"]
+#   internal_devices: ["Garage Cabinet Switch"]
 #
 #   # Optional per-port physical perimeter overrides & MAC allowlists.
 #   physical_ports:
@@ -99,6 +99,29 @@ unifi:
 #         dest_zone: "IoT"
 #         transport: "tcp"
 #         port: 22
+
+# overrides:
+#   # Copy an individual action ID from Checkup. Host-wide and VLAN-wide
+#   # ignores are unsupported. Drift reopens both YAML and dashboard decisions.
+#   risks:
+#     - id: "act:wan-pf:pf-https"
+#       disposition: "accept"       # accept | false_positive
+#       reason: "Public HTTPS reverse proxy."  # Required for false_positive
+#   physical_locations:
+#     - device: "Office Switch"
+#       port: 8                     # Omit for the whole switch or AP
+#       location: "outdoor"         # indoor | outdoor
+#       reason: "Cable runs to the driveway camera."
+#   probe_opt_outs:
+#     - host: "192.0.2.10"          # One host, transport, and port per rule
+#       transport: "tcp"            # tcp | udp
+#       port: 22                    # 1..65535
+#       mode: "skip-ssh-auth"       # skip-ssh-auth (TCP only) | skip-active-probe
+#       reason: "Fail2ban counts SSH authentication queries."
+#   asset_tiers:
+#     - host: "02:00:00:00:00:04"  # MAC or controller ID
+#       tier: "crown"               # crown | high | medium | low | disposable
+#       reason: "Controls door locks and the alarm panel."
 
 # scan:
 #   extra_ports: []        # Added on top of UniBlue's curated port list

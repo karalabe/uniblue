@@ -175,7 +175,7 @@ UniBlue is a single unprivileged Go binary (~30-50 MB steady-state RAM, spiking 
 
 ## Configuration & environment variables
 
-UniBlue can run with a `config.yaml` or purely from environment variables. In Docker/Unraid, mount `/data` so `uniblue-state.json`, pending webhooks, and the auto-synced CVE cache (`/data/.cache/uniblue/cve`) persist across container restarts.
+UniBlue can run with a `config.yaml` or purely from environment variables. In Docker/Unraid, mount `/data` so `uniblue-state.json`, its `<state>.overrides.json` sidecar, pending webhooks, and the auto-synced CVE cache (`/data/.cache/uniblue/cve`) persist across container restarts.
 
 | Variable | Requirement | Purpose |
 | --- | --- | --- |
@@ -205,6 +205,16 @@ Common `uniblue serve` flags:
   -cve-refresh 1h   # set 0 to disable auto-sync; pass -no-cve to skip CVE matching
 ```
 
+### Overrides
+
+In Checkup, mark an individual action `accept` or `false_positive` to remove it from Top Priorities and silence its webhook alerts. Blast Radius draws accepted paths as dashed lines and keeps them reachable. A false positive requires a reason. Blast Radius excludes those edges from traversal and counts them in the review banner.
+
+UniBlue reopens dashboard and YAML decisions when severity or priority rises, exposure widens to Guest or WAN, a service drops mTLS, a new CVE appears, a patch target's version changes, or a published target changes or expands.
+
+Use device drawers to mark a switch, AP, or jack `indoor` or `outdoor`, set a host's asset value tier, or limit probes on a single listener. Each probe opt-out selects a host, transport, and port. Use `skip-ssh-auth` to skip SSH authentication queries, or `skip-active-probe` to skip application-layer probes on that listener (TCP connect still checks whether the port is open).
+
+The dashboard saves edits atomically to `<state>.overrides.json` with mode `0o600` and leaves `config.yaml` untouched. Config rules take precedence and appear read-only. To manage the rules in Git, use **Export YAML** on the Overrides tab and paste the effective rules into `config.yaml`.
+
 ## Integrating with AI agents
 
 Running UniBlue 24/7 pairs naturally with an AI agent (such as Hermes) so you get notified of changes in real time, discuss findings in chat (Telegram, Slack, Discord), and verify fixes automatically:
@@ -228,6 +238,8 @@ All `/api/v1/*` endpoints return JSON (except the SSE stream) and share one erro
 | `GET /api/v1/devices/{id}` | Single UniFi device detail by entity ID (`dev:<mac>`), MAC, or LAN/WAN IP |
 | `GET /api/v1/isolation` | Effective VLAN/zone isolation matrix (`?verdict=violation&source=...&dest=...`) |
 | `GET /api/v1/blast` | Prioritized action queue, exposures, cloud egress, and UniFi gear scopes (`?lane=fix-now\|reduce-exposure\|verify&priority=P1..P5&host=<id\|mac\|ip>&include_simulation=true`) |
+| `GET /api/v1/overrides` | Effective overrides, ownership, drift status, and YAML export |
+| `PUT` / `DELETE /api/v1/overrides/{risks\|locations\|probes\|tiers}` | Create or update a dashboard override by JSON body, or delete one by key in the query string |
 | `GET /api/v1/events` | Recent live events as JSON (`?since_id=42&type=...&severity=...&limit=50`) |
 | `GET /api/v1/events/stream` | Live Server-Sent Events stream (`Last-Event-ID` replay supported) |
 | `GET /api/v1/state` | Full atomic snapshot powering the built-in web dashboard |

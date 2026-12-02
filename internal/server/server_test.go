@@ -977,7 +977,7 @@ func TestBlastAPI(t *testing.T) {
 		want  []string
 		other string
 	}{
-		{"host=192.168.10.12", []string{"act:check:NERVA-SMB-V1-ENABLED:" + nas + ":tcp/445", "act:check:NERVA-TLS-CERTIFICATE-EXPIRED:" + nas + ":tcp/443"}, bmc},
+		{"host=192.168.10.12", []string{"act:check:NERVA-TLS-CERTIFICATE-EXPIRED:" + nas + ":tcp/443"}, bmc},
 		{"host=192.168.10.5&lane=+VERIFY+", []string{"act:verify:UB-0019:" + bmc + ":udp/623", "act:verify:UB-0020:" + bmc + ":tcp/443"}, nas},
 	} {
 		var got response
@@ -1053,7 +1053,7 @@ func TestHostBlastAPI(t *testing.T) {
 	sim := base.Simulation
 	if base.Site != eng.current.Site || !base.UpdatedAt.Equal(eng.current.UpdatedAt) || base.InfraBlast == nil || len(base.InfraBlast) != 0 || sim.AppliedFixes == nil || len(sim.AppliedFixes) != 0 ||
 		sim.Mode != blast.ModeRealistic || sim.Host.Name != "Caddy Reverse Proxy" || sim.Host.EntryExposure != "WAN TCP/443" ||
-		sim.DirectReach != 5 || sim.CascadedReach != 1 || !slices.ContainsFunc(sim.Paths, func(p blast.HostBlastPath) bool {
+		sim.DirectReach != 4 || sim.CascadedReach != 1 || !slices.ContainsFunc(sim.Paths, func(p blast.HostBlastPath) bool {
 		return p.Hop == 2 && p.FromName == "Rack Server iDRAC" && p.Target.Name == "Rack Virtualization Server"
 	}) {
 		t.Fatal("missing demo proxy management cascade or snapshot metadata")
@@ -1066,7 +1066,7 @@ func TestHostBlastAPI(t *testing.T) {
 	const other = "act:vlan-egress:net-home->net-iot"
 	q := url.Values{"fix": {cuts[0], cuts[1], other}}
 	fixed := get(proxy + "?" + q.Encode())
-	if fixed.Simulation.TotalReach != sim.TotalReach-3 || !slices.Equal(fixed.Simulation.RelevantFixes, sim.RelevantFixes) ||
+	if fixed.Simulation.TotalReach != sim.TotalReach-2 || !slices.Equal(fixed.Simulation.RelevantFixes, sim.RelevantFixes) ||
 		slices.Contains(sim.RelevantFixes, other) || !reflect.DeepEqual(get(proxy), base) {
 		t.Fatalf("reach after both cuts = %d, baseline = %d", fixed.Simulation.TotalReach, sim.TotalReach)
 	}
