@@ -84,7 +84,10 @@ func (f *Fingerprinter) enrichWithNervaFastMode(ctx context.Context, profiles []
 			// Hard zero-byte sink safety guard: NEVER send application-layer probe
 			// bytes to JetDirect (9100), LPD (515), or any raw print or serial-bridge
 			// port (including reflected Zigbee UART coordinators).
-			if hp.sshPort(port) || port == 445 || hp.IsRawPrintPort(port) || isRawPrintSinkPortAny(port, f.discovery, allIPs) {
+			// Also skip port 111 so Nerva's linuxrpc plugin cannot panic on truncated
+			// or fragmented TCP RPCBPROC_DUMP replies; enrichAlternatePorts probes
+			// rpcbind safely with bounded RFC 5531 / XDR parsing.
+			if hp.sshPort(port) || port == rpcBindPort || port == 445 || hp.IsRawPrintPort(port) || isRawPrintSinkPortAny(port, f.discovery, allIPs) {
 				continue
 			}
 			// Defense-in-depth: skip Nerva FastMode for any SSH-auth-opted-out port so
@@ -296,30 +299,40 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 									hp.HTTP[port] = banner
 								}
 							}
-						} else if svc, ok := probeAlternatePortFallback(ctx, job.ip, port, nervaTimeout); ok {
-							// probeAlternatePortFallback closes its connection after reading the
-							// greeting line, so open a second TCP connection to run the full
-							// pre-auth KEX/host-key observation and opt-in SSH audit on non-infrastructure hosts.
-							if svc.Protocol == "ssh" && !f.isInfrastructure(*hp) {
-								dialer := net.Dialer{Timeout: nervaTimeout}
-								conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(job.ip, strconv.Itoa(port)))
-								if err == nil {
-									if obs := observeSSH(conn, port, nervaTimeout); obs != nil {
-										if hp.SSH == nil {
-											hp.SSH = obs
-											f.auditSSH(ctx, hp)
+						} else {
+							var svc Service
+							var ok bool
+							if port == rpcBindPort {
+								svc, ok = probeRPCBind(ctx, job.ip, port, nervaTimeout)
+							}
+							if !ok {
+								svc, ok = probeAlternatePortFallback(ctx, job.ip, port, nervaTimeout)
+							}
+							if ok {
+								// probeAlternatePortFallback closes its connection after reading the
+								// greeting line, so open a second TCP connection to run the full
+								// pre-auth KEX/host-key observation and opt-in SSH audit on non-infrastructure hosts.
+								if svc.Protocol == "ssh" && !f.isInfrastructure(*hp) {
+									dialer := net.Dialer{Timeout: nervaTimeout}
+									conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(job.ip, strconv.Itoa(port)))
+									if err == nil {
+										if obs := observeSSH(conn, port, nervaTimeout); obs != nil {
+											if hp.SSH == nil {
+												hp.SSH = obs
+												f.auditSSH(ctx, hp)
+											}
+											svc.Findings = append(svc.Findings, sshWeakAlgorithmFindings(obs)...)
 										}
-										svc.Findings = append(svc.Findings, sshWeakAlgorithmFindings(obs)...)
+										conn.Close()
 									}
-									conn.Close()
 								}
-							}
-							hp.Services = append(hp.Services, svc)
-							if svc.Banner != "" && strings.HasPrefix(svc.Banner, "SSH-") && hp.SSHBanner == "" {
-								hp.SSHBanner = svc.Banner
-							}
-							if svc.Protocol != "" {
-								label += fmt.Sprintf(" (%s)", svc.Protocol)
+								hp.Services = append(hp.Services, svc)
+								if svc.Banner != "" && strings.HasPrefix(svc.Banner, "SSH-") && hp.SSHBanner == "" {
+									hp.SSHBanner = svc.Banner
+								}
+								if svc.Protocol != "" {
+									label += fmt.Sprintf(" (%s)", svc.Protocol)
+								}
 							}
 						}
 						fbDoneMu.Lock()
