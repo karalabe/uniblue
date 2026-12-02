@@ -621,7 +621,51 @@
   .br-inspect-body { max-height: min(610px, 73vh); overflow-y: auto; padding: 14px; }
   .br-path, .br-fix { display: block; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); padding: 10px 12px; margin: 7px 0; color: var(--text); width: 100%; text-align: left; font: inherit; cursor: pointer; }
   .br-path:hover, label.br-fix:hover { border-color: var(--border-strong); }
-  .br-path-title { flex-wrap: wrap; gap: 5px; font-size: 13px; }
+  .br-node.br-accepted {
+    border-style: dashed;
+    border-color: var(--border-strong);
+    background: linear-gradient(var(--surface-2), var(--surface-2)), var(--surface);
+  }
+  .br-node.br-accepted .br-state {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+    color: var(--muted);
+  }
+  .br-acc-badge {
+    font-size: 9px;
+    line-height: 1.4;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-weight: 700;
+    border: 1px dashed var(--border-strong);
+    background: var(--surface);
+    color: var(--muted);
+  }
+  .br-ov-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .br-ov-banner.honest { background: var(--blue-bg); color: var(--text-2); }
+  .br-ov-banner.exclude { background: var(--warn-bg); color: var(--text); border-bottom-color: var(--warn-bd); }
+  .br-ov-banner strong { color: var(--text); }
+  .br-ov-banner.exclude strong { color: var(--warn); }
+  .br-acc-leg::before {
+    content: "";
+    display: inline-block;
+    width: 14px;
+    height: 0;
+    border-top: 2px dashed var(--muted);
+    vertical-align: middle;
+    margin-right: 5px;
+  }
+  .br-path-title { flex-wrap: wrap; overflow-wrap: anywhere; gap: 6px; font-size: 13px; }
   .br-path-title > .tag:last-child { margin-left: auto; }
   #view-blast .tag { font-size: 10.5px; padding: 1px 6px; }
   .tag.l2 { color: var(--l2); border-color: var(--l2-bd); background: var(--l2-bg); }
@@ -833,6 +877,8 @@
     transition: background .12s;
   }
   .hw-hd:hover { background: var(--surface-2); }
+  .hw-hd > div { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .hw-hd .tag { max-width: 100%; white-space: normal; }
 
   /* Roomy Physical Switch Sockets */
   .fp-wrap { padding: 16px 18px; display: flex; align-items: center; gap: 16px; overflow-x: auto; }
@@ -1168,7 +1214,7 @@
     position: fixed;
     right: 20px;
     bottom: 20px;
-    z-index: 44;
+    z-index: 60;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -1431,6 +1477,107 @@
     .ov-grid { grid-template-columns: 1fr; }
   }
 
+  /* Drawer Overrides controls */
+  .ov-card {
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 14px 15px;
+    background: var(--surface-2);
+    margin-bottom: 12px;
+  }
+  .ov-card, .fix-card { overflow-wrap: anywhere; }
+  .ov-card > .small, .ov-card > .ov-rule-quote, .fix-card .ov-drift-box { margin-top: 8px; }
+  .ov-card-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .fix-card .ov-card-hd { align-items: flex-start; flex-wrap: nowrap; }
+  .fix-card .ov-card-hd > strong { flex: 1; min-width: 0; }
+  .fix-card .ov-head-tags { flex-shrink: 0; justify-content: flex-end; }
+  .ov-card-title { font-size: 13.5px; font-weight: 700; color: var(--text); }
+  .ov-seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .ov-seg-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 650;
+    padding: 5px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .12s, color .12s;
+  }
+  .ov-seg-btn:hover:not(:disabled) { color: var(--text); }
+  .ov-seg-btn.active { background: var(--blue-bg); color: var(--blue); }
+  .ov-seg-btn:disabled { opacity: .6; cursor: not-allowed; }
+
+  .ov-port-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .ov-port-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .ov-port-row.opted { border-color: var(--warn-bd); background: var(--warn-bg); }
+  .ov-port-select {
+    min-width: 0;
+    max-width: 100%;
+    padding: 5px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ov-port-select:disabled { opacity: .65; cursor: not-allowed; }
+
+  .fix-card.ov-accepted {
+    border-style: dashed;
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
+  .fix-card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
+  }
+  .fix-card-foot .ov-scope-lbl {
+    flex: 1 1 120px;
+    font-size: 11.5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .ov-tradeoff {
     margin-top: 9px;
     padding: 9px 11px;
@@ -1599,6 +1746,7 @@
     .priority-copy { grid-column: 1 / -1; grid-row: 2; }
     .ov-row-btn { grid-column: 2; grid-row: 1; }
     .ov-disp-grid { grid-template-columns: 1fr; }
+    .ov-port-select { width: 100%; }
   }
 </style>
 </head>
@@ -1770,7 +1918,8 @@ let ovRiskFingerprint = "";
 let ovRiskScopeChanged = false;
 let ovModalTrigger = null;
 let ovOverlayPointerDown = null;
-const ovPendingDeletes = new Set();
+// The selector path identifies the same rule in both the drawer and Overrides tab.
+const ovPendingChanges = new Map();
 let checkupLane = "all";
 let checkupPage = 0;
 const checkupPageSize = 5;
@@ -2584,10 +2733,15 @@ document.addEventListener("click", e => {
     } else if (act === "ov-open-action-modal") {
       const a = state.view.blast?.actions?.find(a => a.id === actEl.dataset.value);
       if (a) openRiskOverrideModal(riskCandidateFromAction(state.view, a));
+    } else if (act === "ov-open-drawer-cve" || act === "ov-open-drawer-reason") {
+      const {product, cveIdx, value, reasonIdx} = actEl.dataset;
+      openRiskOverrideModal(drawerRiskCandidate(state.view, {entityID: currentDrawerID(), product, cveIdx, actionID: value, reasonIdx}));
+    } else if (act === "ov-set-location" || act === "ov-set-tier") {
+      changeDrawerSetting(actEl);
     } else if (act === "ov-reoverride-risk") {
       openRiskOverrideModal(resolveLiveRiskCandidate(state.view, actEl.dataset.value));
     } else if (act.startsWith("ov-delete-")) {
-      deleteOverride(actEl);
+      if (!actEl.disabled) mutateOverride(actEl.dataset.path, undefined, "Removed override");
     } else if (act === "ov-export-yaml") {
       updateOverrideYAML();
       openOverrideModal("ov-yaml-modal");
@@ -2636,6 +2790,10 @@ document.getElementById("view-overrides").addEventListener("input", e => {
 });
 
 document.addEventListener("change", e => {
+  if (e.target.matches(".ov-port-select")) {
+    changeDrawerProbe(e.target);
+    return;
+  }
   if (e.target.id === "blast-device") {
     blastPatient = e.target.value;
     renderBlast();
@@ -3232,7 +3390,8 @@ function renderCheckup() {
       const target = f.kind === "firewall" ? f.id : (f.target_id || vm.gateway_id);
       html += `<div class="story-item" data-entity-id="${esc(target)}">
         <div class="story-item-l">
-          <div class="story-item-name">${esc(f.rule_name)} <span class="tag ${humanStateTone(f.severity)}">${f.severity === "critical" ? "Urgent" : "Review"}</span></div>
+          <div class="story-item-name">${esc(f.rule_name)} ${blastTag(humanStateTone(f.severity), f.severity === "critical" ? "Urgent" : "Review")}
+            ${riskStatusTag(f.override, "Accepted")}</div>
           <div class="story-item-sub">Points to <strong>${esc(f.target_name || f.target_ip || "Router")}</strong> · <span class="mono">${esc(f.label)}</span></div>
         </div>
         <div class="story-item-r"><span class="go-arrow">Inspect →</span></div>
@@ -3585,7 +3744,13 @@ function blastGraph(sim, applied = blastAppliedFixes) {
     const to = indices.get(edge.to);
     if (to === undefined) continue;
     if (edge.tier === "wan") {
-      if (!wan.has(to)) wan.set(to, edge);
+      const prevWan = wan.get(to);
+      const edgeWeight = edge.label?.includes("(") ? 3 : 5;
+      const prevWeight = prevWan ? (prevWan.label?.includes("(") ? 3 : 5) : 0;
+      if (!prevWan || edgeWeight > prevWeight ||
+          (edgeWeight === prevWeight && prevWan.override_state === "accepted" && edge.override_state !== "accepted")) {
+        wan.set(to, edge);
+      }
       continue;
     }
     const from = indices.get(edge.from);
@@ -3595,7 +3760,11 @@ function blastGraph(sim, applied = blastAppliedFixes) {
       continue;
     }
     const prev = outgoing[from].get(to);
-    if (!prev || blastTiers[edge.tier].rank < blastTiers[prev.tier].rank) outgoing[from].set(to, edge);
+    const rank = blastTiers[edge.tier].rank;
+    if (!prev || rank < blastTiers[prev.tier].rank ||
+        (rank === blastTiers[prev.tier].rank && prev.override_state === "accepted" && edge.override_state !== "accepted")) {
+      outgoing[from].set(to, edge);
+    }
   }
   // Inventory order breaks ties between shortest paths in both the UI and API.
   const adjacency = outgoing.map(row => Array.from(row, ([to, edge]) => ({to, edge})).sort((a, b) => a.to - b.to));
@@ -3670,6 +3839,7 @@ function blastKPI(title, value, suffix, detail, tone, more = []) {
 
 function blastNode(node, index, reach) {
   const patient = index === reach.root;
+  const acceptedVia = !patient && reach.via[index]?.override_state === "accepted";
   const tier = reach.via[index]?.tier;
   let tone = "ok", badge = "Unreached";
   if (patient) {
@@ -3682,14 +3852,15 @@ function blastNode(node, index, reach) {
     tone = "neutral";
     badge = "Unknown";
   }
-  return `<div class="br-node br-${esc(tone)} ${esc(patient ? "patient" : "")}" data-map-node="${esc(node.id)}" ${patient || tier ? `data-path-target="${esc(node.id)}"` : ""}>
+  return `<div class="br-node br-${esc(tone)}${patient ? " patient" : ""}${acceptedVia ? " br-accepted" : ""}" data-map-node="${esc(node.id)}" ${patient || tier ? `data-path-target="${esc(node.id)}"` : ""}>
     <button class="br-node-main" data-action="blast-patient" data-value="${esc(node.id)}" aria-pressed="${esc(patient)}" aria-label="Simulate ${esc(node.name)} as Patient Zero">
       <strong title="${esc(node.name)}">${esc(node.name)}</strong><span class="br-address">${esc(node.ip || "IP unknown")}</span>
-      <span class="br-badges"><span class="br-role">${esc(node.role.toUpperCase())}</span><span class="br-state">${esc(badge)}</span></span></button>
+      <span class="br-badges"><span class="br-role">${esc(node.role.toUpperCase())}</span><span class="br-state">${esc(badge)}</span>
+        ${acceptedVia ? '<span class="br-acc-badge">Accepted</span>' : ""}</span></button>
     <button class="br-drawer" data-stop-entity-id="${esc(node.entity_id)}" aria-label="Open device details for ${esc(node.name)}">↗</button></div>`;
 }
 
-function blastMap(graph, row, inventoryCount) {
+function blastMap(graph, row, sim) {
   const zones = new Map();
   graph.nodes.forEach((n, i) => {
     const key = JSON.stringify([n.vlan, n.zone]);
@@ -3703,13 +3874,26 @@ function blastMap(graph, row, inventoryCount) {
     }
   });
   const groups = Array.from(zones.values()).sort((a, b) => Number(Boolean(b.patient)) - Number(Boolean(a.patient)) || b.nodes.length - a.nodes.length || a.vlan.localeCompare(b.vlan));
-  const coverage = inventoryCount > graph.nodes.length ? ` Showing ${graph.nodes.length} of ${inventoryCount} devices.` : "";
+  const coverage = sim.inventory_count > graph.nodes.length ? ` Showing ${graph.nodes.length} of ${sim.inventory_count} devices.` : "";
+  const drawnAccepted = row.reach.order.filter(i => row.reach.via[i]?.override_state === "accepted").length
+    + (graph.wan.get(row.reach.root)?.override_state === "accepted" ? 1 : 0);
+  const totalAccepted = sim.accepted_edge_count || 0, excluded = sim.excluded_false_positive_count || 0;
+  const notices = [];
+  if (drawnAccepted) {
+    notices.push(`<strong>${esc(drawnAccepted)} accepted path${drawnAccepted === 1 ? "" : "s"}</strong> shown dashed (still reachable)`);
+  } else if (totalAccepted) {
+    notices.push(`<strong>${esc(totalAccepted)} accepted path${totalAccepted === 1 ? "" : "s"}</strong> elsewhere in graph`);
+  }
+  if (excluded) notices.push(`<strong>${esc(excluded)} false positive edge${excluded === 1 ? "" : "s"}</strong> excluded from traversal`);
   return `<section class="br-panel"><div class="br-heading"><h2>Infection Map · ${esc(row.node.name)}</h2>
     <p class="br-sub">Pick a node to simulate a compromise. Use ↗ for device details.${esc(coverage)}</p></div>
+    ${notices.length ? `<div class="br-ov-banner ${excluded ? "exclude" : "honest"}"><span>${notices.join(" &middot; ")}</span>
+      <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="risk">Review in Overrides &rarr;</button></div>` : ""}
     <div class="br-legend" aria-label="Map legend"><span class="br-crit"><b class="br-source">Source</b> Patient Zero</span>
       <span class="br-crit"><b>H1/H2</b> Direct takeover</span><span class="br-warn"><b>H1/H2</b> Likely / Pivot</span>
       <span class="br-l2"><b>L2</b> Same-VLAN exposure</span><span class="br-unreached">Unreached</span>
-      <span class="br-neutral"><b>Unknown</b></span><span class="br-wan-line">WAN entry</span></div>
+      <span class="br-neutral"><b>Unknown</b></span><span class="br-wan-line">WAN entry</span>
+      ${drawnAccepted ? '<span class="br-acc-leg">Accepted risk (still reachable)</span>' : ""}</div>
     <div class="br-map" id="blast-map">
       <svg class="br-svg" id="blast-connectors" aria-hidden="true"></svg>
       <div class="br-zone"><h3>Internet / WAN</h3><small>External</small><div class="br-nodes">
@@ -3743,8 +3927,8 @@ function drawBlastSVG() {
     for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
     return el;
   };
-  const colors = {wan: "var(--blue)", takeover: "var(--crit-solid)", likely: "var(--warn-solid)", pivot: "var(--warn-solid)", worst: "var(--text-2)", l2: "var(--l2)"};
-  const dashes = {pivot: "6 3", worst: "2 4", l2: "4 4", wan: "1 4"};
+  const colors = {wan: "var(--blue)", takeover: "var(--crit-solid)", likely: "var(--warn-solid)", pivot: "var(--warn-solid)", worst: "var(--text-2)", l2: "var(--l2)", accepted: "var(--muted)"};
+  const dashes = {pivot: "6 3", worst: "2 4", l2: "4 4", wan: "1 4", accepted: "5 5"};
   const defs = element("defs", {});
   for (const [tier, fill] of Object.entries(colors)) {
     const marker = element("marker", {id: "br-tip-" + tier, viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 5, markerHeight: 5, orient: "auto"});
@@ -3766,9 +3950,10 @@ function drawBlastSVG() {
     const x2 = b.left - frame.left + b.width * (1 - sx) / 2;
     const y2 = b.top - frame.top + b.height * (1 - sy) / 2;
     const bend = Math.min(84, Math.max(12, Math.hypot(x2-x1, y2-y1) / 3));
+    const style = edge.override_state === "accepted" ? "accepted" : edge.tier;
     svg.append(element("path", {d: `M ${x1} ${y1} C ${x1+sx*bend} ${y1+sy*bend}, ${x2-sx*bend} ${y2-sy*bend}, ${x2} ${y2}`,
-      "data-edge-to": edge.to, fill: "none", stroke: colors[edge.tier], "stroke-width": 1.7, "stroke-linecap": "round",
-      "stroke-dasharray": dashes[edge.tier] || "none", "marker-end": "url(#br-tip-" + edge.tier + ")"}));
+      "data-edge-to": edge.to, fill: "none", stroke: colors[style], "stroke-width": 1.7, "stroke-linecap": "round",
+      "stroke-dasharray": dashes[style] || "none", "marker-end": "url(#br-tip-" + style + ")"}));
   }
 }
 // Following the displayed predecessor edges keeps highlights on the same path
@@ -3805,7 +3990,7 @@ function blastPaths(graph, reach) {
     return `<div class="br-overline">${esc(heading)} · ${esc(indices.length)}</div>` + (indices.length ? indices.map(i => {
       const n = graph.nodes[i], edge = reach.via[i], tier = blastTiers[edge.tier];
       return `<button class="br-path" data-path-target="${esc(n.id)}" data-entity-id="${esc(n.entity_id)}"><span class="br-path-title"><strong>${esc(n.name)}</strong>
-        <span class="br-role">${esc(n.role.toUpperCase())}</span>${blastTag(tier.tone, tier.label)}</span>
+        <span class="br-role">${esc(n.role.toUpperCase())}</span>${edge.override_state === "accepted" ? '<span class="br-acc-badge">Accepted</span>' : ""}${blastTag(tier.tone, tier.label)}</span>
         <span class="br-detail">via <b>${esc(names.get(edge.from))}</b> → ${esc(edge.label)}</span>
         <span class="small">${esc(edge.via)}</span></button>`;
     }).join("") : '<p class="br-empty">No peers reached.</p>');
@@ -3945,7 +4130,7 @@ function renderBlast() {
       blastKPI("Critical Devices Threatened", reach.critical.length, "", reach.critical.slice(0, 2).map(n => n.name).join(" · ") || "No high-value peers reached", reach.critical.length ? "crit" : "ok", reach.critical.slice(2).map(n => n.name)) +
       (node.role === "gateway" ? blastKPI("Internet Egress", "WAN Gateway", "", "Primary internet router", "neutral") : blastKPI("Internet Egress", egress.short, "", blocked ? "Simulated outbound block · Baseline: " + baseline.short : egress.detail, egress.tone)) +
       blastKPI("Initial Entry Exposure", exposure, "", [node.vlan, node.ip].filter(Boolean).join(" · "), weight > 2 ? "crit" : weight === 2 ? "warn" : "neutral") + "</div>";
-    map = blastMap(graph, row, sim.inventory_count);
+    map = blastMap(graph, row, sim);
     if (graph.wan.has(reach.root)) blastDrawEdges.push(graph.wan.get(reach.root));
     blastDrawEdges.push(...reach.order.map(i => reach.via[i]));
   }
@@ -4056,6 +4241,10 @@ function renderHouse() {
 }
 
 function renderHWCard(vm, row) {
+  const device = vm.entities?.[row.device_id];
+  const autoSide = device?.auto_side;
+  const location = "Location override: " + (row.side === "outside" ? "Outdoor" : "Indoor")
+    + (autoSide && autoSide !== row.side ? " (Auto: " + (autoSide === "outside" ? "Outside" : "Inside") + ")" : "");
   const depthCls = row.depth === 1 ? " d1" : (row.depth >= 2 ? " d2" : "");
   const portIDs = row.port_ids || [];
   const rjPorts = [];
@@ -4088,7 +4277,8 @@ function renderHWCard(vm, row) {
       : (pe.port_state === "disabled" ? "off" : "-");
     const peers = peerNamesForPort(vm, pe);
     const who = peers.length ? peers.join(", ") : (pe.port_state === "disabled" ? "Turned off" : "Empty socket");
-    const tip = `Socket #${pe.port_idx} · ${who}${pe.native_vlan ? " · Network: " + pe.native_vlan : ""}${pe.state !== "ok" ? " · Needs attention" : ""}`;
+    const tip = `Socket #${pe.port_idx} · ${who}${pe.native_vlan ? " · Network: " + pe.native_vlan : ""}${pe.state !== "ok" ? " · Needs attention" : ""}`
+      + (pe.location_override_source ? " · Location override: " + (pe.side === "outside" ? "Outdoor" : "Indoor") : "");
     return `<div class="sock ${linkCls}${trunkCls}${vCls}${sel}${dim}" title="${esc(tip)}" data-stop-entity-id="${esc(pe.id)}">
       <span class="sn">#${pe.port_idx}</span>
       <span class="sm">${esc(meta)}</span>
@@ -4111,6 +4301,7 @@ function renderHWCard(vm, row) {
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <strong style="font-size:15px">${esc(row.name)}</strong>
         <span class="small">${esc(row.model)}</span>
+        ${device?.location_override_source ? `<span class="tag blue" title="${esc(device.location_override_source === "config.yaml" ? "Set in config.yaml" : "UI override")}">${esc(location)}</span>` : ""}
         ${row.upgradable ? `<span class="tag warn">Update available</span>` : ""}
         ${riskPorts.length
           ? `<span class="tag ${riskPorts.some(p => p.max_severity === "critical") ? "crit" : "warn"}">${riskPorts.length} socket${riskPorts.length === 1 ? "" : "s"} to check</span>`
@@ -4632,8 +4823,77 @@ function riskCandidateFromAction(vm, a) {
   return enrichFirewallCandidate(vm, result);
 }
 
-function resolveLiveRiskCandidate(vm, id) {
+function findingTitle(reason, title) {
+  return reason.port && !title.includes(String(reason.port)) ? title + " (port " + reason.port + ")" : title;
+}
+
+function cveOverrideRef(ent, summary, idx) {
+  if (!ent || !summary) return null;
+  const cveReasons = (ent.reasons || []).filter(r => r.kind === "cve");
+  const byTitle = cveReasons.find(r => r.ref === (summary.top_cves || []).join(", ") && r.title?.includes(summary.product.label))
+    || cveReasons[idx];
+  if (byTitle?.action_id) {
+    return {
+      action_id: byTitle.action_id,
+      override_id: byTitle.override_id,
+      disposition: byTitle.override_disposition,
+      status: byTitle.override_status,
+      source: byTitle.override_source,
+      drift_reasons: byTitle.drift_reasons
+    };
+  }
+  return ent.cve_overrides?.[summary.product.label] || null;
+}
+
+// Keep drawer selections tied to their own finding across live refreshes, even
+// when a priority bundles the finding or a scan changes the reason order.
+function drawerRiskCandidate(vm, target) {
+  const ent = vm?.entities?.[target.entityID];
+  if (!ent) return null;
+  let owner = ent, id, title, portLabel, ruleID, ip = "", cveSig = "";
+  if (target.product !== undefined) {
+    const idx = target.cveIdx !== undefined ? Number(target.cveIdx) : -1;
+    const indexed = idx >= 0 ? ent.exact_cves?.[idx] : null;
+    const s = indexed?.product?.label === target.product ? indexed : ent.exact_cves?.find(x => x.product.label === target.product);
+    const sIdx = s ? ent.exact_cves.indexOf(s) : -1;
+    const ref = cveOverrideRef(ent, s, sIdx);
+    if (!s || !ref?.action_id || ref.override_id || ref.source === "config.yaml") return null;
+    id = ref.action_id;
+    title = [s.product.label, s.product.version].filter(Boolean).join(" ");
+    ip = s.product.host_ip || "";
+    portLabel = (s.product.ports || []).map(p => (p.transport || "tcp") + "/" + p.port).join(", ");
+    ruleID = s.top_cves?.[0];
+    cveSig = JSON.stringify([s.total_cves || 0, s.kev_count || 0, s.top_cves || []]);
+  } else {
+    const reasons = (ent.reasons || []).filter(r => r.kind !== "cve");
+    const indexed = reasons[target.reasonIdx];
+    const r = indexed?.action_id === target.actionID ? indexed : reasons.find(r => r.action_id === target.actionID);
+    if (!r?.action_id || r.override_id || r.override_source === "config.yaml") return null;
+    id = r.action_id;
+    title = findingTitle(r, humanReason(r, ent).title);
+    if (ent.kind === "port") owner = vm.entities[ent.device_id] || ent;
+    const isPhysicalJack = ent.kind === "port"
+      || id.startsWith("act:port-ext:")
+      || id.startsWith("act:port-tags:")
+      || r.source === "unifi-port";
+    if (isPhysicalJack) {
+      const portEnt = ent.kind === "port" ? ent : (owner.mac && r.port ? vm.entities[`port:${owner.mac}/${r.port}`] : null);
+      portLabel = portEnt ? (portEnt.subtitle || portEnt.label) : (r.port ? "Port " + r.port : "");
+    } else {
+      portLabel = r.port ? (r.transport || "tcp") + "/" + r.port : "";
+    }
+    ruleID = r.ref;
+  }
+  return enrichFirewallCandidate(vm, {id, title, device_name: owner.label, ip: ip || owner.ip || owner.ipv6?.[0] || "",
+    port_label: portLabel, rule_id: ruleID || "", cve_signature: cveSig, drawerTarget: target});
+}
+
+function resolveLiveRiskCandidate(vm, id, drawerTarget) {
   if (!vm || !id) return null;
+  if (drawerTarget) {
+    const current = drawerRiskCandidate(vm, drawerTarget);
+    return current?.id === id ? current : null;
+  }
   const action = vm.blast?.actions?.find(a => a.id === id || a.override_id === id);
   if (action) return riskCandidateFromAction(vm, action);
   const existing = vm.overrides?.risks?.find(r => r.id === id);
@@ -4645,7 +4905,7 @@ function riskScopeFingerprint(c) {
   if (!c) return "";
   return JSON.stringify([
     c.id || "", c.title || "", c.device_name || "", c.ip || "", c.port_label || "",
-    c.policy_detail || "", c.observed_baseline || null, c.drift_reasons || null
+    c.rule_id || "", c.cve_signature || "", c.policy_detail || "", c.observed_baseline || null, c.drift_reasons || null
   ]);
 }
 
@@ -4654,6 +4914,27 @@ function riskTradeoff(disposition) {
     return '<strong>False positive tradeoff:</strong> While active, this rule excludes the path from Blast Radius traversal, Top Priorities, and webhooks until drift. If the mitigation fails without detectable drift, UniBlue can understate reachable exposure.';
   }
   return '<strong>Accepted risk tradeoff:</strong> While active, this rule silences Top Priorities and webhooks until drift. The path stays visible as dashed on Blast Radius because attackers can still traverse it.';
+}
+
+function riskStatusTag(ref, acceptedLabel = "Accepted risk") {
+  if (ref?.status === "drifted") return blastTag("crit", "Drifted");
+  if (ref?.status !== "active") return "";
+  if (!ref.disposition) return blastTag("neutral", "Overridden");
+  return ref.disposition === "false_positive" ? blastTag("blue", "False positive") : blastTag("warn", acceptedLabel);
+}
+
+function riskDriftBox(reasons) {
+  if (!reasons?.length) return "";
+  return `<div class="ov-drift-box"><strong>Why this risk is alerting again</strong>
+    <ul>${reasons.map(s => `<li>${esc(s)}</li>`).join("")}</ul></div>`;
+}
+
+function overrideRuleControls(vm, category, source, path, restore, driftID) {
+  if (source === "config.yaml") return '<span class="small">Edit in <span class="mono">config.yaml</span></span>';
+  if (isStaticMode || !vm.overrides?.writable) return '<span class="small">Read-only snapshot</span>';
+  const disabled = ovPendingChanges.has(path) ? "disabled" : "";
+  return (driftID ? `<button class="btn sm" data-action="ov-reoverride-risk" data-value="${esc(driftID)}" ${disabled}>Re-override...</button>` : "")
+    + `<button class="btn sm" data-action="ov-delete-${esc(category)}" data-path="${esc(path)}" ${disabled}>${esc(restore)}</button>`;
 }
 
 function overrideRuleCard(vm, category, r) {
@@ -4703,13 +4984,7 @@ function overrideRuleCard(vm, category, r) {
       restore = "Reset to Auto";
       break;
   }
-  let controls;
-  if (fromConfig) controls = '<span class="small">Edit in <span class="mono">config.yaml</span></span>';
-  else if (isStaticMode || !vm.overrides.writable) controls = '<span class="small">Read-only snapshot</span>';
-  else {
-    controls = drifted ? `<button class="btn sm" data-action="ov-reoverride-risk" data-value="${esc(r.id)}">Re-override...</button>` : "";
-    controls += `<button class="btn sm" data-action="ov-delete-${category}" data-path="${esc(path)}" ${ovPendingDeletes.has(path) ? "disabled" : ""}>${restore}</button>`;
-  }
+  const controls = overrideRuleControls(vm, category, r.source, path, restore, drifted && r.id);
   const entity = vm.entities?.[r.entity_id];
   return `<article class="ov-rule-card${fromConfig ? " from-config" : ""}${drifted ? " ov-drifted" : ""}">
     <div class="ov-rule-body"><div class="ov-rule-head"><div class="ov-head-tags">${kind}
@@ -4719,8 +4994,7 @@ function overrideRuleCard(vm, category, r) {
       <h2 title="${esc(r.id || headline)}">${esc(headline)}</h2>
       ${scope ? `<div class="ov-rule-scope">${scope}</div>` : ""}
       ${r.reason ? `<blockquote class="ov-rule-quote">${esc(r.reason)}</blockquote>` : ""}
-      ${drifted && r.drift_reasons?.length ? `<div class="ov-drift-box"><strong>Why this risk is alerting again</strong>
-        <ul>${r.drift_reasons.map(s => `<li>${esc(s)}</li>`).join("")}</ul></div>` : ""}
+      ${drifted ? riskDriftBox(r.drift_reasons) : ""}
       <div class="ov-tradeoff${tradeoffClass}">${note}</div></div>
     <div class="ov-rule-foot">${entity ? `<button class="btn sm ghost" data-entity-id="${esc(r.entity_id)}">Inspect ${esc(name || entity.label)} →</button>` : ""}
       <div class="ov-rule-controls">${controls}</div></div></article>`;
@@ -4785,10 +5059,11 @@ function closeOverrideModal(modal, restoreFocus = true) {
   if (!restoreFocus || authRequired) return;
   let next = trigger?.isConnected ? trigger : null;
   if (!next && trigger?.dataset.action) {
-    const {action, value} = trigger.dataset;
-    next = document.querySelector(`.view.active [data-action="${CSS.escape(action)}"]${value ? `[data-value="${CSS.escape(value)}"]` : ""}`);
+    const {action, value, product, cveIdx} = trigger.dataset;
+    const scope = drawerStack.length ? "#drawer" : ".view.active";
+    next = document.querySelector(`${scope} [data-action="${CSS.escape(action)}"]${value ? `[data-value="${CSS.escape(value)}"]` : ""}${product ? `[data-product="${CSS.escape(product)}"]` : ""}${cveIdx ? `[data-cve-idx="${CSS.escape(cveIdx)}"]` : ""}`);
   }
-  (next || document.querySelector(".nav-btn.active"))?.focus({preventScroll: true});
+  (next || document.querySelector(drawerStack.length ? '#drawer [data-action="close-drawer"]' : ".nav-btn.active"))?.focus({preventScroll: true});
 }
 
 function closeAllOverrideModals() {
@@ -4859,7 +5134,7 @@ function syncOpenRiskOverrideModal() {
   const modal = document.getElementById("ov-risk-modal");
   const submitBtn = document.querySelector('#ov-risk-form [type="submit"]');
   if (!modal?.classList.contains("open") || !ovRiskCandidate || submitBtn?.disabled) return;
-  const fresh = resolveLiveRiskCandidate(state?.view, ovRiskCandidate.id);
+  const fresh = resolveLiveRiskCandidate(state?.view, ovRiskCandidate.id, ovRiskCandidate.drawerTarget);
   if (!fresh) return;
   const nextFP = riskScopeFingerprint(fresh);
   if (nextFP === ovRiskFingerprint) return;
@@ -4931,7 +5206,11 @@ document.getElementById("ov-risk-form").addEventListener("submit", async e => {
   const form = e.currentTarget;
   const button = form.querySelector('[type="submit"]');
   if (!candidate || button.disabled) return;
-  const fresh = resolveLiveRiskCandidate(state?.view, candidate.id);
+  const fresh = resolveLiveRiskCandidate(state?.view, candidate.id, candidate.drawerTarget);
+  if (isStaticMode || !state?.view?.overrides?.writable || fresh?.source === "config.yaml") {
+    setRiskOverrideError("This override is read-only.");
+    return;
+  }
   if (!fresh && !candidate.source) {
     setRiskOverrideError("This finding is no longer active after the latest scan. Close this dialog to view the updated list.");
     return;
@@ -4956,41 +5235,50 @@ document.getElementById("ov-risk-form").addEventListener("submit", async e => {
     return;
   }
   const {id, title = "", device_name = "", ip = "", port_label = "", rule_id = ""} = candidate;
+  const riskPath = "risks?" + new URLSearchParams({id});
+  if (ovPendingChanges.has(riskPath)) return;
+  ovPendingChanges.set(riskPath, {id, disposition});
   button.disabled = true;
   setRiskOverrideError("");
+  renderOverrideControls();
+  let refreshed = false;
   try {
     await apiOverrideRequest("PUT", "risks", {id, disposition, reason, device_name, ip, port_label, rule_id, title});
+    refreshed = await fetchState(false);
+    if (ovRiskCandidate?.id === candidate.id) closeOverrideModal(document.getElementById("ov-risk-modal"));
+    overrideToast(refreshed ? "Saved risk override" : "Saved risk override (refreshing dashboard...)");
   } catch (err) {
     if (ovRiskCandidate?.id === candidate.id) setRiskOverrideError(err.message);
     else overrideToast(err.message, "medium");
+  } finally {
+    ovPendingChanges.delete(riskPath);
     button.disabled = false;
-    return;
+    renderOverrideControls();
   }
-  const refreshed = await fetchState(false);
-  button.disabled = false;
-  if (ovRiskCandidate?.id === candidate.id) closeOverrideModal(document.getElementById("ov-risk-modal"));
-  overrideToast(refreshed ? "Saved risk override" : "Saved risk override (refreshing dashboard...)");
 });
 
-async function deleteOverride(button) {
-  const path = button.dataset.path;
-  if (isStaticMode || !state.view?.overrides?.writable || ovPendingDeletes.has(path)) return;
-  ovPendingDeletes.add(path);
-  button.disabled = true;
-  try {
-    await apiOverrideRequest("DELETE", path);
-  } catch (err) {
-    ovPendingDeletes.delete(path);
-    button.disabled = false;
-    overrideToast(err.message, "medium");
-    if (activeTab === "overrides") renderOverridesTab();
-    return;
-  }
-  const refreshed = await fetchState(false);
-  ovPendingDeletes.delete(path);
-  button.disabled = false;
+function renderOverrideControls() {
   if (activeTab === "overrides") renderOverridesTab();
-  overrideToast(refreshed ? "Removed override" : "Removed override (refreshing dashboard...)");
+  if (drawerStack.length) renderDrawer();
+}
+
+// Keep both views locked for this selector until the refreshed state arrives.
+// The pending body also preserves a probe selection across intervening renders.
+async function mutateOverride(path, body, summary) {
+  if (!path || isStaticMode || !state.view?.overrides?.writable || ovPendingChanges.has(path)) return;
+  ovPendingChanges.set(path, body);
+  try {
+    renderOverrideControls();
+    if (body) await apiOverrideRequest("PUT", path.split("?")[0], body);
+    else await apiOverrideRequest("DELETE", path);
+    const refreshed = await fetchState();
+    overrideToast(refreshed ? summary : summary + " (refreshing dashboard...)");
+  } catch (err) {
+    overrideToast(err.message, "medium");
+  } finally {
+    ovPendingChanges.delete(path);
+    renderOverrideControls();
+  }
 }
 
 /* ============================================================================
@@ -5116,6 +5404,176 @@ function hostSecurityLogs(ent) {
   return out;
 }
 
+function drawerRiskFooter(vm, ref, openAttrs) {
+  if (!ref) return "";
+  const id = ref.override_id || ref.action_id;
+  const drifted = ref.status === "drifted";
+  let controls;
+  if (drifted || ref.status === "active") {
+    const path = "risks?" + new URLSearchParams({id});
+    controls = overrideRuleControls(vm, "risk", ref.source, path, "Restore alert", drifted && id);
+  } else {
+    if (!ref.action_id || isStaticMode || !vm.overrides?.writable || !isIndividualOverrideActionID(ref.action_id)) return "";
+    controls = ref.source === "config.yaml" ? '<span class="small">Edit in <span class="mono">config.yaml</span></span>'
+      : `<button class="btn sm ghost" ${openAttrs}>Override...</button>`;
+  }
+  return `${drifted ? riskDriftBox(ref.drift_reasons) : ""}
+    <div class="fix-card-foot"><span class="ov-scope-lbl small mono" title="${esc(id)}">${esc(id)}</span>
+      <div class="ov-rule-controls">${controls}</div></div>`;
+}
+
+function hostOverrideSelector(ent) {
+  if (ent.mac) return ent.mac;
+  const ip = ent.ip || ent.ipv6?.[0];
+  if (ent.id.startsWith("host:ip/")) return ip || ent.id.slice(8);
+  return ent.id.startsWith("host:") ? ent.id.slice(5) : ip || "";
+}
+
+function locationSetting(vm, ent) {
+  const isPort = ent.kind === "port";
+  const port = isPort ? ent.port_idx || 0 : 0;
+  const rule = vm.overrides?.physical_locations?.find(r => r.entity_id === ent.id && (r.port || 0) === port);
+  const parent = isPort ? vm.entities[ent.device_id] : ent;
+  const device = rule?.device || parent?.mac || parent?.label || "";
+  const yamlUnusedPort = isPort && ent.port_zone === "unused" && ent.zone_source === "config";
+  const source = ent.location_override_source || rule?.source || (yamlUnusedPort ? "config.yaml" : "");
+  const hasDirect = Boolean(ent.location_override_source || rule);
+  const effectiveAuto = isPort
+    ? (!hasDirect ? ent.side : (parent?.side === "outside" ? "outside" : (ent.auto_side || parent?.side || "inside")))
+    : (ent.auto_side || ent.side);
+  return {
+    path: device && (!isPort || port > 0) ? "locations?" + new URLSearchParams({device, port}) : "",
+    current: hasDirect ? rule?.location || (ent.side === "outside" ? "outdoor" : "indoor") : "auto",
+    autoLabel: effectiveAuto === "outside" ? "Auto (Outside)" : "Auto (Inside)",
+    source, body: {device, port, reason: rule?.reason || "", device_name: parent?.label || ent.label, port_label: isPort ? ent.subtitle || ent.label : ""}
+  };
+}
+
+function tierSetting(vm, ent) {
+  const rule = vm.overrides?.asset_tiers?.find(r => r.entity_id === ent.id);
+  const durableHost = rule?.host || (ent.mac || (!ent.id.startsWith("host:ip/") && ent.id.startsWith("host:") ? ent.id.slice(5) : ""));
+  const source = ent.asset_tier_source || rule?.source;
+  const auto = (ent.auto_asset_tier || ent.asset_tier || "medium").toLowerCase();
+  return {
+    path: durableHost ? "tiers?" + new URLSearchParams({host: durableHost}) : "",
+    current: source || rule ? (rule?.tier || ent.asset_tier || "medium").toLowerCase() : "auto",
+    autoLabel: "Auto (" + auto.charAt(0).toUpperCase() + auto.slice(1) + ")",
+    source, body: {host: durableHost, reason: rule?.reason || "", device_name: ent.label, ip: ent.ip || ent.ipv6?.[0] || ""}
+  };
+}
+
+function drawerPicker(vm, setting, title, action, options, note = "") {
+  const {path, current, autoLabel, source, body} = setting;
+  const disabled = !path || isStaticMode || !vm.overrides?.writable || source === "config.yaml" || ovPendingChanges.has(path);
+  const tag = source === "config.yaml" ? blastTag("neutral", "config.yaml · read-only")
+    : source ? blastTag("blue", "UI override") : blastTag("neutral", "Auto");
+  return `<div class="ov-card"><div class="ov-card-hd"><span class="ov-card-title">${esc(title)}</span>${tag}</div>
+    <div class="ov-seg" role="group" aria-label="${esc(title)}">
+      ${[["auto", autoLabel], ...options].map(([value, label]) => `<button class="ov-seg-btn${value === current ? " active" : ""}"
+        data-action="${esc(action)}" data-value="${esc(value)}" aria-pressed="${esc(value === current)}" ${disabled ? "disabled" : ""}>${esc(label)}</button>`).join("")}</div>
+    ${body.reason ? `<blockquote class="ov-rule-quote">${esc(body.reason)}</blockquote>` : ""}${note}</div>`;
+}
+
+function changeDrawerSetting(button) {
+  const vm = state.view, ent = vm.entities[currentDrawerID()];
+  if (button.disabled || !ent) return;
+  const location = button.dataset.action === "ov-set-location";
+  const setting = location ? locationSetting(vm, ent) : tierSetting(vm, ent);
+  const value = button.dataset.value;
+  if (setting.current === value || setting.source === "config.yaml") return;
+  const reset = value === "auto";
+  const body = reset ? undefined : {...setting.body, [location ? "location" : "tier"]: value};
+  const summary = location ? (reset ? "Reset physical location to Auto" : "Saved physical location override")
+    : (reset ? "Reset asset value tier to Auto" : "Saved asset value tier");
+  mutateOverride(setting.path, body, summary);
+}
+
+function drawerProbeCard(vm, ent) {
+  // Keep silent listeners in the list so a saved opt-out can always be reversed.
+  const rows = new Map();
+  const hostIPs = new Set([ent.ip, ...(ent.ipv6 || [])].filter(Boolean));
+  for (const svc of ent.services || []) {
+    if (!(svc.port > 0)) continue;
+    const transport = (svc.proto || "tcp").toLowerCase() === "udp" ? "udp" : "tcp";
+    const key = transport + "/" + svc.port;
+    const svcSSH = transport === "tcp" && (svc.port === 22 || (svc.name || "").toLowerCase() === "ssh" || (svc.label || "").toLowerCase().includes("ssh"));
+    const existing = rows.get(key);
+    if (!existing) {
+      rows.set(key, {transport, port: svc.port, svc, hasSSH: svcSSH});
+    } else {
+      existing.hasSSH = existing.hasSSH || svcSSH;
+      if (!existing.svc.probe_opt_out_mode && svc.probe_opt_out_mode) existing.svc = svc;
+    }
+  }
+  for (const rule of vm.overrides?.probe_opt_outs || []) {
+    if (rule.entity_id !== ent.id) continue;
+    const {transport, port} = rule, key = transport + "/" + port;
+    rows.set(key, {...rows.get(key), transport, port, rule});
+  }
+  if (!rows.size) return "";
+  const ports = Array.from(rows, ([key, {transport, port, rule, svc, hasSSH}]) => {
+    const mode = rule?.mode || svc?.probe_opt_out_mode || "normal";
+    const sharedRule = !rule && mode !== "normal"
+      ? (vm.overrides?.probe_opt_outs || []).find(r => !r.entity_id && r.transport === transport && r.port === port && hostIPs.has(r.host))
+      : null;
+    const source = rule?.source || sharedRule?.source || svc?.probe_opt_out_source;
+    const host = rule?.host || hostOverrideSelector(ent);
+    const rawLabel = svc?.label || rule?.port_label || key;
+    const rangeNote = svc?.state === "configured-forward" && /\d+-\d+/.test(rawLabel) ? ` (port ${port} only)` : "";
+    const label = rawLabel + rangeNote;
+    const path = "probes?" + new URLSearchParams({host, transport, port});
+    const pending = ovPendingChanges.has(path);
+    const selected = pending ? ovPendingChanges.get(path)?.mode || "normal" : mode;
+    const disabled = pending || !host || isStaticMode || !vm.overrides?.writable || source === "config.yaml" || Boolean(sharedRule);
+    const ssh = transport === "tcp" && (port === 22 || hasSSH || label.toLowerCase().includes("ssh") || mode === "skip-ssh-auth");
+    const status = source === "config.yaml" ? blastTag("neutral", "config.yaml")
+      : sharedRule ? blastTag("neutral", "Shared IP rule")
+      : mode !== "normal" ? blastTag("warn", "UI opt-out") : blastTag("ok", "Active");
+    const note = sharedRule
+      ? "Shared IP opt-out applies to this port. Manage it in the Overrides tab."
+      : mode === "skip-ssh-auth" ? "SSH authentication checks are skipped on this port."
+      : mode !== "normal" ? "Active service checks are skipped on this port." : "";
+    return `<div class="ov-port-row${mode === "normal" ? "" : " opted"}">
+      <div><div class="ov-head-tags"><strong class="mono">${esc(key)}</strong>${label !== key ? `<span class="small">${esc(label)}</span>` : ""}${status}</div>
+        ${note ? `<div class="small">${esc(note)}</div>` : ""}</div>
+      <select class="ov-port-select" aria-label="Probe mode for ${esc(key)}" data-ov-probe-host="${esc(host)}"
+        data-ov-probe-transport="${esc(transport)}" data-ov-probe-port="${esc(port)}" data-ov-probe-label="${esc(rawLabel)}"
+        data-ov-probe-prev="${esc(mode)}" data-ov-probe-reason="${esc(rule?.reason || "")}" ${disabled ? "disabled" : ""}>
+        <option value="normal" ${selected === "normal" ? "selected" : ""}>Probe normally</option>
+        ${ssh ? `<option value="skip-ssh-auth" ${selected === "skip-ssh-auth" ? "selected" : ""}>Skip SSH auth probe (Fail2ban)</option>` : ""}
+        <option value="skip-active-probe" ${selected === "skip-active-probe" ? "selected" : ""}>Skip active probe (port only)</option>
+      </select></div>`;
+  });
+  return `<div class="ov-card"><div class="ov-card-hd"><span class="ov-card-title">Per-Port Probe Opt-Outs</span>
+    <span class="small">Newly discovered ports are still probed.</span></div><div class="ov-port-list">${ports.join("")}</div></div>`;
+}
+
+function changeDrawerProbe(select) {
+  const ent = state.view.entities[currentDrawerID()];
+  const {ovProbeHost: host, ovProbeTransport: transport, ovProbePort, ovProbeLabel: port_label, ovProbeReason: reason, ovProbePrev} = select.dataset;
+  const port = Number(ovProbePort), mode = select.value;
+  if (select.disabled || ent?.kind !== "host" || mode === ovProbePrev) return;
+  const path = "probes?" + new URLSearchParams({host, transport, port});
+  const body = mode === "normal" ? undefined : {host, transport, port, mode, reason, port_label, device_name: ent.label, ip: ent.ip || ent.ipv6?.[0] || ""};
+  mutateOverride(path, body, body ? "Saved per-port probe opt-out" : "Restored normal probing");
+}
+
+function drawerOverrideSection(vm, ent) {
+  if (ent.kind === "device" || ent.kind === "port") {
+    const setting = locationSetting(vm, ent);
+    let note = '<div class="small">UniBlue detects the physical location from the topology and switch names.</div>';
+    if (setting.current === "indoor") note = '<div class="ov-tradeoff"><strong>Indoor placement.</strong> UniBlue assumes this hardware is locked indoors and relaxes outdoor checks for unused open sockets and unrestricted trunks.</div>';
+    if (setting.current === "outdoor") note = '<div class="ov-tradeoff"><strong>Outdoor placement.</strong> UniBlue applies stricter physical-perimeter checks for unused open sockets and unrestricted trunks.</div>';
+    return `<div class="dsec"><div class="dsec-t">Physical Location Override</div>
+      ${drawerPicker(vm, setting, "Where is this hardware physically located?", "ov-set-location", [["indoor", "Indoor (Secure)"], ["outdoor", "Outdoor (External)"]], note)}</div>`;
+  }
+  if (ent.kind !== "host") return "";
+  const tiers = [["crown", "Crown"], ["high", "High"], ["medium", "Medium"], ["low", "Low"], ["disposable", "Disposable"]];
+  return `<div class="dsec"><div class="dsec-t">Overrides &amp; Probe Opt-Outs</div>
+    ${drawerPicker(vm, tierSetting(vm, ent), "Asset Value Tier (Blast Radius Priority)", "ov-set-tier", tiers)}
+    ${drawerProbeCard(vm, ent)}</div>`;
+}
+
 function renderDrawer() {
   const vm = state?.view;
   const id = currentDrawerID();
@@ -5198,22 +5656,26 @@ function renderDrawer() {
 
   // 1. Known Software Security Bugs (Exact CVEs, always prominently at the top)
   if (ent.exact_cves && ent.exact_cves.length) {
-    b += `<div class="dsec"><div class="dsec-t">Software Updates Needed (${ent.exact_cve_count} known bug${ent.exact_cve_count === 1 ? "" : "s"})</div>`;
-    for (const s of ent.exact_cves) {
+    b += `<div class="dsec"><div class="dsec-t">Software Updates Needed (${esc(ent.exact_cve_count)} known bug${ent.exact_cve_count === 1 ? "" : "s"})</div>`;
+    for (const [cveIdx, s] of ent.exact_cves.entries()) {
+      const ref = cveOverrideRef(ent, s, cveIdx);
+      const tone = humanStateTone(s.max_severity);
       const fixTxt = s.min_fixed_version
         ? `Update ${s.product.label} to version ${s.min_fixed_version} or newer.`
         : `Install the latest security updates for ${s.product.label} on this device.`;
-      b += `<div class="fix-card ${humanStateTone(s.max_severity)}">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      b += `<div class="fix-card ${ref?.status === "active" ? "ov-accepted" : esc(tone)}">
+        <div class="ov-card-hd">
           <strong style="font-size:14.5px">${esc(s.product.label)} ${esc(s.product.version || "")}</strong>
-          <span class="tag ${humanStateTone(s.max_severity)}">${s.total_cves} CVE${s.total_cves === 1 ? "" : "s"} · CVSS ${Number(s.max_cvss).toFixed(1)}</span>
+          <div class="ov-head-tags">${blastTag(tone, s.total_cves + (s.total_cves === 1 ? " CVE" : " CVEs") + " · CVSS " + Number(s.max_cvss).toFixed(1))}
+            ${riskStatusTag(ref)}</div>
         </div>
         <div class="small" style="margin-top:5px;color:var(--text-2)">
-          This exact version has ${s.total_cves} publicly documented security flaw${s.total_cves === 1 ? "" : "s"}${s.kev_count ? ` (${s.kev_count} actively exploited in the wild)` : ""}.
+          This exact version has ${esc(s.total_cves)} publicly documented security flaw${s.total_cves === 1 ? "" : "s"}${s.kev_count ? ` (${esc(s.kev_count)} actively exploited in the wild)` : ""}.
         </div>
         <div class="fix-step"><strong>How to fix:</strong> ${esc(fixTxt)}</div>
         ${s.ssh_auth_hint ? `<div class="small">${esc(s.ssh_auth_hint)}</div>` : ""}
         <div class="small mono" style="margin-top:8px">${esc((s.top_cves || []).join(", "))}</div>
+        ${drawerRiskFooter(vm, ref, `data-action="ov-open-drawer-cve" data-product="${esc(s.product.label)}" data-cve-idx="${esc(cveIdx)}"`)}
       </div>`;
     }
     b += `</div>`;
@@ -5223,24 +5685,28 @@ function renderDrawer() {
   const nonCVE = (ent.reasons || []).filter(r => r.kind !== "cve");
   if (nonCVE.length) {
     b += `<div class="dsec"><div class="dsec-t">What Needs Attention (${nonCVE.length})</div>`;
-    for (const r of nonCVE) {
+    for (const [idx, r] of nonCVE.entries()) {
       const hr = humanReason(r, ent);
       const rTone = r.state === "exposed" ? humanStateTone(r.severity) : "warn";
-      const portTag = r.port ? ` (port ${r.port})` : "";
-      const titleWithPort = hr.title.includes(String(r.port || "")) ? hr.title : (hr.title + portTag);
+      const ref = {action_id: r.action_id, override_id: r.override_id, status: r.override_status,
+        disposition: r.override_disposition, source: r.override_source, drift_reasons: r.drift_reasons};
       const showEvidence = r.evidence && r.evidence !== hr.why && r.evidence !== hr.title;
-      b += `<div class="fix-card ${rTone}">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
-          <strong style="font-size:14.5px">${esc(titleWithPort)}</strong>
-          <span class="tag ${rTone}">${r.severity === "critical" ? "Urgent" : (r.state === "review" ? "Review" : "Fix")}</span>
+      b += `<div class="fix-card ${ref.status === "active" ? "ov-accepted" : esc(rTone)}">
+        <div class="ov-card-hd">
+          <strong style="font-size:14.5px">${esc(findingTitle(r, hr.title))}</strong>
+          <div class="ov-head-tags">${blastTag(rTone, r.severity === "critical" ? "Urgent" : (r.state === "review" ? "Review" : "Fix"))}
+            ${riskStatusTag(ref)}</div>
         </div>
         ${hr.why ? `<div class="small" style="margin-top:6px;color:var(--text-2)">${esc(hr.why)}</div>` : ""}
         ${showEvidence ? `<div class="small mono" style="margin-top:5px;color:var(--muted)">Observed: ${esc(r.evidence)}</div>` : ""}
         ${hr.fix ? `<div class="fix-step"><strong>How to fix:</strong> ${esc(hr.fix)}</div>` : ""}
+        ${drawerRiskFooter(vm, ref, `data-action="ov-open-drawer-reason" data-value="${esc(r.action_id)}" data-reason-idx="${esc(idx)}"`)}
       </div>`;
     }
     b += `</div>`;
   }
+
+  b += drawerOverrideSection(vm, ent);
 
   // 3. Connected To (clickable cross-links with Back stack)
   const links = [];
