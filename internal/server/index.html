@@ -2112,7 +2112,7 @@ function humanStateLabel(ent) {
   if (ent.state === "unknown") return "Checking…";
   if (ent.state === "ok") return "Looks good";
   if (ent.state === "review") return "Worth checking";
-  if (ent.exact_cve_count && ent.reasons?.every(r => r.kind === "cve" || r.kind === "placement")) {
+  if (ent.exact_cve_count && ent.reasons?.every(r => r.override_status === "active" || r.kind === "cve" || r.kind === "placement")) {
     return `${ent.exact_cve_count} security update${ent.exact_cve_count === 1 ? "" : "s"}`;
   }
   if (ent.max_severity === "critical") return "Needs fixing";
@@ -2699,8 +2699,14 @@ document.addEventListener("click", e => {
     const act = actEl.getAttribute("data-action");
     if (act === "switch-tab") {
       const df = actEl.getAttribute("data-device-filter");
-      if (df) deviceFilter = df;
+      if (df) {
+        deviceFilter = df;
+        deviceSearch = "";
+      }
+      if (actEl.dataset.portFilter) portFilter = actEl.dataset.portFilter;
       switchTab(actEl.getAttribute("data-tab-target") || "checkup");
+    } else if (act === "show-wan-doors") {
+      document.getElementById("checkup-wan")?.scrollIntoView({block: "start"});
     } else if (act === "close-drawer") {
       closeDrawer(true);
     } else if (act === "pop-drawer") {
@@ -2818,31 +2824,115 @@ function isInitialScanActive() {
 
 function hasPrimaryExposedReason(ent) {
   if (!ent || ent.state !== "exposed") return false;
-  const exposedReasons = (ent.reasons || []).filter(r => r.state === "exposed");
+  const exposedReasons = (ent.reasons || []).filter(r => r.state === "exposed" && r.override_status !== "active");
   if (!exposedReasons.length) return true;
   return exposedReasons.some(r => !r.secondary);
 }
 
+function outdoorSocket(port) {
+  return port.side === "outside" || port.port_zone === "external" || port.port_zone === "external_uplink";
+}
+
+function portsForRow(vm, row) {
+  return (row?.port_ids || []).map(id => vm.entities[id]).filter(Boolean);
+}
+
+function portNeedsAttention(port) {
+  return port.state === "review" || port.state === "exposed";
+}
+
+function isPerimeterDeviceAlert(ent) {
+  return ent?.kind === "device" && ent.state === "exposed" && (ent.reasons || []).some(r =>
+    r.state === "exposed" && r.override_status !== "active" && r.ref?.startsWith("UB-UNIFI-PORT-"));
+}
+
+// Some controller alerts identify only the switch. Count it when there is no
+// exposed socket on its card to represent the alert.
+function physicalSocketAlerts(vm) {
+  return (vm.physical || []).flatMap(row => {
+    const ports = portsForRow(vm, row).filter(p => p.state === "exposed");
+    if (ports.length) return ports;
+    const device = vm.entities[row.device_id];
+    return isPerimeterDeviceAlert(device) ? [device] : [];
+  });
+}
+
+function checkupPerimeterItems(vm) {
+  return (vm.queue || []).filter(q => q.category === "perimeter");
+}
+
 function isOutdoorPerimeterItem(vm, item) {
-  const ent = vm?.entities?.[item.subject_id];
-  if (!ent) return true;
-  if (ent.kind === "port") {
-    return ent.side === "outside" || ent.port_zone === "external" || ent.port_zone === "external_uplink";
-  }
-  if (ent.kind === "device") {
-    if (ent.side === "outside") return true;
-    for (const other of Object.values(vm.entities || {})) {
-      if (other.kind === "port" && other.device_id === ent.id && other.port_zone === "external" && other.port_state === "inactive_enabled") {
-        return true;
-      }
+  const ent = vm.entities[item.subject_id];
+  if (ent?.kind === "port") return outdoorSocket(ent);
+  if (ent?.kind !== "device") return false;
+  if (ent.side === "outside") return true;
+  const row = vm.physical?.find(row => row.device_id === ent.id);
+  return portsForRow(vm, row).some(port => outdoorSocket(port) && (port.reasons || []).some(r =>
+    r.ref === "UB-UNIFI-PORT-EXT-UNUSED-OPEN" && r.state === "exposed" && r.override_status !== "active"));
+}
+
+function wanPublication(f) {
+  return f.kind === "forward" || f.kind === "firewall";
+}
+
+// Blast and check findings use socket and port spellings for the same remedy.
+function actionKey(id) {
+  const key = (id || "").toLowerCase();
+  if (!key.startsWith("act:check:")) return key;
+  return key.replace(/:tcp\/(\d+)$/, ":$1").replace(/:udp\/(\d+)$/, ":$1:udp");
+}
+
+function checkupItems(vm) {
+  const actions = vm.blast?.actions || [];
+  const priorities = actions.filter(a => a.highest_tier_reduced && a.lane !== "verify");
+  const flows = (vm.wan_flows || []).filter(wanPublication);
+  const wanAlerts = flows.filter(f => !f.expected && f.state !== "unknown" && f.override?.status !== "active");
+  const overriddenWAN = flows.filter(f => !f.expected && f.override?.status === "active");
+  const flowIDs = new Set(wanAlerts.map(f => actionKey(f.action_id)).filter(Boolean));
+  const wanFixes = priorities.filter(a => a.lane === "fix-now" && /^act:(wan-|published-tunnel:|proxy-route:|dynamic-mapping:|gateway-local:|gateway-routed:)/.test(a.id));
+
+  // A service-wide remedy can cover both a listed forward and a separate
+  // public route. Keep one detail row for each distinct publication.
+  const byID = new Map(actions.map(a => [actionKey(a.id), a]));
+  const suppressedIDs = (vm.blast?.suppressed_actions || []).map(sa => actionKey(sa.action?.id)).filter(Boolean);
+  const represented = new Set([...flowIDs, ...overriddenWAN.map(f => actionKey(f.action_id)), ...suppressedIDs]);
+  const extraWANFixes = new Map();
+  for (const fix of wanFixes) {
+    for (const id of fix.bundled_actions?.length ? fix.bundled_actions : [fix.id]) {
+      const key = actionKey(id);
+      if (represented.has(key)) continue;
+      represented.add(key);
+      const entry = byID.get(key) || fix;
+      extraWANFixes.set(actionKey(entry.id), entry);
     }
-    return false;
   }
-  return ent.side === "outside";
+
+  const priorityIDs = new Set(priorities.flatMap(a => [a.id, ...(a.bundled_actions || [])]).map(actionKey));
+  // Isolation actions use the controller network ID, or its name when the ID is absent.
+  const priorityNetworks = new Set();
+  for (const id of priorityIDs) {
+    if (id.startsWith("act:vlan-egress:")) priorityNetworks.add(id.slice("act:vlan-egress:".length).split("->")[0]);
+    if (id.startsWith("act:vlan-ingress:")) priorityNetworks.add(id.slice("act:vlan-ingress:".length));
+    if (id.startsWith("act:l2-peers:")) priorityNetworks.add(id.slice("act:l2-peers:".length).split(":wifi:")[0]);
+  }
+  const wanRules = new Set(wanAlerts.map(f => f.id));
+  const legacy = (vm.queue || []).filter(item => {
+    if (item.category === "wan" && wanRules.has(item.subject_id)) return false;
+    const ent = vm.entities[item.subject_id];
+    if (ent?.kind === "network" && [ent.id.replace(/^net:/, ""), ent.network_name, ent.label]
+      .some(key => key && priorityNetworks.has(key.toLowerCase()))) return false;
+    const id = actionKey(matchQueueReason(ent, item)?.action_id);
+    return !priorityIDs.has(id) && !flowIDs.has(id);
+  });
+  const extraFlows = wanAlerts.filter(f => !priorityIDs.has(actionKey(f.action_id)));
+  const openCount = priorities.length + legacy.length + extraFlows.length;
+  const critical = priorities.some(a => a.highest_tier_reduced === "P1") ||
+    legacy.some(q => q.severity === "critical") || wanAlerts.some(f => f.severity === "critical");
+  return {priorities, openCount, critical, wanAlerts, wanFixes, extraWANFixes: [...extraWANFixes.values()], overriddenWAN};
 }
 
 function matchQueueReason(ent, item) {
-  const reasons = ent?.reasons || [];
+  const reasons = (ent?.reasons || []).filter(r => r.override_status !== "active");
   return reasons.find(r => r.ref === item.reason_ref && item.sentence && item.sentence.includes(r.title))
     || reasons.find(r => r.ref === item.reason_ref)
     || reasons[0]
@@ -3005,7 +3095,7 @@ function renderHeader() {
     if (sp && sp.percent > 0) {
       setStatus(`Scanning ${sp.percent}%…`, "scanning");
     } else {
-      const done = Math.max(0, scannableCount - unassessed);
+      const done = hosts.filter(e => !e.skipped && e.scanned_at).length;
       setStatus(unassessed > 0 ? `Checking ${done}/${scannableCount}…` : "Checking network…", "scanning");
     }
   } else if (state.last_scan_error) {
@@ -3014,20 +3104,7 @@ function renderHeader() {
     setStatus("");
   }
 
-  const q = vm.queue || [];
-  const exposedBMCCount = hosts.filter(e => e.is_bmc && hasPrimaryExposedReason(e)).length;
-  const exposedHostCount = hosts.filter(e => !e.is_bmc && hasPrimaryExposedReason(e)).length;
-  const wanAlertCount = (vm.wan_flows || []).filter(f => !f.expected && f.kind !== "coverage" && f.state !== "unknown").length;
-  const perimCount = q.filter(x => x.category === "perimeter").length;
-  const ctrlCount = q.filter(x => x.category === "controller").length;
-  const blastFixNowCount = (vm.blast?.actions || []).filter(a => a.lane === "fix-now" && a.highest_tier_reduced).length;
-  const blastUrgent = (vm.blast?.actions || []).some(a => a.lane === "fix-now" && a.highest_tier_reduced === "P1");
-  const legacyCheckupTotal = exposedBMCCount + perimCount + wanAlertCount + exposedHostCount + ctrlCount;
-  const checkupTotal = Math.max(legacyCheckupTotal, blastFixNowCount);
-  const checkupHasCrit = q.some(x => x.severity === "critical")
-    || hosts.some(e => hasPrimaryExposedReason(e) && e.max_severity === "critical")
-    || (vm.wan_flows || []).some(f => !f.expected && f.kind !== "coverage" && f.state !== "unknown" && f.severity === "critical")
-    || blastUrgent;
+  const {openCount: checkupTotal, critical: checkupHasCrit} = checkupItems(vm);
   const ckB = document.getElementById("nb-ck");
   if (initial && !bypassInitialSplash) {
     ckB.textContent = "…";
@@ -3037,21 +3114,17 @@ function renderHeader() {
     ckB.className = "nav-cnt" + (checkupHasCrit ? " crit" : checkupTotal ? " warn" : checking ? " blue" : "");
   }
 
-  const openGates = c.open_wall_gates || 0;
+  const cables = physicalSocketAlerts(vm);
   const hsB = document.getElementById("nb-hs");
-  hsB.textContent = openGates;
-  hsB.style.display = (openGates && !(initial && !bypassInitialSplash)) ? "" : "none";
-  hsB.className = "nav-cnt crit";
+  hsB.textContent = cables.length;
+  hsB.style.display = cables.length ? "" : "none";
+  hsB.className = "nav-cnt " + (cables.some(e => e.max_severity === "critical") ? "crit" : "warn");
 
-  const expHosts = hosts.filter(e => e.state === "exposed").length;
+  const expHosts = hosts.filter(e => e.state === "exposed");
   const dvB = document.getElementById("nb-dv");
-  if (initial && !bypassInitialSplash) {
-    dvB.textContent = hosts.length ? String(hosts.length) : "…";
-    dvB.className = "nav-cnt";
-  } else {
-    dvB.textContent = expHosts || hosts.length;
-    dvB.className = "nav-cnt" + (hosts.some(e => e.state === "exposed" && e.max_severity === "critical") ? " crit" : expHosts ? " warn" : "");
-  }
+  dvB.textContent = expHosts.length;
+  dvB.style.display = expHosts.length ? "" : "none";
+  dvB.className = "nav-cnt " + (expHosts.some(e => e.max_severity === "critical") ? "crit" : "warn");
 
   document.getElementById("nb-ac").textContent = activityRows().length;
 
@@ -3059,7 +3132,7 @@ function renderHeader() {
   const badge = document.getElementById("nb-ov");
   badge.textContent = ovCounts.total || 0;
   badge.className = ovCounts.drifted ? "nav-cnt crit" : "nav-cnt blue";
-  badge.parentElement.title = ovCounts.drifted ? `${ovCounts.drifted} drifted override(s) re-alerting` : "";
+  badge.parentElement.title = overrideStatusText(vm.overrides);
 
   const footer = document.getElementById("app-footer");
   footer.firstElementChild.innerHTML = `<strong>UniBlue</strong> · Home &amp; UniFi network security checkup${vm.copyright ? ` · Site: <strong>${esc(state.site || "default")}</strong>` : ""}${updated !== "-" ? ` · Updated ${esc(updated)}` : ""}`;
@@ -3097,28 +3170,23 @@ function renderCheckup() {
   const scannableCount = Math.max(0, hosts.length - skippedCount);
   const unassessed = c.unassessed_count || 0;
   const checking = Boolean(state.scanning || (state.scan_progress && state.scan_progress.initial));
-  const assessedCount = Math.max(0, scannableCount - unassessed);
+  const assessedCount = hosts.filter(e => !e.skipped && e.scanned_at).length;
 
   const bmcHosts = hosts.filter(e => e.is_bmc);
-  const exposedBMCs = bmcHosts.filter(e => hasPrimaryExposedReason(e));
+  const exposedBMCs = bmcHosts.filter(e => e.state === "exposed");
+  const needsAttention = hosts.filter(e => e.state === "exposed");
   const exposedHosts = hosts.filter(e => !e.is_bmc && hasPrimaryExposedReason(e));
-  const secondaryExposedHosts = hosts.filter(e => e.state === "exposed" && !hasPrimaryExposedReason(e));
-  const wanFlowsAll = vm.wan_flows || [];
-  const wanAlerts = wanFlowsAll.filter(f => !f.expected && f.kind !== "coverage" && f.state !== "unknown");
-  const wanCoverageUnknown = wanFlowsAll.filter(f => f.kind === "coverage" || f.state === "unknown");
-  const perimItems = (vm.queue || []).filter(x => x.category === "perimeter");
-  const outdoorPerimItems = perimItems.filter(x => isOutdoorPerimeterItem(vm, x));
-  const indoorPortItems = perimItems.filter(x => !isOutdoorPerimeterItem(vm, x));
+  const {priorities: allPriorities, openCount: effectiveIssues, critical: hasCrit,
+    wanAlerts, wanFixes, extraWANFixes, overriddenWAN} = checkupItems(vm);
+  const wanCoverageUnknown = (vm.wan_flows || []).filter(f => f.kind === "coverage" || f.state === "unknown");
+  const perimItems = checkupPerimeterItems(vm);
+  const outdoorPerimItems = [], indoorPortItems = [];
+  for (const item of perimItems) {
+    (isOutdoorPerimeterItem(vm, item) ? outdoorPerimItems : indoorPortItems).push(item);
+  }
+  const reviewSockets = (vm.physical || []).flatMap(row => portsForRow(vm, row)).filter(p => p.state === "review");
   const ctrlItems = (vm.queue || []).filter(x => x.category === "controller");
-  const blastFixNow = (vm.blast?.actions || []).filter(a => a.lane === "fix-now" && a.highest_tier_reduced);
-  const blastUrgent = blastFixNow.some(a => a.highest_tier_reduced === "P1");
-  const totalIssues = exposedBMCs.length + perimItems.length + wanAlerts.length + exposedHosts.length + ctrlItems.length;
-  const effectiveIssues = Math.max(totalIssues, blastFixNow.length);
-  const hasCrit = (vm.queue || []).some(x => x.severity === "critical")
-    || exposedBMCs.some(x => x.max_severity === "critical")
-    || exposedHosts.some(x => x.max_severity === "critical")
-    || wanAlerts.some(x => x.severity === "critical")
-    || blastUrgent;
+  const networks = ents.filter(e => e.kind === "network" && e.state === "exposed");
 
   // Compute SVG Progress Ring (r=36, circumference=226.2)
   const C = 226.2;
@@ -3139,30 +3207,16 @@ function renderCheckup() {
     ringLabel = scannableCount ? `${Math.round(pct * 100)}%` : "…";
     heroTitle = "Checking your home network…";
     heroSub = `Checked ${assessedCount} of ${scannableCount} devices so far${skippedCount ? ` (${skippedCount} skipped)` : ""}. Results appear automatically as each device finishes; nothing is marked safe until checked.`;
-  } else if (totalIssues > 0 && totalIssues >= blastFixNow.length) {
+  } else if (effectiveIssues) {
     ringColor = hasCrit ? "var(--crit-solid)" : "var(--warn-solid)";
     ringOffset = C * 0.22;
-    ringLabel = String(totalIssues);
-    heroTitle = totalIssues === 1
-      ? "1 thing worth tightening up"
-      : `${totalIssues} things worth tightening up`;
+    ringLabel = String(effectiveIssues);
+    heroTitle = effectiveIssues === 1 ? "1 thing worth tightening up" : `${effectiveIssues} things worth tightening up`;
+    const additional = effectiveIssues - allPriorities.length;
     const parts = [];
-    if (exposedBMCs.length) parts.push(`${exposedBMCs.length} server hardware control panel${exposedBMCs.length === 1 ? "" : "s"}`);
-    if (outdoorPerimItems.length) parts.push(`${outdoorPerimItems.length} outdoor cable alert${outdoorPerimItems.length === 1 ? "" : "s"}`);
-    if (indoorPortItems.length) parts.push(`${indoorPortItems.length} switch port alert${indoorPortItems.length === 1 ? "" : "s"}`);
-    if (wanAlerts.length) parts.push(`${wanAlerts.length} open internet door${wanAlerts.length === 1 ? "" : "s"}`);
-    if (exposedHosts.length) parts.push(`${exposedHosts.length} device${exposedHosts.length === 1 ? "" : "s"} needing updates or fixes`);
-    if (ctrlItems.length) parts.push(`${ctrlItems.length} router setting${ctrlItems.length === 1 ? "" : "s"}`);
-    heroSub = (checking ? `Still checking ${unassessed} device${unassessed === 1 ? "" : "s"} · Found so far: ` : "We found ")
-      + parts.join(", ") + ". Click any item below for plain-English steps to fix it.";
-  } else if (blastFixNow.length > 0) {
-    ringColor = blastUrgent ? "var(--crit-solid)" : "var(--warn-solid)";
-    ringOffset = C * 0.22;
-    ringLabel = String(blastFixNow.length);
-    heroTitle = blastFixNow.length === 1
-      ? "1 priority action worth taking"
-      : `${blastFixNow.length} priority actions worth taking`;
-    heroSub = "Top Priorities shows the changes that remove the most exposure.";
+    if (allPriorities.length) parts.push(`${allPriorities.length} priority action${allPriorities.length === 1 ? "" : "s"}`);
+    if (additional) parts.push(`${additional} ${allPriorities.length ? "additional " : ""}item${additional === 1 ? "" : "s"} in Details by Category`);
+    heroSub = (checking ? "Found so far: " : "We found ") + parts.join(" and ") + ".";
   } else if (wanCoverageUnknown.length > 0) {
     ringColor = "var(--warn-solid)";
     ringOffset = C * 0.25;
@@ -3175,41 +3229,43 @@ function renderCheckup() {
     ringLabel = "?";
     heroTitle = "Network checkup incomplete";
     heroSub = `${unassessed} of ${scannableCount} device${scannableCount === 1 ? "" : "s"} have not been assessed yet.`;
+  } else if (c.review_count) {
+    ringColor = "var(--blue)";
+    ringLabel = "i";
+    heroTitle = "Review";
+    heroSub = `${c.review_count} item${c.review_count === 1 ? " is" : "s are"} worth checking.`;
   }
 
   // 3 Clean Pillar Cards inside Hero
-  const cableTone = perimItems.some(x => x.severity === "critical") ? "crit" : (perimItems.length ? "warn" : "ok");
-  const devTone = exposedHosts.some(x => x.max_severity === "critical") || exposedBMCs.some(x => x.max_severity === "critical")
-    ? "crit"
-    : ((exposedHosts.length + exposedBMCs.length + secondaryExposedHosts.length) ? "warn" : ((checking || unassessed > 0) ? "blue" : "ok"));
-  const blastWANFixNow = blastFixNow.filter(a =>
-    a.id && (a.id.startsWith("act:wan-") || a.id.startsWith("act:published-tunnel:") || a.id.startsWith("act:proxy-route:") || a.id.startsWith("act:dynamic-mapping:") || a.id.startsWith("act:gateway-"))
-  );
-  const wanTone = wanAlerts.some(x => x.severity === "critical") || blastUrgent
-    ? "crit"
-    : ((wanAlerts.length + blastFixNow.length + ctrlItems.length + wanCoverageUnknown.length) ? "warn" : "ok");
+  const cableTone = perimItems.some(q => q.severity === "critical") ? "crit" : perimItems.length ? "warn" : reviewSockets.length ? "blue" : "ok";
+  let cablePillarVal = c.total_wall_gates ? "All outdoor cables locked" : "All sockets OK";
+  if (perimItems.length) {
+    cablePillarVal = `${perimItems.length} cable or port alert${perimItems.length === 1 ? "" : "s"}`;
+  } else if (reviewSockets.length) {
+    cablePillarVal = `${reviewSockets.length} socket${reviewSockets.length === 1 ? "" : "s"} to review`;
+  }
+  const reviewHosts = hosts.filter(e => e.state === "review");
+  const devTone = needsAttention.some(e => e.max_severity === "critical") ? "crit" : needsAttention.length ? "warn" : checking || unassessed || reviewHosts.length ? "blue" : "ok";
+  const wanDoorCount = wanAlerts.length + extraWANFixes.length;
+  const wanTone = wanAlerts.some(f => f.severity === "critical") || wanFixes.some(a => a.highest_tier_reduced === "P1")
+    ? "crit" : wanDoorCount || wanCoverageUnknown.length ? "warn" : "ok";
 
   let devPillarVal = `All ${hosts.length} look good`;
-  if (exposedHosts.length + exposedBMCs.length) {
-    devPillarVal = `${exposedHosts.length + exposedBMCs.length} need attention`;
-  } else if (secondaryExposedHosts.length) {
-    devPillarVal = secondaryExposedHosts.length === 1
-      ? "1 needs review (linked alert)"
-      : `${secondaryExposedHosts.length} need review (linked alerts)`;
+  if (needsAttention.length) {
+    devPillarVal = `${needsAttention.length} need${needsAttention.length === 1 ? "s" : ""} attention`;
   } else if (checking) {
     devPillarVal = `Checking ${assessedCount}/${scannableCount}…`;
   } else if (unassessed > 0) {
     devPillarVal = `${unassessed} unassessed`;
+  } else if (reviewHosts.length) {
+    devPillarVal = `${reviewHosts.length} worth checking`;
   } else if (skippedCount > 0) {
     devPillarVal = `${assessedCount} OK (${skippedCount} skipped)`;
   }
 
-  let wanPillarVal = "Front door locked";
-  const wanDoorCount = wanAlerts.length || blastWANFixNow.length;
+  let wanPillarVal = overriddenWAN.length ? "No open alerts" : "Front door locked";
   if (wanDoorCount) {
     wanPillarVal = `${wanDoorCount} open door${wanDoorCount === 1 ? "" : "s"} to review`;
-  } else if (blastFixNow.length || ctrlItems.length) {
-    wanPillarVal = "Review protection settings";
   } else if (wanCoverageUnknown.length) {
     wanPillarVal = "Coverage unknown";
   }
@@ -3231,21 +3287,21 @@ function renderCheckup() {
     </div>
 
     <div class="hero-pillars">
-      <div class="pillar" data-action="switch-tab" data-tab-target="house">
-        <div class="pillar-ico ${cableTone}">${perimItems.length ? ICONS.unlock : ICONS.lock}</div>
+      <div class="pillar" data-action="switch-tab" data-tab-target="house" data-port-filter="${perimItems.length || reviewSockets.length ? "risk" : "all"}">
+        <div class="pillar-ico ${cableTone}">${perimItems.length || reviewSockets.length ? ICONS.unlock : ICONS.lock}</div>
         <div>
           <div class="pillar-lbl">House &amp; Outdoor Cables</div>
-          <div class="pillar-val">${outdoorPerimItems.length ? `${c.open_wall_gates || outdoorPerimItems.length} need locking` : (indoorPortItems.length ? `${indoorPortItems.length} switch port alert${indoorPortItems.length === 1 ? "" : "s"}` : "All outdoor cables locked")}</div>
+          <div class="pillar-val">${esc(cablePillarVal)}</div>
         </div>
       </div>
-      <div class="pillar" data-action="switch-tab" data-tab-target="devices" data-device-filter="${(exposedHosts.length + exposedBMCs.length + secondaryExposedHosts.length) ? "issues" : "all"}">
+      <div class="pillar" data-action="switch-tab" data-tab-target="devices" data-device-filter="${needsAttention.length ? "issues" : unassessed ? "checking" : reviewHosts.length ? "review" : "all"}">
         <div class="pillar-ico ${devTone}">${ICONS.laptop}</div>
         <div>
           <div class="pillar-lbl">Devices &amp; Updates</div>
           <div class="pillar-val">${esc(devPillarVal)}</div>
         </div>
       </div>
-      <div class="pillar" data-action="switch-tab" data-tab-target="devices" data-device-filter="wan">
+      <div class="pillar" ${wanDoorCount || wanCoverageUnknown.length || overriddenWAN.length ? 'data-action="show-wan-doors"' : 'data-action="switch-tab" data-tab-target="devices" data-device-filter="wan"'}>
         <div class="pillar-ico ${wanTone}">${ICONS.globe}</div>
         <div>
           <div class="pillar-lbl">Internet Front Door</div>
@@ -3257,14 +3313,14 @@ function renderCheckup() {
 
   html += `<div class="checkup-grid"><div><div class="section-kicker">Action Queue</div>`;
 
-  const priorities = (vm.blast?.actions || []).filter(a => a.highest_tier_reduced && a.lane !== "verify" && (checkupLane === "all" || checkupLane === a.lane));
+  const priorities = allPriorities.filter(a => checkupLane === "all" || checkupLane === a.lane);
   checkupPage = Math.max(0, Math.min(checkupPage, Math.ceil(priorities.length / checkupPageSize) - 1));
   const start = checkupPage * checkupPageSize;
   const top = priorities.slice(start, start + checkupPageSize);
   const ovCounts = vm.overrides?.counts || emptyOverrideCounts;
   html += `<div class="story"><div class="card-hd priority-head"><div class="card-title">Top Priorities</div>
     <div class="br-filters" role="group" aria-label="Priority lane">${[["all","All"],["fix-now","Fix now"],["reduce-exposure","Reduce exposure"]].map(([id,label]) =>
-      `<button class="br-control" data-action="checkup-lane" data-value="${id}" aria-pressed="${checkupLane === id}">${label}</button>`).join("")}</div></div>`;
+      `<button class="br-control" data-action="checkup-lane" data-value="${id}" aria-pressed="${checkupLane === id}">${label} (${id === "all" ? allPriorities.length : allPriorities.filter(a => a.lane === id).length})</button>`).join("")}</div></div>`;
   for (const a of top) {
     const chips = (a.affected_assets || []).slice(0, 3).map((key, i) => {
       const entity = blastAssetEntity(vm, key);
@@ -3286,8 +3342,8 @@ function renderCheckup() {
   if (top.length) html += `<div class="priority-pages"><span>${start + 1}-${start + top.length} of ${priorities.length}</span>
     <button class="btn sm" data-action="checkup-page" data-value="-1" ${start ? "" : "disabled"}>Prev</button>
     <button class="btn sm" data-action="checkup-page" data-value="1" ${start + top.length < priorities.length ? "" : "disabled"}>Next</button></div>`;
-  if (ovCounts.total) html += `<div class="ov-queue-strip"><span><strong>${ovCounts.accepted} accepted</strong> · ${ovCounts.false_positive} false positive · ${ovCounts.drifted} drifted · ${ovCounts.physical_locations + ovCounts.probe_opt_outs + ovCounts.asset_tiers} device/probe overrides</span>
-    <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="risk">Review in Overrides →</button></div>`;
+  if (ovCounts.total) html += `<div class="ov-queue-strip"><span><strong>${ovCounts.accepted} accepted</strong> · ${ovCounts.false_positive} false positive · ${ovCounts.drifted} drifted${ovCounts.inactive ? ` · ${ovCounts.inactive} inactive` : ""} · ${ovCounts.physical_locations + ovCounts.probe_opt_outs + ovCounts.asset_tiers} device/probe overrides</span>
+    <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="${ovCounts.risks ? "risk" : "all"}">Review in Overrides →</button></div>`;
   html += '</div><div class="section-kicker">Details by Category</div>';
 
   // 1. Hardware Remote Controls (BMCs)
@@ -3298,7 +3354,7 @@ function renderCheckup() {
         <div class="story-hd-l">
           <div class="story-ico ${tone}">${ICONS.cpu}</div>
           <div>
-            <div class="story-title">Server Hardware Remote Controls (${bmcHosts.length})</div>
+            <div class="story-title">Server Hardware Remote Controls (${exposedBMCs.length && exposedBMCs.length < bmcHosts.length ? `${exposedBMCs.length} exposed of ` : ""}${bmcHosts.length})</div>
             <div class="story-why">These built-in control boards act like a physical power button, BIOS screen, and keyboard for your servers. Keeping them on a private network prevents other devices from touching them.</div>
           </div>
         </div>
@@ -3312,87 +3368,55 @@ function renderCheckup() {
           <div class="story-item-sub">On <strong>${esc(bmc.network_name || "main")}</strong> network${portEnt ? ` · Plugged into <strong>${esc(portEnt.label)}</strong>` : ""} · <span class="mono">${esc(bmc.ip)}</span></div>
           ${chips ? `<div class="story-item-tags">${chips}</div>` : ""}
         </div>
-        <div class="story-item-r"><span class="go-arrow">Fix →</span></div>
+        <div class="story-item-r"><span class="go-arrow">${bmc.state === "exposed" ? "Fix" : "Inspect"} →</span></div>
       </div>`;
     }
     html += `</div>`;
   }
 
-  // 2. Outdoor Cables & Switches
-  if (outdoorPerimItems.length) {
-    const tone = outdoorPerimItems.some(x => x.severity === "critical") ? "crit" : "warn";
+  // The switch queue entry represents all its unused jacks, even when some are indoors.
+  for (const [items, title, why, icon, link] of [
+    [outdoorPerimItems, "Cables Going Outside Your House", "If someone unplugs an outdoor camera or switch cable, locking these ports stops them from plugging in a laptop and reaching your home network.", ICONS.unlock, "How to lock"],
+    [indoorPortItems, "Indoor Switch Port Alerts", "Unused indoor switch ports or restricted desk jacks need attention so unauthorized hardware cannot connect.", ICONS.plug, "Inspect"],
+  ]) {
+    if (!items.length) continue;
+    const tone = items.some(q => q.severity === "critical") ? "crit" : "warn";
     html += `<div class="story">
       <div class="story-hd">
         <div class="story-hd-l">
-          <div class="story-ico ${tone}">${ICONS.unlock}</div>
+          <div class="story-ico ${tone}">${icon}</div>
           <div>
-            <div class="story-title">Cables Going Outside Your House (${outdoorPerimItems.length})</div>
-            <div class="story-why">If someone unplugs an outdoor camera or switch cable, locking these ports stops them from plugging in a laptop and reaching your home network.</div>
+            <div class="story-title">${title} (${items.length})</div>
+            <div class="story-why">${why}</div>
           </div>
         </div>
-        <button class="btn sm" data-action="switch-tab" data-tab-target="house">View House Map</button>
+        <button class="btn sm" data-action="switch-tab" data-tab-target="house" data-port-filter="risk">View House Map</button>
       </div>`;
-    for (const item of outdoorPerimItems) {
+    for (const item of items) {
       const ent = vm.entities[item.subject_id];
-      const peers = ent ? peerNamesForPort(vm, ent) : [];
-      const headline = ent?.kind === "port" && peers.length
-        ? `${ent.label} → ${peers[0]}`
-        : (ent ? ent.label : item.sentence);
-      const matchR = matchQueueReason(ent, item);
-      const topReason = matchR ? humanReason(matchR, ent).title : item.sentence;
+      const peer = ent?.kind === "port" && peerNamesForPort(vm, ent)[0];
+      const headline = peer ? `${ent.label} → ${peer}` : ent?.label;
+      const reason = ent?.kind === "port" && matchQueueReason(ent, item);
       html += `<div class="story-item" data-entity-id="${esc(item.subject_id)}">
         <div class="story-item-l">
-          <div class="story-item-name">${esc(headline)} <span class="tag ${humanStateTone(item.severity)}">${item.severity === "critical" ? "Urgent" : "Review"}</span></div>
-          <div class="story-item-sub">${esc(topReason)}</div>
+          <div class="story-item-name">${esc(headline)} ${blastTag(humanStateTone(item.severity), item.severity === "critical" ? "Urgent" : "Review")}</div>
+          <div class="story-item-sub">${esc(reason ? humanReason(reason, ent).title : item.sentence)}</div>
         </div>
-        <div class="story-item-r"><span class="go-arrow">How to lock →</span></div>
-      </div>`;
-    }
-    html += `</div>`;
-  }
-
-  // 2b. Indoor Switch Port Alerts (unused indoor ports, restricted desk jacks, STP blocks)
-  if (indoorPortItems.length) {
-    const tone = indoorPortItems.some(x => x.severity === "critical") ? "crit" : "warn";
-    html += `<div class="story">
-      <div class="story-hd">
-        <div class="story-hd-l">
-          <div class="story-ico ${tone}">${ICONS.plug}</div>
-          <div>
-            <div class="story-title">Indoor Switch Port Alerts (${indoorPortItems.length})</div>
-            <div class="story-why">Unused indoor switch ports or restricted desk jacks need attention so unauthorized hardware cannot connect.</div>
-          </div>
-        </div>
-        <button class="btn sm" data-action="switch-tab" data-tab-target="house">View House Map</button>
-      </div>`;
-    for (const item of indoorPortItems) {
-      const ent = vm.entities[item.subject_id];
-      const peers = ent ? peerNamesForPort(vm, ent) : [];
-      const headline = ent?.kind === "port" && peers.length
-        ? `${ent.label} → ${peers[0]}`
-        : (ent ? ent.label : item.sentence);
-      const matchR = matchQueueReason(ent, item);
-      const topReason = matchR ? humanReason(matchR, ent).title : item.sentence;
-      html += `<div class="story-item" data-entity-id="${esc(item.subject_id)}">
-        <div class="story-item-l">
-          <div class="story-item-name">${esc(headline)} <span class="tag ${humanStateTone(item.severity)}">${item.severity === "critical" ? "Urgent" : "Review"}</span></div>
-          <div class="story-item-sub">${esc(topReason)}</div>
-        </div>
-        <div class="story-item-r"><span class="go-arrow">Inspect →</span></div>
+        <div class="story-item-r"><span class="go-arrow">${link} →</span></div>
       </div>`;
     }
     html += `</div>`;
   }
 
   // 3. Open Doors to the Internet (WAN) & Missing WAN Coverage
-  if (wanAlerts.length) {
-    const tone = wanAlerts.some(x => x.severity === "critical") ? "crit" : "warn";
-    html += `<div class="story">
+  if (wanDoorCount || overriddenWAN.length) {
+    const tone = wanTone;
+    html += `<div class="story" id="checkup-wan">
       <div class="story-hd">
         <div class="story-hd-l">
           <div class="story-ico ${tone}">${ICONS.globe}</div>
           <div>
-            <div class="story-title">Open Doors to the Internet (${wanAlerts.length})</div>
+            <div class="story-title">Open Doors to the Internet (${wanDoorCount})</div>
             <div class="story-why">Your router lets traffic from the public internet reach these devices directly. Double-check that each one is intentional and kept up to date.</div>
           </div>
         </div>
@@ -3408,11 +3432,16 @@ function renderCheckup() {
         <div class="story-item-r"><span class="go-arrow">Inspect →</span></div>
       </div>`;
     }
+    for (const action of extraWANFixes) {
+      html += `<div class="story-item"><div class="story-item-l"><div class="story-item-name">${esc(action.title)} ${blastPriority(action)}</div>
+        <div class="story-item-sub">${esc(action.reason)}</div></div></div>`;
+    }
+    if (overriddenWAN.length) html += `<button class="btn sm ghost" data-action="open-overrides" data-ov-filter="risk">${overriddenWAN.length} overridden · Review in Overrides →</button>`;
     html += `</div>`;
   }
 
   if (wanCoverageUnknown.length) {
-    html += `<div class="story">
+    html += `<div class="story"${!wanDoorCount && !overriddenWAN.length ? ' id="checkup-wan"' : ""}>
       <div class="story-hd">
         <div class="story-hd-l">
           <div class="story-ico warn">${ICONS.globe}</div>
@@ -3487,9 +3516,7 @@ function renderCheckup() {
       </div>`;
     for (const item of ctrlItems) {
       const gw = vm.entities[item.subject_id];
-      const reasons = gw?.reasons || [];
-      const matchR = reasons.find(r => r.ref === item.reason_ref && item.sentence && item.sentence.endsWith(r.title))
-        || reasons.find(r => r.ref === item.reason_ref);
+      const matchR = matchQueueReason(gw, item);
       const hr = matchR ? humanReason(matchR, gw) : { title: item.sentence, why: "" };
       const sevTag = item.severity === "critical" ? `<span class="tag crit">Urgent</span>` : "";
       html += `<div class="story-item" data-entity-id="${esc(item.subject_id)}">
@@ -3503,7 +3530,12 @@ function renderCheckup() {
     html += `</div>`;
   }
 
-  if (!effectiveIssues && !checking && !wanCoverageUnknown.length && unassessed === 0) {
+  if (networks.length) {
+    html += `<div class="story"><div class="story-hd"><div class="story-title">VLAN Isolation Alerts (${networks.length})</div></div>
+      ${networks.map(net => `<div class="story-item" data-entity-id="${esc(net.id)}"><strong>${esc(net.label)}</strong><span class="go-arrow">Inspect VLAN →</span></div>`).join("")}</div>`;
+  }
+
+  if (!effectiveIssues && !c.review_count && !checking && !wanCoverageUnknown.length && unassessed === 0) {
     html += `<div class="card"><div class="card-body" style="display:flex;align-items:center;gap:14px">
       <div class="pillar-ico ok">${ICONS.shieldOk}</div>
       <div>
@@ -3613,7 +3645,7 @@ function renderCheckup() {
     html += `<details class="tech" data-details-key="posture-notes" style="margin-top:0">
       <summary>Good to know (${notes.length} note${notes.length === 1 ? "" : "s"})</summary>
       <div class="tech-body">
-        ${notes.slice(0, 8).map(n => `<div style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">
+        ${notes.map(n => `<div style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">
           <div style="font-weight:700;font-size:13px">${esc(n.title)}</div>
           <div class="small" style="margin-top:2px">${esc(n.detail)}</div>
         </div>`).join("")}
@@ -3640,7 +3672,7 @@ function renderCheckup() {
   }
 
   const sc = vm.service_coverage;
-  if (sc && (sc.total_observed_endpoints > 0 || sc.outbound_dependencies > 0)) {
+  if (sc && (sc.total_observed_endpoints || sc.outbound_dependencies || sc.connect_only_ports || sc.probe_opt_out_ports)) {
     const byS = sc.by_state || {};
     const identified = (byS["observed-protocol"] || 0) + (byS["owner-declared"] || 0);
     const tlsUnk = byS["tls-unknown-app"] || 0;
@@ -3653,6 +3685,8 @@ function renderCheckup() {
       <div class="checklist">
         <div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot ok"></span><div><div class="chk-name">Identified services</div><div class="chk-hint">Protocol verified on the wire</div></div></div><div class="chk-val ok">${identified}</div></div>
         <div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot neutral"></span><div><div class="chk-name">Encrypted / unidentified</div><div class="chk-hint">TLS-only or open port without app proof</div></div></div><div class="chk-val neutral">${tlsUnk + cand}</div></div>
+        ${[["advertised-service", "Advertised services"], ["unknown", "Unknown evidence"]].filter(([key]) => key !== "unknown" || byS[key]).map(([key, label]) =>
+          `<div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot neutral"></span><div class="chk-name">${label}</div></div><div class="chk-val neutral">${byS[key] || 0}</div></div>`).join("")}
         ${sc.outbound_dependencies ? `<div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot blue"></span><div><div class="chk-name">External internet links</div><div class="chk-hint">Tracked separately from local services</div></div></div><div class="chk-val blue">${sc.outbound_dependencies}</div></div>` : ""}
       </div>
     </div>`;
@@ -3669,13 +3703,13 @@ function renderCheckup() {
       `<div class="chk-row"><span class="chk-name">${esc(info.label)}</span><strong>${esc(cloudCounts.get(key) || 0)}</strong></div>`).join("")}</div></div>`;
 
   const summaries = [
-    ["risk", "Risk overrides", "Accepted & false positive rules", ovCounts.drifted ? `${ovCounts.risks} (${ovCounts.drifted} drifted)` : ovCounts.risks, ovCounts.drifted ? "crit" : "warn"],
+    ["risk", "Risk overrides", `Accepted & false positive rules${ovCounts.drifted ? ` · ${ovCounts.drifted} drifted` : ""}${ovCounts.inactive ? ` · ${ovCounts.inactive} inactive` : ""}`, ovCounts.risks, ovCounts.drifted ? "crit" : "warn"],
     ["location", "Physical location overrides", "Indoor / outdoor hardware placement", ovCounts.physical_locations, "blue"],
     ["probe", "Per-port probe opt-outs", "Fail2ban / fragile port exclusions", ovCounts.probe_opt_outs, "blue"],
     ["tier", "Asset value tier overrides", "Blast Radius priority weighting", ovCounts.asset_tiers, "ok"]
   ];
   html += `<div class="card ov-sidebar"><div class="card-hd"><div class="card-title">Overrides &amp; Accepted Risks</div>
-    <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="all">${ovCounts.total} active →</button></div>
+    <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="all">${ovCounts.total} saved →</button></div>
     <div class="checklist">${summaries.map(([key, title, hint, value, tone]) =>
       `<button class="chk-row click" data-action="open-overrides" data-ov-filter="${key}">
         <span class="chk-l"><span class="chk-dot ${value ? tone : "neutral"}"></span><span><span class="chk-name">${esc(title)}</span><br><span class="chk-hint">${esc(hint)}</span></span></span>
@@ -3848,7 +3882,7 @@ function blastControl(action, value, label, selected, extra = "") {
 function blastKPI(title, value, suffix, detail, tone, more = []) {
   return `<div class="br-kpi br-${esc(tone)}"><div class="br-overline">${esc(title)}</div>
     <strong>${esc(value)}</strong> <small>${esc(suffix)}</small><div class="br-detail">${esc(detail)}</div>
-    ${more.length ? `<details class="br-names" data-details-key="threatened"><summary>${esc(more.length)} more devices</summary><div class="br-detail">${esc(more.join(" · "))}</div></details>` : ""}</div>`;
+    ${more.length ? `<details class="br-names" data-details-key="threatened"><summary>${esc(more.length)} more device${more.length === 1 ? "" : "s"}</summary><div class="br-detail">${esc(more.join(" · "))}</div></details>` : ""}</div>`;
 }
 
 function blastNode(node, index, reach) {
@@ -3888,17 +3922,19 @@ function blastMap(graph, row, sim) {
     }
   });
   const groups = Array.from(zones.values()).sort((a, b) => Number(Boolean(b.patient)) - Number(Boolean(a.patient)) || b.nodes.length - a.nodes.length || a.vlan.localeCompare(b.vlan));
-  const coverage = sim.inventory_count > graph.nodes.length ? ` Showing ${graph.nodes.length} of ${sim.inventory_count} devices.` : "";
+  const inventory = sim.total_devices ?? sim.inventory_count;
+  const coverage = inventory > graph.nodes.length ? ` Showing ${graph.nodes.length} of ${inventory} devices.` : "";
   const drawnAccepted = row.reach.order.filter(i => row.reach.via[i]?.override_state === "accepted").length
     + (graph.wan.get(row.reach.root)?.override_state === "accepted" ? 1 : 0);
-  const totalAccepted = sim.accepted_edge_count || 0, excluded = sim.excluded_false_positive_count || 0;
+  const accepted = [...graph.wan.values(), ...graph.adjacency.flat().map(link => link.edge)]
+    .filter(edge => edge.override_state === "accepted");
+  const rules = new Set(accepted.flatMap(edge => edge.override_ids || []));
+  const excluded = sim.excluded_false_positive_ids?.length || 0;
   const notices = [];
-  if (drawnAccepted) {
-    notices.push(`<strong>${esc(drawnAccepted)} accepted path${drawnAccepted === 1 ? "" : "s"}</strong> shown dashed (still reachable)`);
-  } else if (totalAccepted) {
-    notices.push(`<strong>${esc(totalAccepted)} accepted path${totalAccepted === 1 ? "" : "s"}</strong> elsewhere in graph`);
+  if (accepted.length) {
+    notices.push(`<strong>${rules.size} accepted rule${rules.size === 1 ? "" : "s"}</strong> · ${accepted.length} reachable path${accepted.length === 1 ? "" : "s"} in this mode (${drawnAccepted} shown dashed)`);
   }
-  if (excluded) notices.push(`<strong>${esc(excluded)} false positive edge${excluded === 1 ? "" : "s"}</strong> excluded from traversal`);
+  if (excluded) notices.push(`<strong>${excluded} false positive rule${excluded === 1 ? "" : "s"}</strong> excluded from traversal`);
   return `<section class="br-panel"><div class="br-heading"><h2>Infection Map · ${esc(row.node.name)}</h2>
     <p class="br-sub">Pick a node to simulate a compromise. Use ↗ for device details.${esc(coverage)}</p></div>
     ${notices.length ? `<div class="br-ov-banner ${excluded ? "exclude" : "honest"}"><span>${notices.join(" &middot; ")}</span>
@@ -4016,8 +4052,8 @@ function blastFixes(actions, relevant) {
   const all = blastFixScope === "all" || !local.length;
   const filtered = all ? actions : local;
   const visible = blastAllFixes ? filtered : filtered.slice(0, 8);
-  return `<div class="br-filters">${blastControl("scope", "device", "For this device", !all)}
-    ${blastControl("scope", "all", "All simulatable", all)}</div>`
+  return `<div class="br-filters">${blastControl("scope", "device", `For this device (${local.length})`, !all)}
+    ${blastControl("scope", "all", `All simulatable (${actions.length})`, all)}</div>`
     + (!local.length && actions.length ? '<p class="br-empty">No fixes affect this device in this mode. Showing all simulatable fixes.</p>' : "")
     + (visible.length ? visible.map(a => {
       const checked = blastAppliedFixes.has(a.id);
@@ -4086,7 +4122,7 @@ function blastGear(reports) {
     ${blind.size ? `<div class="whatif-blind"><strong>Blind spots in resilient verdicts</strong><ul>${Array.from(blind, s => `<li>${esc(s)}</li>`).join("")}</ul></div>` : ""}</div>`;
 }
 
-function blastTable(rows, peers) {
+function blastTable(rows, peers, inventory) {
   const visible = blastAllDevices ? rows : rows.slice(0, 5);
   return `<section class="br-panel br-table"><div class="br-heading"><h2>Highest-Risk Entry Points</h2>
     <p class="br-sub">Ranked by remaining entry exposure and the number of peers reached under the selected fixes.</p></div>
@@ -4100,7 +4136,7 @@ function blastTable(rows, peers) {
       <td><div class="br-threats">${reach.critical.length ? reach.critical.slice(0, 3).map(n => `<span class="tag warn" title="${esc(n.name)}">${esc(n.name)}</span>`).join("") : blastTag("ok", "None")}
         ${reach.critical.length > 3 ? blastTag("neutral", "+" + (reach.critical.length - 3) + " more") : ""}</div></td>
       <td>${blastControl("patient", node.id, node.id === blastPatient ? "Simulating" : "Simulate", node.id === blastPatient, "btn sm")}</td></tr>`).join("")}
-    </tbody></table></div>${rows.length > 5 ? `<button class="btn sm br-more" data-action="blast-more-devices" aria-expanded="${esc(blastAllDevices)}">${esc(blastAllDevices ? "Show top 5" : "Show all " + rows.length + " devices")}</button>` : ""}</section>`;
+    </tbody></table></div>${rows.length > 5 ? `<button class="btn sm br-more" data-action="blast-more-devices" aria-expanded="${esc(blastAllDevices)}">${esc(blastAllDevices ? "Show top 5" : `Show all ${rows.length} ${inventory > rows.length ? "mapped devices (of " + inventory + ")" : "devices"}`)}</button>` : ""}</section>`;
 }
 
 function renderBlast() {
@@ -4130,6 +4166,7 @@ function renderBlast() {
       ${applied ? '<button class="btn sm" data-action="blast-reset">Reset</button>' : ""}</div></section>`;
   let map = '<div class="br-panel br-empty">No inventory devices available to simulate.</div>';
   const peers = Math.max(0, rows.length - 1);
+  const inventory = sim?.total_devices ?? sim?.inventory_count ?? rows.length;
   blastDrawEdges = [];
   if (row) {
     const {node, reach, exposure, weight} = row;
@@ -4140,7 +4177,7 @@ function renderBlast() {
     const counts = [reach.direct + " direct", (reach.total - reach.direct - reach.l2Count) + " cascaded"];
     if (reach.l2Count) counts.push(reach.l2Count + " L2 exposed");
     html += `<div class="br-kpis">` +
-      blastKPI("Blast Radius", reach.total, `/ ${peers} peers (${pct}%)`, counts.join(" · "), reach.total ? (pct >= 50 ? "crit" : "warn") : "ok") +
+      blastKPI("Blast Radius", reach.total, inventory > rows.length ? `/ ${peers} mapped peers (of ${inventory} devices)` : `/ ${peers} peers (${pct}%)`, counts.join(" · "), reach.total ? (pct >= 50 ? "crit" : "warn") : "ok") +
       blastKPI("Critical Devices Threatened", reach.critical.length, "", reach.critical.slice(0, 2).map(n => n.name).join(" · ") || "No high-value peers reached", reach.critical.length ? "crit" : "ok", reach.critical.slice(2).map(n => n.name)) +
       (node.role === "gateway" ? blastKPI("Internet Egress", "WAN Gateway", "", "Primary internet router", "neutral") : blastKPI("Internet Egress", egress.short, "", blocked ? "Simulated outbound block · Baseline: " + baseline.short : egress.detail, egress.tone)) +
       blastKPI("Initial Entry Exposure", exposure, "", [node.vlan, node.ip].filter(Boolean).join(" · "), weight > 2 ? "crit" : weight === 2 ? "warn" : "neutral") + "</div>";
@@ -4149,13 +4186,13 @@ function renderBlast() {
     blastDrawEdges.push(...reach.order.map(i => reach.via[i]));
   }
   const tabs = [["paths", "Blast Paths", row?.reach.total || 0], ["fixes", "What-If Fixes", fixes.length]];
-  tabs.push(["gear", "UniFi Gear", reports.length]);
+  tabs.push(["gear", reports.some(r => r.scope === "Controller") ? "UniFi Gear & Controller" : "UniFi Gear", reports.length]);
   html += `<div class="br-workspace">${map}<section class="br-panel br-inspector"><div class="br-tabs">
     ${tabs.map(([id, label, count]) => `<button class="br-control" aria-pressed="${esc(blastInspector === id)}" data-action="blast-inspector" data-value="${esc(id)}">${esc(label)} <span class="br-count">(${esc(count)})</span></button>`).join("")}
     </div><div class="br-inspect-body" id="blast-inspect-body">${blastInspector === "gear" ? blastGear(reports) : blastInspector === "fixes" ? blastFixes(fixes, blastDeviceCuts(sim, row))
       : row ? blastPaths(graph, row.reach) : '<p class="br-empty">No paths available.</p>'}
       ${verify.length ? `<details class="br-verify-list" data-details-key="blast-verify"><summary>Verify (${verify.length})</summary>${blastVerify(verify)}</details>` : ""}</div></section></div>`;
-  if (rows.length) html += blastTable(rows, peers);
+  if (rows.length) html += blastTable(rows, peers, inventory);
   const view = document.getElementById("view-blast");
   const panel = view.querySelector(".br-inspect-body");
   const scroll = panel?.dataset.inspector === blastInspector ? panel.scrollTop : 0;
@@ -4180,13 +4217,15 @@ function renderHouse() {
   const unknownRows = rows.filter(r => r.side !== "outside" && r.uplink_unknown);
   const outside = rows.filter(r => r.side === "outside");
   const gates = vm.wall_gates || [];
+  const sockets = rows.flatMap(row => portsForRow(vm, row));
+  const indoorCount = inside.length + unknownRows.length;
 
   let html = `
   <div class="bar">
     <div class="seg">
-      <button class="seg-b ${portFilter === "all" ? "active" : ""}" data-action="port-filter" data-filter="all">All Sockets</button>
-      <button class="seg-b ${portFilter === "risk" ? "active" : ""}" data-action="port-filter" data-filter="risk">Highlight Issues</button>
-      <button class="seg-b ${portFilter === "external" ? "active" : ""}" data-action="port-filter" data-filter="external">Outdoor Cables</button>
+      <button class="seg-b ${portFilter === "all" ? "active" : ""}" data-action="port-filter" data-filter="all">All Sockets (${sockets.length})</button>
+      <button class="seg-b ${portFilter === "risk" ? "active" : ""}" data-action="port-filter" data-filter="risk">Highlight Issues (${sockets.filter(portNeedsAttention).length})</button>
+      <button class="seg-b ${portFilter === "external" ? "active" : ""}" data-action="port-filter" data-filter="external">Outdoor Cables (${sockets.filter(outdoorSocket).length})</button>
     </div>
     <div class="legend">
       <span class="leg"><span class="sw up"></span>Plugged in</span>
@@ -4202,7 +4241,7 @@ function renderHouse() {
   html += `<div class="house-zone">
     <div class="house-hd">
       <div>
-        <div class="house-title">${ICONS.house} Inside Your House (${inside.length} device${inside.length === 1 ? "" : "s"})</div>
+        <div class="house-title">${ICONS.house} Inside Your House (${indoorCount} device${indoorCount === 1 ? "" : "s"})</div>
         <div class="house-sub">Click any socket to see what's plugged in and whether it's safely configured.</div>
       </div>
     </div>
@@ -4211,12 +4250,12 @@ function renderHouse() {
   </div>`;
 
   // Architectural Exterior Wall Divider
-  if (gates.length || outside.length) {
+  if (gates.length) {
     const openN = gates.filter(g => g.state === "exposed" || g.state === "review").length;
     html += `<div class="wall-band">
       <div class="wall-title">
         ${openN ? ICONS.unlock : ICONS.lock}
-        Cables Passing Through Your Outside Wall (${gates.length} cable${gates.length === 1 ? "" : "s"}${openN ? ` · ${openN} unlocked` : " · all locked"})
+        Cables Passing Through Your Outside Wall (${gates.length} cable${gates.length === 1 ? "" : "s"}${openN ? ` · ${openN} need${openN === 1 ? "s" : ""} attention` : " · all locked"})
       </div>
       <div class="small">These cables leave the inside of your house. Click any cable to see how to lock it down.</div>
       <div class="wall-cables">
@@ -4238,12 +4277,13 @@ function renderHouse() {
         }).join("")}
       </div>
     </div>`;
+  }
 
-    // Outside Your House
+  if (outside.length) {
     html += `<div class="house-zone outside">
       <div class="house-hd">
         <div>
-          <div class="house-title">${ICONS.tree} Outside Your House (${outside.length} switch / AP)</div>
+          <div class="house-title">${ICONS.tree} Outside Your House (${outside.length} ${outside.length === 1 ? "switch / AP" : "switches / APs"})</div>
           <div class="house-sub">Hardware in a garage, shed, or exterior wall can be touched physically. Turning off empty sockets stops strangers from plugging in.</div>
         </div>
       </div>
@@ -4258,25 +4298,23 @@ function renderHWCard(vm, row) {
   const device = vm.entities?.[row.device_id];
   const autoSide = device?.auto_side;
   const location = "Location override: " + (row.side === "outside" ? "Outdoor" : "Indoor")
-    + (autoSide && autoSide !== row.side ? " (Auto: " + (autoSide === "outside" ? "Outside" : "Inside") + ")" : "");
+    + (autoSide && autoSide !== row.side ? " (Auto: " + (autoSide === "outside" ? "Outdoor" : "Indoor") + ")" : "");
   const depthCls = row.depth === 1 ? " d1" : (row.depth >= 2 ? " d2" : "");
-  const portIDs = row.port_ids || [];
+  const ports = portsForRow(vm, row);
   const rjPorts = [];
   const sfpPorts = [];
   const riskPorts = [];
 
-  for (const pid of portIDs) {
-    const pe = vm.entities[pid];
-    if (!pe) continue;
-    if (pe.state === "exposed" || pe.state === "review") riskPorts.push(pe);
+  for (const pe of ports) {
+    if (portNeedsAttention(pe)) riskPorts.push(pe);
     if (row.sfp_start_idx && pe.port_idx >= row.sfp_start_idx) sfpPorts.push(pe);
     else rjPorts.push(pe);
   }
 
   const sockMatches = (pe) => {
     if (portFilter === "all") return true;
-    if (portFilter === "risk") return pe.state === "exposed" || pe.state === "review";
-    if (portFilter === "external") return pe.port_zone === "external" || pe.port_zone === "external_uplink" || row.side === "outside";
+    if (portFilter === "risk") return portNeedsAttention(pe);
+    if (portFilter === "external") return outdoorSocket(pe);
     return true;
   };
 
@@ -4301,13 +4339,14 @@ function renderHWCard(vm, row) {
   };
 
   let fpHTML = "";
-  if (portIDs.length) {
+  if (ports.length) {
     fpHTML = `<div class="fp-wrap">
       <div class="fp-bank ${rjPorts.length <= 8 ? "single" : ""}">${rjPorts.map(renderSock).join("")}</div>
       ${sfpPorts.length ? `<div class="fp-sep" title="Fiber (SFP) sockets"></div><div class="fp-bank ${sfpPorts.length <= 2 ? "single" : ""}">${sfpPorts.map(renderSock).join("")}</div>` : ""}
     </div>`;
-  } else {
-    fpHTML = `<div class="fp-wrap" style="color:var(--muted);font-size:13px">${ICONS.wifi} <span>${row.client_count || 0} wireless device${row.client_count === 1 ? "" : "s"} connected${(row.ssids && row.ssids.length) ? " · Wi-Fi: " + esc(row.ssids.join(", ")) : ""}</span></div>`;
+  }
+  if (!ports.length || row.type === "uap" || row.client_count || row.ssids?.length) {
+    fpHTML += `<div class="fp-wrap" style="color:var(--muted);font-size:13px">${ICONS.wifi} <span>${row.client_count || 0} wireless device${row.client_count === 1 ? "" : "s"} connected${(row.ssids && row.ssids.length) ? " · Wi-Fi: " + esc(row.ssids.join(", ")) : ""}</span></div>`;
   }
 
   return `<div class="hw-card${depthCls}">
@@ -4319,7 +4358,9 @@ function renderHWCard(vm, row) {
         ${row.upgradable ? `<span class="tag warn">Update available</span>` : ""}
         ${riskPorts.length
           ? `<span class="tag ${riskPorts.some(p => p.max_severity === "critical") ? "crit" : "warn"}">${riskPorts.length} socket${riskPorts.length === 1 ? "" : "s"} to check</span>`
-          : (portIDs.length ? `<span class="tag neutral">Sockets OK</span>` : "")}
+          : (ports.length && device?.state !== "exposed" ? `<span class="tag neutral">Sockets OK</span>` : "")}
+        ${device?.state === "exposed" && !ports.some(p => p.state === "exposed") ? `<span class="tag ${humanStateTone(device)}">Device issue</span>` : ""}
+        ${device?.child_ids?.length ? `<span class="tag blue">+${device.child_ids.length} managed</span>` : ""}
       </div>
       <div>
         ${row.parent_label
@@ -4361,29 +4402,21 @@ function wifiSecurityBadge(w) {
 function renderDevices() {
   const vm = state.view;
   if (!vm) return;
-  const c = vm.census || {};
-  const wanIPSet = new Set((vm.wan_flows || []).map(f => (f.target_ip || "").toLowerCase()).filter(Boolean));
-  const wanTargetIDSet = new Set((vm.wan_flows || []).map(f => f.target_id).filter(Boolean));
+  const wanFlows = (vm.wan_flows || []).filter(wanPublication);
+  const wanIPSet = new Set(wanFlows.map(f => canonicalLogIP(f.target_ip)).filter(Boolean));
+  const wanTargetIDSet = new Set(wanFlows.map(f => f.target_id).filter(Boolean));
   const allHosts = Object.values(vm.entities || {}).filter(e => e.kind === "host");
-  const totalHosts = allHosts.length;
-  const hostCVECount = allHosts.filter(e => e.exact_cve_count > 0).length;
-
-  const isHostWANExposed = (ent) => {
-    if (wanTargetIDSet.has(ent.id)) return true;
-    if (ent.ip && wanIPSet.has(ent.ip.toLowerCase())) return true;
-    for (const ip6 of (ent.ipv6 || [])) {
-      if (ip6 && wanIPSet.has(ip6.toLowerCase())) return true;
-    }
-    return false;
-  };
-
-  const matchHost = (ent) => {
-    if (!ent) return false;
-    if (deviceFilter === "issues" && ent.state !== "exposed") return false;
-    if (deviceFilter === "bmc" && !ent.is_bmc) return false;
-    if (deviceFilter === "cve" && !(ent.exact_cve_count > 0)) return false;
-    if (deviceFilter === "wan" && !isHostWANExposed(ent)) return false;
-    if (deviceFilter === "checking" && (ent.state !== "unknown" || ent.skipped)) return false;
+  const filters = [
+    ["all", "All", () => true],
+    ["issues", "Needs attention", ent => ent.state === "exposed"],
+    ["review", "Worth checking", ent => ent.state === "review"],
+    ["bmc", "Hardware controls", ent => ent.is_bmc],
+    ["cve", "Security updates", ent => ent.exact_cve_count > 0],
+    ["wan", "Open to internet", ent => wanTargetIDSet.has(ent.id) || [ent.ip, ...(ent.ipv6 || [])].some(ip => wanIPSet.has(canonicalLogIP(ip)))],
+    ["checking", "Checking", ent => !ent.skipped && !ent.scanned_at]
+  ];
+  const predicate = (filters.find(([key]) => key === deviceFilter) || filters[0])[2];
+  const matchesSearch = ent => {
     if (deviceSearch) {
       const hay = [ent.label, ent.ip, ent.mac, ent.network_name, ent.role, humanRole(ent.role, ent.is_bmc), ent.vendor, (ent.services || []).map(s => s.label + " " + s.port).join(" "), (ent.reasons || []).map(r => r.ref + " " + r.title).join(" ")].join(" ").toLowerCase();
       if (!hay.includes(deviceSearch.toLowerCase())) return false;
@@ -4391,15 +4424,17 @@ function renderDevices() {
     return true;
   };
 
+  const searched = allHosts.filter(matchesSearch);
+  const visibleIDs = new Set(searched.filter(predicate).map(e => e.id));
+  const matchHost = ent => ent && visibleIDs.has(ent.id);
   let html = `
   <div class="bar">
     <div class="seg" style="flex-wrap:wrap">
-      <button class="seg-b ${deviceFilter === "all" ? "active" : ""}" data-action="device-filter" data-filter="all">All (${totalHosts})</button>
-      <button class="seg-b ${deviceFilter === "issues" ? "active" : ""}" data-action="device-filter" data-filter="issues">Needs attention</button>
-      ${c.bmc_count ? `<button class="seg-b ${deviceFilter === "bmc" ? "active" : ""}" data-action="device-filter" data-filter="bmc">Hardware controls (${c.bmc_count})</button>` : ""}
-      ${hostCVECount ? `<button class="seg-b ${deviceFilter === "cve" ? "active" : ""}" data-action="device-filter" data-filter="cve">Security updates (${hostCVECount})</button>` : ""}
-      <button class="seg-b ${deviceFilter === "wan" ? "active" : ""}" data-action="device-filter" data-filter="wan">Open to internet</button>
-      ${c.unassessed_count ? `<button class="seg-b ${deviceFilter === "checking" ? "active" : ""}" data-action="device-filter" data-filter="checking">Checking (${c.unassessed_count})</button>` : ""}
+      ${filters.map(([key, label, matches]) => {
+        const count = searched.filter(matches).length;
+        if (key === "review" && !count && deviceFilter !== key) return "";
+        return `<button class="seg-b ${deviceFilter === key ? "active" : ""}" data-action="device-filter" data-filter="${key}">${label} (${count})</button>`;
+      }).join("")}
     </div>
     <div class="search-box">
       <span class="muted">${ICONS.search}</span>
@@ -4415,7 +4450,9 @@ function renderDevices() {
     if ((deviceFilter !== "all" || deviceSearch) && !bmcs.length && !others.length) continue;
     shown += bmcs.length + others.length;
 
-    const expN = [...(lane.bmc_ids || []), ...otherIDs].map(id => vm.entities[id]).filter(e => e?.state === "exposed").length;
+    const displayed = bmcs.length + others.length;
+    const total = lane.total_hosts ?? (lane.bmc_ids || []).length + otherIDs.length;
+    const expN = [...bmcs, ...others].filter(e => e.state === "exposed").length;
     const cont = lane.containment || null;
     const archLabel = cont && cont.archetype && cont.archetype !== "isolated"
       ? ({ guest: "Guest", iot: "IoT", camera: "Cameras" }[cont.archetype] || cont.archetype)
@@ -4444,7 +4481,7 @@ function renderDevices() {
       : "";
 
     const netEnt = lane.network_id ? vm.entities?.[lane.network_id] : null;
-    const netIssueCount = netEnt ? (netEnt.reasons || []).length : 0;
+    const netIssueCount = (netEnt?.reasons || []).filter(r => r.override_status !== "active").length;
     html += `<div class="zone-card">
       <div class="zone-hd" style="border-left-color:${vlanColor(lane.name)}">
         <div>
@@ -4461,8 +4498,8 @@ function renderDevices() {
           ${contStrip}
         </div>
         <div class="small" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-          <span><strong>${bmcs.length + others.length}</strong> device${(bmcs.length + others.length) === 1 ? "" : "s"}${expN ? ` · <strong style="color:var(--crit)">${expN} need attention</strong>` : ""}</span>
-          ${netEnt && netIssueCount ? `<button class="btn sm" data-entity-id="${esc(lane.network_id)}">Inspect (${netIssueCount})</button>` : ""}
+          <span><strong>${displayed}</strong>${displayed < total ? ` of ${total}` : ""} device${total === 1 ? "" : "s"}${expN ? ` · <strong style="color:var(--crit)">${expN} need${expN === 1 ? "s" : ""} attention</strong>` : ""}</span>
+          ${netEnt && netIssueCount ? `<button class="btn sm" data-entity-id="${esc(lane.network_id)}">Inspect VLAN (${netIssueCount} ${netIssueCount === 1 ? "issue" : "issues"})</button>` : ""}
         </div>
       </div>`;
 
@@ -4489,9 +4526,10 @@ function renderDevices() {
   // Wi-Fi Networks
   const wlans = state.report?.unifi_posture?.wlans || [];
   if (wlans.length && deviceFilter === "all" && !deviceSearch) {
+    const disabled = wlans.filter(w => w.enabled === false).length;
     html += `<div class="card">
       <div class="card-hd">
-        <div class="card-title">${ICONS.wifi} Your Wi-Fi Networks (${wlans.length})</div>
+        <div class="card-title">${ICONS.wifi} Your Wi-Fi Networks (${wlans.length - disabled} active${disabled ? `, ${disabled} disabled` : ""})</div>
         <span class="small">${state.report?.unifi_posture?.neighbor_aps || 0} neighboring Wi-Fi routers nearby</span>
       </div>
       <div class="wifi-grid">
@@ -4518,19 +4556,19 @@ function renderDevices() {
     </div>`;
   }
 
-  // Internet Port Forwards
-  const wanFlows = (vm.wan_flows || []).filter(f => f.kind === "forward");
+  // List all publications so expected and overridden access stays inspectable.
   if (wanFlows.length && (deviceFilter === "all" || deviceFilter === "wan")) {
     html += `<div class="card">
       <div class="card-hd">
-        <div class="card-title">${ICONS.globe} Open Doors to the Internet (${wanFlows.length})</div>
-        <span class="small">Traffic from outside your home forwarded by your router</span>
+        <div class="card-title">${ICONS.globe} Open Doors to the Internet (${wanFlows.length} total)</div>
+        <span class="small">Port forwards and inbound firewall rules</span>
       </div>`;
     for (const f of wanFlows) {
-      const target = f.target_id || vm.gateway_id || "";
+      const target = f.kind === "firewall" ? f.id : f.target_id || vm.gateway_id || "";
+      const expectedLabel = {"vpn-entrypoint": "VPN", "expected-p2p": "Normal P2P"}[f.class] || "Expected";
       html += `<div class="story-item" ${target ? `data-entity-id="${esc(target)}"` : ""}>
         <div class="story-item-l">
-          <div class="story-item-name">${esc(f.rule_name)} <span class="tag ${f.expected ? "neutral" : humanStateTone(f.severity)}">${f.expected ? "Normal P2P" : "Review"}</span></div>
+          <div class="story-item-name">${esc(f.rule_name)} ${f.override?.status === "active" ? "" : blastTag(f.expected ? "neutral" : humanStateTone(f.severity), f.expected ? expectedLabel : "Review")} ${riskStatusTag(f.override)}</div>
           <div class="story-item-sub">Sends internet traffic to <strong>${esc(f.target_name || f.target_ip)}</strong> · <span class="mono">${esc(f.label)}</span></div>
         </div>
         <div class="story-item-r"><span class="go-arrow">Inspect →</span></div>
@@ -4570,10 +4608,12 @@ function renderDeviceRow(vm, ent) {
   for (const svc of (ent.services || [])) {
     if (svc.exposed) {
       const chip = humanServiceChip(svc);
-      if (seenExposedLabels.has(chip)) continue;
-      seenExposedLabels.add(chip);
-      pills.push(`<span class="tag ${humanStateTone(svc.severity)}">${esc(chip)}</span>`);
-    } else if (svc.reachable === "wan" || svc.reachable === "wan-restricted" || svc.reachable === "wan-cgnat" || svc.reachable === "wan-unknown") {
+      if (!seenExposedLabels.has(chip)) {
+        seenExposedLabels.add(chip);
+        pills.push(`<span class="tag ${humanStateTone(svc.severity)}">${esc(chip)}</span>`);
+      }
+    }
+    if (svc.reachable === "wan" || svc.reachable === "wan-restricted" || svc.reachable === "wan-cgnat" || svc.reachable === "wan-unknown") {
       const colonIdx = (svc.label || "").indexOf(":");
       const labelPortPart = colonIdx >= 0 ? svc.label.slice(colonIdx + 1).trim().split(/\s+/)[0] : "";
       const portDisp = /^\d+-\d+$/.test(labelPortPart) ? labelPortPart : String(svc.port);
@@ -4642,7 +4682,9 @@ function siteLogKind(lg) {
 function activityRows() {
   const logs = [];
   const seen = new Set();
+  const liveWithoutID = new Set();
   const blocks = new Map();
+  const signature = row => JSON.stringify([row.type, row.time, row.ip || "", row.dst_ip || "", row.summary]);
 
   function addBlock(row, feed) {
     const source = (row.ip ? (canonicalLogIP(row.ip) || row.ip) : "") || row.host || row.summary?.match(/^(.+?) was blocked from accessing /i)?.[1] || "";
@@ -4672,8 +4714,11 @@ function activityRows() {
       addBlock(row, "live");
       continue;
     }
+    const key = ev.log_id || signature(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!ev.log_id) liveWithoutID.add(key);
     logs.push(row);
-    seen.add(ev.summary);
   }
   const logIDs = new Set();
   for (const lg of (state.report?.unifi_posture?.recent_logs || [])) {
@@ -4682,14 +4727,19 @@ function activityRows() {
     const kind = siteLogKind(lg);
     let type = kind;
     if (kind === "controller_security") type = "controller_log";
-    if (!kind) type = /vpn/i.test(lg.event) ? "vpn_connected" : "controller_log";
+    if (!kind) type = /DHCP|LOOP/.test(lg.event) ? "network_alert" : /vpn/i.test(lg.event) ? "vpn_connected" : "controller_log";
     const row = { time: lg.timestamp, severity: lg.severity || "info", type, summary: lg.message || lg.title || lg.event,
       host: lg.src_host, ip: lg.src_ip, dst_ip: lg.dst_ip, policy: lg.policy };
     if (kind === "scanner_ips_blocked") {
       row.summary = `Router IPS blocked a UniBlue scan probe from ${lg.src_ip} to ${lg.dst_ip || "an unreported destination"}: ${row.summary}`;
     }
     if (kind === "firewall_block" || kind === "scanner_ips_blocked") addBlock(row, "controller");
-    else if (!seen.has(row.summary)) logs.push(row);
+    else {
+      const key = lg.id || signature(row);
+      if (seen.has(key) || liveWithoutID.delete(signature(row))) continue;
+      seen.add(key);
+      logs.push(row);
+    }
   }
   for (const { latest, count } of blocks.values()) {
     logs.push({ ...latest, count, severity: "info" });
@@ -4700,14 +4750,18 @@ function activityRows() {
 function renderActivity() {
   const vm = state.view || { entities: {} };
   const logs = activityRows();
-  const filtered = logs.filter(ev => {
+  const groups = new Map([["threats", []], ["ports", []], ["clients", []], ["admin", []], ["logs", []]]);
+  for (const ev of logs) {
     const t = ev.type.toLowerCase();
-    if (activityFilter === "threats") return t.includes("threat") || t.includes("honeypot") || t.includes("evil") || t.includes("tamper") || t.includes("surge") || t.includes("spike") || t.includes("finding");
-    if (activityFilter === "ports") return t.startsWith("port_");
-    if (activityFilter === "clients") return t.startsWith("client_") || t.startsWith("vpn_") || t.includes("host_scan");
-    if (activityFilter === "admin") return t.includes("admin") || t.includes("policy") || t.includes("config") || t.includes("wan_");
-    return true;
-  });
+    let group = "logs";
+    if (/threat|honeypot|evil|tamper|surge|spike|finding|network_alert/.test(t)) group = "threats";
+    else if (t.startsWith("port_")) group = "ports";
+    else if (/^(client_|vpn_|host_scan)/.test(t)) group = "clients";
+    else if (/admin|policy|config|^wan_|^override_/.test(t)) group = "admin";
+    groups.get(group).push(ev);
+  }
+  groups.set("all", logs);
+  const filtered = groups.get(activityFilter) || logs;
 
   const entByIP = {};
   for (const e of Object.values(vm.entities || {})) {
@@ -4722,8 +4776,8 @@ function renderActivity() {
   const actHTML = `
     <div class="bar">
       <div class="seg" style="flex-wrap:wrap">
-        ${[["all", "Everything (" + logs.length + ")"], ["threats", "Security alerts"], ["ports", "Cables"], ["clients", "Devices & VPN"], ["admin", "Settings"]].map(([k, lbl]) =>
-          `<button class="seg-b ${activityFilter === k ? "active" : ""}" data-action="activity-filter" data-filter="${k}">${lbl}</button>`
+        ${[["all", "Everything"], ["threats", "Security alerts"], ["ports", "Cables"], ["clients", "Devices & VPN"], ["admin", "Settings"], ["logs", "Blocks &amp; Logs"]].map(([k, lbl]) =>
+          `<button class="seg-b ${activityFilter === k ? "active" : ""}" data-action="activity-filter" data-filter="${k}">${lbl} (${groups.get(k).length})</button>`
         ).join("")}
       </div>
       <span class="small">Live updates + past 24 hours from your router</span>
@@ -4753,7 +4807,19 @@ function renderActivity() {
 /* ============================================================================
    TAB 6: OVERRIDES
    ============================================================================ */
-const emptyOverrideCounts = {total: 0, risks: 0, accepted: 0, false_positive: 0, drifted: 0, physical_locations: 0, probe_opt_outs: 0, asset_tiers: 0, from_ui: 0, from_config: 0};
+const emptyOverrideCounts = {total: 0, risks: 0, accepted: 0, false_positive: 0, drifted: 0, inactive: 0, physical_locations: 0, probe_opt_outs: 0, asset_tiers: 0, from_ui: 0, from_config: 0};
+
+function overrideStatuses(ov) {
+  const c = ov?.counts || emptyOverrideCounts;
+  const pending = (ov?.risks || []).filter(r => r.status === "pending").length;
+  return {active: c.total - (c.drifted || 0) - (c.inactive || 0) - pending, pending};
+}
+
+function overrideStatusText(ov) {
+  const c = ov?.counts || emptyOverrideCounts;
+  const {active, pending} = overrideStatuses(ov);
+  return `${active} active · ${c.drifted || 0} drifted · ${c.inactive || 0} inactive${pending ? ` · ${pending} pending` : ""}`;
+}
 
 function isIndividualOverrideActionID(id) {
   return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags):.+/.test(id);
@@ -4844,16 +4910,17 @@ function findingTitle(reason, title) {
 function cveOverrideRef(ent, summary, idx) {
   if (!ent || !summary) return null;
   const cveReasons = (ent.reasons || []).filter(r => r.kind === "cve");
-  const byTitle = cveReasons.find(r => r.ref === (summary.top_cves || []).join(", ") && r.title?.includes(summary.product.label))
+  const reason = cveReasons.find(r => r.id === `cve-exact:${ent.id}/${idx}`)
+    || cveReasons.find(r => r.ref === (summary.top_cves || []).join(", ") && r.title?.includes(summary.product.label))
     || cveReasons[idx];
-  if (byTitle?.action_id) {
+  if (reason?.action_id) {
     return {
-      action_id: byTitle.action_id,
-      override_id: byTitle.override_id,
-      disposition: byTitle.override_disposition,
-      status: byTitle.override_status,
-      source: byTitle.override_source,
-      drift_reasons: byTitle.drift_reasons
+      action_id: reason.action_id,
+      override_id: reason.override_id,
+      disposition: reason.override_disposition,
+      status: reason.override_status,
+      source: reason.override_source,
+      drift_reasons: reason.drift_reasons
     };
   }
   return ent.cve_overrides?.[summary.product.label] || null;
@@ -4971,7 +5038,7 @@ function overrideRuleCard(vm, category, r) {
       kind = blastTag("info", "Physical Location");
       headline = r.port ? name + " - " + (r.port_label || "Port " + r.port) : name;
       const auto = {indoor: "Indoor", outdoor: "Outdoor"};
-      scope = blastTag("neutral", "Auto: " + (auto[r.auto_location] || "Unknown")) + blastTag("blue", "Override: " + (r.location === "indoor" ? "Indoor (Secure)" : "Outdoor (External)"));
+      scope = blastTag("neutral", "Auto: " + (auto[r.auto_location] || "Unknown")) + blastTag("blue", "Override: " + (r.location === "indoor" ? "Indoor" : "Outdoor"));
       note = r.location === "indoor"
         ? "<strong>Physical tradeoff:</strong> UniBlue treats this hardware as secure indoors. Outdoor cable alerts can be silenced even if someone can reach the cable from outside."
         : "<strong>Physical tradeoff:</strong> UniBlue treats this hardware as reachable from outside and evaluates it for exposed cable risks.";
@@ -5003,7 +5070,7 @@ function overrideRuleCard(vm, category, r) {
   return `<article class="ov-rule-card${fromConfig ? " from-config" : ""}${drifted ? " ov-drifted" : ""}">
     <div class="ov-rule-body"><div class="ov-rule-head"><div class="ov-head-tags">${kind}
       ${fromConfig ? blastTag("neutral", "config.yaml · read-only") : blastTag("blue", "UI override")}
-      ${drifted ? blastTag("crit", "Drifted · Re-alerting") : r.status === "inactive" ? blastTag("neutral", "Inactive") : ""}</div>
+      ${drifted ? blastTag("crit", "Drifted · Re-alerting") : r.status === "inactive" ? blastTag("neutral", "Inactive") : r.status === "pending" ? blastTag("neutral", "Pending scan") : ""}</div>
       ${r.created_at ? `<time class="small mono" datetime="${esc(r.created_at)}">${esc(r.created_at.slice(0, 10))}</time>` : ""}</div>
       <h2 title="${esc(r.id || headline)}">${esc(headline)}</h2>
       ${scope ? `<div class="ov-rule-scope">${scope}</div>` : ""}
@@ -5020,29 +5087,41 @@ function renderOverridesTab() {
   const c = ov.counts || emptyOverrideCounts;
   const segments = (action, selected, options) => options.map(([key, label]) =>
     `<button id="${action}-${key.replace(/[^a-z0-9_-]/gi, "-")}" class="seg-b${key === selected ? " active" : ""}" data-action="${action}" data-value="${key}" aria-pressed="${key === selected}">${esc(label)}</button>`).join("");
-  const categories = [["all", `All (${c.total})`], ["risk", `Risks (${c.risks})`], ["location", `Locations (${c.physical_locations})`], ["probe", `Probe Opt-Outs (${c.probe_opt_outs})`], ["tier", `Asset Tiers (${c.asset_tiers})`]];
-  const sources = [["all", "All sources"], ["ui", `UI (${c.from_ui})`], ["config.yaml", `config.yaml (${c.from_config})`]];
+  const categoryCounts = {all: 0, risk: 0, location: 0, probe: 0, tier: 0};
+  const sourceCounts = {all: 0, ui: 0, "config.yaml": 0};
+  const {active, pending} = overrideStatuses(ov);
   const query = ovSearch.trim().toLowerCase();
-  const statusOrder = {drifted: 0, active: 1, inactive: 2};
+  const statusOrder = {drifted: 0, active: 1, pending: 2, inactive: 3};
   const risks = (ov.risks || []).slice().sort((a, b) => statusOrder[a.status] - statusOrder[b.status]);
   const cards = [];
   for (const [category, rules] of [["risk", risks], ["location", ov.physical_locations], ["probe", ov.probe_opt_outs], ["tier", ov.asset_tiers]]) {
-    if (ovCategoryFilter !== "all" && ovCategoryFilter !== category) continue;
+    const categoryMatches = ovCategoryFilter === "all" || ovCategoryFilter === category;
     for (const r of rules || []) {
-      if (ovSourceFilter !== "all" && ovSourceFilter !== r.source) continue;
+      const sourceMatches = ovSourceFilter === "all" || ovSourceFilter === r.source;
       if (query) {
         const terms = [r.device_name, r.device, r.host, r.ip, r.port, r.port_label, r.rule_id, r.title, r.id, r.reason, r.location, r.tier,
           r.mode, r.source, r.status, r.disposition?.replace("-", " "), ...(r.drift_reasons || []), r.transport && r.transport + "/" + r.port];
         if (!terms.join(" ").toLowerCase().includes(query)) continue;
       }
-      cards.push(overrideRuleCard(vm, category, r));
+      if (sourceMatches) {
+        categoryCounts.all++;
+        categoryCounts[category]++;
+      }
+      if (categoryMatches) {
+        sourceCounts.all++;
+        sourceCounts[r.source]++;
+      }
+      if (sourceMatches && categoryMatches) cards.push(overrideRuleCard(vm, category, r));
     }
   }
-  const empty = c.total ? "No active overrides match the current filter." : "No overrides are active. To override an individual risk, open Checkup → Top Priorities. Inspect a device in its drawer for the affected ports and findings.";
+  const counted = (labels, counts) => Object.entries(labels).map(([key, label]) => [key, `${label} (${counts[key]})`]);
+  const categories = counted({all: "All", risk: "Risks", location: "Locations", probe: "Probe Opt-Outs", tier: "Asset Tiers"}, categoryCounts);
+  const sources = counted({all: "All sources", ui: "UI", "config.yaml": "config.yaml"}, sourceCounts);
+  const empty = c.total ? "No overrides match the current filter." : "No overrides are active. To override an individual risk, open Checkup → Top Priorities. Inspect a device in its drawer for the affected ports and findings.";
   patchContainerHTML(document.getElementById("view-overrides"), `
     <div class="ov-page-hero"><div><h1 class="ov-page-title">Overrides &amp; Accepted Risks</h1>
       <p class="ov-page-sub">Every exception stays visible, individually scoped, and 1-click reversible. UI changes save to the <span class="mono">.overrides.json</span> sidecar alongside <span class="mono">uniblue-state.json</span>; <span class="mono">config.yaml</span> entries appear read-only.</p></div>
-      <div class="ov-page-actions"><span class="tag blue">${c.total} Active</span>${c.drifted ? blastTag("crit", c.drifted + " Drifted") : ""}
+      <div class="ov-page-actions"><span class="tag blue">${active ? active + " Active" : c.total + " Saved"}</span>${c.inactive ? blastTag("neutral", c.inactive + " Inactive") : ""}${pending ? blastTag("neutral", pending + " Pending") : ""}${c.drifted ? blastTag("crit", c.drifted + " Drifted") : ""}
         <span class="tag neutral">${c.from_ui} UI override${c.from_ui === 1 ? "" : "s"}</span><span class="tag neutral">${c.from_config} config.yaml</span>
         <button class="btn sm" data-action="ov-export-yaml">Export YAML</button></div></div>
     <div class="ov-toolbar"><div class="ov-toolbar-l"><div class="seg" role="group" aria-label="Filter by override category">${segments("ov-category", ovCategoryFilter, categories)}</div>
@@ -5299,7 +5378,13 @@ async function mutateOverride(path, body, summary) {
 /* ============================================================================
    SLIDE-OVER INSPECTOR DRAWER (Human First + Collapsible Technical Details)
    ========================================================================== */
-function plainSummaryForEntity(vm, ent) {
+function advisoryCounts(summaries, possible = false) {
+  const products = new Set(summaries.map(s => JSON.stringify([s.product.label, s.product.version])));
+  const total = summaries.reduce((n, s) => n + s.total_cves, 0);
+  return `${products.size} product${products.size === 1 ? "" : "s"} · ${total} ${possible ? "possible " : ""}CVE${total === 1 ? "" : "s"}`;
+}
+
+function plainSummaryForEntity(vm, ent, ports = portsForRow(vm, vm.physical?.find(row => row.device_id === ent.id))) {
   if (ent.kind === "port") {
     const peers = peerNamesForPort(vm, ent);
     const where = ent.port_zone === "external_uplink"
@@ -5310,6 +5395,9 @@ function plainSummaryForEntity(vm, ent) {
       : (ent.port_state === "disabled" ? " Currently turned off." : " Nothing is plugged in right now.");
     return where + conn;
   }
+  const activeReasons = (ent.reasons || []).filter(r => r.override_status !== "active");
+  const warnings = activeReasons.filter(r => r.kind !== "cve").length;
+  const count = warnings + (ent.exact_cve_count || 0);
   if (ent.kind === "host") {
     if (ent.skipped && ent.state === "unknown") {
       return `Active probing was skipped for <strong>${esc(ent.label)}</strong>${ent.skip_reason ? ` (${esc(ent.skip_reason)})` : ""}.`;
@@ -5317,15 +5405,17 @@ function plainSummaryForEntity(vm, ent) {
     if (ent.state === "unknown") {
       return `UniBlue hasn't finished checking <strong>${esc(ent.label)}</strong> yet. Once scanned, any open services or outdated software will appear right here.`;
     }
+    if (ent.state === "review") {
+      return `<strong>${esc(ent.label)}</strong> has ${count} item${count === 1 ? "" : "s"} worth checking below.`;
+    }
     if (ent.is_bmc) {
       return `This is a server's built-in <strong>hardware remote control (BMC)</strong>. It gives direct power, BIOS, and virtual keyboard access even when the server is off; keep it isolated from everyday devices.`;
     }
     if (ent.state === "exposed") {
       const bits = [];
       if (ent.exact_cve_count) bits.push(`${ent.exact_cve_count} known security bug${ent.exact_cve_count === 1 ? "" : "s"} in its software`);
-      const nonCVE = (ent.reasons || []).filter(r => r.kind !== "cve").length;
-      if (nonCVE) bits.push(`${nonCVE} configuration or protocol warning${nonCVE === 1 ? "" : "s"}`);
-      return `<strong>${esc(ent.label)}</strong> has ${bits.join(" and ")}. Follow the steps below to resolve ${bits.length > 1 ? "them" : "it"}.`;
+      if (warnings) bits.push(`${warnings} configuration or protocol warning${warnings === 1 ? "" : "s"}`);
+      return `<strong>${esc(ent.label)}</strong> has ${bits.join(" and ")}. Follow the steps below to resolve ${count > 1 ? "them" : "it"}.`;
     }
     return `<strong>${esc(ent.label)}</strong> looks healthy. We checked its open services and software versions and found no active problems.`;
   }
@@ -5334,16 +5424,19 @@ function plainSummaryForEntity(vm, ent) {
     return `<strong>${esc(ent.label)}</strong> is a downstream device reported by ${parent ? `<strong>${esc(parent.label)}</strong>` : "its parent bridge/recorder"} (source: ${esc(ent.identity_source || "bridge inventory")}). Direct reachability from the reporting LAN is <strong>${esc(ent.direct_lan_reachability || "unknown")}</strong>.`;
   }
   if (ent.kind === "network") {
-    const count = (ent.reasons || []).length;
     return count
       ? `<strong>${esc(ent.label)}</strong> (${esc(ent.subtitle || "network")}) has ${count} isolation item${count === 1 ? "" : "s"} worth reviewing below.`
       : `<strong>${esc(ent.label)}</strong> (${esc(ent.subtitle || "network")}) matches its configured isolation policy.`;
   }
   if (ent.kind === "device") {
-    const count = (ent.reasons || []).length;
-    return count
-      ? `<strong>${esc(ent.label)}</strong> (${esc(ent.model || "UniFi device")}) has ${count} item${count === 1 ? "" : "s"} worth reviewing below.`
-      : `<strong>${esc(ent.label)}</strong> (${esc(ent.model || "UniFi device")}) is operating cleanly.`;
+    const problems = ports.filter(portNeedsAttention);
+    const subject = `<strong>${esc(ent.label)}</strong> (${esc(ent.model || "UniFi device")})`;
+    const summary = count ? `${subject} has ${count} item${count === 1 ? "" : "s"} worth reviewing below.` : subject;
+    if (problems.length) {
+      const links = problems.map(p => `<button class="btn sm" data-entity-id="${esc(p.id)}">Port #${esc(p.port_idx)}</button>`);
+      return `${summary}<div>${problems.length} of ${ports.length} port${ports.length === 1 ? "" : "s"} need${problems.length === 1 ? "s" : ""} attention.</div><div class="pills">${links.join("")}</div>`;
+    }
+    return count ? summary : subject + " is operating cleanly.";
   }
   return `Review this security rule below to make sure it matches what you want allowed on your network.`;
 }
@@ -5424,6 +5517,9 @@ function drawerRiskFooter(vm, ref, openAttrs) {
   const id = ref.override_id || ref.action_id;
   const drifted = ref.status === "drifted";
   let controls;
+  if (ref.status === "active" && !ref.override_id) {
+    return '<div class="fix-card-foot"><button class="btn sm ghost" data-action="open-overrides" data-ov-filter="risk">Review covering rules →</button></div>';
+  }
   if (drifted || ref.status === "active") {
     const path = "risks?" + new URLSearchParams({id});
     controls = overrideRuleControls(vm, "risk", ref.source, path, "Restore alert", drifted && id);
@@ -5459,7 +5555,7 @@ function locationSetting(vm, ent) {
   return {
     path: device && (!isPort || port > 0) ? "physical_locations?" + new URLSearchParams({device, port}) : "",
     current: hasDirect ? rule?.location || (ent.side === "outside" ? "outdoor" : "indoor") : "auto",
-    autoLabel: effectiveAuto === "outside" ? "Auto (Outside)" : "Auto (Inside)",
+    autoLabel: effectiveAuto === "outside" ? "Auto (Outdoor)" : "Auto (Indoor)",
     source, body: {device, port, reason: rule?.reason || "", device_name: parent?.label || ent.label, port_label: isPort ? ent.subtitle || ent.label : ""}
   };
 }
@@ -5580,7 +5676,7 @@ function drawerOverrideSection(vm, ent) {
     if (setting.current === "indoor") note = '<div class="ov-tradeoff"><strong>Indoor placement.</strong> UniBlue assumes this hardware is locked indoors and relaxes outdoor checks for unused open sockets and unrestricted trunks.</div>';
     if (setting.current === "outdoor") note = '<div class="ov-tradeoff"><strong>Outdoor placement.</strong> UniBlue applies stricter physical-perimeter checks for unused open sockets and unrestricted trunks.</div>';
     return `<div class="dsec"><div class="dsec-t">Physical Location Override</div>
-      ${drawerPicker(vm, setting, "Where is this hardware physically located?", "ov-set-location", [["indoor", "Indoor (Secure)"], ["outdoor", "Outdoor (External)"]], note)}</div>`;
+      ${drawerPicker(vm, setting, "Where is this hardware physically located?", "ov-set-location", [["indoor", "Indoor"], ["outdoor", "Outdoor"]], note)}</div>`;
   }
   if (ent.kind !== "host") return "";
   const tiers = [["crown", "Crown"], ["high", "High"], ["medium", "Medium"], ["low", "Low"], ["disposable", "Disposable"]];
@@ -5608,22 +5704,24 @@ function renderDrawer() {
   const hostAlerts = routerLogs.filter(al => al.type !== "scanner_ips_blocked");
   const hasOutboundAlert = hostAlerts.some(a => a.direction === "outbound" || a.type === "honeypot_hit");
   const alertOnlyHost = ent.kind === "host" && ent.state === "ok" && hostAlerts.length > 0;
-  const summaryTone = alertOnlyHost ? (hasOutboundAlert ? "crit" : "warn") : (tone === "unk" ? "blue" : tone);
+  const ports = ent.kind === "device" ? portsForRow(vm, vm.physical?.find(row => row.device_id === ent.id)) : [];
+  const checkPorts = ports.some(portNeedsAttention);
+  const summaryTone = alertOnlyHost ? (hasOutboundAlert ? "crit" : "warn") : (tone === "ok" && checkPorts ? "warn" : tone === "unk" ? "blue" : tone);
   const summaryText = alertOnlyHost
     ? (hasOutboundAlert
       ? `<strong>${esc(ent.label)}</strong> has no open-port vulnerabilities, but your UniFi router blocked <strong>${hostAlerts.length} security alert${hostAlerts.length === 1 ? "" : "s"} originating from this device</strong> in the last 24h. Review the alert${hostAlerts.length === 1 ? "" : "s"} below.`
       : `<strong>${esc(ent.label)}</strong> has no open-port vulnerabilities, and your UniFi router blocked <strong>${hostAlerts.length} inbound intrusion attempt${hostAlerts.length === 1 ? "" : "s"} targeting this device</strong> in the last 24h.`)
-    : plainSummaryForEntity(vm, ent);
+    : plainSummaryForEntity(vm, ent, ports);
 
   const hdHTML = `
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
       ${drawerStack.length > 1 ? `<button class="btn sm" data-action="pop-drawer">← Back</button>` : ""}
       ${alertOnlyHost
         ? `<span class="tag ${hasOutboundAlert ? "crit" : "warn"}">Router alert (${hostAlerts.length})</span><span class="tag neutral">Services clean</span>`
-        : `<span class="tag ${tone}">${esc(humanStateLabel(ent))}</span>`}
+        : (tone === "ok" && checkPorts ? blastTag("warn", "Check ports") : blastTag(tone, humanStateLabel(ent)))}
       ${!alertOnlyHost && hostAlerts.length ? `<span class="tag ${hasOutboundAlert ? "crit" : "warn"}">${hostAlerts.length} router alert${hostAlerts.length === 1 ? "" : "s"}</span>` : ""}
       ${ent.is_bmc ? `<span class="tag warn">Hardware Control</span>` : ""}
-      ${ent.side === "outside" ? `<span class="tag neutral">Outside House</span>` : ""}
+      ${ent.side === "outside" ? `<span class="tag neutral">Outdoor</span>` : ""}
       ${!isStaticMode && ent.kind === "host" && (ent.ip || (ent.ipv6 && ent.ipv6.length)) ? `<button class="btn sm" data-action="rescan" data-rescan-target="${esc(ent.mac || ent.ip || ent.ipv6[0])}">Recheck</button>` : ""}
     </div>
     <div style="font-size:19px;font-weight:800;letter-spacing:-.02em;line-height:1.2">${esc(ent.label)}</div>
@@ -5660,18 +5758,22 @@ function renderDrawer() {
     b += `</div>`;
   }
 
-  for (const al of routerLogs.filter(al => al.type === "scanner_ips_blocked")) {
+  const scannerHits = routerLogs.filter(al => al.type === "scanner_ips_blocked");
+  if (scannerHits.length) {
+    const al = scannerHits[0];
     b += `<div class="fix-card neutral">
-      <strong>UniBlue scan probe flagged by router IDS/IPS</strong>
+      <strong>UniBlue scan probe flagged by router IDS/IPS (${scannerHits.length}x)</strong>
       <span class="small">${esc(fmtTime(al.time))}</span>
-      <div class="small">Your gateway's IDS/IPS flagged UniBlue's LAN probe from ${esc(al.src_ip)}${al.dst_ip ? " to " + esc(al.dst_ip) : ""}.</div>
+      <div class="small">Latest probe from ${esc(al.src_ip)}${al.dst_ip ? " to " + esc(al.dst_ip) : ""}.</div>
       <div class="small">${esc(al.message)}</div>
     </div>`;
   }
 
   // 1. Known Software Security Bugs (Exact CVEs, always prominently at the top)
   if (ent.exact_cves && ent.exact_cves.length) {
-    b += `<div class="dsec"><div class="dsec-t">Software Updates Needed (${esc(ent.exact_cve_count)} known bug${ent.exact_cve_count === 1 ? "" : "s"})</div>`;
+    const overridden = ent.exact_cves.filter((s, i) => cveOverrideRef(ent, s, i)?.status === "active").length;
+    const counts = overridden ? `${ent.exact_cves.length - overridden} · ${overridden} overridden` : advisoryCounts(ent.exact_cves);
+    b += `<div class="dsec"><div class="dsec-t">Software Updates Needed (${counts})</div>`;
     for (const [cveIdx, s] of ent.exact_cves.entries()) {
       const ref = cveOverrideRef(ent, s, cveIdx);
       const tone = humanStateTone(s.max_severity);
@@ -5699,7 +5801,8 @@ function renderDrawer() {
   // 2. Plain-English Findings & Fix Steps
   const nonCVE = (ent.reasons || []).filter(r => r.kind !== "cve");
   if (nonCVE.length) {
-    b += `<div class="dsec"><div class="dsec-t">What Needs Attention (${nonCVE.length})</div>`;
+    const active = nonCVE.filter(r => r.override_status !== "active").length;
+    b += `<div class="dsec"><div class="dsec-t">Findings (${active} open${active < nonCVE.length ? ` · ${nonCVE.length - active} overridden` : ""})</div>`;
     for (const [idx, r] of nonCVE.entries()) {
       const hr = humanReason(r, ent);
       const rTone = r.state === "exposed" ? humanStateTone(r.severity) : "warn";
@@ -5709,7 +5812,7 @@ function renderDrawer() {
       b += `<div class="fix-card ${ref.status === "active" ? "ov-accepted" : esc(rTone)}">
         <div class="ov-card-hd">
           <strong style="font-size:14.5px">${esc(findingTitle(r, hr.title))}</strong>
-          <div class="ov-head-tags">${blastTag(rTone, r.severity === "critical" ? "Urgent" : (r.state === "review" ? "Review" : "Fix"))}
+          <div class="ov-head-tags">${ref.status === "active" ? "" : blastTag(rTone, r.severity === "critical" ? "Urgent" : (r.state === "review" ? "Review" : "Fix"))}
             ${riskStatusTag(ref)}</div>
         </div>
         ${hr.why ? `<div class="small" style="margin-top:6px;color:var(--text-2)">${esc(hr.why)}</div>` : ""}
@@ -5778,7 +5881,7 @@ function renderDrawer() {
     b += `<div class="kv"><div class="k">Link State</div><div class="v">${esc(ent.port_state)} ${fmtSpeed(ent.speed)}</div></div>
       <div class="kv"><div class="k">Native VLAN</div><div class="v">${esc(ent.native_vlan || "-")}</div></div>
       <div class="kv"><div class="k">Tagged VLANs</div><div class="v mono">${esc(ent.tagged_policy || "-")}</div></div>
-      <div class="kv"><div class="k">MAC Security</div><div class="v">${ent.port_security_unknown ? "Unknown" : ent.port_security ? "Enabled" : "Off"} (${ent.mac_table_count || 0} MACs)</div></div>
+      <div class="kv"><div class="k">MAC Security</div><div class="v">${ent.port_security_unknown ? "Unknown" : ent.port_security ? "Enabled" : "Off"} (${!ent.mac_table_count && ent.peer_ids?.length ? "MAC count unavailable" : (ent.mac_table_count || 0) + (ent.mac_table_count === 1 ? " MAC" : " MACs")})</div></div>
       <div class="kv"><div class="k">Port Isolation</div><div class="v">${ent.port_isolation_unknown ? "Unknown" : (ent.port_isolation ? "Enabled" : "Off")}</div></div>
       <div class="kv"><div class="k">PoE Power</div><div class="v mono">${ent.poe_enabled ? "⚡ " + esc(ent.poe_power || "ON") + "W" : "Off"}</div></div>
       <div class="kv"><div class="k">STP State</div><div class="v mono">${esc(ent.stp_state || "-")}</div></div>`;
@@ -5831,7 +5934,7 @@ function renderDrawer() {
   }
 
   if (ent.potential_cves && ent.potential_cves.length) {
-    b += `<div class="dsec-t" style="margin-top:8px">Unverified Patch Advisories (${ent.potential_cves.length})</div>`;
+    b += `<div class="dsec-t" style="margin-top:8px">Unverified Patch Advisories (${advisoryCounts(ent.potential_cves, true)})</div>`;
     for (const s of ent.potential_cves) {
       const product = [s.product.label, s.product.version, s.client_only && "(client tools)"].filter(Boolean).join(" ");
       const guidance = [];
@@ -5898,6 +6001,7 @@ function renderIsolationPanelDrawer(vm, filter) {
     { key: "blocked-ok", label: `Blocked (${iso.blocked_ok_count || 0})` },
     { key: "unknown", label: `Unknown (${iso.unknown_count || 0})` }
   ];
+  if (iso.broken_dep_count) filters.push({key: "broken-dependency", label: `Broken (${iso.broken_dep_count})`});
   let b = `<div class="pills" style="margin-bottom:14px">
     ${filters.map(f => `<button class="btn sm ${filter === f.key ? "primary" : ""}" data-panel-id="panel:isolation:${f.key}">${esc(f.label)}</button>`).join("")}
   </div>`;
@@ -5967,17 +6071,22 @@ function renderCoveragePanelDrawer(vm) {
     ["Owner-declared", "Supplied via passive/config feed", byS["owner-declared"] || 0, "ok"],
     ["Advertised (mDNS/UPnP)", "Announced locally, not actively verified", byS["advertised-service"] || 0, "blue"],
     ["Encrypted TLS (app unknown)", "TLS verified; inner app kept unknown", byS["tls-unknown-app"] || 0, "neutral"],
-    ["Connect-only sink ports", "TCP verified; application probes skipped", sc.connect_only_ports || 0, "neutral"],
     ["Open port (app unknown)", "Port responded without protocol match", byS["candidate-port"] || 0, "warn"]
   ];
+  if (byS.unknown) stateRows.push(["Unknown", "Evidence type unavailable", byS.unknown, "neutral"]);
   b += `<div class="dsec"><div class="dsec-t">Local Endpoint Evidence</div><div class="card"><div class="checklist">
     ${stateRows.map(([n, h, v, tone]) => `<div class="chk-row"><div class="chk-l"><span class="chk-dot ${tone}"></span><div><div class="chk-name">${esc(n)}</div><div class="chk-hint">${esc(h)}</div></div></div><div class="chk-val ${tone}">${v}</div></div>`).join("")}
   </div></div></div>`;
 
+  if (sc.connect_only_ports || sc.probe_opt_out_ports) {
+    b += `<div class="summary-box blue"><strong>Probe restrictions</strong><div>Connect-only sink ports: ${sc.connect_only_ports || 0}</div>
+      <div>Probe opt-out listeners: ${sc.probe_opt_out_ports || 0}</div><div class="small">These counts describe probe behavior and are separate from endpoint totals.</div></div>`;
+  }
   b += `<details class="tech" data-details-key="coverage-tech"><summary>Technical breakdown (transports &amp; Nerva plugins)</summary><div class="tech-body"><div class="kv-grid">
     <div class="kv"><div class="k">TCP Endpoints</div><div class="v mono">${byT.tcp || 0}</div></div>
     <div class="kv"><div class="k">UDP Endpoints</div><div class="v mono">${byT.udp || 0}</div></div>
     <div class="kv"><div class="k">IPv4 / IPv6</div><div class="v mono">${byF.ipv4 || 0} / ${byF.ipv6 || 0}</div></div>
+    ${byF.dual ? `<div class="kv"><div class="k">Dual-stack Endpoints</div><div class="v mono">${byF.dual}</div></div>` : ""}
     <div class="kv"><div class="k">Pinned Recognizers</div><div class="v mono">${sc.pinned_nerva_tcp_capable || 0} TCP/TLS · ${sc.pinned_nerva_udp_only || 0} UDP</div></div>
   </div></div></details>`;
 

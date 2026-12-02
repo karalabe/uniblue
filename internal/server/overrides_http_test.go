@@ -444,7 +444,7 @@ func TestOverridesBeforeFirstScan(t *testing.T) {
 		t.Fatalf("expected one risk with an omitted reason: %+v", wire.Risks)
 	}
 	overrideRequest(t, h, "PUT", "overrides/risks", `{"id":"act:wan-pf:offline","reason":"Retain assessment"}`, 200, &view)
-	if len(view.Risks) != 1 || view.Risks[0].Status != "inactive" || view.Risks[0].EffectiveBaseline != nil || view.Risks[0].DeviceName != "Offline host" || view.Risks[0].Title != "Review publication" || view.Counts.Inactive != 1 {
+	if len(view.Risks) != 1 || view.Risks[0].Status != "pending" || view.Risks[0].EffectiveBaseline != nil || view.Risks[0].DeviceName != "Offline host" || view.Risks[0].Title != "Review publication" || view.Counts.Inactive != 0 {
 		t.Fatal("offline edit lost its audit trail or acquired a baseline")
 	}
 }

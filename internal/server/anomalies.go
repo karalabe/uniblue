@@ -340,6 +340,8 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 		ev = snap.SiteLog(ev)
 		live := LiveEvent{
 			Time:     ev.Timestamp,
+			LogID:    ev.ID,
+			DstIP:    ev.DstIP,
 			Type:     ev.LogKind(),
 			Severity: firstStr(ev.Severity, "info"),
 			Host:     firstStr(ev.Device, ev.Admin, ev.SrcIP),
@@ -351,7 +353,6 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 			live.Severity = firstStr(ev.Severity, "high")
 		case "scanner_ips_blocked":
 			live.Host = firstStr(ev.SrcHost, ev.SrcIP)
-			live.DstIP = ev.DstIP
 			live.Summary = fmt.Sprintf("Router IPS blocked a UniBlue scan probe from %s to %s: %s",
 				ev.SrcIP, firstStr(ev.DstIP, "an unreported destination"), live.Summary)
 		case "firewall_block":

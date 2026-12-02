@@ -9,6 +9,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/karalabe/uniblue/internal/classify"
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/cve"
+	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/topology"
@@ -638,6 +640,41 @@ func TestUnusedPortsCountedOnceWithoutDoubleCounting(t *testing.T) {
 	if pm.Census.ExposedCount != 1 {
 		t.Fatalf("expected Census.ExposedCount=1 for single switch unused-ports rollup, got %d", pm.Census.ExposedCount)
 	}
+	t.Run("dashboard", func(t *testing.T) {
+		payload, err := json.Marshal(pm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runDashboardScript(t, "const vm = "+string(payload)+";"+`
+state = {view: vm};
+const page = () => { renderCheckup(); return document.getElementById("view-checkup").innerHTML; };
+assert.match(page(), /1 thing worth tightening up/);
+assert.match(page(), /1 cable or port alert</);
+assert.match(page(), /Indoor Switch Port Alerts \(1\)/);
+assert.match(page(), /2 unused ports left enabled/);
+assert.equal(physicalSocketAlerts(vm).length, 2);
+const port = vm.entities[vm.physical[0].port_ids[0]];
+port.side = "outside";
+assert.match(page(), /Cables Going Outside Your House \(1\)/);
+assert.doesNotMatch(page(), /Indoor Switch Port Alerts/);
+port.reasons[0].override_status = "active";
+assert.match(page(), /Indoor Switch Port Alerts \(1\)/);
+assert.doesNotMatch(page(), /Cables Going Outside Your House/);`)
+	})
+
+	// The controller names the first jack in the aggregate. Accepting that
+	// jack must leave its sibling and the switch's queue entry actionable.
+	merged := overrides.Merged{Risks: []overrides.RiskOverride{{
+		ID: overrides.FindingActionID(report.Findings[0], snap), Disposition: overrides.DispositionAccept, Source: overrides.SourceUI,
+	}}}
+	eval := overrides.EvaluateRisks(overrides.EvaluateInput{Snapshot: snap, Report: report, Merged: merged})
+	AttachOverrides(pm, snap, config.NetworkConfig{}, nil, merged, eval, true)
+	if pm.Entities[portEntityID(snap.Devices[0].MAC, 5)].State != VerdictOK ||
+		pm.Entities[portEntityID(snap.Devices[0].MAC, 6)].State != VerdictExposed ||
+		pm.Census.ExposedCount != 1 || len(pm.Queue) != 1 || !strings.Contains(pm.Queue[0].Sentence, "1 unused port left enabled") {
+		t.Fatalf("single jack override covered a sibling: census %+v, queue %+v", pm.Census, pm.Queue)
+	}
+
 }
 
 // TestQueueSentenceReportsActualCheckFindingCount verifies that when a host has
@@ -833,12 +870,6 @@ func TestDashboardHTMLInvariants(t *testing.T) {
 		}
 	}
 
-	// Devices tab Security updates filter must count host entities with CVEs.
-	if !strings.Contains(html, "const hostCVECount = allHosts.filter(e => e.exact_cve_count > 0).length;") ||
-		!strings.Contains(html, "Security updates (${hostCVECount})") {
-		t.Fatal("index.html must count host entities for Devices tab Security updates filter")
-	}
-
 	// Indoor switch port alerts must stay separate from outdoor cable alerts,
 	// match reasons by reason_ref, and exclude secondary reasons from hero host counts.
 	for _, needle := range []string{"Indoor Switch Port Alerts", "function matchQueueReason(", "function hasPrimaryExposedReason(", "Unused indoor switch ports are still active"} {
@@ -911,19 +942,6 @@ func TestDashboardHTMLInvariants(t *testing.T) {
 	for _, needle := range []string{"EventSource.CLOSED", "scheduleSSEReconnect()", "sseDisconnected"} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("SSE reconnect handler missing %q", needle)
-		}
-	}
-
-	// Devices & Updates pillar must account for hosts exposed only via secondary
-	// linked reasons so Checkup never claims "All N look good" while Devices flags them.
-	for _, needle := range []string{
-		`const secondaryExposedHosts = hosts.filter(e => e.state === "exposed" && !hasPrimaryExposedReason(e));`,
-		`"1 needs review (linked alert)"`,
-		`need review (linked alerts)`,
-		`exposedHosts.length + exposedBMCs.length + secondaryExposedHosts.length`,
-	} {
-		if !strings.Contains(html, needle) {
-			t.Fatalf("index.html missing secondary-exposed Devices pillar marker %q", needle)
 		}
 	}
 
@@ -1642,4 +1660,318 @@ func TestFindingSubjectEntityIDResolvesNonHostEntities(t *testing.T) {
 			t.Errorf("%s: findingSubjectEntityID = %q, want %q", tc.name, got, tc.want)
 		}
 	}
+}
+
+// TestPostOverridePosture follows a single assessment through suppression,
+// drift and restore, including the counts and drilldowns published with it.
+func TestPostOverridePosture(t *testing.T) {
+	now := time.Now().UTC()
+	cl := unifi.Client{MAC: "02:00:00:00:00:10", IP: "192.0.2.10", IPv6: []string{"2001:db8::10"}, Name: "Files", NetworkName: "Office"}
+	sw := unifi.Device{MAC: "02:00:00:00:00:01", Name: "Switch", Type: "usw"}
+	port := unifi.PortForward{ID: "files", Enabled: true, Proto: "tcp", FwdIP: cl.IP, FwdPort: "443", DstPort: "443"}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}, Devices: []unifi.Device{sw}, PortForwards: []unifi.PortForward{port}}
+	check := checks.Finding{CheckID: "UB-0009", Title: "Old TLS", EffectiveSeverity: checks.SeverityHigh, Client: cl, Port: 443}
+	jack := checks.Finding{CheckID: "UB-UNIFI-PORT-EXT-UNRESTRICTED", Title: "Unrestricted cable", Client: unifi.Client{MAC: sw.MAC}, Port: 2, EffectiveSeverity: checks.SeverityHigh}
+	forward := checks.Finding{CheckID: "UB-UNIFI-PORTFWD", Property: "portfwd:files", Client: cl, Port: 443, EffectiveSeverity: checks.SeverityHigh}
+	report := risk.Report{
+		Findings:    []checks.Finding{check, jack, forward},
+		SwitchPorts: []risk.SwitchDeviceView{{MAC: sw.MAC, Name: sw.Name, Ports: []risk.SwitchPortView{{PortIdx: 2, Zone: "external", State: "active"}}}},
+		WANSurface:  []risk.ExposureAssessment{{Forward: port, Client: cl, Severity: checks.SeverityHigh}},
+	}
+	product := cve.Product{Label: "Example server", Version: "1", HostIP: cl.IP}
+	match := cve.Match{Product: product, Confidence: cve.ConfidenceExact, Record: cve.Record{ID: "CVE-2026-1234", Severity: checks.SeverityCritical}}
+	exact := cve.ProductSummary{Product: product, Confidence: cve.ConfidenceExact, TopCVEs: []string{match.Record.ID}, TotalCVEs: 1, MaxSeverity: checks.SeverityCritical}
+	v6 := exact
+	v6.Product.HostIP = cl.IPv6[0]
+	potential := []cve.ProductSummary{exact, v6}
+	for i := range potential {
+		potential[i].ClientOnly, potential[i].TotalCVEs = true, 2
+	}
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, []ClientView{{Client: cl, LastScannedAt: &now}}, []cve.ProductSummary{exact, v6}, potential, nil)
+	host, socket := pm.Entities[hostEntityID(cl)], pm.Entities[portEntityID(sw.MAC, 2)]
+	if host.ExactCVECount != 1 || host.PotCVECount != 2 || len(host.ExactCVEs) != 1 || len(host.PotentialCVEs) != 1 {
+		t.Fatalf("dual-stack product counted twice: %+v", host)
+	}
+	match.Product.HostIP = cl.IPv6[0]
+	input := overrides.EvaluateInput{Snapshot: snap, Report: report, CVEMatches: []cve.Match{match}}
+	for _, id := range []string{overrides.FindingActionID(check, snap), overrides.FindingActionID(jack, snap), "act:wan-pf:files", "act:patch:" + match.Record.ID + ":" + cl.IPv6[0]} {
+		input.Merged.Risks = append(input.Merged.Risks, overrides.RiskOverride{ID: id, Disposition: overrides.DispositionAccept, Source: overrides.SourceUI})
+	}
+	input.Merged.Risks[0].Disposition = overrides.DispositionFalsePositive
+	apply := func() {
+		AttachOverrides(pm, snap, config.NetworkConfig{}, nil, input.Merged, overrides.EvaluateRisks(input), true)
+	}
+	apply()
+	if host.State != VerdictOK || host.MaxSeverity != "ok" || host.StateLabel != "No findings" || host.PinNumber != 0 ||
+		host.ExactCVECount != 0 || len(host.ExactCVEs) != 1 || len(host.Reasons) != 2 || host.Services[0].Exposed ||
+		host.CVEOverrides[product.Label].Status != "active" || socket.State != VerdictOK ||
+		pm.Census != (Census{TotalWallGates: 1}) || len(pm.Queue) != 0 || !strings.HasPrefix(pm.Headline, "All clear") ||
+		pm.WallGates[0].State != VerdictOK || pm.WallGates[0].PinNumber != 0 || pm.WANFlows[0].State != VerdictOK || pm.WANFlows[0].Override.Status != "active" ||
+		!slices.Equal(pm.Logical[0].CleanHostIDs, []string{host.ID}) || len(pm.Logical[0].PinnedHostIDs) != 0 {
+		t.Fatalf("suppressed posture: census %+v, queue %+v, host %+v, flows %+v, lanes %+v", pm.Census, pm.Queue, host, pm.WANFlows, pm.Logical)
+	}
+	input.Merged.Risks[0].Baseline = &overrides.DriftBaseline{Severity: "low"}
+	apply()
+	if host.State != VerdictExposed || host.MaxSeverity != "high" || host.StateLabel != "Exposed" || host.PinNumber != 1 ||
+		!host.Services[0].Exposed || host.ExactCVECount != 0 || pm.Census.ExposedCount != 1 || len(pm.Queue) != 1 ||
+		pm.Queue[0].ReasonRef != check.CheckID || pm.Headline != pm.Queue[0].Sentence || pm.Overrides.Counts.Drifted != 1 ||
+		!slices.Equal(pm.Logical[0].PinnedHostIDs, []string{host.ID}) {
+		t.Fatalf("drifted posture: census %+v, queue %+v, host %+v", pm.Census, pm.Queue, host)
+	}
+	input.Merged = overrides.Merged{}
+	apply()
+	if host.ExactCVECount != 1 || pm.Census.ExactCVEHosts != 1 || pm.Census.OpenWallGates != 1 || pm.Census.ExposedCount != 2 ||
+		pm.WANFlows[0].State != VerdictExposed || socket.PinNumber == 0 || pm.WallGates[0].PinNumber != socket.PinNumber {
+		t.Fatalf("restored posture: %+v, queue %+v", pm.Census, pm.Queue)
+	}
+}
+
+// TestIndividualPatchRollup follows a product from two open advisories to full
+// coverage, including a duplicate observation from the host's other address.
+func TestIndividualPatchRollup(t *testing.T) {
+	now := time.Now()
+	cl := unifi.Client{Name: "Files", MAC: "02:00:00:00:00:10", IP: "192.0.2.10", IPv6: []string{"2001:db8::10"}}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	product := cve.Product{Label: "Example server", Version: "1", HostIP: cl.IP}
+	first := cve.Match{Product: product, Confidence: cve.ConfidenceExact, Record: cve.Record{ID: "CVE-2026-1001", Severity: checks.SeverityHigh}}
+	second := first
+	second.Record.ID = "CVE-2026-1002"
+	alias := first
+	alias.Product.HostIP = cl.IPv6[0]
+	input := overrides.EvaluateInput{Snapshot: snap, CVEMatches: []cve.Match{first, second, alias}}
+	exact := cve.RollupMatches([]cve.Match{first, second})
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: cl, LastScannedAt: &now}}, exact, nil, nil)
+	host := pm.Entities[hostEntityID(cl)]
+	apply := func(wantCount int, wantState VerdictState) {
+		t.Helper()
+		AttachOverrides(pm, snap, config.NetworkConfig{}, nil, input.Merged, overrides.EvaluateRisks(input), true)
+		if host.ExactCVECount != wantCount || host.State != wantState {
+			t.Fatalf("got %d open CVEs and verdict %s, want %d and %s", host.ExactCVECount, host.State, wantCount, wantState)
+		}
+	}
+	apply(2, VerdictExposed)
+	rule := overrides.RiskOverride{ID: "act:patch:" + first.Record.ID + ":" + cl.IPv6[0], Source: overrides.SourceUI, Disposition: overrides.DispositionAccept}
+	input.Merged.Risks = append(input.Merged.Risks, rule)
+	apply(1, VerdictExposed)
+	rule.ID = "act:patch:" + second.Record.ID + ":" + cl.MAC
+	input.Merged.Risks = append(input.Merged.Risks, rule)
+	apply(0, VerdictOK)
+	ref := host.CVEOverrides[product.Label]
+	if ref.Status != "active" || ref.OverrideID != input.Merged.Risks[0].ID || host.Reasons[0].OverrideID != ref.OverrideID || len(pm.Queue) != 0 {
+		t.Fatalf("covered product ref %+v, reasons %+v, queue %+v", ref, host.Reasons, pm.Queue)
+	}
+}
+
+// TestUnassessedHostWithFindings guards the distinction between scan coverage
+// and controller evidence, including findings owned by a VLAN.
+func TestUnassessedHostWithFindings(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:10", Name: "Control", NetworkName: "Office"}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{{Name: cl.NetworkName}}}
+	rep := risk.Report{Findings: []checks.Finding{
+		{CheckID: "UB-UNIFI-BMC-VLAN", Client: cl, EffectiveSeverity: checks.SeverityHigh},
+	}}
+	pm := BuildPresentationModel(snap, rep, config.NetworkConfig{}, nil, []ClientView{{Client: cl}}, nil, nil, nil)
+	net := pm.Entities[pm.Logical[0].NetworkID]
+	net.Reasons = []Reason{{State: VerdictExposed, Severity: "high"}}
+	pm.refreshPosture()
+	if pm.Census.ExposedCount != 2 || pm.Census.UnassessedCount != 1 || pm.Census.BMCCount != 1 || pm.Logical[0].ValveState != VerdictExposed ||
+		!slices.Equal(pm.Logical[0].BMCIDs, []string{hostEntityID(cl)}) {
+		t.Fatalf("controller findings changed inventory coverage: %+v, lanes %+v", pm.Census, pm.Logical)
+	}
+	net.Reasons[0].State = VerdictReview
+	pm.refreshPosture()
+	if pm.Census.ExposedCount != 1 || pm.Census.ReviewCount != 1 || pm.Logical[0].ValveState != VerdictReview {
+		t.Fatalf("VLAN review missing from census: %+v", pm.Census)
+	}
+}
+
+// TestDashboardCountDrilldowns renders the same mixed inventory in each tab,
+// including searches and secondary findings that only count in the device list.
+func TestDashboardCountDrilldowns(t *testing.T) {
+	runDashboardScript(t, `
+const el = id => document.getElementById(id);
+const html = id => el(id).innerHTML;
+document.querySelector = () => null;
+for (const id of ["status-pill", "nb-ck", "nb-hs", "nb-dv", "nb-ov", "app-footer"]) {
+  Object.assign(el(id), {style: {}, parentElement: {}, firstElementChild: {}, lastElementChild: {}});
+}
+el("ov-yaml-modal").classList = {contains: () => false};
+const primary = {id: "h1", label: "Files", kind: "host", state: "exposed", scanned_at: "2026-01-01", exact_cve_count: 2,
+  services: [{transport: "tcp", port: 443, exposed: true, label: "Old TLS", reachable: "wan"}]};
+const linked = {id: "h2", label: "Camera", kind: "host", state: "exposed", reasons: [{state: "exposed", secondary: true}]};
+const review = {id: "h3", label: "Printer", kind: "host", state: "review", scanned_at: "2026-01-01", reasons: [{kind: "placement", state: "review"}]};
+const net = {id: "net", kind: "network", label: "Work", state: "exposed", reasons: [{ref: "segmentation", state: "exposed"}]};
+const sw = {id: "switch", label: "In-Wall", kind: "device", state: "ok", child_ids: ["managed"]};
+const router = {id: "router", label: "Gateway", kind: "device", state: "exposed", reasons: [
+  {state: "exposed", ref: "UB-UNIFI-SSH-PASSWORD", title: "SSH password"},
+  {state: "exposed", ref: "UB-UNIFI-UPNP-ENABLED", title: "UPnP enabled"},
+  {state: "exposed", ref: "UB-UNIFI-PORT-EXT-UNUSED-OPEN", override_status: "active"}
+]};
+const p1 = {id: "port:sw/1", kind: "port", label: "Socket 1", port_idx: 1, side: "inside", state: "exposed", max_severity: "high"};
+const p2 = {...p1, id: "port:sw/2", port_idx: 2, side: "outside"};
+const rule = {id: "rule:wan", kind: "firewall", action_id: "act:gateway-local:web", state: "exposed", rule_name: "Public web", severity: "high"};
+const vm = {entities: Object.fromEntries([primary, linked, review, net, sw, p1, p2, router].map(e => [e.id, e])),
+  census: {review_count: 1, unassessed_count: 1},
+  logical: [{name: net.label, network_id: net.id, total_hosts: 3, pinned_host_ids: [primary.id, linked.id, review.id]}],
+  physical: [{device_id: sw.id, name: sw.label, side: "outside", port_ids: [p1.id, p2.id], ssids: ["Work"], client_count: 3}, {device_id: router.id}],
+  queue: [{category: "service", subject_id: net.id, reason_ref: "segmentation"},
+    ...router.reasons.slice(0, 2).map(r => ({category: "controller", subject_id: router.id, reason_ref: r.ref}))],
+  wan_flows: [rule, {...rule, id: "accepted", action_id: "other", rule_name: "Accepted web", override: {status: "active", disposition: "accept"}}],
+  blast: {actions: [{id: rule.action_id, lane: "fix-now", highest_tier_reduced: "P2", title: "Close web"},
+    {id: "act:published-tunnel:files", lane: "fix-now", highest_tier_reduced: "P2", title: "Close tunnel"},
+    {id: "act:patch:local", lane: "reduce-exposure", highest_tier_reduced: "P1", title: "Update files"}]}};
+state = {view: vm, scanning: true};
+renderHeader();
+renderCheckup();
+assert.equal(el("nb-ck").textContent, 6);
+assert.match(html("view-checkup"), /ring-center"[^>]*>6</);
+assert.match(html("view-checkup"), /Quick Router &amp; Wi-Fi Settings \(2\)/);
+assert.doesNotMatch(html("view-checkup"), /Indoor Switch Port Alerts|Cables Going Outside Your House/);
+assert.match(html("view-checkup"), /VLAN Isolation Alerts \(1\)/);
+assert.equal(el("nb-dv").textContent, 2);
+assert.match(html("view-checkup"), /2 need attention/);
+assert.match(html("view-checkup"), /2 open doors to review/);
+assert.match(html("view-checkup"), /Open Doors to the Internet \(2\)/);
+assert.match(html("view-checkup"), /1 overridden/);
+assert.match(html("view-checkup"), /Fix now \(2\)/);
+assert.match(el("status-lbl").textContent, /2\/3/);
+assert.equal(el("nb-hs").textContent, 2);
+assert.match(el("nb-hs").className, /warn/);
+portFilter = "external";
+renderHouse();
+assert.match(html("view-house"), /Highlight Issues \(2\)/);
+assert.match(html("view-house"), /Outdoor Cables \(1\)/);
+assert.match(html("view-house"), /class="sock [^"]* dim"[^>]*data-stop-entity-id="port:sw\/1"/);
+assert.doesNotMatch(html("view-house"), /class="wall-band"/);
+assert.match(html("view-house"), /3 wireless devices connected/);
+assert.match(html("view-house"), /\+1 managed/);
+assert.match(plainSummaryForEntity(vm, sw), /2 of 2 ports need attention/);
+assert.match(plainSummaryForEntity(vm, sw), /data-entity-id="port:sw\/2"/);
+assert.match(plainSummaryForEntity(vm, review), /1 item worth checking/);
+deviceFilter = "cve";
+renderDevices();
+assert.match(html("view-devices"), /<strong>1<\/strong> of 3 devices/);
+assert.match(html("view-devices"), /1 needs attention/);
+assert.match(html("view-devices"), /Needs attention \(2\)/);
+assert.match(html("view-devices"), /Security updates \(1\)/);
+assert.match(html("view-devices"), /Checking \(1\)/);
+assert.match(html("view-devices"), /Internet :443/);
+assert.match(html("view-devices"), /Inspect VLAN \(1 issue\)/);
+deviceSearch = "Printer";
+deviceFilter = "all";
+renderDevices();
+assert.match(html("view-devices"), /Needs attention \(0\)/);
+assert.match(html("view-devices"), /Worth checking \(1\)/);
+assert.doesNotMatch(html("view-devices"), /color:var\(--crit\)">\d+ needs? attention/);
+vm.wan_flows = [];
+vm.blast.actions = [{id: "act:patch:local", lane: "fix-now", highest_tier_reduced: "P1", title: "Update files"}];
+renderCheckup();
+assert.match(html("view-checkup"), /pillar-ico ok"[^]*?Internet Front Door<\/div>\s*<div class="pillar-val">Front door locked/);
+vm.queue = []; vm.blast.actions = [];
+vm.entities = Object.fromEntries([review, sw, p1, p2].map(e => [e.id, e]));
+vm.physical = vm.physical.slice(0, 1);
+p1.state = "review"; p2.state = "ok";
+vm.census = {review_count: 2};
+state.scanning = false;
+renderHeader();
+renderCheckup();
+assert.equal(el("nb-dv").style.display, "none");
+assert.match(html("view-checkup"), /hero-title">Review</);
+assert.match(html("view-checkup"), /data-tab-target="house" data-port-filter="risk">\s*<div class="pillar-ico blue"/);
+assert.match(html("view-checkup"), /1 socket to review/);
+assert.match(html("view-checkup"), /data-tab-target="devices" data-device-filter="review"/);
+portFilter = "risk";
+renderHouse();
+assert.match(html("view-house"), /Highlight Issues \(1\)/);
+assert.match(html("view-house"), /1 socket to check/);
+assert.doesNotMatch(html("view-house"), /class="sock [^"]* dim"[^>]*data-stop-entity-id="port:sw\/1"/);
+assert.match(html("view-house"), /class="sock [^"]* dim"[^>]*data-stop-entity-id="port:sw\/2"/);
+assert.match(plainSummaryForEntity(vm, sw), /1 of 2 ports needs attention/);
+assert.doesNotMatch(html("view-checkup"), /Nothing needs fixing/);`)
+}
+
+// TestCheckupWANBundle counts the remaining publications when a bundle includes
+// both a listed forward and independently accepted routes.
+func TestCheckupWANBundle(t *testing.T) {
+	runDashboardScript(t, `
+const forward = "act:wan-pf:files";
+const tunnel = "act:published-tunnel:files";
+const mapping = "act:dynamic-mapping:files";
+const bundle = {id: "act:wan-service:files:tcp/443", lane: "fix-now", highest_tier_reduced: "P2",
+  bundled_actions: [forward, tunnel, mapping]};
+const vm = {wan_flows: [{id: "files", action_id: forward, kind: "forward", state: "exposed"}],
+  blast: {actions: [bundle], suppressed_actions: [tunnel, mapping].map(id => ({action: {id}}))}};
+state = {view: vm};
+renderCheckup();
+const page = document.getElementById("view-checkup");
+assert.match(page.innerHTML, /1 open door to review/);
+assert.match(page.innerHTML, /Open Doors to the Internet \(1\)/);
+bundle.bundled_actions.push("act:proxy-route:one", "act:proxy-route:two");
+assert.deepEqual(checkupItems(vm).extraWANFixes, [bundle]);
+renderCheckup();
+assert.match(page.innerHTML, /Open Doors to the Internet \(2\)/);`)
+}
+
+// TestCheckupIsolationPriorities ensures a ranked isolation action covers its
+// VLAN queue row while a similarly named network keeps its own alert.
+func TestCheckupIsolationPriorities(t *testing.T) {
+	runDashboardScript(t, `
+const networks = [{id: "net:abc", label: "Work"}, {id: "net:abcd", label: "Work Lab"}];
+const vm = {entities: Object.fromEntries(networks.map(n => [n.id, {...n, kind: "network"}])),
+  queue: networks.map(n => ({subject_id: n.id})), blast: {}};
+for (const id of ["act:vlan-egress:ABC->internet", "act:vlan-ingress:work", "act:l2-peers:abc:wifi:Guest"]) {
+  vm.blast.actions = [{id, lane: "fix-now", highest_tier_reduced: "P2"}];
+  assert.equal(checkupItems(vm).openCount, 2, id);
+}
+vm.blast.actions = [{id: "act:vlan-egress:other->internet", lane: "fix-now", highest_tier_reduced: "P2"}];
+assert.equal(checkupItems(vm).openCount, 3);`)
+}
+
+// TestDashboardOverrideAndActivityFilters checks that pill counts reflect the
+// selected filters and that independent log hits with identical text survive.
+func TestDashboardOverrideAndActivityFilters(t *testing.T) {
+	runDashboardScript(t, `
+const el = id => document.getElementById(id);
+el("ov-yaml-modal").classList = {contains: () => false};
+const risks = [{id: "a", source: "ui", title: "Camera", status: "inactive"}, {id: "b", source: "config.yaml", title: "Camera", status: "drifted"}];
+state = {view: {overrides: {counts: {...emptyOverrideCounts, total: 3, risks: 2, inactive: 1, drifted: 1, physical_locations: 1},
+  risks, physical_locations: [{device: "Other", location: "indoor", source: "ui"}]}}};
+ovSourceFilter = "ui";
+ovCategoryFilter = "risk";
+ovSearch = "camera";
+renderOverridesTab();
+const page = el("view-overrides").innerHTML;
+for (const label of ["1 Active", "1 Inactive", "1 Drifted", "Risks (1)", "Locations (0)", "All sources (2)", "config.yaml (1)"]) assert.ok(page.includes(label), label);
+assert.equal((page.match(/<article /g) || []).length, 1);
+const time = "2026-01-03T08:00:00Z";
+const live = {log_id: "today", type: "ids_threat", time, ip: "192.0.2.1", summary: "Matched"};
+const history = {id: "today", kind: live.type, timestamp: time, src_ip: live.ip, message: live.summary};
+state.events = [live, {type: "override_updated"}, {type: "startup"}, {type: "network_alert"}];
+state.report = {unifi_posture: {recent_logs: [history, {...history, id: "yesterday", timestamp: "2026-01-02T18:00:00Z"}]}};
+activityFilter = "threats";
+renderActivity();
+for (const label of ["Everything (5)", "Security alerts (3)", "Settings (1)", "Blocks &amp; Logs (1)"]) assert.ok(el("view-activity").innerHTML.includes(label), label);
+assert.equal((el("view-activity").innerHTML.match(/class="act-row/g) || []).length, 3);`)
+}
+
+// TestDashboardBlastOverrideCounts verifies that changing mode or cutting an
+// edge updates the banner while excluded rule counts remain stable.
+func TestDashboardBlastOverrideCounts(t *testing.T) {
+	runDashboardScript(t, `
+const nodes = ["one", "two", "three"].map(id => ({id, entity_id: id, name: id, role: "server", vlan: "Work", zone: "Internal"}));
+const edge = {from: "one", to: "two", tier: "takeover", override_state: "accepted", override_ids: ["assessment"]};
+const sim = {nodes, edges: [edge, {...edge, to: "three", tier: "pivot", cut_ids: ["isolate"]}],
+  excluded_false_positive_ids: ["mistake"], excluded_false_positive_count: 70, inventory_count: 84};
+const map = () => {
+  const graph = blastGraph(sim);
+  return blastMap(graph, {node: nodes[0], reach: blastReach(graph, 0)}, sim);
+};
+blastMode = "proven";
+assert.match(map(), /1 accepted rule<\/strong> · 1 reachable path in this mode/);
+blastMode = "worst";
+assert.match(map(), /1 accepted rule<\/strong> · 2 reachable paths in this mode/);
+blastAppliedFixes.add("isolate");
+assert.match(map(), /1 accepted rule<\/strong> · 1 reachable path in this mode/);
+assert.match(map(), /1 false positive rule<\/strong> excluded/);
+assert.doesNotMatch(map(), /70 false positive/);`)
 }

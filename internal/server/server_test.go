@@ -1454,40 +1454,30 @@ assert.doesNotMatch(html("view-activity"), /Scan blocked by IPS|Live scan notice
 // TestDashboardPatchAdvisories renders the drawer fragment with each kind of
 // advisory so known versions and client-specific guidance stay visible.
 func TestDashboardPatchAdvisories(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("Node.js is required to render the dashboard JavaScript")
-	}
-	_, block, ok := strings.Cut(string(dashboardHTML), "if (ent.potential_cves && ent.potential_cves.length) {")
-	if !ok {
-		t.Fatal("missing patch advisory rows")
-	}
-	rows, _, ok := strings.Cut(block, "\n  }\n")
-	if !ok {
-		t.Fatal("missing end of advisory row")
-	}
-	script := `const esc = String, ent = {potential_cves: [
+	runDashboardScript(t, `
+const ent = {id: "host:example", kind: "host", state: "ok", label: "Example", potential_cves: [
   {product: {label: "OpenSSH", version: "10.0p2"}, confidence: "version-ambiguous"},
   {product: {label: "OpenSSH", version: "8.2"}, needs_context: true, ssh_auth_hint: "probed port 22 offered publickey only"},
   {product: {label: "OpenSSH", version: "8.2"}, client_only: true},
   {product: {label: "OpenSSH"}, client_only: true, needs_context: true},
   {product: {label: "OpenSSH"}, needs_context: true},
   {product: {label: "OpenSSH"}}
-].map(s => ({...s, total_cves: 1, max_cvss: 10}))}; let b = "";` + rows + `console.log(b);`
-	output, err := exec.Command(node, "-e", script).CombinedOutput()
-	if err != nil {
-		t.Fatalf("render advisory rows: %v\n%s", err, output)
-	}
-	for _, want := range []string{
-		"OpenSSH 8.2</strong>", "OpenSSH 8.2 (client tools)</strong>", "OpenSSH (client tools)</strong>",
-		"highest advisory CVSS 10.0", "Verify distro backport", "Verify SSH client tools",
-		"Verify installed version. Verify platform applicability", "Verify installed version. Verify SSH client tools",
-		"probed port 22 offered publickey only",
-	} {
-		if !strings.Contains(string(output), want) {
-			t.Errorf("missing %q in rendered rows:\n%s", want, output)
-		}
-	}
+].map(s => ({...s, total_cves: 1, max_cvss: 10}))};
+ent.exact_cves = ["1", "2"].map(version => ({product: {label: "Example server", version}, total_cves: 2, max_cvss: 7}));
+ent.reasons = ent.exact_cves.map((s, i) => ({id: "cve-exact:" + ent.id + "/" + i, kind: "cve",
+  action_id: "act:patch-product:example:host", override_status: i === 0 ? "active" : ""}));
+state = {view: {entities: {[ent.id]: ent}}};
+drawerStack = [ent.id];
+renderDrawer();
+const html = document.getElementById("drawer-body").innerHTML;
+for (const want of [
+  "Software Updates Needed (1 · 1 overridden)",
+  "Unverified Patch Advisories (3 products · 6 possible CVEs)",
+  "OpenSSH 8.2</strong>", "OpenSSH 8.2 (client tools)</strong>", "OpenSSH (client tools)</strong>",
+  "highest advisory CVSS 10.0", "Verify distro backport", "Verify SSH client tools",
+  "Verify installed version. Verify platform applicability", "Verify installed version. Verify SSH client tools",
+  "probed port 22 offered publickey only"
+]) assert.ok(html.includes(want), want);`)
 }
 
 // TestDashboardHeaderAndServiceChips protects the space reserved for signed-in

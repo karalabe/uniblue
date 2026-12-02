@@ -88,8 +88,9 @@ type RiskEvaluation struct {
 	activeByAction     map[string]*EvaluatedRisk
 	driftedByAction    map[string]*EvaluatedRisk
 	suppressedFindings map[string]*EvaluatedRisk
-	suppressedCVEs     map[string]bool
-	knownOwners        map[string]string
+	// Each covered advisory is present, with its individual patch decision if one exists.
+	suppressedCVEs map[[3]string]map[string]*EvaluatedRisk
+	knownOwners    map[string]string
 }
 
 // baselineFor gives a sidecar decision its own baseline and a declaration its
@@ -360,16 +361,56 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 	}
 	// Exact CVEs are persisted under the MAC even when the operator selected
 	// an individual IP. Remember both identities while the match is available.
-	e.suppressedCVEs = make(map[string]bool)
+	e.suppressedCVEs = make(map[[3]string]map[string]*EvaluatedRisk)
 	for _, m := range in.CVEMatches {
 		p := m.Product
-		if m.Confidence == cve.ConfidenceExact && e.covers(t.patchIDs(p.HostIP, p.Label, m.Record.ID)) {
-			for _, host := range t.hosts(p.HostIP) {
-				e.suppressedCVEs[cveStateKey(host, p.Label, p.Version, m.Record.ID)] = true
+		if m.Confidence != cve.ConfidenceExact || !e.covers(t.patchIDs(p.HostIP, p.Label, m.Record.ID)) {
+			continue
+		}
+		hosts := t.hosts(p.HostIP)
+		var patch *EvaluatedRisk
+		for _, host := range hosts {
+			if rule, ok := e.ActiveRule("act:patch:" + m.Record.ID + ":" + host); ok {
+				patch = rule
+				break
+			}
+		}
+		id := RiskKey(m.Record.ID)
+		for _, host := range hosts {
+			key := productKey(host, p.Label, p.Version)
+			if e.suppressedCVEs[key] == nil {
+				e.suppressedCVEs[key] = make(map[string]*EvaluatedRisk)
+			}
+			if prev := e.suppressedCVEs[key][id]; prev == nil || patch != nil && patch.Rule.ID < prev.Rule.ID {
+				e.suppressedCVEs[key][id] = patch
 			}
 		}
 	}
 	return e
+}
+
+// productKey groups advisories for the same installed version across equivalent host spellings.
+func productKey(host, label, version string) [3]string {
+	return [3]string{RiskKey(TierKey(host)), RiskKey(label), RiskKey(version)}
+}
+
+// ProductCVECoverage counts distinct exact advisories covered by individual patch
+// decisions. The lowest rule ID supplies stable display metadata across scans.
+func (e *RiskEvaluation) ProductCVECoverage(hostKeys []string, label, version string) (int, *EvaluatedRisk) {
+	seen := make(map[string]bool)
+	var covering *EvaluatedRisk
+	for _, host := range hostKeys {
+		for id, rule := range e.suppressedCVEs[productKey(host, label, version)] {
+			if rule == nil {
+				continue
+			}
+			seen[id] = true
+			if covering == nil || rule.Rule.ID < covering.Rule.ID {
+				covering = rule
+			}
+		}
+	}
+	return len(seen), covering
 }
 
 // ActiveRule returns the active decision covering an action or a live bundle member.

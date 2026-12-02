@@ -48,6 +48,10 @@ const (
 type Reason struct {
 	// findingKey links secondary and bundled reasons to the evaluator's original observation.
 	findingKey string
+	// serviceIndex is one-based so zero identifies reasons unrelated to a service.
+	serviceIndex int
+	// serviceLabel is the chip to display while this finding is the strongest on the listener.
+	serviceLabel string
 	// Transport identifies the listener that produced a check finding.
 	Transport string `json:"transport,omitempty"`
 	// ActionID identifies the individual remedy for this reason.
@@ -126,6 +130,8 @@ type ServiceView struct {
 	// subsequent findings attach to the matching listener instead of conflating
 	// distinct addresses on dual-stack or multi-IP hosts.
 	observedIPs []netip.Addr
+	// inventoryLabel retains the listener identity when all its findings are suppressed.
+	inventoryLabel string
 }
 
 // Entity is a stably-identified node shared across both lenses, the Inventory
@@ -155,6 +161,8 @@ type Entity struct {
 
 	// controllerID preserves the adopted device ID alongside its MAC-based drawer ID.
 	controllerID string
+	// exactCVEAliases retains alternate addresses that reported the same product and version.
+	exactCVEAliases map[int][]string
 
 	// ID is the entity identifier following the conventions documented above (rule:<idx> IDs can shift between snapshots).
 	ID string `json:"id"`
@@ -216,7 +224,7 @@ type Entity struct {
 	IsWired bool `json:"is_wired,omitempty"`
 	// IsBMC reports whether a host was identified as an out-of-band server management controller.
 	IsBMC bool `json:"is_bmc,omitempty"`
-	// ExactCVECount is the total number of exact-version CVE matches on this host or device.
+	// ExactCVECount is the number of unsuppressed exact-version CVE matches on this host or device.
 	ExactCVECount int `json:"exact_cve_count,omitempty"`
 	// PotCVECount is the total number of non-exact potential CVE matches on this host or device (including known versions with ambiguous vendor backports).
 	PotCVECount int `json:"pot_cve_count,omitempty"`
@@ -341,6 +349,8 @@ type WANFlow struct {
 	TargetIP string `json:"target_ip,omitempty"`
 	// TargetName is the display name of the destination host or gateway.
 	TargetName string `json:"target_name,omitempty"`
+	// Class identifies the assessed traffic, including expected P2P and VPN listeners.
+	Class string `json:"class,omitempty"`
 	// Expected is true for low-risk expected forwards (such as standard P2P or VPN ports).
 	Expected bool `json:"expected,omitempty"`
 	// State is the verdict state for this WAN entry.
@@ -435,9 +445,9 @@ type LogicalLane struct {
 // Census holds exact clickable filter counts derived from the same predicates
 // used by the Map and Inventory views.
 type Census struct {
-	// ExposedCount is the number of host, port, rule, and device entities with a primary Exposed reason.
+	// ExposedCount is the number of host, port, rule, network, and device entities with a primary Exposed reason.
 	ExposedCount int `json:"exposed_count"`
-	// ReviewCount is the number of host, port, rule, and device entities in Review state.
+	// ReviewCount is the number of host, port, rule, network, and device entities in Review state.
 	ReviewCount int `json:"review_count"`
 	// BMCCount is the number of hosts classified as out-of-band server management controllers.
 	BMCCount int `json:"bmc_count"`
@@ -453,6 +463,9 @@ type Census struct {
 
 // PresentationModel is the complete single-source-of-truth UI model built in Go.
 type PresentationModel struct {
+	// missingWANFeeds counts unavailable feeds represented by the single coverage flow.
+	missingWANFeeds int
+
 	// Overrides lists effective operator decisions and their current evidence.
 	Overrides *OverridesView `json:"overrides,omitempty"`
 	// Headline is the one-sentence top-of-page posture verdict.
@@ -1120,28 +1133,33 @@ func BuildPresentationModel(
 			wanByIP[k] = append(wanByIP[k], a)
 		}
 	}
-	lookupCVEsForIPs := func(idx map[string][]cve.ProductSummary, ips []string) []cve.ProductSummary {
+	lookupCVEsForIPs := func(idx map[string][]cve.ProductSummary, ips []string) ([]cve.ProductSummary, map[int][]string) {
 		// One version can have separate advisories for package backports,
 		// client tools and platform prerequisites.
 		type advisoryKey struct {
-			label, version, ip       string
+			label, version           string
 			confidence               cve.Confidence
 			clientOnly, needsContext bool
 		}
 		var out []cve.ProductSummary
-		seen := make(map[advisoryKey]struct{})
+		seen := make(map[advisoryKey]int)
+		var aliases map[int][]string
 		for _, ip := range ips {
 			k := strings.ToLower(strings.TrimSpace(ip))
 			for _, s := range idx[k] {
-				dedup := advisoryKey{s.Product.Label, s.Product.Version, s.Product.HostIP, s.Confidence, s.ClientOnly, s.NeedsContext}
-				if _, dup := seen[dedup]; dup {
+				dedup := advisoryKey{s.Product.Label, s.Product.Version, s.Confidence, s.ClientOnly, s.NeedsContext}
+				if index, dup := seen[dedup]; dup {
+					if aliases == nil {
+						aliases = make(map[int][]string)
+					}
+					aliases[index] = append(aliases[index], ip)
 					continue
 				}
-				seen[dedup] = struct{}{}
+				seen[dedup] = len(out)
 				out = append(out, s)
 			}
 		}
-		return out
+		return out, aliases
 	}
 	lookupWANForIPs := func(ips []string) []risk.ExposureAssessment {
 		var out []risk.ExposureAssessment
@@ -1399,8 +1417,8 @@ func BuildPresentationModel(
 		}
 
 		// Attach Exact CVEs (independent Exposed verdict) across IPv4 and IPv6 addresses.
-		if exList := lookupCVEsForIPs(exactByIP, cl.AllIPs()); len(exList) > 0 {
-			ent.ExactCVEs = exList
+		if exList, aliases := lookupCVEsForIPs(exactByIP, cl.AllIPs()); len(exList) > 0 {
+			ent.ExactCVEs, ent.exactCVEAliases = exList, aliases
 			for i, s := range exList {
 				ent.ExactCVECount += s.TotalCVEs
 				sev := s.MaxSeverity.String()
@@ -1424,7 +1442,7 @@ func BuildPresentationModel(
 				})
 			}
 		}
-		if potList := lookupCVEsForIPs(potByIP, cl.AllIPs()); len(potList) > 0 {
+		if potList, _ := lookupCVEsForIPs(potByIP, cl.AllIPs()); len(potList) > 0 {
 			ent.PotentialCVEs = potList
 			for _, s := range potList {
 				ent.PotCVECount += s.TotalCVEs
@@ -1670,54 +1688,39 @@ func BuildPresentationModel(
 				// Attach to each unused external/restricted port on this switch and the switch device itself.
 				attached := false
 				de, hasSwitchEnt := pm.Entities[devEntityID(swMAC)]
-				hasExternalUnused := hasSwitchEnt && de.Side == "outside"
 				if sw, ok := swByMAC[swMAC]; ok {
-					if sw.ExternalDevice {
-						hasExternalUnused = true
-					}
 					for _, sp := range sw.Ports {
-						if (sp.Zone == "external" || sp.Zone == "unused") && sp.State == "inactive_enabled" {
-							if sp.Zone == "external" {
-								hasExternalUnused = true
-							}
-							if pe, ok := pm.Entities[portEntityID(swMAC, sp.PortIdx)]; ok {
-								title := "Unused indoor port left enabled"
-								if sp.Zone == "external" || sw.ExternalDevice {
-									title = "Unused external port left enabled"
-								}
-								pe.Reasons = append(pe.Reasons, reasonFor(Reason{
-									ID:        fmt.Sprintf("%s/%d", fid, sp.PortIdx),
-									State:     VerdictExposed,
-									Kind:      "policy",
-									Title:     title,
-									Expected:  "Operation = Disabled",
-									Observed:  "Enabled (inactive, " + sp.TaggedPolicy + ")",
-									Source:    "unifi-port",
-									Port:      sp.PortIdx,
-									ActionID:  portAction(sp.PortIdx),
-									Secondary: hasSwitchEnt,
-								}))
-								attached = true
-							}
+						if (sp.Zone != "external" && sp.Zone != "unused") || sp.State != "inactive_enabled" {
+							continue
 						}
+						pe := pm.Entities[portEntityID(swMAC, sp.PortIdx)]
+						if pe == nil {
+							continue
+						}
+						title := "Unused indoor port left enabled"
+						if pe.Side == "outside" || sp.Zone == "external" {
+							title = "Unused external port left enabled"
+						}
+						r := reasonFor(Reason{
+							ID: fmt.Sprintf("%s/%d", fid, sp.PortIdx), State: VerdictExposed, Kind: "policy",
+							Title: title, Expected: "Operation = Disabled", Observed: "Enabled (inactive, " + sp.TaggedPolicy + ")",
+							Source: "unifi-port", Port: sp.PortIdx, ActionID: portAction(sp.PortIdx),
+						})
+						// The controller aggregates unused jacks in one finding. Only
+						// the action on this specific jack can silence its copy.
+						r.findingKey = ""
+						if hasSwitchEnt {
+							de.Reasons = append(de.Reasons, r)
+							r.Secondary = true
+						}
+						pe.Reasons = append(pe.Reasons, r)
+						attached = true
 					}
 				}
-				if hasSwitchEnt {
-					expected := "Unused indoor ports disabled"
-					title := strings.ReplaceAll(f.Title, "Unused External Switch Ports", "Unused Indoor Switch Ports")
-					if hasExternalUnused {
-						expected = "Unused external ports disabled"
-						title = f.Title
-					}
+				if !attached && hasSwitchEnt {
 					de.Reasons = append(de.Reasons, reasonFor(Reason{
-						ID:       fid,
-						State:    VerdictExposed,
-						Kind:     "policy",
-						Title:    title,
-						Expected: expected,
-						Observed: f.Evidence,
-						Source:   "unifi-port",
-						Port:     portIdx,
+						ID: fid, State: VerdictExposed, Kind: "policy", Title: f.Title,
+						Expected: "Unused ports disabled", Observed: f.Evidence, Source: "unifi-port", Port: portIdx,
 					}))
 					attached = true
 				}
@@ -2032,8 +2035,13 @@ func BuildPresentationModel(
 					Source:   "probe",
 					Port:     f.Port,
 				}))
-				// Mark matching service as exposed (or add observed/UDP service like HomeKit, IPMI 623, SNMP 161).
-				markServiceExposed(he, f, lookupWANForIPs(f.EndpointIPs()), netIsolated[strings.ToLower(he.NetworkName)], isSnapshotWANBehindCGNAT(snap))
+				// Retain the exact listener so an override on one address family cannot hide a finding on the other.
+				idx := serviceForFinding(he, f, lookupWANForIPs(f.EndpointIPs()), netIsolated[strings.ToLower(he.NetworkName)], isSnapshotWANBehindCGNAT(snap))
+				if idx >= 0 {
+					r := &he.Reasons[len(he.Reasons)-1]
+					r.serviceIndex = idx + 1
+					r.serviceLabel = appendFamilyTagIfNeeded(compactCheckChip(f), he.Services[idx].AddressFamily, he.Services, f.Port, f.EffectiveTransport())
+				}
 			}
 		}
 	}
@@ -2060,6 +2068,7 @@ func BuildPresentationModel(
 			TargetID:   targetID,
 			TargetIP:   targetIP,
 			TargetName: firstStr(a.Client.DisplayName(), targetIP),
+			Class:      a.Class,
 			Expected:   isExpected,
 			State:      st,
 			Severity:   a.Severity.String(),
@@ -2070,7 +2079,6 @@ func BuildPresentationModel(
 		}
 		pm.WANFlows = append(pm.WANFlows, flow)
 	}
-	missingWANFeeds := 0
 	if vis := snap.Visibility; vis != nil {
 		missingFW := !vis.GatewayPoliciesAvailable
 		missingPF := !vis.PortForwardsAvailable && len(snap.PortForwards) == 0
@@ -2091,7 +2099,7 @@ func BuildPresentationModel(
 			if missingPF {
 				missing = append(missing, "port forwards")
 			}
-			missingWANFeeds = len(missing)
+			pm.missingWANFeeds = len(missing)
 			pm.WANFlows = append(pm.WANFlows, WANFlow{
 				ID:         "wan-coverage:missing",
 				Kind:       "coverage",
@@ -2133,14 +2141,6 @@ func BuildPresentationModel(
 			}
 		}
 	}
-	// 6. Finalize verdict state and label for every entity.
-	for _, ent := range pm.Entities {
-		if ent.Kind == "child" {
-			continue
-		}
-		finalizeEntityVerdict(ent)
-	}
-
 	// Attach effective isolation matrix, measurable service coverage metrics,
 	// and site telemetry visibility so the UI never treats stale cached feeds as current.
 	pm.Isolation = report.Isolation
@@ -2154,95 +2154,80 @@ func BuildPresentationModel(
 		pm.Visibility = &visCopy
 	}
 
-	// Propagate WallGate states from their backing Port entities.
+	pm.Physical = buildPhysicalRows(snap, swByMAC, gwMAC, apClientCount, pm.Entities)
+	pm.Logical = buildLogicalLanes(snap, topo, report.Isolation, pm.Entities, netEntByName)
+	pm.refreshPosture()
+	return pm
+}
+
+// refreshPosture derives the dashboard totals and drilldowns from the same
+// verdicts, both before and after the operator's decisions have been attached.
+func (pm *PresentationModel) refreshPosture() {
+	pm.Census = Census{TotalWallGates: len(pm.WallGates)}
+	for _, ent := range pm.Entities {
+		if ent.Kind == "child" {
+			continue
+		}
+		finalizeEntityVerdict(ent)
+		ent.PinNumber = 0
+		if ent.Kind == "host" {
+			if ent.IsBMC {
+				pm.Census.BMCCount++
+			}
+			if !ent.Skipped && ent.ScannedAt == nil {
+				pm.Census.UnassessedCount++
+			}
+		}
+		if ent.ExactCVECount > 0 {
+			pm.Census.ExactCVEHosts++
+		}
+		if hasPrimaryExposedReason(ent) {
+			pm.Census.ExposedCount++
+		} else if ent.State == VerdictReview {
+			pm.Census.ReviewCount++
+		}
+	}
+
+	pm.Queue = buildFixNextQueue(pm)
+	for i, item := range pm.Queue {
+		pm.Queue[i].Pin = i + 1
+		if ent := pm.Entities[item.SubjectID]; ent.PinNumber == 0 {
+			ent.PinNumber = i + 1
+		}
+	}
 	for i := range pm.WallGates {
-		if pe, ok := pm.Entities[pm.WallGates[i].PortID]; ok {
-			pm.WallGates[i].State = pe.State
-			if pe.State == VerdictExposed || pe.State == VerdictReview {
+		gate := &pm.WallGates[i]
+		if port := pm.Entities[gate.PortID]; port != nil {
+			gate.State, gate.PinNumber = port.State, port.PinNumber
+			if port.State == VerdictExposed || port.State == VerdictReview {
 				pm.Census.OpenWallGates++
 			}
 		}
 	}
-	pm.Census.TotalWallGates = len(pm.WallGates)
-
-	// 7. Build ranked fix-next queue and assign deterministic pin numbers.
-	pm.Queue = buildFixNextQueue(pm)
-	for i := range pm.Queue {
-		pin := i + 1
-		pm.Queue[i].Pin = pin
-		if ent, ok := pm.Entities[pm.Queue[i].SubjectID]; ok && ent.PinNumber == 0 {
-			ent.PinNumber = pin
-		}
-	}
-	// Mirror pin numbers onto WallGates and WANFlows.
-	for i := range pm.WallGates {
-		if pe, ok := pm.Entities[pm.WallGates[i].PortID]; ok {
-			pm.WallGates[i].PinNumber = pe.PinNumber
-		}
-	}
 	for i := range pm.WANFlows {
-		if re, ok := pm.Entities[pm.WANFlows[i].ID]; ok {
-			pm.WANFlows[i].PinNumber = re.PinNumber
-		} else if te, ok := pm.Entities[pm.WANFlows[i].TargetID]; ok && !pm.WANFlows[i].Expected {
-			pm.WANFlows[i].PinNumber = te.PinNumber
-		}
-	}
-
-	// 8. Build physical blueprint rows in LLDP tree order (including UplinkUnknown and APs without port tables).
-	pm.Physical = buildPhysicalRows(snap, swByMAC, gwMAC, apClientCount, pm.Entities)
-
-	// 9. Build logical zone lanes (BMCs stay pinned in their real VLAN, clean hosts group in the dot grid).
-	pm.Logical = buildLogicalLanes(snap, topo, report.Isolation, pm.Entities, netEntByName)
-
-	// 10. Compute census counts from the finalized entities.
-	for _, ent := range pm.Entities {
-		switch ent.Kind {
-		case "host":
-			if ent.IsBMC {
-				pm.Census.BMCCount++
-			}
-			if ent.ExactCVECount > 0 {
-				pm.Census.ExactCVEHosts++
-			}
-			switch ent.State {
-			case VerdictExposed:
-				if hasPrimaryExposedReason(ent) {
-					pm.Census.ExposedCount++
-				}
-			case VerdictReview:
-				pm.Census.ReviewCount++
-			case VerdictUnknown:
-				if !ent.Skipped {
-					pm.Census.UnassessedCount++
-				}
-			}
-		case "port", "rule", "device":
-			if ent.Kind == "device" && ent.ExactCVECount > 0 {
-				pm.Census.ExactCVEHosts++
-			}
-			if ent.State == VerdictExposed {
-				if hasPrimaryExposedReason(ent) {
-					pm.Census.ExposedCount++
-				}
-			} else if ent.State == VerdictReview {
-				pm.Census.ReviewCount++
+		flow := &pm.WANFlows[i]
+		flow.PinNumber = 0
+		if flow.State != VerdictOK {
+			if ent := pm.Entities[flow.ID]; ent != nil {
+				flow.PinNumber = ent.PinNumber
+			} else if ent := pm.Entities[flow.TargetID]; ent != nil && !flow.Expected {
+				flow.PinNumber = ent.PinNumber
 			}
 		}
 	}
+	pm.groupLogicalHosts()
 
-	// 11. Build one-sentence verdict headline.
+	// Report uncertainty before describing a site with an empty queue as clear.
 	unexpectedWAN := 0
 	unknownWAN := 0
 	for _, wf := range pm.WANFlows {
 		if wf.Kind == "coverage" || wf.State == VerdictUnknown {
 			unknownWAN++
-		} else if !wf.Expected || wf.State == VerdictExposed {
+		} else if wf.State == VerdictExposed || (wf.State == VerdictReview && !wf.Expected) {
 			unexpectedWAN++
 		}
 	}
-	if missingWANFeeds > unknownWAN {
-		unknownWAN = missingWANFeeds
-	}
+	unknownWAN = max(unknownWAN, pm.missingWANFeeds)
 	if len(pm.Queue) == 0 {
 		switch {
 		case unexpectedWAN > 0:
@@ -2255,16 +2240,16 @@ func BuildPresentationModel(
 			pm.Headline = fmt.Sprintf("Coverage incomplete: %d WAN telemetry feed%s unavailable.", unknownWAN, pluralS(unknownWAN))
 		case pm.Census.UnassessedCount > 0:
 			pm.Headline = fmt.Sprintf("Assessment incomplete: %d host%s still unassessed.", pm.Census.UnassessedCount, pluralS(pm.Census.UnassessedCount))
+		case pm.Census.ReviewCount > 0:
+			pm.Headline = fmt.Sprintf("%d item%s worth checking.", pm.Census.ReviewCount, pluralS(pm.Census.ReviewCount))
 		default:
-			pm.Headline = fmt.Sprintf("All clear: %d VLANs, %d devices, and %d wall gates match policy.", len(pm.Logical), len(snap.Devices), pm.Census.TotalWallGates)
+			pm.Headline = fmt.Sprintf("All clear: %d VLANs, %d devices, and %d wall gates match policy.", len(pm.Logical), len(pm.Physical), pm.Census.TotalWallGates)
 		}
 	} else if len(pm.Queue) == 1 {
 		pm.Headline = pm.Queue[0].Sentence
 	} else {
 		pm.Headline = fmt.Sprintf("%s (+%d more item%s in queue)", pm.Queue[0].Sentence, len(pm.Queue)-1, pluralS(len(pm.Queue)-1))
 	}
-
-	return pm
 }
 
 // hasPrimaryExposedReason reports whether ent owns at least one primary
@@ -2276,7 +2261,7 @@ func hasPrimaryExposedReason(ent *Entity) bool {
 	}
 	hasAnyExposed := false
 	for _, r := range ent.Reasons {
-		if r.State == VerdictExposed {
+		if r.OverrideStatus != "active" && r.State == VerdictExposed {
 			hasAnyExposed = true
 			if !r.Secondary {
 				return true
@@ -2293,7 +2278,7 @@ func primaryExposedReason(ent *Entity) (Reason, bool) {
 		return Reason{}, false
 	}
 	for _, r := range ent.Reasons {
-		if r.State == VerdictExposed && !r.Secondary {
+		if r.OverrideStatus != "active" && r.State == VerdictExposed && !r.Secondary {
 			return r, true
 		}
 	}
@@ -2314,18 +2299,34 @@ func finalizeEntityVerdict(ent *Entity) {
 
 	isUnscannedHost := ent.Kind == "host" && (ent.ScannedAt == nil || ent.ScannedAt.IsZero())
 
+	for i := range ent.Services {
+		svc := &ent.Services[i]
+		if svc.Exposed && svc.inventoryLabel != "" {
+			svc.Exposed, svc.Severity, svc.Label = false, "", svc.inventoryLabel
+		}
+	}
 	worstState := VerdictOK
 	worstSev := "ok"
-	if len(ent.Reasons) > 0 {
-		worstSev = "info"
-		for _, r := range ent.Reasons {
-			if verdictRank(r.State) > verdictRank(worstState) {
-				worstState = r.State
-			}
-			if sevStrRank(r.Severity) > sevStrRank(worstSev) {
-				worstSev = r.Severity
+	hasReasons := false
+	for _, r := range ent.Reasons {
+		if r.OverrideStatus == "active" {
+			continue
+		}
+		if r.serviceIndex > 0 {
+			svc := &ent.Services[r.serviceIndex-1]
+			// Reasons are ordered worst-first. Keep the highest unsuppressed label.
+			if !svc.Exposed {
+				svc.inventoryLabel = svc.Label
+				svc.Exposed, svc.Severity, svc.Label = true, r.Severity, r.serviceLabel
 			}
 		}
+		if verdictRank(r.State) > verdictRank(worstState) {
+			worstState = r.State
+		}
+		if !hasReasons || sevStrRank(r.Severity) > sevStrRank(worstSev) {
+			worstSev = cmp.Or(r.Severity, "info")
+		}
+		hasReasons = true
 	}
 
 	if ent.Kind == "host" && ent.Skipped {
@@ -2354,7 +2355,7 @@ func finalizeEntityVerdict(ent *Entity) {
 		return
 	}
 
-	if len(ent.Reasons) == 0 {
+	if !hasReasons {
 		ent.State = VerdictOK
 		ent.MaxSeverity = "ok"
 		if ent.Kind == "host" {
@@ -2401,7 +2402,7 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 		if ent.Kind == "device" {
 			seenKey := make(map[string]bool)
 			for _, r := range ent.Reasons {
-				if r.State != VerdictExposed {
+				if r.OverrideStatus == "active" || r.State != VerdictExposed {
 					continue
 				}
 				if r.Ref == "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
@@ -2409,23 +2410,15 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 						continue
 					}
 					seenKey[r.Ref] = true
-					hasExternal := ent.Side == "outside"
-					if !hasExternal {
-						for _, other := range pm.Entities {
-							if other.Kind == "port" && other.DeviceID == ent.ID && other.PortZone == "external" && other.PortState == "inactive_enabled" {
-								hasExternal = true
-								break
-							}
+					// The switch owns one queue entry for its remaining unused jacks.
+					open := 0
+					for _, reason := range ent.Reasons {
+						if reason.Ref == r.Ref && reason.OverrideStatus != "active" {
+							open++
 						}
 					}
-					phrase := "unused indoor ports"
-					title := strings.ReplaceAll(r.Title, "Unused External Switch Ports", "Unused Indoor Switch Ports")
-					if hasExternal {
-						phrase = "unused external ports"
-						title = r.Title
-					}
 					items = append(items, QueueItem{
-						Sentence:  fmt.Sprintf("%s has %s left open (%s)", ent.Label, phrase, title),
+						Sentence:  fmt.Sprintf("%s: %d unused port%s left enabled", ent.Label, open, pluralS(open)),
 						Category:  "perimeter",
 						Severity:  r.Severity,
 						State:     ent.State,
@@ -2474,7 +2467,7 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 			onlyUnusedOpen := ent.PortState == "inactive_enabled" && (ent.PortZone == "external" || ent.PortZone == "unused")
 			if onlyUnusedOpen {
 				for _, r := range ent.Reasons {
-					if r.State == VerdictExposed && r.Ref != "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
+					if r.OverrideStatus != "active" && r.State == VerdictExposed && r.Ref != "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
 						onlyUnusedOpen = false
 						break
 					}
@@ -2511,7 +2504,7 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 				cat = "service"
 				checkCount := 0
 				for _, r := range ent.Reasons {
-					if r.Kind == "check" {
+					if r.OverrideStatus != "active" && r.Kind == "check" {
 						checkCount++
 					}
 				}
@@ -2693,9 +2686,8 @@ func buildPhysicalRows(
 	return rows
 }
 
-// buildLogicalLanes groups host entities into per-VLAN LogicalLane entries
-// (preserving BMCs in their actual VLAN, attaching containment verdicts, and
-// ensuring hosts on unlisted or unassigned networks still appear in a lane).
+// buildLogicalLanes preserves topology order and containment metadata and adds
+// a lane for each network seen only in the host inventory.
 func buildLogicalLanes(
 	snap *unifi.Snapshot,
 	topo *topology.Model,
@@ -2713,9 +2705,7 @@ func buildLogicalLanes(
 	}
 	// Index all host entities by lowercase VLAN name, mapping empty/unresolved names
 	// to "unassigned" so they match topology.Build's "Unassigned" VLAN group.
-	hostsByNet := make(map[string][]*Entity)
 	labelByNetKey := make(map[string]string)
-	trustedExposedIoT := 0
 	for _, ent := range entities {
 		if ent.Kind != "host" {
 			continue
@@ -2725,7 +2715,6 @@ func buildLogicalLanes(
 			rawName = "Unassigned"
 		}
 		key := strings.ToLower(rawName)
-		hostsByNet[key] = append(hostsByNet[key], ent)
 		if _, ok := labelByNetKey[key]; !ok {
 			labelByNetKey[key] = rawName
 		}
@@ -2756,36 +2745,7 @@ func buildLogicalLanes(
 		if nc, ok := containmentByNet[key]; ok {
 			cp := nc
 			lane.Containment = &cp
-			if network := entities[id]; network != nil {
-				lane.ValveState = network.State
-			}
 			lane.ValveReason = nc.Peers.Detail
-		}
-		hosts := hostsByNet[key]
-		sort.Slice(hosts, func(i, j int) bool {
-			if verdictRank(hosts[i].State) != verdictRank(hosts[j].State) {
-				return verdictRank(hosts[i].State) > verdictRank(hosts[j].State)
-			}
-			return hosts[i].Label < hosts[j].Label
-		})
-		for _, h := range hosts {
-			lane.TotalHosts++
-			if h.IsBMC {
-				lane.BMCIDs = append(lane.BMCIDs, h.ID)
-				continue
-			}
-			isUniFiGear := strings.Contains(strings.ToLower(h.Vendor), "ubiquiti") || strings.Contains(strings.ToLower(h.Vendor), "unifi")
-			if !isolated && !isUniFiGear && h.State == VerdictExposed && (h.Role == "iot" || h.Role == "camera" || h.Role == "printer" || h.Role == "media") {
-				trustedExposedIoT++
-			}
-			switch h.State {
-			case VerdictExposed, VerdictReview:
-				lane.PinnedHostIDs = append(lane.PinnedHostIDs, h.ID)
-			case VerdictUnknown:
-				lane.UnknownHostIDs = append(lane.UnknownHostIDs, h.ID)
-			default:
-				lane.CleanHostIDs = append(lane.CleanHostIDs, h.ID)
-			}
 		}
 		lanes = append(lanes, lane)
 	}
@@ -2808,7 +2768,7 @@ func buildLogicalLanes(
 	// Ensure any host whose network was absent from topo.VLANs / snap.Networks
 	// (including "Unassigned") always appears in a deterministic lane.
 	var extraKeys []string
-	for k := range hostsByNet {
+	for k := range labelByNetKey {
 		if !seenNet[k] {
 			extraKeys = append(extraKeys, k)
 		}
@@ -2822,13 +2782,63 @@ func buildLogicalLanes(
 		addLane(netEntityID("", name), name, "", "", "Internal", false)
 	}
 
-	// Add subtle migration hint only on empty isolated VLANs when exposed IoT actually sits on Trusted.
-	for i := range lanes {
-		if lanes[i].Isolated && lanes[i].TotalHosts == 0 && trustedExposedIoT > 0 {
-			lanes[i].MigrationHint = fmt.Sprintf("%d exposed IoT/appliance host(s) on Trusted → move here", trustedExposedIoT)
+	return lanes
+}
+
+// groupLogicalHosts preserves VLAN membership and orders the inventory by its
+// current verdict so restoring a decision also restores its original lane.
+func (pm *PresentationModel) groupLogicalHosts() {
+	hostsByNet := make(map[string][]*Entity)
+	for _, ent := range pm.Entities {
+		if ent.Kind == "host" {
+			key := cmp.Or(strings.ToLower(strings.TrimSpace(ent.NetworkName)), "unassigned")
+			hostsByNet[key] = append(hostsByNet[key], ent)
 		}
 	}
-	return lanes
+	trustedExposedIoT := 0
+	for i := range pm.Logical {
+		lane := &pm.Logical[i]
+		hosts := hostsByNet[strings.ToLower(strings.TrimSpace(lane.Name))]
+		lane.TotalHosts = len(hosts)
+		lane.BMCIDs, lane.PinnedHostIDs, lane.UnknownHostIDs, lane.CleanHostIDs = nil, nil, nil, nil
+		if network := pm.Entities[lane.NetworkID]; network != nil {
+			lane.ValveState = network.State
+		}
+		sort.Slice(hosts, func(i, j int) bool {
+			if verdictRank(hosts[i].State) != verdictRank(hosts[j].State) {
+				return verdictRank(hosts[i].State) > verdictRank(hosts[j].State)
+			}
+			if hosts[i].Label != hosts[j].Label {
+				return hosts[i].Label < hosts[j].Label
+			}
+			return hosts[i].ID < hosts[j].ID
+		})
+		for _, h := range hosts {
+			if h.IsBMC {
+				lane.BMCIDs = append(lane.BMCIDs, h.ID)
+				continue
+			}
+			isUniFiGear := strings.Contains(strings.ToLower(h.Vendor), "ubiquiti") || strings.Contains(strings.ToLower(h.Vendor), "unifi")
+			if !lane.Isolated && !isUniFiGear && h.State == VerdictExposed && (h.Role == "iot" || h.Role == "camera" || h.Role == "printer" || h.Role == "media") {
+				trustedExposedIoT++
+			}
+			switch h.State {
+			case VerdictExposed, VerdictReview:
+				lane.PinnedHostIDs = append(lane.PinnedHostIDs, h.ID)
+			case VerdictUnknown:
+				lane.UnknownHostIDs = append(lane.UnknownHostIDs, h.ID)
+			default:
+				lane.CleanHostIDs = append(lane.CleanHostIDs, h.ID)
+			}
+		}
+	}
+	for i := range pm.Logical {
+		lane := &pm.Logical[i]
+		lane.MigrationHint = ""
+		if lane.Isolated && lane.TotalHosts == 0 && trustedExposedIoT > 0 {
+			lane.MigrationHint = fmt.Sprintf("%d exposed IoT/appliance host(s) on Trusted → move here", trustedExposedIoT)
+		}
+	}
 }
 
 // portForwardAddressFamily returns the effective address family ("ipv4",
@@ -3318,24 +3328,15 @@ func recordObservedService(ent *Entity, f checks.Finding) {
 	})
 }
 
-// markServiceExposed flags the matching ServiceView row on ent as Exposed with
-// its highest finding severity and compact chip label, or appends a new service
-// row (with computed WAN/LAN/VLAN reachability) for findings on services not
-// discovered by TCP port scanning (such as UDP IPMI/SNMP or HomeKit).
-func markServiceExposed(ent *Entity, f checks.Finding, endpointWAN []risk.ExposureAssessment, vlanIsolated, behindCGNAT bool) {
+// serviceForFinding resolves the observed listener, adding a service when a
+// finding identifies an endpoint outside the original port inventory.
+func serviceForFinding(ent *Entity, f checks.Finding, endpointWAN []risk.ExposureAssessment, vlanIsolated, behindCGNAT bool) int {
 	if f.Port <= 0 {
-		return
+		return -1
 	}
 	proto := f.EffectiveTransport()
-	newSev := f.EffectiveSeverity.String()
 	if idx := findMatchingServiceIndex(ent.Services, f); idx >= 0 {
-		wasExposed := ent.Services[idx].Exposed
-		ent.Services[idx].Exposed = true
-		if !wasExposed || sevStrRank(newSev) > sevStrRank(ent.Services[idx].Severity) {
-			ent.Services[idx].Severity = newSev
-			ent.Services[idx].Label = appendFamilyTagIfNeeded(compactCheckChip(f), ent.Services[idx].AddressFamily, ent.Services, f.Port, proto)
-		}
-		return
+		return idx
 	}
 	reach := "lan"
 	if vlanIsolated {
@@ -3362,11 +3363,10 @@ func markServiceExposed(ent *Entity, f checks.Finding, endpointWAN []risk.Exposu
 		Name:             commonPortLabel(f.Port),
 		Reachable:        reach,
 		SourceRestricted: srcRestricted,
-		Exposed:          true,
-		Severity:         newSev,
 		observedIPs:      serviceAddrs(f.EndpointIPs()...),
-		Label:            compactCheckChip(f),
+		Label:            fmt.Sprintf("%s :%d", commonPortLabel(f.Port), f.Port),
 	})
+	return len(ent.Services) - 1
 }
 
 // compactCheckChip maps well-known UniBlue check IDs to short, readable service

@@ -152,7 +152,10 @@ type LiveEvent struct {
 	// IP is the host IP address, if applicable.
 	IP string `json:"ip,omitempty"`
 
-	// DstIP identifies the LAN destination when grouping scanner notices.
+	// LogID identifies the original controller row shared with the 24-hour history.
+	LogID string `json:"log_id,omitempty"`
+
+	// DstIP identifies the destination reported by the controller.
 	DstIP string `json:"dst_ip,omitempty"`
 
 	// Policy names the firewall policy responsible for a logged block.
@@ -2386,11 +2389,10 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		// Edits before the first scan still have a published view and an SSE sequence.
 		_, merged := e.effectiveNetworkConfig(nil)
 		pm := &PresentationModel{}
-		eval := overrides.EvaluateRisks(overrides.EvaluateInput{Merged: merged})
-		AttachOverrides(pm, nil, baseNet, nil, merged, eval, e.overrides != nil)
+		AttachOverrides(pm, nil, baseNet, nil, merged, nil, e.overrides != nil)
 		e.mu.Lock()
 		e.current.View = pm
-		e.lastMerged, e.lastRiskEval = merged, eval
+		e.lastMerged, e.lastRiskEval = merged, nil
 		for _, ev := range extraEvents {
 			e.emitLocked(ev)
 		}

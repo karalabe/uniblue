@@ -70,11 +70,6 @@ func (e *RiskEvaluation) IsPortForwardSuppressed(snap *unifi.Snapshot, pf unifi.
 	return e.coversForward(scanTargets(snap, e.knownOwners), pf)
 }
 
-// cveStateKey normalizes both the MAC-keyed and legacy IP-keyed exact CVE identities.
-func cveStateKey(host, product, version, id string) string {
-	return strings.Join([]string{config.CanonicalMAC(host), RiskKey(product), RiskKey(version), RiskKey(id)}, "|")
-}
-
 // SuppressDiff removes covered notifications and their persisted observations so
 // removing a rule or detecting drift makes the next observation new again.
 func (e *RiskEvaluation) SuppressDiff(diff *risk.Diff, nextState *risk.State, snap *unifi.Snapshot) {
@@ -112,8 +107,11 @@ func (e *RiskEvaluation) SuppressDiff(diff *risk.Diff, nextState *risk.State, sn
 	})
 	for key := range nextState.ExactCVEs {
 		fields := strings.SplitN(key, "|", 4)
-		if len(fields) == 4 && (e.suppressedCVEs[cveStateKey(fields[0], fields[1], fields[2], fields[3])] ||
-			e.covers(t.patchIDs(config.CanonicalMAC(fields[0]), fields[1], fields[3]))) {
+		if len(fields) != 4 {
+			continue
+		}
+		_, covered := e.suppressedCVEs[productKey(fields[0], fields[1], fields[2])][RiskKey(fields[3])]
+		if covered || e.covers(t.patchIDs(config.CanonicalMAC(fields[0]), fields[1], fields[3])) {
 			delete(nextState.ExactCVEs, key)
 			delete(nextState.ExactCVELastSeen, key)
 		}

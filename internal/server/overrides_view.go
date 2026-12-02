@@ -81,7 +81,7 @@ type RiskOverrideView struct {
 	Source string `json:"source"`
 	// CreatedAt records when the dashboard decision was first saved.
 	CreatedAt time.Time `json:"created_at,omitzero"`
-	// Status reports whether the decision is active, drifted or inactive.
+	// Status reports whether the decision is pending, active, drifted or inactive.
 	Status string `json:"status"`
 	// DriftReasons describes the observed regressions.
 	DriftReasons []string `json:"drift_reasons,omitempty"`
@@ -384,6 +384,21 @@ func riskRef(id string, merged overrides.Merged, eval *overrides.RiskEvaluation)
 	return ref
 }
 
+// findingRiskRef also resolves findings covered through their underlying
+// evidence, such as a forward whose every listener is covered independently.
+func findingRiskRef(id, key string, merged overrides.Merged, eval *overrides.RiskEvaluation) RiskOverrideRef {
+	ref := riskRef(id, merged, eval)
+	if eval != nil && ref.Status == "" && key != "" {
+		if v, covered := eval.FindingRule(key); covered {
+			ref.Status = string(overrides.RiskStatusActive)
+			if v != nil {
+				ref.setRule(v.Rule, v.Status, v.DriftReasons)
+			}
+		}
+	}
+	return ref
+}
+
 func (ref *RiskOverrideRef) setRule(r overrides.RiskOverride, status overrides.RiskStatus, reasons []string) {
 	ref.OverrideID, ref.Disposition, ref.Source = r.ID, string(r.Disposition), string(r.Source)
 	ref.Status, ref.DriftReasons = string(status), reasons
@@ -485,14 +500,22 @@ func attachAutoSides(pm *PresentationModel, snap *unifi.Snapshot, base config.Ne
 // attachRiskRefs relates exact product rollups and their reasons to the same patch
 // decision, including an IP-keyed assessment made before its MAC was known.
 func attachRiskRefs(ent *Entity, merged overrides.Merged, eval *overrides.RiskEvaluation) {
+	ent.ExactCVECount = 0
 	cveReasons := make(map[string]RiskOverrideRef, len(ent.ExactCVEs))
 	for i, s := range ent.ExactCVEs {
 		host := cmp.Or(ent.MAC, ent.controllerID, s.Product.HostIP)
+		hostKeys := append([]string{host, s.Product.HostIP}, ent.exactCVEAliases[i]...)
 		actionID := patchAction(s, host)
 		ref := riskRef(actionID, merged, eval)
 		if ref.Status == "" && eval != nil {
 			productID := "act:patch-product:" + blast.ProductSlug(s.Product.Label) + ":"
-			for _, id := range []string{productID + host, patchAction(s, s.Product.HostIP), productID + s.Product.HostIP} {
+			aliases := []string{productID + host}
+			for _, ip := range hostKeys[1:] {
+				if ip != "" {
+					aliases = append(aliases, patchAction(s, ip), productID+ip)
+				}
+			}
+			for _, id := range aliases {
 				if alt := riskRef(id, merged, eval); alt.Status != "" {
 					ref = alt
 					ref.ActionID = actionID
@@ -503,6 +526,17 @@ func attachRiskRefs(ent *Entity, merged overrides.Merged, eval *overrides.RiskEv
 		if ent.CVEOverrides == nil {
 			ent.CVEOverrides = make(map[string]RiskOverrideRef)
 		}
+		if ref.Status != string(overrides.RiskStatusActive) {
+			open := s.TotalCVEs
+			if eval != nil && open > 1 {
+				covered, rule := eval.ProductCVECoverage(hostKeys, s.Product.Label, s.Product.Version)
+				open = max(0, open-covered)
+				if open == 0 {
+					ref.setRule(rule.Rule, rule.Status, nil)
+				}
+			}
+			ent.ExactCVECount += open
+		}
 		ent.CVEOverrides[s.Product.Label] = ref
 		cveReasons[fmt.Sprintf("cve-exact:%s/%d", ent.ID, i)] = ref
 	}
@@ -510,15 +544,7 @@ func attachRiskRefs(ent *Entity, merged overrides.Merged, eval *overrides.RiskEv
 		r := &ent.Reasons[i]
 		ref, ok := cveReasons[r.ID]
 		if !ok {
-			ref = riskRef(r.ActionID, merged, eval)
-			if eval != nil && ref.Status == "" && r.findingKey != "" {
-				if v, covered := eval.FindingRule(r.findingKey); covered {
-					ref.Status = string(overrides.RiskStatusActive)
-					if v != nil {
-						ref.setRule(v.Rule, v.Status, v.DriftReasons)
-					}
-				}
-			}
+			ref = findingRiskRef(r.ActionID, r.findingKey, merged, eval)
 		}
 		r.ActionID, r.OverrideID, r.OverrideDisposition = ref.ActionID, ref.OverrideID, ref.Disposition
 		r.OverrideStatus, r.OverrideSource, r.DriftReasons = ref.Status, ref.Source, ref.DriftReasons
@@ -540,19 +566,24 @@ func AttachOverrides(pm *PresentationModel, snap *unifi.Snapshot, baseNetCfg con
 	}
 	for i := range pm.WANFlows {
 		flow := &pm.WANFlows[i]
-		if flow.ActionID == "" {
+		if flow.ActionID == "" && flow.findingKey == "" {
 			continue
 		}
-		ref := riskRef(flow.ActionID, merged, eval)
-		if eval != nil && ref.Status == "" && flow.findingKey != "" {
-			if v, covered := eval.FindingRule(flow.findingKey); covered {
-				ref.Status = string(overrides.RiskStatusActive)
-				if v != nil {
-					ref.setRule(v.Rule, v.Status, v.DriftReasons)
-				}
+		ref := findingRiskRef(flow.ActionID, flow.findingKey, merged, eval)
+		flow.Override = &ref
+		if !flow.Expected && flow.Kind != "coverage" {
+			switch {
+			case ref.Status == "active":
+				flow.State = VerdictOK
+			case flow.Kind == "firewall" || sevStrRank(flow.Severity) >= sevStrRank("high"):
+				flow.State = VerdictExposed
+			default:
+				flow.State = VerdictReview
 			}
 		}
-		flow.Override = &ref
+	}
+	if snap != nil || len(pm.Entities) > 0 || len(pm.WANFlows) > 0 {
+		pm.refreshPosture()
 	}
 	targets := indexOverrideTargets(pm, snap)
 	v := &OverridesView{Writable: writable}
@@ -561,13 +592,15 @@ func AttachOverrides(pm *PresentationModel, snap *unifi.Snapshot, baseNetCfg con
 	c.Risks, c.PhysicalLocations, c.ProbeOptOuts, c.AssetTiers = len(merged.Risks), len(merged.PhysicalLocations), len(merged.ProbeOptOuts), len(merged.AssetTiers)
 	c.Total = c.Risks + c.PhysicalLocations + c.ProbeOptOuts + c.AssetTiers
 	evaluated := make(map[string]overrides.EvaluatedRisk)
+	defaultStatus := "pending"
 	if eval != nil {
 		for _, r := range eval.Rules {
 			evaluated[overrides.RiskKey(r.Rule.ID)] = r
 		}
 		c.Accepted, c.FalsePositive, c.Drifted = eval.AcceptedCount, eval.FalsePosCount, eval.DriftedCount
+		c.Inactive = eval.InactiveCount
+		defaultStatus = string(overrides.RiskStatusInactive)
 	}
-	c.Inactive = c.Risks - c.Accepted - c.FalsePositive - c.Drifted
 	count := func(source overrides.Source) {
 		if source == overrides.SourceConfig {
 			c.FromConfig++
@@ -582,7 +615,7 @@ func AttachOverrides(pm *PresentationModel, snap *unifi.Snapshot, baseNetCfg con
 		d := targets.assessedTarget(r.ID, ev.Observed)
 		v.Risks = append(v.Risks, RiskOverrideView{
 			ID: r.ID, Disposition: string(r.Disposition), Reason: r.Reason, Source: string(r.Source), CreatedAt: r.CreatedAt,
-			Status: string(cmp.Or(ev.Status, overrides.RiskStatusInactive)), EffectiveBaseline: cmp.Or(ev.Effective, r.Baseline),
+			Status: cmp.Or(string(ev.Status), defaultStatus), EffectiveBaseline: cmp.Or(ev.Effective, r.Baseline),
 			ObservedBaseline: ev.Observed, DriftReasons: ev.DriftReasons, MatchedIDs: ev.MatchedIDs,
 			EntityID: d.entityID, DeviceName: cmp.Or(d.deviceName, r.DeviceName), IP: cmp.Or(d.ip, r.IP),
 			PortLabel: cmp.Or(d.portLabel, r.PortLabel), RuleID: cmp.Or(d.ruleID, r.RuleID), Title: cmp.Or(d.title, r.Title),
