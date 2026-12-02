@@ -701,17 +701,25 @@ func TestInfraCompromiseScopes(t *testing.T) {
 	}
 	any := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
 	s.SwitchACLs = []unifi.SwitchACL{{Enabled: true, Action: "BLOCK", DeviceMACs: []string{sw}, Source: any, Destination: any}}
-	s.Health = &unifi.SystemHealth{VPNConnections: []unifi.VPNConnection{{Name: "Remote access", Type: "wireguard"}}}
+	s.Health = &unifi.SystemHealth{VPNConnections: []unifi.VPNConnection{
+		{Name: "wgsrv1", User: "Remote Laptop", Type: "wireguard-server", LocalIP: "192.0.2.2"},
+		{Name: "wgsrv1", User: "Remote Laptop", Type: "wireguard-server", LocalIP: "192.0.2.3"},
+		{Name: "wgsrv1", User: "Phone", Type: "wireguard-server", LocalIP: "192.0.2.4"},
+	}}
 	// Integrated console hosts the controller, so losing it owns all managed switches/APs too.
 	r = run(gw)
 	if r.HostedOn != "Console" || len(r.Manages) != 2 || !slices.Equal(r.RoutedVLANs, []string{"iot", "lan", "private"}) {
 		t.Fatal(r)
 	}
-	if !slices.ContainsFunc(r.Legs, func(l TransportSurvival) bool { return l.To == "phone" && l.Reachability == "allow" }) ||
-		!slices.ContainsFunc(r.Legs, func(l TransportSurvival) bool {
-			return l.Protocol == "wireguard" && l.Confidentiality == exposed && l.Integrity == exposed
+	if !slices.ContainsFunc(r.Legs, func(l TransportSurvival) bool { return l.To == "phone" && l.Reachability == "allow" }) {
+		t.Fatalf("console reachability lost: %+v", r.Legs)
+	}
+	for _, label := range []string{"Remote Laptop (192.0.2.2)", "Remote Laptop (192.0.2.3)", "Phone"} {
+		if !slices.ContainsFunc(r.Legs, func(l TransportSurvival) bool {
+			return l.From == label && l.Protocol == "wireguard-server" && l.Class == "e2e" && l.Confidentiality == exposed && l.Integrity == exposed
 		}) {
-		t.Fatalf("console reachability or VPN termination lost: %+v", r.Legs)
+			t.Errorf("missing WireGuard leg for %q: %+v", label, r.Legs)
+		}
 	}
 	r = run("controller")
 	if r.HostedOn != "Console" || !slices.Equal(r.Manages, []string{"Console", "Core", "Office AP"}) || !slices.Contains(r.Clients, "desk") {

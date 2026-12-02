@@ -394,6 +394,60 @@ func NewDemoEngineForTest(t *testing.T) *Engine {
 	return eng
 }
 
+// TestVPNOutagePolls checks that Checkup sees coverage changes and the last complete
+// peer list through successive failed polls, even when no anomaly triggers a refresh.
+func TestVPNOutagePolls(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	complete := &unifi.Snapshot{
+		Visibility: &unifi.SiteVisibility{VPNAvailable: true},
+		Health:     &unifi.SystemHealth{ActiveVPNUsers: 1, VPNConnections: []unifi.VPNConnection{{ID: "wg"}}},
+	}
+	now := time.Now()
+	e.adoptSnapshotLocked(complete)
+	e.anomalies.Seed(complete, nil, now)
+	e.recomputeAndPublish(t.Context(), false, nil)
+	poll := func(snap *unifi.Snapshot, count int, peers []unifi.VPNConnection) {
+		t.Helper()
+		e.applySnapshotDelta(t.Context(), snap, now)
+		state := e.Snapshot()
+		if got := state.View.Visibility.VPNAvailable; got != snap.Visibility.VPNAvailable {
+			t.Errorf("published VPN availability = %t, want %t", got, snap.Visibility.VPNAvailable)
+		}
+		if h := state.Report.UniFiPosture.Health; h == nil || h.ActiveVPNUsers != count || !slices.Equal(h.VPNConnections, peers) {
+			t.Errorf("published health = %+v, want %d active and peers %+v", h, count, peers)
+		}
+	}
+	peers := complete.Health.VPNConnections
+	poll(&unifi.Snapshot{Visibility: &unifi.SiteVisibility{}}, 1, peers)
+	poll(&unifi.Snapshot{Visibility: &unifi.SiteVisibility{}, Health: &unifi.SystemHealth{ActiveVPNUsers: 2}}, 2, peers)
+	e.lastCompleteVPNAt = now.Add(-15 * time.Minute)
+	poll(&unifi.Snapshot{Visibility: &unifi.SiteVisibility{}, Health: &unifi.SystemHealth{}}, 0, nil)
+	poll(complete, 1, peers)
+	poll(&unifi.Snapshot{Visibility: &unifi.SiteVisibility{}}, 1, peers)
+}
+
+// TestVPNTelemetryChanged checks that reordering sessions with a shared ID is
+// quiet while a change to either peer's details still refreshes the dashboard.
+func TestVPNTelemetryChanged(t *testing.T) {
+	a := unifi.VPNConnection{ID: "shared", Type: "wireguard"}
+	b := unifi.VPNConnection{ID: "shared", Type: "openvpn"}
+	prev := &unifi.Snapshot{Health: &unifi.SystemHealth{VPNConnections: []unifi.VPNConnection{a, b}}}
+	next := &unifi.Snapshot{Health: &unifi.SystemHealth{VPNConnections: []unifi.VPNConnection{b, a}}}
+	if vpnTelemetryChanged(prev, next) {
+		t.Error("reordering VPN peers triggered a refresh")
+	}
+	next.Health.VPNConnections[0].Name = "Office"
+	if !vpnTelemetryChanged(prev, next) {
+		t.Error("renaming a VPN peer did not trigger a refresh")
+	}
+}
+
 // TestFirewallBlockPolls preserves alert history and the last assessment through a burst of drops.
 func TestFirewallBlockPolls(t *testing.T) {
 	cfg := config.Default()

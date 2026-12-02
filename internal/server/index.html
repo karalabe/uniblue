@@ -3076,6 +3076,17 @@ function renderHeader() {
 /* ============================================================================
    TAB 1: CHECKUP (Plain-English Security Checkup Hero + Guided Story Cards)
    ========================================================================== */
+function vpnPeerHint(connections) {
+  const counts = new Map();
+  for (const peer of connections || []) {
+    const label = peer.user || peer.name || peer.local_ip || peer.remote_ip;
+    if (label) counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  if (!counts.size) return "People signed in remotely";
+  const labels = [...counts].slice(0, 2).map(([label, count]) => count > 1 ? `${label} (${count})` : label);
+  return labels.join(", ") + (counts.size > 2 ? ` +${counts.size - 2} more` : "");
+}
+
 function renderCheckup() {
   const vm = state.view;
   if (!vm) return;
@@ -3520,6 +3531,9 @@ function renderCheckup() {
   const rawHealth = state.report?.unifi_posture?.health;
   const hasHealth = rawHealth != null && typeof rawHealth === "object";
   const h = hasHealth ? rawHealth : {};
+  const vpnCount = h.active_vpn_users || 0;
+  const vpnUnavailable = vis?.vpn_available === false;
+  const vpnCountUnknown = hasHealth && vpnUnavailable && vpnCount === 0;
   const rawPosture = state.report?.unifi_posture;
   const hasPosture = rawPosture != null && typeof rawPosture === "object";
   const posture = hasPosture ? rawPosture : {};
@@ -3569,9 +3583,9 @@ function renderCheckup() {
     },
     {
       name: "Remote VPN",
-      hint: "People signed in remotely",
-      tone: "neutral",
-      val: hasHealth ? `${h.active_vpn_users || 0} connected` : "Unknown"
+      hint: vpnPeerHint(h.vpn_connections),
+      tone: vpnCountUnknown ? "warn" : vpnCount > 0 ? "blue" : "neutral",
+      val: !hasHealth ? "Unknown" : vpnCountUnknown ? "Unknown (feed unavailable)" : `${vpnCount}${vpnUnavailable ? "+" : ""} connected`
     }
   ];
 

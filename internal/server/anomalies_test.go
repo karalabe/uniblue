@@ -7,6 +7,7 @@
 package server
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,106 @@ import (
 	"github.com/karalabe/uniblue/internal/oui"
 	"github.com/karalabe/uniblue/internal/unifi"
 )
+
+// TestVPNMergedFeedHiccupsDoNotFlap checks that a partial list from either
+// endpoint cannot replace the complete baseline, even if its session IDs differ.
+func TestVPNMergedFeedHiccupsDoNotFlap(t *testing.T) {
+	v2 := unifi.VPNConnection{ID: "v2-id", User: "alice", Type: "openvpn"}
+	legacy := v2
+	legacy.ID = "legacy-id"
+	wg := unifi.VPNConnection{ID: "wg-id", User: "laptop", Type: "wireguard-server"}
+	snapshot := func(available bool, peers ...unifi.VPNConnection) *unifi.Snapshot {
+		return &unifi.Snapshot{
+			Visibility: &unifi.SiteVisibility{VPNAvailable: available},
+			Health:     &unifi.SystemHealth{ActiveVPNUsers: len(peers), VPNConnections: peers},
+		}
+	}
+	complete := snapshot(true, v2, wg)
+	legacyOnly := snapshot(false, legacy, wg)
+	v2Only := snapshot(false, v2)
+	tracker := newAnomalyTracker()
+	tracker.Seed(complete, nil, time.Now())
+	for i, snap := range []*unifi.Snapshot{legacyOnly, complete, v2Only, complete} {
+		if got := tracker.EvaluateSiteTelemetry(snap, nil); len(got) > 0 {
+			t.Errorf("poll %d emitted %+v", i, got)
+		}
+	}
+	tracker = newAnomalyTracker()
+	tracker.Seed(legacyOnly, nil, time.Now())
+	if got := tracker.EvaluateSiteTelemetry(complete, nil); len(got) > 0 {
+		t.Errorf("first complete poll after a partial peer list emitted %+v", got)
+	}
+	tracker = newAnomalyTracker()
+	tracker.Seed(snapshot(false), nil, time.Now())
+	recovered := snapshot(true, wg)
+	if got := tracker.EvaluateSiteTelemetry(recovered, nil); len(got) > 0 {
+		t.Errorf("first complete poll after startup emitted %+v", got)
+	}
+	if got := tracker.EvaluateSiteTelemetry(recovered, nil); len(got) > 0 {
+		t.Errorf("unchanged poll after recovery emitted %+v", got)
+	}
+}
+
+// TestVPNCountAlongsideStablePeer covers sessions that appear only in the
+// controller's aggregate count while another peer has individual session details.
+func TestVPNCountAlongsideStablePeer(t *testing.T) {
+	wg := unifi.VPNConnection{ID: "wg", Type: "wireguard-server"}
+	snap := &unifi.Snapshot{
+		Health:     &unifi.SystemHealth{ActiveVPNUsers: 1, VPNConnections: []unifi.VPNConnection{wg}},
+		Visibility: &unifi.SiteVisibility{VPNAvailable: true},
+	}
+	tracker := newAnomalyTracker()
+	tracker.Seed(snap, nil, time.Now())
+	for _, step := range []struct {
+		count int
+		peers []unifi.VPNConnection
+		event string
+	}{
+		{2, []unifi.VPNConnection{wg}, "vpn_session_changed"},
+		{1, []unifi.VPNConnection{wg}, "vpn_session_changed"},
+		{0, nil, "vpn_disconnected"},
+		{1, []unifi.VPNConnection{wg}, "vpn_connected"},
+	} {
+		snap.Health.ActiveVPNUsers, snap.Health.VPNConnections = step.count, step.peers
+		if events := tracker.EvaluateSiteTelemetry(snap, nil); len(events) != 1 || events[0].Type != step.event {
+			t.Errorf("count %d with %d peers emitted %+v, want %s", step.count, len(step.peers), events, step.event)
+		}
+	}
+}
+
+// TestPreserveUnavailableVPN checks that an incomplete poll retains a private
+// copy of the last complete peer list while respecting fresh WAN data and counts.
+func TestPreserveUnavailableVPN(t *testing.T) {
+	prev := &unifi.Snapshot{
+		Health:     &unifi.SystemHealth{WANStatus: "ok", WANIP: "192.0.2.1", ActiveVPNUsers: 2, VPNConnections: []unifi.VPNConnection{{ID: "wg"}}},
+		Visibility: &unifi.SiteVisibility{VPNAvailable: true},
+	}
+	for _, tc := range []struct {
+		name   string
+		health *unifi.SystemHealth
+		wan    string
+		count  int
+	}{
+		{"missing health", nil, "", 2},
+		{"missing peers", &unifi.SystemHealth{WANStatus: "down"}, "down", 2},
+		{"higher count", &unifi.SystemHealth{ActiveVPNUsers: 3, VPNConnections: []unifi.VPNConnection{{ID: "partial"}}}, "", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{}, Health: tc.health}
+			var e Engine
+			e.adoptSnapshotLocked(prev)
+			e.adoptSnapshotLocked(next)
+			h := next.Health
+			if next.Visibility.VPNAvailable || h == nil || h.WANStatus != tc.wan || h.WANIP != "" || h.ActiveVPNUsers != tc.count || !slices.Equal(h.VPNConnections, prev.Health.VPNConnections) {
+				t.Fatalf("preserved health = %+v, visibility = %+v", h, next.Visibility)
+			}
+			h.VPNConnections[0].ID = "changed"
+			if prev.Health.VPNConnections[0].ID != "wg" {
+				t.Fatal("snapshot shares its peer list with the previous poll")
+			}
+		})
+	}
+}
 
 // TestAnomalyTrackerPortTamperAndBehavioralSignals verifies detection of PoE
 // cable swaps, inline hub MAC surges, STP blocking, dormant wakeups, wired/Wi-Fi

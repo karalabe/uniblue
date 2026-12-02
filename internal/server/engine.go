@@ -484,6 +484,8 @@ type Engine struct {
 	// mu protects the live state maps and the published StateSnapshot.
 	mu                sync.RWMutex
 	snap              *unifi.Snapshot
+	lastCompleteVPN   *unifi.SystemHealth
+	lastCompleteVPNAt time.Time
 	deltaGen          uint64
 	profilesByMAC     map[string]probe.HostProfile
 	findingsByMAC     map[string][]checks.Finding
@@ -646,7 +648,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	initPorts := snapshotPortStates(snap, netCfg)
 	snap.Clients = filterOfflineWiredClients(snap.Clients, initPorts)
 	e.mu.Lock()
-	e.snap = snap
+	e.adoptSnapshotLocked(snap)
 	if snap.Visibility == nil || snap.Visibility.PortForwardsAvailable {
 		e.lastFwdSig = portForwardSignature(snap.PortForwards)
 		e.fwdSigInit = true
@@ -1246,7 +1248,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	prevSnap := e.snap
 	// Re-apply telemetry preservation under the write lock in case e.snap was
 	// updated by a full scan between the hint read above and acquiring e.mu.
-	preserveUnavailableTelemetry(prevSnap, snap)
+	e.adoptSnapshotLocked(snap)
 	prevClients := make(map[string]unifi.Client)
 	if prevSnap != nil {
 		for _, cl := range prevSnap.Clients {
@@ -1502,12 +1504,11 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		}
 	}
 	// A busy firewall can push an older intrusion out of the controller's log window.
-	// Refresh the assessment if the totals it reports have changed.
 	logs := snap.SiteLogs()
 	if !changed && prevSnap != nil {
-		changed = risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
+		changed = vpnTelemetryChanged(prevSnap, snap) ||
+			risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
 	}
-	e.snap = snap
 	e.deltaGen++
 	if fwdOK {
 		e.lastFwdSig = fwdSig
@@ -2070,8 +2071,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	if adopted {
 		// No live delta arrived while the full scan ran; preserve any telemetry
 		// feeds that transiently failed and adopt the full snapshot cleanly.
-		preserveUnavailableTelemetry(e.snap, snap)
-		e.snap = snap
+		e.adoptSnapshotLocked(snap)
 		if snap.Visibility == nil || snap.Visibility.PortForwardsAvailable {
 			e.lastFwdSig = portForwardSignature(snap.PortForwards)
 			e.fwdSigInit = true
@@ -3480,8 +3480,64 @@ func (e *Engine) drainWebhooks(ctx context.Context) {
 	}
 }
 
-// preserveUnavailableTelemetry carries forward last-known SecuritySettings,
-// WLANs, and profile-governed switch port fields across transient controller
+// vpnTelemetryChanged detects updates to Checkup and Blast that can occur without
+// a peer event, such as a feed outage or a change to a peer's display name.
+func vpnTelemetryChanged(prev, next *unifi.Snapshot) bool {
+	if vpnDetailAvailable(prev) != vpnDetailAvailable(next) {
+		return true
+	}
+	a, b := prev.Health, next.Health
+	if a == nil || b == nil {
+		return a != b
+	}
+	if a.ActiveVPNUsers != b.ActiveVPNUsers || len(a.VPNConnections) != len(b.VPNConnections) {
+		return true
+	}
+	if slices.Equal(a.VPNConnections, b.VPNConnections) {
+		return false
+	}
+	// The controller can reorder rows and reuse session IDs across VPN protocols.
+	counts := make(map[unifi.VPNConnection]int, len(a.VPNConnections))
+	for _, peer := range a.VPNConnections {
+		counts[peer]++
+	}
+	for _, peer := range b.VPNConnections {
+		if counts[peer] == 0 {
+			return true
+		}
+		counts[peer]--
+	}
+	return false
+}
+
+// adoptSnapshotLocked retains the last complete VPN observation during short
+// outages. The caller holds e.mu so a concurrent scan cannot replace the baseline.
+func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot) {
+	preserveUnavailableTelemetry(e.snap, next)
+	if vpnDetailAvailable(next) {
+		e.lastCompleteVPN = next.Health
+		e.lastCompleteVPNAt = time.Now()
+	} else if time.Since(e.lastCompleteVPNAt) < 15*time.Minute {
+		preserveVPNHealth(e.lastCompleteVPN, next)
+	}
+	e.snap = next
+}
+
+// preserveVPNHealth keeps a complete peer list while allowing the current health
+// feed to report a higher count or a change in WAN status.
+func preserveVPNHealth(prev *unifi.SystemHealth, next *unifi.Snapshot) {
+	if prev == nil || (len(prev.VPNConnections) == 0 && prev.ActiveVPNUsers == 0) {
+		return
+	}
+	if next.Health == nil {
+		next.Health = &unifi.SystemHealth{}
+	}
+	next.Health.VPNConnections = slices.Clone(prev.VPNConnections)
+	next.Health.ActiveVPNUsers = max(next.Health.ActiveVPNUsers, prev.ActiveVPNUsers, len(next.Health.VPNConnections))
+}
+
+// preserveUnavailableTelemetry carries forward last-known settings, WLANs,
+// logs, and profile-governed switch port fields across transient controller
 // telemetry fetch failures so temporary errors do not drop findings or fire
 // false drift / port_config_changed alerts, while keeping direct per-port live
 // changes (Enabled, PortSecurity, non-empty NativeNetworkName) visible.

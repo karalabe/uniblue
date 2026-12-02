@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -1820,5 +1821,110 @@ func TestScannerLogDestinations(t *testing.T) {
 		if snap.SiteLog(ev) != ev {
 			t.Errorf("reclassified unrelated event %+v", ev)
 		}
+	}
+}
+
+// TestRemoteUserVPNWireGuardMerge checks the peer list, count and coverage
+// reported by a snapshot when each VPN feed is available, unsupported or down.
+func TestRemoteUserVPNWireGuardMerge(t *testing.T) {
+	v2 := VPNConnection{ID: "ovpn-1", Name: "OpenVPN", User: "alice", Type: "openvpn", LocalIP: "2001:db8::2", RemoteIP: "203.0.113.5"}
+	legacy := VPNConnection{ID: "ovpn-dup", Name: "ovpnsrv1", User: "Alice", Type: "openvpn-server", LocalIP: "2001:0db8:0:0::2", RemoteIP: "::ffff:203.0.113.5"}
+	laptop := VPNConnection{ID: "wg-1", Name: "wgsrv1", User: "Laptop", Type: "wireguard-server", LocalIP: "192.0.2.2", RemoteIP: "198.51.100.20"}
+	second := laptop
+	second.ID, second.LocalIP = "wg-2", "192.0.2.3"
+
+	for _, tc := range []struct {
+		name       string
+		v2, remote int
+		remoteErr  string
+		peers      []VPNConnection
+		available  bool
+		missing    []string
+	}{
+		{"both available", 200, 200, "", []VPNConnection{v2, laptop, second}, true, nil},
+		{"remote unsupported", 200, 404, "", []VPNConnection{v2}, true, nil},
+		{"v2 forbidden", 403, 200, "", []VPNConnection{laptop, second, legacy}, true, nil},
+		{"permission denied with 401", 200, 401, "api.err.NoPermission", []VPNConnection{v2}, true, nil},
+		{"session expired with 401", 200, 401, "api.err.LoginRequired", []VPNConnection{v2}, false, []string{"remote-user-vpn (HTTP 401)"}},
+		{"permission denied in envelope", 200, 200, "api.err.NoPermission", []VPNConnection{v2}, true, nil},
+		{"not found in envelope", 200, 200, "api.err.NotFound", []VPNConnection{v2}, true, nil},
+		{"session expired in envelope", 200, 200, "api.err.LoginRequired", []VPNConnection{v2}, false, []string{"remote-user-vpn (api.err.LoginRequired)"}},
+		{"remote failure", 200, 500, "", []VPNConnection{v2}, false, []string{"remote-user-vpn (HTTP 500)"}},
+		{"both unsupported", 400, 404, "", nil, false, []string{"remote-user-vpn (HTTP 404)", "vpn-connections (HTTP 400)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(config.UniFiConfig{URL: "https://unifi", APIKey: "test-key"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == integrationV1Prefix+"/sites":
+					io.WriteString(w, `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"s1","internalReference":"default"}]}`)
+				case strings.HasPrefix(r.URL.Path, integrationV1Prefix+"/"):
+					io.WriteString(w, `{"offset":0,"count":0,"totalCount":0,"data":[]}`)
+				case r.URL.Path == "/proxy/network/api/s/default/stat/health":
+					io.WriteString(w, `{"data":[{"subsystem":"vpn","remote_user_num_active":0}]}`)
+				case r.URL.Path == "/proxy/network/v2/api/site/default/vpn/connections":
+					w.WriteHeader(tc.v2)
+					io.WriteString(w, `{"connections":[{"id":"ovpn-1","name":"OpenVPN","user":"alice","type":"openvpn","local_ip":"2001:db8::2","remote_ip":"203.0.113.5"}]}`)
+				case r.URL.Path == "/proxy/network/api/s/default/stat/remoteuservpn":
+					w.WriteHeader(tc.remote)
+					if tc.remoteErr != "" {
+						fmt.Fprintf(w, `{"meta":{"rc":"error","msg":%q}}`, tc.remoteErr)
+						return
+					}
+					io.WriteString(w, `{"meta":{"rc":"ok"},"data":[
+						{"id":"wg-1","interface":"wgsrv1","tunnel_ip":"192.0.2.2","user":"Laptop","remote_ip":"198.51.100.20","vpn_type":"wireguard-server","up":true},
+						{"id":"wg-2","interface":"wgsrv1","tunnel_ip":"192.0.2.3","user":"Laptop","remote_ip":"198.51.100.20","vpn_type":"wireguard-server","up":1},
+						{"id":"offline-phone","up":false},
+						{"id":"offline-tablet","up":0},
+						{"id":"ovpn-dup","interface":"ovpnsrv1","tunnel_ip":"2001:0db8:0:0::2","user":"Alice","remote_ip":"::ffff:203.0.113.5","vpn_type":"openvpn-server"}
+					]}`)
+				default:
+					io.WriteString(w, `{"meta":{"rc":"ok"},"data":[]}`)
+				}
+			})
+			snap, err := c.FetchSnapshot(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snap.Health == nil || snap.Health.ActiveVPNUsers != len(tc.peers) || !slices.Equal(snap.Health.VPNConnections, tc.peers) {
+				t.Errorf("health = %+v, want %d peers %+v", snap.Health, len(tc.peers), tc.peers)
+			}
+			var missing []string
+			for _, feed := range snap.Visibility.MissingFeeds {
+				if strings.HasPrefix(feed, "vpn-connections") || strings.HasPrefix(feed, "remote-user-vpn") {
+					missing = append(missing, feed)
+				}
+			}
+			slices.Sort(missing)
+			if snap.Visibility.VPNAvailable != tc.available || !slices.Equal(missing, tc.missing) {
+				t.Errorf("VPNAvailable=%t missing=%v, want %t %v", snap.Visibility.VPNAvailable, missing, tc.available, tc.missing)
+			}
+		})
+	}
+}
+
+// TestMergeSparseVPNSessions checks that backfilling a v2 peer keeps its
+// identity and leaves other sessions behind the same NAT separately visible.
+func TestMergeSparseVPNSessions(t *testing.T) {
+	got := mergeRemoteUserVPNs([]VPNConnection{
+		{Name: "Office", User: "ALICE", RemoteIP: "198.51.100.1"},
+		{ID: "shared", Type: "ipsec"},
+	}, []rawRemoteUserVPN{
+		{ID: "wg-1", Name: "wgsrv1", User: "alice", VPNType: "wireguard-server", TunnelIP: "192.0.2.1", RemoteIP: "198.51.100.1"},
+		{ID: "wg-2", User: "alice", VPNType: "wireguard", RemoteIP: "198.51.100.1"},
+		{ID: "shared", User: "bob", VPNType: "openvpn"},
+		{ID: "shared", Name: "Office IPsec", User: "carol", VPNType: "ipsec-server", RemoteIP: "203.0.113.1"},
+	})
+	want := []VPNConnection{
+		{ID: "wg-1", Name: "Office", User: "ALICE", Type: "wireguard-server", LocalIP: "192.0.2.1", RemoteIP: "198.51.100.1"},
+		{ID: "shared", Name: "Office IPsec", User: "carol", Type: "ipsec", RemoteIP: "203.0.113.1"},
+		{ID: "wg-2", User: "alice", Type: "wireguard", RemoteIP: "198.51.100.1"},
+		{ID: "shared", User: "bob", Type: "openvpn"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("merged sessions = %+v, want %+v", got, want)
 	}
 }

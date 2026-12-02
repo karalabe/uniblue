@@ -8,6 +8,7 @@ package unifi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -96,6 +97,54 @@ type rawVPNConnectionsResponse struct {
 	} `json:"connections"`
 }
 
+// rawRemoteUserVPN maps GET /api/s/<site>/stat/remoteuservpn entries, which
+// report active remote-access sessions including WireGuard server peers that
+// UniFi OS omits from stat/health and /v2/api/site/<site>/vpn/connections.
+type rawRemoteUserVPN struct {
+	// ID is the controller's session identifier.
+	ID string `json:"id"`
+	// Name is the connection's display name.
+	Name string `json:"name"`
+	// Interface names the VPN interface when the controller omits Name.
+	Interface string `json:"interface"`
+	// User identifies the connected peer or account.
+	User string `json:"user"`
+	// Username is an alternative spelling of User.
+	Username string `json:"username"`
+	// VPNType identifies the protocol and may include the server role.
+	VPNType string `json:"vpn_type"`
+	// Type is the protocol when VPNType is absent.
+	Type string `json:"type"`
+	// RemoteIP is the peer's address outside the tunnel.
+	RemoteIP string `json:"remote_ip"`
+	// TunnelIP is the address assigned to the peer inside the VPN.
+	TunnelIP string `json:"tunnel_ip"`
+	// LocalIP is an alternative spelling of TunnelIP.
+	LocalIP string `json:"local_ip"`
+	// ClientIP holds the assigned address when tunnel_ip and local_ip are absent.
+	ClientIP string `json:"client_ip"`
+	// IP is the fallback address for rows without a dedicated tunnel address field.
+	IP string `json:"ip"`
+	// Up is absent on controllers that only list active sessions.
+	Up *vpnUpFlag `json:"up"`
+}
+
+// vpnUpFlag accepts the boolean and integer forms of the controller's session flag.
+type vpnUpFlag bool
+
+// UnmarshalJSON rejects unknown states so a malformed feed cannot imply a disconnect.
+func (up *vpnUpFlag) UnmarshalJSON(raw []byte) error {
+	switch string(raw) {
+	case "true", "1":
+		*up = true
+	case "false", "0":
+		*up = false
+	default:
+		return errors.New("invalid VPN up flag")
+	}
+	return nil
+}
+
 // rawSystemLogEntry maps one item from POST /v2/api/site/<site>/system-log/all.
 type rawSystemLogEntry struct {
 	ID        string `json:"id"`
@@ -173,6 +222,9 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 	profiles := asyncFeed(func() ([]rawPortConf, error) { return getLegacyRows[rawPortConf](ctx, c, base+"rest/portconf") })
 	settings := asyncFeed(func() ([]map[string]any, error) { return getLegacyRows[map[string]any](ctx, c, base+"rest/setting") })
 	health := asyncFeed(func() ([]rawHealth, error) { return getLegacyRows[rawHealth](ctx, c, base+"stat/health") })
+	remoteVPN := asyncFeed(func() ([]rawRemoteUserVPN, error) {
+		return getLegacyRows[rawRemoteUserVPN](ctx, c, base+"stat/remoteuservpn")
+	})
 	logs := asyncFeed(func() ([]ControllerLogEvent, error) {
 		return c.FetchRecentLogs(ctx, time.Now().UTC().Add(-24*time.Hour))
 	})
@@ -181,12 +233,20 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 	if vpnErr == nil && vpn.Connections == nil {
 		vpnErr = errors.New("missing VPN connections array")
 	}
-	w, r, u, p, s, h, l := <-wlans, <-aps, <-users, <-profiles, <-settings, <-health, <-logs
-	t := siteTelemetry{wlans: w.items, wlansOK: w.err == nil, rogueAPs: r.items, knownUsers: u.items, portConfs: p.items, portConfsOK: p.err == nil, portConfsErr: p.err, recentLogs: l.items, vpnOK: vpnErr == nil}
+	w, r, u, p, s, h, rv, l := <-wlans, <-aps, <-users, <-profiles, <-settings, <-health, <-remoteVPN, <-logs
+	// A single feed can cover controllers or roles that only expose one endpoint.
+	// A transient failure on either feed leaves the list of peers incomplete.
+	v2OK, rvOK := vpnErr == nil, rv.err == nil
+	v2Unsup, rvUnsup := isOptionalEndpointUnsupported(vpnErr), isOptionalEndpointUnsupported(rv.err)
+	vpnOK := (v2OK || v2Unsup) && (rvOK || rvUnsup) && (v2OK || rvOK)
+	t := siteTelemetry{wlans: w.items, wlansOK: w.err == nil, rogueAPs: r.items, knownUsers: u.items, portConfs: p.items, portConfsOK: p.err == nil, portConfsErr: p.err, recentLogs: l.items, vpnOK: vpnOK}
 	t.missing = appendFeedError(t.missing, "rogue-aps", r.err)
 	t.missing = appendFeedError(t.missing, "known-clients", u.err)
 	t.missing = appendFeedError(t.missing, "health", h.err)
-	t.missing = appendFeedError(t.missing, "vpn-connections", vpnErr)
+	if !vpnOK {
+		t.missing = appendFeedError(t.missing, "vpn-connections", vpnErr)
+		t.missing = appendFeedError(t.missing, "remote-user-vpn", rv.err)
+	}
 	t.missing = appendFeedError(t.missing, "system-logs", l.err)
 	// Require at least one setting section alongside a nil error: an empty
 	// rest/setting array indicates insufficient permissions or an incomplete
@@ -196,7 +256,7 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 		t.settings = parseSecuritySettings(s.items)
 		t.guest = readGuestRestrictions(s.items)
 	}
-	if len(h.items) > 0 || t.vpnOK {
+	if len(h.items) > 0 || v2OK || rvOK {
 		t.health = &SystemHealth{}
 		for _, row := range h.items {
 			switch strings.ToLower(row.Subsystem) {
@@ -207,14 +267,122 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 				t.health.ActiveVPNUsers = row.RemoteUserNumActive
 			}
 		}
-		if t.vpnOK {
+		if v2OK {
 			for _, v := range *vpn.Connections {
-				t.health.VPNConnections = append(t.health.VPNConnections, VPNConnection{ID: v.ID, Name: v.Name, User: firstNonEmpty(v.User, v.Username), Type: v.Type, RemoteIP: v.RemoteIP, LocalIP: firstNonEmpty(v.LocalIP, v.ClientIP, v.IP)})
+				t.health.VPNConnections = append(t.health.VPNConnections, VPNConnection{
+					ID:       strings.TrimSpace(v.ID),
+					Name:     strings.TrimSpace(v.Name),
+					User:     firstNonEmpty(v.User, v.Username),
+					Type:     strings.TrimSpace(v.Type),
+					RemoteIP: strings.TrimSpace(v.RemoteIP),
+					LocalIP:  firstNonEmpty(v.LocalIP, v.ClientIP, v.IP),
+				})
 			}
+		}
+		if rvOK {
+			t.health.VPNConnections = mergeRemoteUserVPNs(t.health.VPNConnections, rv.items)
 		}
 		t.health.ActiveVPNUsers = max(t.health.ActiveVPNUsers, len(t.health.VPNConnections))
 	}
 	return t
+}
+
+// isOptionalEndpointUnsupported recognizes endpoints unavailable for this controller or role.
+func isOptionalEndpointUnsupported(err error) bool {
+	var httpErr *httpStatusError
+	if errors.As(err, &httpErr) {
+		return httpErr.status == http.StatusBadRequest || httpErr.status == http.StatusForbidden ||
+			httpErr.status == http.StatusNotFound || (httpErr.status == http.StatusUnauthorized && isPermissionDeniedMsg(httpErr.apiMsg))
+	}
+	var apiErr *apiEnvelopeError
+	if errors.As(err, &apiErr) {
+		msg := strings.ToLower(apiErr.msg)
+		return isPermissionDeniedMsg(msg) || strings.Contains(msg, "notfound") || strings.Contains(msg, "not found")
+	}
+	return false
+}
+
+// mergeRemoteUserVPNs fills gaps in v2 sessions and appends active peers unique
+// to stat/remoteuservpn. Each v2 row can account for only one of those peers.
+func mergeRemoteUserVPNs(existing []VPNConnection, rows []rawRemoteUserVPN) []VPNConnection {
+	matched := make([]bool, len(existing))
+nextRow:
+	for _, row := range rows {
+		if row.Up != nil && !*row.Up {
+			continue
+		}
+		conn := VPNConnection{
+			ID:       strings.TrimSpace(row.ID),
+			Name:     firstNonEmpty(row.Name, row.Interface),
+			User:     firstNonEmpty(row.User, row.Username),
+			Type:     firstNonEmpty(row.VPNType, row.Type),
+			RemoteIP: strings.TrimSpace(row.RemoteIP),
+			LocalIP:  firstNonEmpty(row.TunnelIP, row.LocalIP, row.ClientIP, row.IP),
+		}
+		if conn.ID == "" && conn.Name == "" && conn.User == "" && conn.RemoteIP == "" && conn.LocalIP == "" {
+			continue
+		}
+		for i, used := range matched {
+			peer := &existing[i]
+			if used || !sameVPNSession(*peer, conn) {
+				continue
+			}
+			matched[i] = true
+			peer.ID = cmp.Or(peer.ID, conn.ID)
+			peer.Name = cmp.Or(peer.Name, conn.Name)
+			peer.User = cmp.Or(peer.User, conn.User)
+			peer.Type = cmp.Or(peer.Type, conn.Type)
+			peer.RemoteIP = cmp.Or(peer.RemoteIP, conn.RemoteIP)
+			peer.LocalIP = cmp.Or(peer.LocalIP, conn.LocalIP)
+			continue nextRow
+		}
+		existing = append(existing, conn)
+	}
+	return existing
+}
+
+// sameVPNSession checks for a common session ID or corroborating endpoint and
+// user details, since multiple peers can share a public NAT address.
+func sameVPNSession(a, b VPNConnection) bool {
+	if a.Type != "" && b.Type != "" && vpnFamily(a.Type) != vpnFamily(b.Type) {
+		return false
+	}
+	if a.ID != "" && a.ID == b.ID {
+		return true
+	}
+	localMatch := a.LocalIP != "" && b.LocalIP != "" && sameIP(a.LocalIP, b.LocalIP)
+	remoteMatch := a.RemoteIP != "" && b.RemoteIP != "" && sameIP(a.RemoteIP, b.RemoteIP)
+	if a.LocalIP != "" && b.LocalIP != "" && !localMatch {
+		return false
+	}
+	if a.RemoteIP != "" && b.RemoteIP != "" && !remoteMatch {
+		return false
+	}
+	if localMatch && remoteMatch {
+		return true
+	}
+	return a.User != "" && strings.EqualFold(a.User, b.User) && (localMatch || remoteMatch)
+}
+
+// vpnFamily groups controller-specific type suffixes under their VPN protocol.
+func vpnFamily(t string) string {
+	t = strings.ToLower(strings.TrimSpace(t))
+	for _, family := range []string{"wireguard", "openvpn", "l2tp", "ipsec", "teleport"} {
+		if strings.HasPrefix(t, family) {
+			return family
+		}
+	}
+	return t
+}
+
+// sameIP handles equivalent IPv6 spellings and IPv4-mapped addresses across feeds.
+func sameIP(a, b string) bool {
+	ipA, errA := netip.ParseAddr(a)
+	ipB, errB := netip.ParseAddr(b)
+	if errA == nil && errB == nil {
+		return ipA.Unmap() == ipB.Unmap()
+	}
+	return strings.EqualFold(a, b)
 }
 
 // FetchRecentLogs queries UniFi's v2 System Log endpoints (system-log/all and

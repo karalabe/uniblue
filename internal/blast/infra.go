@@ -354,13 +354,21 @@ func EvaluateInfraCompromise(in Input, targetMAC string) (InfraReport, error) {
 	}
 
 	if role == "Gateway" && s.Health != nil {
+		labelCounts := make(map[string]int)
 		for _, vpn := range s.Health.VPNConnections {
+			labelCounts[cmp.Or(vpn.User, vpn.Name, "VPN client")]++
+		}
+		for _, vpn := range s.Health.VPNConnections {
+			label := cmp.Or(vpn.User, vpn.Name, "VPN client")
+			if labelCounts[label] > 1 && vpn.LocalIP != "" {
+				label = fmt.Sprintf("%s (%s)", label, vpn.LocalIP)
+			}
 			class := "unknown"
-			switch strings.ToLower(vpn.Type) {
-			case "wireguard", "openvpn", "ipsec":
+			vpnType := strings.ToLower(strings.TrimSpace(vpn.Type))
+			if strings.HasPrefix(vpnType, "wireguard") || strings.HasPrefix(vpnType, "openvpn") || strings.Contains(vpnType, "ipsec") {
 				class = "e2e"
 			}
-			r.Legs = append(r.Legs, TransportSurvival{From: cmp.Or(vpn.Name, "VPN client"), To: r.Target,
+			r.Legs = append(r.Legs, TransportSurvival{From: label, To: r.Target,
 				Protocol: cmp.Or(vpn.Type, "VPN"), Address: d.IP, Class: class, Path: "VPN ends at the gateway", Reachability: "observed",
 				Confidentiality: exposed, Integrity: exposed, Availability: exposed,
 				Note: "The gateway holds the VPN session keys. Applications inside the tunnel may encrypt their own traffic."})

@@ -527,6 +527,7 @@ func buildDemoDataset(now time.Time) (
 			SwitchACLsAvailable:      true,
 			WLANsAvailable:           true,
 			SettingsAvailable:        true,
+			VPNAvailable:             true,
 			DHCPAvailable:            true,
 			MDNSReflectorKnown:       true,
 		},

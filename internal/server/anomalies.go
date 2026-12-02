@@ -71,7 +71,6 @@ func newAnomalyTracker() *anomalyTracker {
 		clientTx:         make(map[string]txSample),
 		seenLogIDs:       make(map[string]struct{}),
 		seenEvilTwins:    make(map[string]struct{}),
-		lastVPNKeys:      make(map[string]unifi.VPNConnection),
 	}
 }
 
@@ -114,10 +113,8 @@ func (a *anomalyTracker) Seed(snap *unifi.Snapshot, ports map[string]portLiveSta
 		a.lastWANIP = snap.Health.WANIP
 		a.lastWANStatus = snap.Health.WANStatus
 		a.lastVPNCount = snap.Health.ActiveVPNUsers
-		// Avoid seeding an empty VPN baseline after a known VPN feed failure
-		// (populated data or absent visibility metadata is still seeded) so a
-		// startup fetch outage does not trigger spurious connect alerts on recovery.
-		if snap.Visibility == nil || snap.Visibility.VPNAvailable || len(snap.Health.VPNConnections) > 0 {
+		// A partial list can omit peers or identify them differently from the full list.
+		if vpnDetailAvailable(snap) {
 			a.lastVPNKeys = indexVPNConnections(snap.Health.VPNConnections)
 		}
 	}
@@ -456,11 +453,14 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 			a.lastWANStatus = snap.Health.WANStatus
 		}
 
-		vpnDetailAvailable := snap.Visibility == nil || snap.Visibility.VPNAvailable || len(snap.Health.VPNConnections) > 0
-		if vpnDetailAvailable {
+		detailAvailable := vpnDetailAvailable(snap)
+		// The first complete list after a startup outage establishes both VPN baselines.
+		hadBaseline := a.lastVPNKeys != nil
+		beforePeers := len(events)
+		if detailAvailable {
 			currVPN := indexVPNConnections(snap.Health.VPNConnections)
 			for k, vc := range currVPN {
-				if _, existed := a.lastVPNKeys[k]; !existed {
+				if _, existed := a.lastVPNKeys[k]; hadBaseline && !existed {
 					events = append(events, LiveEvent{
 						Type:     "vpn_connected",
 						Severity: "medium",
@@ -481,27 +481,12 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 					})
 				}
 			}
-			// Fallback counter alert when UniFi reports remote_user_num_active without per-connection details.
-			if len(currVPN) == 0 && len(a.lastVPNKeys) == 0 && snap.Health.ActiveVPNUsers != a.lastVPNCount {
-				sev := "info"
-				verb := "disconnected"
-				if snap.Health.ActiveVPNUsers > a.lastVPNCount {
-					sev = "medium"
-					verb = "connected"
-				}
-				events = append(events, LiveEvent{
-					Type:     "vpn_session_changed",
-					Severity: sev,
-					Summary:  fmt.Sprintf("Active remote VPN users %s (%d -> %d)", verb, a.lastVPNCount, snap.Health.ActiveVPNUsers),
-				})
-			}
 			a.lastVPNKeys = currVPN
-			a.lastVPNCount = snap.Health.ActiveVPNUsers
-		} else if len(a.lastVPNKeys) == 0 {
-			// Controllers without the v2 vpn/connections endpoint still expose
-			// stat/health remote_user_num_active; keep the counter fallback active
-			// whenever we have no v2 per-connection baseline to protect from flaps.
-			if snap.Health.ActiveVPNUsers != a.lastVPNCount {
+		}
+		// Some sessions appear only in the health count. Keep tracking that count
+		// on older controllers, but preserve a known peer baseline through outages.
+		if detailAvailable || len(a.lastVPNKeys) == 0 {
+			if (hadBaseline || !detailAvailable) && len(events) == beforePeers && snap.Health.ActiveVPNUsers != a.lastVPNCount {
 				sev := "info"
 				verb := "disconnected"
 				if snap.Health.ActiveVPNUsers > a.lastVPNCount {
@@ -573,6 +558,11 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 	}
 
 	return events
+}
+
+// vpnDetailAvailable treats snapshots predating visibility metadata as complete.
+func vpnDetailAvailable(snap *unifi.Snapshot) bool {
+	return snap.Visibility == nil || snap.Visibility.VPNAvailable
 }
 
 // indexVPNConnections keys active VPN sessions by controller session ID (or a
