@@ -1480,6 +1480,100 @@ for (const want of [
 ]) assert.ok(html.includes(want), want);`)
 }
 
+// TestDashboardHostAlertHistory keeps findings visible ahead of the newest router alerts.
+func TestDashboardHostAlertHistory(t *testing.T) {
+	runDashboardScript(t, `
+const host = {id: "host:files", kind: "host", state: "exposed", ip: "192.0.2.10", label: "Files",
+  reasons: [{kind: "check", ref: "UB-0002", state: "exposed"}],
+  exact_cves: [{product: {label: "File server"}, total_cves: 5, top_cves: ["CVE-2025-1000", "CVE-2025-1001"]}]};
+const logs = [1, 4, 3, 5, 2].map(n => ({kind: "ids_threat", dst_ip: host.ip, message: "Threat " + n,
+  timestamp: "2026-01-0" + n + "T12:00:00Z"}));
+logs.push({...logs[0], kind: "scanner_ips_blocked", message: "Scanner notice"});
+state = {view: {entities: {[host.id]: host}}, report: {unifi_posture: {recent_logs: logs}}};
+drawerStack = [host.id];
+const body = () => { renderDrawer(); return document.getElementById("drawer-body").innerHTML; };
+let page = body();
+assert.match(page, /Software Updates Needed[^]*Findings \(1 open\)[^]*Recent Router Security Alerts \(5\)[^]*Scanner notice/);
+assert.match(page, /nowrap">CVE-2025-1000<\/span>, <span style="white-space:nowrap">CVE-2025-1001<\/span> <span class="muted">\(\+3 more\)/);
+assert.match(page, /Threat 5[^]*Threat 4[^]*Threat 3[^]*<details [^>]+>\s*<summary>Show 2 earlier router alerts<\/summary>\s*<div class="tech-body">[^]*Threat 2[^]*Threat 1[^]*<\/div>\s*<\/details>/);
+logs.shift();
+assert.match(body(), /Show 1 earlier router alert<\/summary>/);
+logs.shift();
+delete host.exact_cves;
+host.reasons = []; host.state = "ok";
+page = body();
+assert.match(page, /class="summary-box [^]*?<div class="dsec"><div class="dsec-t">Recent Router Security Alerts \(3\)/);
+assert.doesNotMatch(page, /Show .*earlier router alert|Software Updates Needed|Findings \(/);`)
+}
+
+// TestDashboardPortAndEntityDrawers distinguishes the cable route from the switch location.
+func TestDashboardPortAndEntityDrawers(t *testing.T) {
+	runDashboardScript(t, `
+const sw = {id: "device:switch", label: "Switch", kind: "device", side: "inside", ip: "192.0.2.2", subtitle: "Switch · 192.0.2.2"};
+const port = {id: "port:2", kind: "port", device_id: sw.id, port_idx: 2, port_zone: "external_uplink", port_state: "active", speed: 10, state: "exposed"};
+const vm = {entities: {[sw.id]: sw, [port.id]: port}};
+const row = {device_id: sw.id, name: sw.label, port_ids: [port.id]};
+assert.equal(plainSummaryForEntity(vm, port), "This socket is on an indoor switch and feeds a cable running outside your house. An unidentified device is linked (10M).");
+assert.match(renderHWCard(vm, row), /#2 \(active link\)/);
+assert.match(drawerOverrideSection(vm, port), /Where does this socket or cable run\?/);
+assert.match(drawerOverrideSection(vm, sw), /Where is this hardware physically located\?/);
+sw.side = "outside"; port.port_state = "disabled";
+assert.equal(plainSummaryForEntity(vm, port), "This socket is on an outdoor switch. Currently turned off.");
+assert.match(renderHWCard(vm, row), /#2 \(disabled\)/);
+sw.side = "inside"; port.port_zone = "internal"; port.port_state = "inactive_enabled";
+assert.equal(plainSummaryForEntity(vm, port), "This is an indoor switch socket. Nothing is plugged in right now.");
+assert.match(renderHWCard(vm, row), /#2 \(empty\)/);
+port.peer_ids = ["camera"]; vm.entities.camera = {label: "Camera <A>"};
+assert.match(plainSummaryForEntity(vm, port), /Connected to <strong>Camera &lt;A&gt;<\/strong>/);
+assert.match(renderHWCard(vm, row), /#2 \(Camera &lt;A&gt;\)/);
+assert.equal(drawerSubtitle(sw), sw.subtitle);
+assert.equal(drawerSubtitle({kind: "network", network_name: "Guest", subtitle: "VLAN 2"}), "VLAN 2");
+assert.equal(drawerSubtitle({...sw, subtitle: "Switch", network_name: "Lab"}), 'Switch · Lab network · <span class="mono">192.0.2.2</span>');
+state = {view: vm};
+for (const kind of ["rule", "device", "port", "host"]) {
+  const ent = {...(kind === "port" ? port : sw), kind, side: "outside"};
+  vm.entities[ent.id] = ent; drawerStack = [ent.id];
+  renderDrawer();
+  const header = document.getElementById("drawer-hd-content").innerHTML;
+  assert.equal(header.includes('tag neutral">Outdoor<'), kind !== "rule", kind);
+  assert.equal(header.includes('tag blue">Internet / WAN<'), kind === "rule", kind);
+}`)
+}
+
+// TestDashboardActivityAndIsolationCopy checks that badges and policy details identify the event.
+func TestDashboardActivityAndIsolationCopy(t *testing.T) {
+	runDashboardScript(t, `
+const ssh = humanReason({ref: "UB-UNIFI-SSH-PASSWORD"}, {});
+assert.equal(ssh.title, "Switches & APs allow password login over SSH");
+assert.match(ssh.why, /shared site password across your adopted switches and APs/);
+for (const summary of ["User accessed Network", "User LOGGED IN", "Signed in", "Admin login"]) {
+  assert.deepEqual(humanEventType("admin_activity", summary), {label: "Admin login", tone: "blue"});
+}
+state = {view: {}, events: ["User logged in", "Updated loginless profile"].map(summary => ({type: "admin_activity", summary}))};
+renderActivity();
+const feed = document.getElementById("view-activity").innerHTML;
+assert.match(feed, /Admin login<[^]*?class="act-msg">User logged in</);
+assert.match(feed, /Admin change<[^]*?class="act-msg">Updated loginless profile</);
+const cell = {dest_function: "gateway-admin", decisive_rule_name: "Gateway rule", decisive_reason: "Gateway rule", verdict: "violation"};
+renderIsolationPanelDrawer({isolation: {cells: [cell, {...cell, decisive_rule_name: "Cross-AP rule", decisive_reason: "AP A → AP <B>"}]}}, "all");
+const panel = document.getElementById("drawer-body").innerHTML;
+assert.match(panel, />Gateway Admin</);
+assert.equal(panel.split("Gateway rule").length - 1, 1);
+assert.match(panel, /Cross-AP rule<\/div>\s*<div[^>]*>AP A → AP &lt;B&gt;<\/div>/);`)
+}
+
+// TestDashboardPriorityPages checks the range shown for a partial last page.
+func TestDashboardPriorityPages(t *testing.T) {
+	runDashboardScript(t, `
+const actions = Array.from({length: 16}, (_, i) => ({id: "act:patch:" + i, lane: "fix-now", highest_tier_reduced: "P2"}));
+state = {view: {entities: {}, blast: {actions}}};
+const page = n => { checkupPage = n; renderCheckup(); return document.getElementById("view-checkup").innerHTML; };
+assert.match(page(0), /priority-pages"><span>1-5 of 16<\/span>/);
+assert.match(page(3), /priority-pages"><span>16 of 16<\/span>/);
+actions.pop();
+assert.match(page(3), /priority-pages"><span>11-15 of 15<\/span>/);`)
+}
+
 // TestDashboardHeaderAndServiceChips protects the space reserved for signed-in
 // controls and the readable label shared by service tags and the device drawer.
 func TestDashboardHeaderAndServiceChips(t *testing.T) {

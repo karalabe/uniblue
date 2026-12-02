@@ -17,6 +17,37 @@ import (
 	builtinrules "github.com/karalabe/uniblue/rules"
 )
 
+// TestPostureExposedHosts counts service exposures once per host and excludes switch sockets.
+func TestPostureExposedHosts(t *testing.T) {
+	snap := &unifi.Snapshot{Networks: []unifi.Network{{Name: "Main", Purpose: "corporate"}}}
+	findings := []checks.Finding{
+		{CheckID: "UB-UNIFI-PORT-EXT-UPLINK", Port: 6, Client: unifi.Client{Name: "Switch port 6", NetworkName: "Main"}},
+		{CheckID: "UB-UNIFI-PORT-EXT-UNRESTRICTED", Port: 7, Client: unifi.Client{Name: "Switch port 7", NetworkName: "Main"}},
+	}
+	if notes := AnalyzePosture(snap, findings, config.NetworkConfig{}); len(notes) != 0 {
+		t.Fatalf("switch socket produced an exposure note: %+v", notes)
+	}
+	host := checks.Finding{CheckID: "UB-0002", Port: 5900, Client: unifi.Client{Name: "Console", NetworkName: "Main"}}
+	findings = append(findings, host, host)
+	check := func(want string) {
+		t.Helper()
+		notes := AnalyzePosture(snap, findings, config.NetworkConfig{})
+		if len(notes) != 1 || !strings.Contains(notes[0].Detail, want) {
+			t.Fatalf("expected only %q in exposure note, got %+v", want, notes)
+		}
+	}
+	check("1 host with confirmed LAN exposures (Console)")
+	snap.Networks = append(snap.Networks, unifi.Network{Name: "Guest", Purpose: "guest"})
+	forward := checks.Finding{CheckID: "UB-UNIFI-PORTFWD", Port: 443, Client: unifi.Client{Name: "Web server", NetworkName: "Main"}}
+	findings = append(findings, forward)
+	check("2 hosts with confirmed LAN exposures (Console, Web server)")
+	findings = append(findings,
+		checks.Finding{CheckID: "UB-UNIFI-ISO-PRINTER-ADMIN", Port: 443, Client: unifi.Client{Name: "Printer", NetworkName: "Main"}},
+		checks.Finding{CheckID: "UB-UNIFI-ISO-BMC-PATH", Port: 443, Client: unifi.Client{Name: "BMC", NetworkName: "Main"}},
+	)
+	check("4 hosts with confirmed LAN exposures (BMC, Console, Printer, Web server)")
+}
+
 // TestExposureRulePortainerAndDstPortFallback verifies that ambiguous ports
 // like TCP 9000 for Portainer/MinIO are NOT downgraded to info-level Ethereum
 // P2P, and that WAN destination ports forwarded to non-standard internal

@@ -2478,7 +2478,8 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 				continue
 			}
 			if ent.PortZone == "external_uplink" {
-				sentence = fmt.Sprintf("%s carries %s VLANs to external %s", ent.Label, ent.TaggedPolicy, ent.Subtitle)
+				peer := strings.TrimPrefix(ent.Subtitle, "Feeds ")
+				sentence = fmt.Sprintf("%s carries %s VLANs to external %s", ent.Label, ent.TaggedPolicy, strings.TrimPrefix(peer, "external "))
 			} else if ent.PortZone == "external" && top.Ref == "UB-UNIFI-PORT-EXT-UNRESTRICTED" {
 				sentence = fmt.Sprintf("%s (external) is unrestricted (%s / %s)", ent.Label, ent.NativeVLAN, ent.TaggedPolicy)
 			} else {

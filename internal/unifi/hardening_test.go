@@ -121,3 +121,22 @@ func TestDecodeLogParamValueBoundedDepthAndInterpolateLogTemplateSinglePass(t *t
 		}
 	}
 }
+
+// TestMissingLogObject checks that removing a placeholder only repairs its own clause.
+func TestMissingLogObject(t *testing.T) {
+	const edit = "Péter Szilágyi made a change to {OBJECT} in settings."
+	for _, tc := range []struct{ template, object, want string }{
+		{edit, "", "Péter Szilágyi made a change in settings."},
+		{edit, "Firewall", "Péter Szilágyi made a change to Firewall in settings."},
+		{"Look for {OBJECT} in settings", "", "Look in settings"},
+		{"Filter on {OBJECT} in settings", "", "Filter in settings"},
+		{"Apply to {OBJECT} on Monday", "", "Apply on Monday"},
+		{"Move from {OBJECT} to storage", "", "Move to storage"},
+		{"Send {OBJECT} on  to support {MISSING}", "details", "Send details on to support"},
+		{"Sign in to {OBJECT}.", "Console {MISSING}", "Sign in to Console {MISSING}."},
+	} {
+		if got := interpolateLogTemplate(tc.template, map[string]string{"OBJECT": tc.object}); got != tc.want {
+			t.Errorf("interpolateLogTemplate(%q, OBJECT=%q) = %q, want %q", tc.template, tc.object, got, tc.want)
+		}
+	}
+}

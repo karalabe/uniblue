@@ -142,8 +142,10 @@ func TestAnalyzeUniFiPostureAndPhysicalTamper(t *testing.T) {
 			IPSMode:              "disabled",
 			HoneypotEnabled:      false,
 			DoHState:             "off",
+			TeleportEnabled:      true,
 		},
 		RecentLogs: []unifi.ControllerLogEvent{
+			{Category: "ADMIN"},
 			{Category: "SECURITY", SubCategory: "FIREWALL"},
 			{Category: "SECURITY", Event: "THREAT_BLOCKED"},
 			{Category: "SECURITY", Event: "OTHER"},
@@ -163,6 +165,13 @@ func TestAnalyzeUniFiPostureAndPhysicalTamper(t *testing.T) {
 
 	_, portFindings, _ := AnalyzeSwitchPorts(snap, config.NetworkConfig{}, trusted, isolated)
 	summary, postureFindings, notes := AnalyzeUniFiPosture(snap, trusted, isolated)
+	for _, title := range []string{"Teleport VPN", "IDS/IPS blocked", "admin console access"} {
+		if !slices.ContainsFunc(notes, func(n PostureNote) bool {
+			return strings.Contains(n.Title, title) && strings.Contains(n.Detail, "Activity feed") && !strings.Contains(n.Detail, "`")
+		}) {
+			t.Errorf("missing Activity feed guidance for %s", title)
+		}
+	}
 	if !slices.ContainsFunc(notes, func(n PostureNote) bool {
 		return n.Title == "Gateway IDS/IPS blocked 1 intrusion attempt(s) in the last 24h"
 	}) {

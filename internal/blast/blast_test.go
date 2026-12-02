@@ -2199,6 +2199,9 @@ func TestServiceRemedyBundles(t *testing.T) {
 			t.Fatal(a)
 		}
 	}
+	if title := action(t, r, "act:patch-product:web-server:compute").Title; !strings.HasSuffix(title, "(2 remote CVEs)") {
+		t.Errorf("unexpected product patch title %q", title)
+	}
 	if a := action(t, r, "act:verify:potential:compute:packaged-os"); a.Lane != LaneVerify || !strings.Contains(a.Reason, "version was reported") {
 		t.Fatal(a)
 	}

@@ -39,6 +39,24 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
+// TestScanCompleteSummary checks the counts reported when a full scan finishes.
+func TestScanCompleteSummary(t *testing.T) {
+	for _, tc := range []struct {
+		clients, findings int
+		products          []cve.ProductSummary
+		want              string
+	}{
+		{0, 0, nil, "0 clients, 0 findings, 0 exact CVEs"},
+		{1, 1, []cve.ProductSummary{{TotalCVEs: 1}}, "1 client, 1 finding, 1 exact CVE"},
+		{24, 37, []cve.ProductSummary{{TotalCVEs: 19}, {TotalCVEs: 2}}, "24 clients, 37 findings, 21 exact CVEs"},
+	} {
+		snap := StateSnapshot{Report: risk.Report{ClientCount: tc.clients, Findings: make([]checks.Finding, tc.findings)}, ExactCVEs: tc.products}
+		if got := scanCompleteSummary("scheduled", snap); got != "Full scan complete (scheduled): "+tc.want {
+			t.Errorf("unexpected scan summary %q", got)
+		}
+	}
+}
+
 // TestEngineProbeOptOuts checks the stored profile and check traffic from
 // both a full inventory scan and a subsequent targeted rescan.
 func TestEngineProbeOptOuts(t *testing.T) {

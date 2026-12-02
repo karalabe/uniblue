@@ -150,3 +150,18 @@ func TestBuildPresentationModelInvariants(t *testing.T) {
 		t.Fatalf("unexpected census counts: %+v", pm.Census)
 	}
 }
+
+// TestUplinkQueueSentence names the peer once for controller and user-provided port labels.
+func TestUplinkQueueSentence(t *testing.T) {
+	port := &Entity{
+		ID: "port:switch/6", Kind: "port", Label: "Switch #6", PortZone: "external_uplink", TaggedPolicy: "all",
+		State: VerdictExposed, Reasons: []Reason{{State: VerdictExposed, Ref: "UB-UNIFI-PORT-EXT-UPLINK"}},
+	}
+	pm := &PresentationModel{Entities: map[string]*Entity{port.ID: port}}
+	for _, subtitle := range []string{"Feeds external Shed switch", "Feeds Shed switch", "Shed switch"} {
+		port.Subtitle = subtitle
+		if queue := buildFixNextQueue(pm); len(queue) != 1 || queue[0].Sentence != "Switch #6 carries all VLANs to external Shed switch" {
+			t.Errorf("queue for %q: %+v", subtitle, queue)
+		}
+	}
+}

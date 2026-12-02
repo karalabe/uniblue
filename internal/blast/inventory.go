@@ -368,7 +368,8 @@ func (b *builder) bundleServices(groups serviceBundles, checksByID map[string]*c
 			title := cmp.Or(checksByID[key.label].Title, key.label)
 			bundle = b.action("act:check-host:"+key.label+":"+key.host, "Require sign-in or disable "+name+" ("+title+", ports "+strings.Join(list, ", ")+")", "Apply the same access restriction on every affected port.", LaneFixNow, 1)
 		case patchesByProduct:
-			bundle = b.action("act:patch-product:"+ProductSlug(key.label)+":"+key.host, "Update "+key.label+" on "+name+" ("+strconv.Itoa(len(ids))+" CVEs)", "One product update can address these version-matched vulnerabilities.", LaneFixNow, 2)
+			title := fmt.Sprintf("Update %s on %s (%d remote CVEs)", key.label, name, len(ids))
+			bundle = b.action("act:patch-product:"+ProductSlug(key.label)+":"+key.host, title, "One product update can address these version-matched vulnerabilities.", LaneFixNow, 2)
 		}
 		for id, count := range ids {
 			if count == cutEdges[id] {

@@ -2173,14 +2173,23 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	// atomically publishes LastFullScanAt and clears scanProgress together.
 	e.recomputeAndPublish(ctx, true, scanExtraEvents)
 
-	snapView := e.Snapshot()
 	e.emit(LiveEvent{
 		Type:     "scan_complete",
 		Severity: "info",
-		Summary: fmt.Sprintf("Full scan complete (%s): %d clients, %d findings, %d exact CVEs",
-			reason, snapView.Report.ClientCount, len(snapView.Report.Findings), len(snapView.ExactCVEs)),
+		Summary:  scanCompleteSummary(reason, e.Snapshot()),
 	})
 	return nil
+}
+
+// scanCompleteSummary counts individual CVEs within each product rollup.
+func scanCompleteSummary(reason string, snap StateSnapshot) string {
+	clients, findings := snap.Report.ClientCount, len(snap.Report.Findings)
+	var exact int
+	for _, product := range snap.ExactCVEs {
+		exact += product.TotalCVEs
+	}
+	return fmt.Sprintf("Full scan complete (%s): %d client%s, %d finding%s, %d exact CVE%s",
+		reason, clients, pluralS(clients), findings, pluralS(findings), exact, pluralS(exact))
 }
 
 // projectSiblingProbeIPs updates the evaluation copy of the inventory and

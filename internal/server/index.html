@@ -219,6 +219,11 @@
   .hdr-r { display: flex; align-items: center; flex-shrink: 1; min-width: 0; gap: 8px; white-space: nowrap; }
   .hdr-r .btn, .hdr-r .sdot { flex-shrink: 0; }
   .hdr-r .status-pill { min-width: 0; max-width: 100%; }
+  @media (min-width: 901px) {
+    #status-pill { flex-shrink: 0; max-width: none; }
+    .hdr-r { flex-shrink: 0; }
+    body.drawer-open #toast-stack { left: 20px; right: auto; }
+  }
   #status-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hdr-r:has(#logout-error:not(:empty)) { display: grid; grid-template-columns: minmax(0, auto) auto auto; row-gap: 2px; }
   #logout-error:empty { display: none; }
@@ -446,6 +451,10 @@
   }
   .story-hd-l { display: flex; gap: 13px; align-items: flex-start; min-width: 0; }
   .story-hd > .btn { white-space: nowrap; flex-shrink: 0; }
+  @media (max-width: 600px) {
+    .story-hd { flex-wrap: wrap; align-items: flex-start; gap: 10px; }
+    .story-hd-l { flex: 1 1 100%; }
+  }
   .story-ico {
     width: 36px;
     height: 36px;
@@ -615,7 +624,7 @@
   .br-verify-list { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
   .br-verify-list summary { cursor: pointer; font-size: 12px; color: var(--muted); }
   .br-tabs { flex-wrap: wrap; border-bottom: 1px solid var(--border); background: var(--surface-2); gap: 0; padding: 0 5px; }
-  .br-tabs .br-control { padding: 11px 7px; border-radius: 0; border-bottom: 2px solid transparent; }
+  .br-tabs .br-control { white-space: nowrap; padding: 11px 7px; border-radius: 0; border-bottom: 2px solid transparent; }
   .br-tabs .br-control[aria-pressed=true] { color: var(--blue); border-bottom-color: var(--blue); }
   .br-count { font-size: 10px; background: var(--surface-3); border-radius: 8px; padding: 1px 5px; }
   .br-inspect-body { max-height: min(610px, 73vh); overflow-y: auto; padding: 14px; }
@@ -723,6 +732,8 @@
     .br-map { gap: 8px; padding: 10px; }
     .br-controls { padding: 8px; }
     .br-table table { min-width: 760px; }
+    .br-tabs { padding-inline: 2px; }
+    .br-tabs .br-control { padding-inline: 4px; }
   }
   @media (max-width: 500px) {
     .hdr-inner { padding-inline: 10px; column-gap: 6px; }
@@ -925,6 +936,7 @@
     gap: 8px;
     align-items: center;
   }
+  .hw-foot .tag { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 
   /* ==========================================================================
      TAB 3: DEVICES & WI-FI (Zones as Rooms)
@@ -1055,13 +1067,22 @@
     gap: 16px;
     padding: 13px 22px;
     border-bottom: 1px solid var(--border);
-    flex-wrap: wrap;
   }
   .act-row:last-child { border-bottom: 0; }
   .act-row.clickable { cursor: pointer; transition: background .12s; }
   .act-row.clickable:hover { background: var(--surface-2); }
-  .act-l { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 240px; }
+  .act-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+  .act-msg { flex: 1; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
   .act-time { font-size: 12px; color: var(--muted); min-width: 72px; white-space: nowrap; flex-shrink: 0; }
+  @media (max-width: 680px) {
+    #view-activity { margin-inline: -10px; }
+    .act-row { flex-wrap: wrap; gap: 6px; padding-inline: 12px; }
+    .act-meta { flex: 1; flex-wrap: nowrap; min-width: 0; gap: 4px; }
+    .act-meta .tag { padding-inline: 5px; font-size: 11.5px; }
+    .act-time { min-width: 0; flex-shrink: 1; white-space: normal; font-size: 11px; }
+    .act-msg { order: 1; flex-basis: 100%; }
+    .dev-meta { white-space: normal; overflow-wrap: anywhere; }
+  }
 
   .empty { padding: 28px 22px; text-align: center; color: var(--muted); font-size: 14px; }
 
@@ -1639,16 +1660,22 @@
 
   /* Modals (native auth-overlay visual family) */
   .ov-modal-card {
+    display: flex;
+    flex-direction: column;
     width: 100%;
     max-width: 540px;
-    max-height: calc(100vh - 48px);
-    overflow-y: auto;
+    max-height: min(92vh, 820px);
+    max-height: min(92dvh, 820px);
+    overflow: hidden;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 16px;
-    padding: 22px 24px;
+    padding: 18px 22px;
     box-shadow: var(--shadow-lg);
   }
+  .ov-modal-body { overflow-y: auto; flex: 1 1 auto; min-height: 0; }
+  #ov-risk-form { max-width: 640px; }
+  #ov-risk-error { flex-shrink: 0; }
   .ov-modal-card h2 { margin: 0 0 5px; font-size: 18px; font-weight: 800; letter-spacing: -.015em; }
   .ov-modal-card h2:focus { outline: none; }
   .ov-scope-box {
@@ -1656,7 +1683,7 @@
     border-radius: 10px;
     border: 1px solid var(--border);
     background: var(--surface-2);
-    margin: 12px 0;
+    margin: 8px 0;
   }
   .ov-scope-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
   .ov-realert-box {
@@ -1666,10 +1693,13 @@
     background: var(--blue-bg);
     font-size: 12.5px;
     color: var(--text-2);
-    margin: 10px 0 14px;
+    margin: 8px 0;
   }
   .ov-realert-box ul { margin: 5px 0 0 18px; padding: 0; }
   .ov-realert-box li { margin: 2px 0; }
+  @media (min-width: 600px) {
+    .ov-realert-box ul { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 16px; }
+  }
   .ov-textarea {
     width: 100%;
     min-height: 64px;
@@ -1681,7 +1711,7 @@
     color: var(--text);
     font: inherit;
     font-size: 13px;
-    margin: 6px 0 14px;
+    margin: 4px 0;
   }
   .ov-yaml-pre {
     margin: 12px 0 16px;
@@ -1718,9 +1748,9 @@
   .ov-toolbar-l { min-width: 0; }
   .ov-toolbar .seg { flex-wrap: wrap; }
   .ov-toolbar .seg-b { white-space: nowrap; }
-  .ov-modal-head, .ov-modal-foot { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .ov-modal-head, .ov-modal-foot { display: flex; flex-shrink: 0; justify-content: space-between; align-items: flex-start; gap: 10px; }
   .ov-modal-head .ov-head-tags { margin-bottom: 6px; }
-  .ov-modal-foot { align-items: center; flex-wrap: wrap; }
+  .ov-modal-foot { align-items: center; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
   .ov-modal-buttons { justify-content: flex-end; margin-left: auto; }
   .ov-scope-box p { margin: 6px 0 0; }
   .ov-disp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
@@ -1833,28 +1863,30 @@
       </div>
       <button class="btn sm ghost" type="button" data-action="ov-close" aria-label="Close">✕</button>
     </div>
-    <div class="ov-scope-box">
-      <div class="br-overline">Pinned scope</div>
-      <strong id="ov-scope-title"></strong>
-      <div id="ov-scope-chips" class="ov-scope-grid"></div>
-      <div id="ov-scope-detail" class="small mono" style="margin-top:6px;color:var(--text-2);display:none"></div>
-      <p class="small">Strictly individual - new open ports or other findings on this device still alert immediately.</p>
+    <div class="ov-modal-body">
+      <div class="ov-scope-box">
+        <div class="br-overline">Pinned scope</div>
+        <strong id="ov-scope-title"></strong>
+        <div id="ov-scope-chips" class="ov-scope-grid"></div>
+        <div id="ov-scope-detail" class="small mono" style="margin-top:6px;color:var(--text-2);display:none"></div>
+        <p class="small">Strictly individual - new open ports or other findings on this device still alert immediately.</p>
+      </div>
+      <div class="ov-disp-grid" role="radiogroup" aria-label="Disposition">
+        <label><input type="radio" name="disposition" value="accept" checked><strong>Accept risk (real, intentional)</strong>
+          <span class="small">Silences Checkup priorities &amp; webhooks until drift. Stays visible (dashed) on Blast Radius.</span></label>
+        <label><input type="radio" name="disposition" value="false-positive"><strong>False positive / Already mitigated</strong>
+          <span class="small">Excludes from Blast Radius traversal, Checkup priorities, and webhooks until drift. Reason required.</span></label>
+      </div>
+      <div id="ov-risk-tradeoff" class="ov-tradeoff" aria-live="polite"></div>
+      <div class="ov-realert-box">
+        <strong>Automatic drift re-escalation</strong>
+        <ul><li>Severity or priority increases.</li><li>Exposure widens to Guest or WAN.</li>
+          <li>A service stops requiring mutual TLS (mTLS).</li><li>A new CVE appears or the software version changes.</li>
+          <li>The published target changes.</li></ul>
+      </div>
+      <label for="ov-risk-reason"></label>
+      <textarea id="ov-risk-reason" class="ov-textarea" aria-describedby="ov-risk-error"></textarea>
     </div>
-    <div class="ov-disp-grid" role="radiogroup" aria-label="Disposition">
-      <label><input type="radio" name="disposition" value="accept" checked><strong>Accept risk (real, intentional)</strong>
-        <span class="small">Silences Checkup priorities &amp; webhooks until drift. Stays visible (dashed) on Blast Radius.</span></label>
-      <label><input type="radio" name="disposition" value="false-positive"><strong>False positive / Already mitigated</strong>
-        <span class="small">Excludes from Blast Radius traversal, Checkup priorities, and webhooks until drift. Reason required.</span></label>
-    </div>
-    <div id="ov-risk-tradeoff" class="ov-tradeoff" aria-live="polite"></div>
-    <div class="ov-realert-box">
-      <strong>Automatic drift re-escalation</strong>
-      <ul><li>Severity or priority increases.</li><li>Exposure widens to Guest or WAN.</li>
-        <li>A service stops requiring mutual TLS (mTLS).</li><li>A new CVE appears or the software version changes.</li>
-        <li>The published target changes.</li></ul>
-    </div>
-    <label for="ov-risk-reason"></label>
-    <textarea id="ov-risk-reason" class="ov-textarea" aria-describedby="ov-risk-error"></textarea>
     <div id="ov-risk-error" class="auth-err" role="alert"></div>
     <div class="ov-modal-foot">
       <span class="small">Reversible anytime in 1 click from Overrides.</span>
@@ -1872,11 +1904,15 @@
         <h2 id="ov-yaml-title" tabindex="-1">Export Overrides as YAML</h2></div>
       <button class="btn sm ghost" type="button" data-action="ov-close" aria-label="Close">✕</button>
     </div>
-    <p class="small">UniBlue never rewrites config.yaml automatically. Copy these rules into your configuration to manage them there.</p>
-    <pre id="ov-yaml-code" class="ov-yaml-pre" tabindex="0"></pre>
-    <div class="ov-modal-buttons">
-      <button class="btn" type="button" data-action="ov-close">Close</button>
-      <button class="btn primary" type="button" data-action="ov-copy-yaml">Copy YAML</button>
+    <div class="ov-modal-body">
+      <p class="small">UniBlue never rewrites config.yaml automatically. Copy these rules into your configuration to manage them there.</p>
+      <pre id="ov-yaml-code" class="ov-yaml-pre" tabindex="0"></pre>
+    </div>
+    <div class="ov-modal-foot">
+      <div class="ov-modal-buttons">
+        <button class="btn" type="button" data-action="ov-close">Close</button>
+        <button class="btn primary" type="button" data-action="ov-copy-yaml">Copy YAML</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1950,6 +1986,7 @@ let authRequired = false;
    CRISP INLINE SVG ICONS (No external dependencies, works offline)
    ============================================================================ */
 const ICONS = {
+  shield: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
   shieldOk: `<svg class="icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`,
   alert: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
   lock: `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
@@ -2290,8 +2327,8 @@ function humanReason(r, ent) {
       fix: "Turn on Client Device Isolation in the UniFi settings for this Wi-Fi network."
     },
     "UB-UNIFI-SSH-PASSWORD": {
-      title: "Router allows password login over SSH",
-      why: "Using SSH keys instead of passwords makes it much harder for someone on your network to guess your router's admin login.",
+      title: "Switches & APs allow password login over SSH",
+      why: "Device SSH is enabled with a shared site password across your adopted switches and APs. Using SSH keys instead of a password - or turning Device SSH off - prevents password guessing.",
       fix: r.remediation || "In UniFi → Settings → System → Advanced, turn off Device SSH Authentication or switch to SSH keys only."
     },
     "UB-UNIFI-UPNP-ENABLED": {
@@ -2438,7 +2475,7 @@ function humanReason(r, ent) {
   };
 }
 
-function humanEventType(t) {
+function humanEventType(t, summary) {
   const l = (t || "").toLowerCase();
   if (l === "override_updated") return { label: "Overrides", tone: "blue" };
   if (l === "scanner_ips_blocked") return { label: "Scan blocked by IPS", tone: "neutral" };
@@ -2451,7 +2488,10 @@ function humanEventType(t) {
   if (l.includes("port_link_down") || l.includes("port_down")) return { label: "Cable unplugged", tone: "warn" };
   if (l.includes("port_link_up") || l.includes("port_up")) return { label: "Cable plugged in", tone: "blue" };
   if (l.startsWith("port_")) return { label: "Cable change", tone: "neutral" };
-  if (l.includes("admin")) return { label: "Admin login", tone: "blue" };
+  if (l.includes("admin")) {
+    const login = /\b(accessed|logged in|signed in|login)\b/i.test(summary || "");
+    return { label: login ? "Admin login" : "Admin change", tone: "blue" };
+  }
   if (l.includes("client_joined")) return { label: "Device joined", tone: "ok" };
   if (l.includes("client_moved")) return { label: "Device moved", tone: "warn" };
   if (l === "client_multi_ip") return { label: "Multiple IPv4 addresses", tone: "neutral" };
@@ -2469,6 +2509,12 @@ function humanEventType(t) {
 function peerNamesForPort(vm, pe) {
   if (!pe?.peer_ids?.length) return [];
   return pe.peer_ids.map(id => vm.entities[id]?.label).filter(Boolean);
+}
+
+function socketStateLabel(port) {
+  if (port.port_state === "active") return "active link";
+  if (port.port_state === "disabled") return "disabled";
+  return "empty";
 }
 
 /* ============================================================================
@@ -2501,6 +2547,7 @@ function setActiveTabDOM(tab) {
 }
 
 function setDrawerOpenDOM(open) {
+  document.body.classList.toggle("drawer-open", open);
   const dr = document.getElementById("drawer");
   const bd = document.getElementById("backdrop");
   if (open) {
@@ -3160,6 +3207,10 @@ function vpnPeerHint(connections) {
   return labels.join(", ") + (counts.size > 2 ? ` +${counts.size - 2} more` : "");
 }
 
+function priorityPageLabel(start, count, total) {
+  return (count === 1 ? String(start + 1) : `${start + 1}-${start + count}`) + " of " + total;
+}
+
 function renderCheckup() {
   const vm = state.view;
   if (!vm) return;
@@ -3339,7 +3390,7 @@ function renderCheckup() {
         ? `<button class="btn sm ghost ov-row-btn" data-action="ov-open-action-modal" data-value="${esc(a.id)}" ${configOwned ? 'disabled title="Edit in config.yaml"' : ""}>${a.override_id ? "Re-override..." : "Override..."}</button>` : ""}</div>`;
   }
   if (!top.length) html += '<p class="br-empty">No changes with measured risk reduction.</p>';
-  if (top.length) html += `<div class="priority-pages"><span>${start + 1}-${start + top.length} of ${priorities.length}</span>
+  if (top.length) html += `<div class="priority-pages"><span>${priorityPageLabel(start, top.length, priorities.length)}</span>
     <button class="btn sm" data-action="checkup-page" data-value="-1" ${start ? "" : "disabled"}>Prev</button>
     <button class="btn sm" data-action="checkup-page" data-value="1" ${start + top.length < priorities.length ? "" : "disabled"}>Next</button></div>`;
   if (ovCounts.total) html += `<div class="ov-queue-strip"><span><strong>${ovCounts.accepted} accepted</strong> · ${ovCounts.false_positive} false positive · ${ovCounts.drifted} drifted${ovCounts.inactive ? ` · ${ovCounts.inactive} inactive` : ""} · ${ovCounts.physical_locations + ovCounts.probe_opt_outs + ovCounts.asset_tiers} device/probe overrides</span>
@@ -3399,7 +3450,7 @@ function renderCheckup() {
       const reason = ent?.kind === "port" && matchQueueReason(ent, item);
       html += `<div class="story-item" data-entity-id="${esc(item.subject_id)}">
         <div class="story-item-l">
-          <div class="story-item-name">${esc(headline)} ${blastTag(humanStateTone(item.severity), item.severity === "critical" ? "Urgent" : "Review")}</div>
+          <div class="story-item-name">${esc(headline)} ${blastTag(humanStateTone(item.severity), item.severity === "critical" ? "Urgent" : item.severity === "high" ? "Fix" : "Review")}</div>
           <div class="story-item-sub">${esc(reason ? humanReason(reason, ent).title : item.sentence)}</div>
         </div>
         <div class="story-item-r"><span class="go-arrow">${link} →</span></div>
@@ -3531,8 +3582,20 @@ function renderCheckup() {
   }
 
   if (networks.length) {
-    html += `<div class="story"><div class="story-hd"><div class="story-title">VLAN Isolation Alerts (${networks.length})</div></div>
-      ${networks.map(net => `<div class="story-item" data-entity-id="${esc(net.id)}"><strong>${esc(net.label)}</strong><span class="go-arrow">Inspect VLAN →</span></div>`).join("")}</div>`;
+    html += `<div class="story"><div class="story-hd"><div class="story-hd-l">
+      <div class="story-ico warn">${ICONS.shield}</div>
+      <div><div class="story-title">VLAN Isolation Alerts (${networks.length})</div>
+        <div class="story-why">Isolated VLANs where devices can still reach each other or receive unexpected LAN traffic.</div></div>
+      </div></div>`;
+    for (const net of networks) {
+      const issues = (net.reasons || []).filter(r => r.override_status !== "active");
+      const top = issues.length ? humanReason(issues[0], net).title : "";
+      html += `<div class="story-item" data-entity-id="${esc(net.id)}">
+        <div class="story-item-l"><div class="story-item-name">${esc(net.label)}</div>
+          <div class="story-item-sub">${issues.length} isolation issue${issues.length === 1 ? "" : "s"}${top ? " · " + esc(top) : ""}</div></div>
+        <div class="story-item-r"><span class="go-arrow">Inspect VLAN →</span></div></div>`;
+    }
+    html += "</div>";
   }
 
   if (!effectiveIssues && !c.review_count && !checking && !wanCoverageUnknown.length && unassessed === 0) {
@@ -3685,8 +3748,8 @@ function renderCheckup() {
       <div class="checklist">
         <div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot ok"></span><div><div class="chk-name">Identified services</div><div class="chk-hint">Protocol verified on the wire</div></div></div><div class="chk-val ok">${identified}</div></div>
         <div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot neutral"></span><div><div class="chk-name">Encrypted / unidentified</div><div class="chk-hint">TLS-only or open port without app proof</div></div></div><div class="chk-val neutral">${tlsUnk + cand}</div></div>
-        ${[["advertised-service", "Advertised services"], ["unknown", "Unknown evidence"]].filter(([key]) => key !== "unknown" || byS[key]).map(([key, label]) =>
-          `<div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot neutral"></span><div class="chk-name">${label}</div></div><div class="chk-val neutral">${byS[key] || 0}</div></div>`).join("")}
+        ${[["advertised-service", "Advertised services", "Announced locally (mDNS / UPnP)"], ["unknown", "Unknown evidence", "Awaiting evidence"]].filter(([key]) => key !== "unknown" || byS[key]).map(([key, label, hint]) =>
+          `<div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot neutral"></span><div><div class="chk-name">${label}</div><div class="chk-hint">${hint}</div></div></div><div class="chk-val neutral">${byS[key] || 0}</div></div>`).join("")}
         ${sc.outbound_dependencies ? `<div class="chk-row click" data-panel-id="panel:coverage"><div class="chk-l"><span class="chk-dot blue"></span><div><div class="chk-name">External internet links</div><div class="chk-hint">Tracked separately from local services</div></div></div><div class="chk-val blue">${sc.outbound_dependencies}</div></div>` : ""}
       </div>
     </div>`;
@@ -4130,7 +4193,7 @@ function blastTable(rows, peers, inventory) {
     <th>Direct Reach</th><th>Total Blast Radius</th><th>Critical Devices Threatened</th><th>Simulate</th></tr></thead><tbody>
     ${visible.map(({node, reach, weight, exposure}) => `<tr aria-current="${esc(node.id === blastPatient)}">
       <td><strong>${esc(node.name)}</strong><span class="br-address">${esc(node.ip)}</span></td>
-      <td>${esc(node.vlan)}<span class="br-address">${esc(node.zone)}</span></td>
+      <td>${esc(node.vlan).replace(/\(VLAN (\d+)\)$/, '<span style="white-space:nowrap">(VLAN $1)</span>')}<span class="br-address">${esc(node.zone)}</span></td>
       <td>${blastTag(weight > 2 ? "crit" : "neutral", exposure)}</td><td>${esc(reach.direct)}</td>
       <td><div class="br-radius br-${esc(reach.total ? "crit" : "ok")}"><meter min="0" max="${esc(Math.max(1, peers))}" value="${esc(reach.total)}"></meter>${esc(reach.total)} / ${esc(peers)}</div></td>
       <td><div class="br-threats">${reach.critical.length ? reach.critical.slice(0, 3).map(n => `<span class="tag warn" title="${esc(n.name)}">${esc(n.name)}</span>`).join("") : blastTag("ok", "None")}
@@ -4185,8 +4248,7 @@ function renderBlast() {
     if (graph.wan.has(reach.root)) blastDrawEdges.push(graph.wan.get(reach.root));
     blastDrawEdges.push(...reach.order.map(i => reach.via[i]));
   }
-  const tabs = [["paths", "Blast Paths", row?.reach.total || 0], ["fixes", "What-If Fixes", fixes.length]];
-  tabs.push(["gear", reports.some(r => r.scope === "Controller") ? "UniFi Gear & Controller" : "UniFi Gear", reports.length]);
+  const tabs = [["paths", "Blast Paths", row?.reach.total || 0], ["fixes", "What-If Fixes", fixes.length], ["gear", "UniFi Gear", reports.length]];
   html += `<div class="br-workspace">${map}<section class="br-panel br-inspector"><div class="br-tabs">
     ${tabs.map(([id, label, count]) => `<button class="br-control" aria-pressed="${esc(blastInspector === id)}" data-action="blast-inspector" data-value="${esc(id)}">${esc(label)} <span class="br-count">(${esc(count)})</span></button>`).join("")}
     </div><div class="br-inspect-body" id="blast-inspect-body">${blastInspector === "gear" ? blastGear(reports) : blastInspector === "fixes" ? blastFixes(fixes, blastDeviceCuts(sim, row))
@@ -4328,7 +4390,7 @@ function renderHWCard(vm, row) {
       ? (pe.poe_enabled && pe.poe_power ? "⚡" + pe.poe_power + "W" : fmtSpeed(pe.speed))
       : (pe.port_state === "disabled" ? "off" : "-");
     const peers = peerNamesForPort(vm, pe);
-    const who = peers.length ? peers.join(", ") : (pe.port_state === "disabled" ? "Turned off" : "Empty socket");
+    const who = peers.length ? peers.join(", ") : socketStateLabel(pe);
     const tip = `Socket #${pe.port_idx} · ${who}${pe.native_vlan ? " · Network: " + pe.native_vlan : ""}${pe.state !== "ok" ? " · Needs attention" : ""}`
       + (pe.location_override_source ? " · Location override: " + (pe.side === "outside" ? "Outdoor" : "Indoor") : "");
     return `<div class="sock ${linkCls}${trunkCls}${vCls}${sel}${dim}" title="${esc(tip)}" data-stop-entity-id="${esc(pe.id)}">
@@ -4373,7 +4435,7 @@ function renderHWCard(vm, row) {
       <span class="small" style="font-weight:700">Check these sockets:</span>
       ${riskPorts.slice(0, 6).map(p => {
         const peers = peerNamesForPort(vm, p);
-        const lbl = peers.length ? `#${p.port_idx} (${peers[0]})` : `#${p.port_idx} (empty)`;
+        const lbl = `#${p.port_idx} (${peers[0] || socketStateLabel(p)})`;
         return `<span class="tag click ${p.state === "exposed" ? humanStateTone(p) : "warn"}" data-entity-id="${esc(p.id)}">${esc(lbl)}</span>`;
       }).join("")}
       ${riskPorts.length > 6 ? `<span class="small">+${riskPorts.length - 6} more</span>` : ""}
@@ -4432,7 +4494,7 @@ function renderDevices() {
     <div class="seg" style="flex-wrap:wrap">
       ${filters.map(([key, label, matches]) => {
         const count = searched.filter(matches).length;
-        if (key === "review" && !count && deviceFilter !== key) return "";
+        if ((key === "review" || key === "checking") && !count && deviceFilter !== key) return "";
         return `<button class="seg-b ${deviceFilter === key ? "active" : ""}" data-action="device-filter" data-filter="${key}">${label} (${count})</button>`;
       }).join("")}
     </div>
@@ -4787,16 +4849,16 @@ function renderActivity() {
         let rawTarget = ev.subject || (ev.ip ? entByIP[ev.ip] : "") || (ev.dst_ip ? entByIP[ev.dst_ip] : "") || "";
         if (rawTarget.startsWith("host:vlan:")) rawTarget = "net:" + rawTarget.slice("host:vlan:".length);
         const target = (rawTarget && vm.entities && vm.entities[rawTarget]) ? rawTarget : "";
-        const ht = humanEventType(ev.type);
+        const ht = humanEventType(ev.type, ev.summary);
         const clickAttr = target ? ` class="act-row clickable" data-entity-id="${esc(target)}"` : ` class="act-row"`;
         const isOfflineHost = !target && rawTarget.startsWith("host:") && !/^host:(vlan|iso|gw|wlan):/i.test(rawTarget);
         return `<div${clickAttr}>
-          <div class="act-l">
+          <div class="act-meta">
             <span class="act-time mono">${fmtTime(ev.time)}</span>
             <span class="tag ${ht.tone}">${esc(ht.label)}</span>
             ${ev.count > 1 ? `<span class="tag neutral">${esc(ev.count)}x</span>` : ""}
-            <span style="font-weight:500">${esc(ev.summary)}</span>
           </div>
+          <span class="act-msg">${esc(ev.summary)}</span>
           ${target ? `<span class="go-arrow">Inspect →</span>` : (isOfflineHost ? `<span class="small" style="color:var(--muted)">Offline</span>` : "")}
         </div>`;
       }).join("") : `<div class="empty">No matching activity yet.</div>`}
@@ -5121,7 +5183,7 @@ function renderOverridesTab() {
   patchContainerHTML(document.getElementById("view-overrides"), `
     <div class="ov-page-hero"><div><h1 class="ov-page-title">Overrides &amp; Accepted Risks</h1>
       <p class="ov-page-sub">Every exception stays visible, individually scoped, and 1-click reversible. UI changes save to the <span class="mono">.overrides.json</span> sidecar alongside <span class="mono">uniblue-state.json</span>; <span class="mono">config.yaml</span> entries appear read-only.</p></div>
-      <div class="ov-page-actions"><span class="tag blue">${active ? active + " Active" : c.total + " Saved"}</span>${c.inactive ? blastTag("neutral", c.inactive + " Inactive") : ""}${pending ? blastTag("neutral", pending + " Pending") : ""}${c.drifted ? blastTag("crit", c.drifted + " Drifted") : ""}
+      <div class="ov-page-actions"><span class="tag blue">${active || !c.total ? active + " Active" : c.total + " Saved"}</span>${c.inactive ? blastTag("neutral", c.inactive + " Inactive") : ""}${pending ? blastTag("neutral", pending + " Pending") : ""}${c.drifted ? blastTag("crit", c.drifted + " Drifted") : ""}
         <span class="tag neutral">${c.from_ui} UI override${c.from_ui === 1 ? "" : "s"}</span><span class="tag neutral">${c.from_config} config.yaml</span>
         <button class="btn sm" data-action="ov-export-yaml">Export YAML</button></div></div>
     <div class="ov-toolbar"><div class="ov-toolbar-l"><div class="seg" role="group" aria-label="Filter by override category">${segments("ov-category", ovCategoryFilter, categories)}</div>
@@ -5387,13 +5449,13 @@ function advisoryCounts(summaries, possible = false) {
 function plainSummaryForEntity(vm, ent, ports = portsForRow(vm, vm.physical?.find(row => row.device_id === ent.id))) {
   if (ent.kind === "port") {
     const peers = peerNamesForPort(vm, ent);
-    const where = ent.port_zone === "external_uplink"
-      ? "This socket feeds a cable running outside your house."
-      : (ent.side === "outside" ? "This socket is on an outdoor switch." : "This is an indoor switch socket.");
-    const conn = peers.length
-      ? ` Connected to <strong>${esc(peers.join(", "))}</strong>.`
-      : (ent.port_state === "disabled" ? " Currently turned off." : " Nothing is plugged in right now.");
-    return where + conn;
+    const parent = vm.entities[ent.device_id];
+    const where = parent?.side === "outside" ? "This socket is on an outdoor switch."
+      : outdoorSocket(ent) ? "This socket is on an indoor switch and feeds a cable running outside your house."
+      : "This is an indoor switch socket.";
+    if (peers.length) return where + ` Connected to <strong>${esc(peers.join(", "))}</strong>.`;
+    if (ent.port_state === "active") return where + ` An unidentified device is linked${ent.speed ? " (" + esc(fmtSpeed(ent.speed)) + ")" : ""}.`;
+    return where + (ent.port_state === "disabled" ? " Currently turned off." : " Nothing is plugged in right now.");
   }
   const activeReasons = (ent.reasons || []).filter(r => r.override_status !== "active");
   const warnings = activeReasons.filter(r => r.kind !== "cve").length;
@@ -5676,13 +5738,44 @@ function drawerOverrideSection(vm, ent) {
     if (setting.current === "indoor") note = '<div class="ov-tradeoff"><strong>Indoor placement.</strong> UniBlue assumes this hardware is locked indoors and relaxes outdoor checks for unused open sockets and unrestricted trunks.</div>';
     if (setting.current === "outdoor") note = '<div class="ov-tradeoff"><strong>Outdoor placement.</strong> UniBlue applies stricter physical-perimeter checks for unused open sockets and unrestricted trunks.</div>';
     return `<div class="dsec"><div class="dsec-t">Physical Location Override</div>
-      ${drawerPicker(vm, setting, "Where is this hardware physically located?", "ov-set-location", [["indoor", "Indoor"], ["outdoor", "Outdoor"]], note)}</div>`;
+      ${drawerPicker(vm, setting, ent.kind === "port" ? "Where does this socket or cable run?" : "Where is this hardware physically located?", "ov-set-location", [["indoor", "Indoor"], ["outdoor", "Outdoor"]], note)}</div>`;
   }
   if (ent.kind !== "host") return "";
   const tiers = [["crown", "Crown"], ["high", "High"], ["medium", "Medium"], ["low", "Low"], ["disposable", "Disposable"]];
   return `<div class="dsec"><div class="dsec-t">Overrides &amp; Probe Opt-Outs</div>
     ${drawerPicker(vm, tierSetting(vm, ent), "Asset Value Tier (Blast Radius Priority)", "ov-set-tier", tiers)}
     ${drawerProbeCard(vm, ent)}</div>`;
+}
+
+function routerAlertCard(al) {
+  const aTone = (al.direction === "outbound" || al.type === "honeypot_hit") ? "crit" : "warn";
+  const title = al.type === "honeypot_hit"
+    ? "Triggered UniFi internal honeypot"
+    : (al.direction === "outbound"
+      ? `Blocked outbound threat${al.dst_ip ? " → " + al.dst_ip : ""}`
+      : `Blocked inbound threat${al.src_ip ? " from " + al.src_ip : ""}`);
+  let hint = "Verify no unnecessary ports are forwarded to this device from the internet.";
+  if (al.direction === "outbound") {
+    hint = isInternalIP(al.dst_ip)
+      ? `Your router's IPS blocked traffic from this device to internal IP ${al.dst_ip}. If UniBlue or another network scanner is running on this machine, its probes can trigger UniFi IPS. Otherwise, check what app on this device is scanning your LAN.`
+      : `Your router's IPS blocked suspicious outbound traffic from this device${al.dst_ip ? " to " + al.dst_ip : ""}. Inspect running apps and recent downloads on this device.`;
+  }
+  return `<div class="fix-card ${aTone}">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap">
+      <strong style="font-size:14.5px">${esc(title)}</strong>
+      <span class="tag ${aTone}">${esc(fmtTime(al.time))}</span>
+    </div>
+    <div class="small" style="margin-top:6px;color:var(--text-2)">${esc(al.message)}</div>
+    <div class="fix-step"><strong>What to check:</strong> ${esc(hint)}</div>
+  </div>`;
+}
+
+function drawerSubtitle(ent) {
+  const base = ent.kind === "host" ? humanRole(ent.role, ent.is_bmc) : (ent.subtitle || ent.model || "");
+  const parts = [esc(base)];
+  if (ent.network_name && ent.kind !== "network") parts.push(esc(ent.network_name) + " network");
+  if (ent.ip && !base.includes(ent.ip)) parts.push(`<span class="mono">${esc(ent.ip)}</span>`);
+  return parts.filter(Boolean).join(" · ");
 }
 
 function renderDrawer() {
@@ -5721,53 +5814,15 @@ function renderDrawer() {
         : (tone === "ok" && checkPorts ? blastTag("warn", "Check ports") : blastTag(tone, humanStateLabel(ent)))}
       ${!alertOnlyHost && hostAlerts.length ? `<span class="tag ${hasOutboundAlert ? "crit" : "warn"}">${hostAlerts.length} router alert${hostAlerts.length === 1 ? "" : "s"}</span>` : ""}
       ${ent.is_bmc ? `<span class="tag warn">Hardware Control</span>` : ""}
-      ${ent.side === "outside" ? `<span class="tag neutral">Outdoor</span>` : ""}
+      ${ent.side === "outside" && ent.kind !== "rule" ? blastTag("neutral", "Outdoor") : ""}
+      ${ent.side === "outside" && ent.kind === "rule" ? blastTag("blue", "Internet / WAN") : ""}
       ${!isStaticMode && ent.kind === "host" && (ent.ip || (ent.ipv6 && ent.ipv6.length)) ? `<button class="btn sm" data-action="rescan" data-rescan-target="${esc(ent.mac || ent.ip || ent.ipv6[0])}">Recheck</button>` : ""}
     </div>
     <div style="font-size:19px;font-weight:800;letter-spacing:-.02em;line-height:1.2">${esc(ent.label)}</div>
-    <div class="small" style="margin-top:3px">${esc(ent.kind === "host" ? humanRole(ent.role, ent.is_bmc) : (ent.subtitle || ent.model || ""))}${ent.network_name ? ` · ${esc(ent.network_name)} network` : ""}${ent.ip ? ` · <span class="mono">${esc(ent.ip)}</span>` : ""}</div>`;
+    <div class="small" style="margin-top:3px">${drawerSubtitle(ent)}</div>`;
   patchContainerHTML(document.getElementById("drawer-hd-content"), hdHTML);
 
   let b = `<div class="summary-box ${summaryTone}">${summaryText}</div>`;
-
-  // 0. Recent UniFi Router Security Alerts (IPS / Honeypot) involving this host
-  if (hostAlerts.length) {
-    b += `<div class="dsec"><div class="dsec-t">Recent Router Security Alerts (${hostAlerts.length})</div>`;
-    for (const al of hostAlerts) {
-      const aTone = (al.direction === "outbound" || al.type === "honeypot_hit") ? "crit" : "warn";
-      const title = al.type === "honeypot_hit"
-        ? "Triggered UniFi internal honeypot"
-        : (al.direction === "outbound"
-          ? `Blocked outbound threat${al.dst_ip ? " → " + al.dst_ip : ""}`
-          : `Blocked inbound threat${al.src_ip ? " from " + al.src_ip : ""}`);
-      let hint = "Verify no unnecessary ports are forwarded to this device from the internet.";
-      if (al.direction === "outbound") {
-        hint = isInternalIP(al.dst_ip)
-          ? `Your router's IPS blocked traffic from this device to internal IP ${al.dst_ip}. If UniBlue or another network scanner is running on this machine, its probes can trigger UniFi IPS. Otherwise, check what app on this device is scanning your LAN.`
-          : `Your router's IPS blocked suspicious outbound traffic from this device${al.dst_ip ? " to " + al.dst_ip : ""}. Inspect running apps and recent downloads on this device.`;
-      }
-      b += `<div class="fix-card ${aTone}">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap">
-          <strong style="font-size:14.5px">${esc(title)}</strong>
-          <span class="tag ${aTone}">${esc(fmtTime(al.time))}</span>
-        </div>
-        <div class="small" style="margin-top:6px;color:var(--text-2)">${esc(al.message)}</div>
-        <div class="fix-step"><strong>What to check:</strong> ${esc(hint)}</div>
-      </div>`;
-    }
-    b += `</div>`;
-  }
-
-  const scannerHits = routerLogs.filter(al => al.type === "scanner_ips_blocked");
-  if (scannerHits.length) {
-    const al = scannerHits[0];
-    b += `<div class="fix-card neutral">
-      <strong>UniBlue scan probe flagged by router IDS/IPS (${scannerHits.length}x)</strong>
-      <span class="small">${esc(fmtTime(al.time))}</span>
-      <div class="small">Latest probe from ${esc(al.src_ip)}${al.dst_ip ? " to " + esc(al.dst_ip) : ""}.</div>
-      <div class="small">${esc(al.message)}</div>
-    </div>`;
-  }
 
   // 1. Known Software Security Bugs (Exact CVEs, always prominently at the top)
   if (ent.exact_cves && ent.exact_cves.length) {
@@ -5777,6 +5832,8 @@ function renderDrawer() {
     for (const [cveIdx, s] of ent.exact_cves.entries()) {
       const ref = cveOverrideRef(ent, s, cveIdx);
       const tone = humanStateTone(s.max_severity);
+      const ids = s.top_cves || [];
+      const more = s.total_cves - ids.length;
       const fixTxt = s.min_fixed_version
         ? `Update ${s.product.label} to version ${s.min_fixed_version} or newer.`
         : `Install the latest security updates for ${s.product.label} on this device.`;
@@ -5791,7 +5848,7 @@ function renderDrawer() {
         </div>
         <div class="fix-step"><strong>How to fix:</strong> ${esc(fixTxt)}</div>
         ${s.ssh_auth_hint ? `<div class="small">${esc(s.ssh_auth_hint)}</div>` : ""}
-        <div class="small mono" style="margin-top:8px">${esc((s.top_cves || []).join(", "))}</div>
+        <div class="small mono" style="margin-top:8px">${ids.map(id => `<span style="white-space:nowrap">${esc(id)}</span>`).join(", ")}${more > 0 ? ` <span class="muted">(+${more} more)</span>` : ""}</div>
         ${drawerRiskFooter(vm, ref, `data-action="ov-open-drawer-cve" data-product="${esc(s.product.label)}" data-cve-idx="${esc(cveIdx)}"`)}
       </div>`;
     }
@@ -5822,6 +5879,26 @@ function renderDrawer() {
       </div>`;
     }
     b += `</div>`;
+  }
+
+  if (hostAlerts.length) {
+    const earlier = hostAlerts.slice(3);
+    b += `<div class="dsec"><div class="dsec-t">Recent Router Security Alerts (${hostAlerts.length})</div>
+      ${hostAlerts.slice(0, 3).map(routerAlertCard).join("")}
+      ${earlier.length ? `<details class="tech" data-details-key="router-alerts:${esc(ent.id)}" style="margin-top:8px">
+        <summary>Show ${earlier.length} earlier router alert${earlier.length === 1 ? "" : "s"}</summary>
+        <div class="tech-body">${earlier.map(routerAlertCard).join("")}</div></details>` : ""}</div>`;
+  }
+
+  const scannerHits = routerLogs.filter(al => al.type === "scanner_ips_blocked");
+  if (scannerHits.length) {
+    const al = scannerHits[0];
+    b += `<div class="fix-card neutral">
+      <strong>UniBlue scan probe flagged by router IDS/IPS (${scannerHits.length}x)</strong>
+      <span class="small">${esc(fmtTime(al.time))}</span>
+      <div class="small">Latest probe from ${esc(al.src_ip)}${al.dst_ip ? " to " + esc(al.dst_ip) : ""}.</div>
+      <div class="small">${esc(al.message)}</div>
+    </div>`;
   }
 
   b += drawerOverrideSection(vm, ent);
@@ -5977,7 +6054,7 @@ function renderIsolationPanelDrawer(vm, filter) {
     "bmc-redfish-admin": "Server Hardware Control (Redfish)",
     "bmc-ipmi": "Server Hardware Control (IPMI)",
     "trusted-lan-transit": "Trusted Home Network",
-    "gateway-admin": "Router Admin Login",
+    "gateway-admin": "Gateway Admin",
     "gateway-dns": "Router DNS",
     "gateway-dhcp": "Router DHCP",
     "same-vlan-wifi-peers": "Same-AP Wi-Fi Peers",
@@ -6040,6 +6117,7 @@ function renderIsolationPanelDrawer(vm, filter) {
         <span class="tag neutral">${esc(c.enforcer || c.path_kind)}</span>
       </div>
       ${c.decisive_rule_name ? `<div class="small" style="margin-top:6px"><strong>Decisive rule:</strong> ${esc(c.decisive_rule_name)}</div>` : ""}
+      ${c.decisive_reason && c.decisive_reason !== c.decisive_rule_name ? `<div class="small" style="margin-top:4px;color:var(--text-2)">${esc(c.decisive_reason)}</div>` : ""}
       ${c.missing_input ? `<div class="small" style="margin-top:6px;color:var(--warn)"><strong>Missing evidence:</strong> ${esc(c.missing_input)}</div>` : ""}
       ${c.recommended_fix ? `<div class="fix-step"><strong>How to fix:</strong> ${esc(c.recommended_fix)}</div>` : ""}
       ${hostID ? `<div style="margin-top:8px"><button class="btn sm ghost" data-entity-id="${esc(hostID)}">Inspect ${esc(dst)} →</button></div>` : ""}
@@ -6389,7 +6467,7 @@ function showToast(ev) {
   const stack = document.getElementById("toast-stack");
   if (!stack) return;
 
-  const info = humanEventType(ev.type);
+  const info = humanEventType(ev.type, ev.summary);
   const sev = (ev.severity || "info").toLowerCase();
   let tone = info.tone;
   if (sev === "critical") tone = "crit";

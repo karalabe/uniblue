@@ -714,8 +714,6 @@ func isSecurityRelevantLog(e ControllerLogEvent, rawSeverity string) bool {
 	return sev == "HIGH" || sev == "VERY_HIGH" || sev == "CRITICAL"
 }
 
-var unresolvedLogPlaceholderPattern = regexp.MustCompile(`\{[A-Z][A-Z0-9_]*\}`)
-
 // extractLogParams decodes raw JSON log parameter values into trimmed strings
 // and stores uppercase aliases alongside original keys for template lookup.
 func extractLogParams(raw map[string]json.RawMessage) map[string]string {
@@ -738,7 +736,12 @@ func extractLogParams(raw map[string]json.RawMessage) map[string]string {
 
 const maxLogParamDecodeDepth = 8
 
-var logPlaceholderPattern = regexp.MustCompile(`\{([A-Za-z0-9_]+)\}`)
+var (
+	logPlaceholderPattern           = regexp.MustCompile(`\{[A-Za-z0-9_]+\}`)
+	unresolvedLogPlaceholderPattern = regexp.MustCompile(`\{[A-Z][A-Z0-9_]*\}`)
+	beforeLogObject                 = regexp.MustCompile(`(?i)\b(?:to|for|on|from)\s+$`)
+	afterLogObject                  = regexp.MustCompile(`(?i)^\s+(?:in|on|to)\b`)
+)
 
 // decodeLogParamValue extracts a human-readable string from a raw JSON log
 // parameter (string, bool, number, or structured object) with bounded recursion.
@@ -821,24 +824,31 @@ func interpolateLogTemplate(tmpl string, params map[string]string) string {
 	// effect and literal braces inside parameter values (such as hostnames or
 	// usernames) are never re-interpolated or stripped.
 	stripped := false
-	out := logPlaceholderPattern.ReplaceAllStringFunc(tmpl, func(tok string) string {
+	var out strings.Builder
+	last := 0
+	for _, slot := range logPlaceholderPattern.FindAllStringIndex(tmpl, -1) {
+		prefix, tok := tmpl[last:slot[0]], tmpl[slot[0]:slot[1]]
+		last = slot[1]
 		key := tok[1 : len(tok)-1]
-		if v := params[key]; v != "" {
-			return v
-		}
-		if v := upper[strings.ToUpper(key)]; v != "" {
-			return v
-		}
-		if unresolvedLogPlaceholderPattern.MatchString(tok) {
+		value := cmp.Or(params[key], upper[strings.ToUpper(key)])
+		if value == "" && unresolvedLogPlaceholderPattern.MatchString(tok) {
 			stripped = true
-			return ""
+			// A missing object leaves its preposition dangling in phrases
+			// like "made a change to {OBJECT} in settings".
+			if afterLogObject.MatchString(tmpl[last:]) {
+				prefix = beforeLogObject.ReplaceAllString(prefix, "")
+			}
+		} else if value == "" {
+			value = tok
 		}
-		return tok
-	})
-	if stripped {
-		out = strings.Join(strings.Fields(out), " ")
+		out.WriteString(prefix)
+		out.WriteString(value)
 	}
-	return strings.TrimSpace(out)
+	out.WriteString(tmpl[last:])
+	if stripped {
+		return strings.Join(strings.Fields(out.String()), " ")
+	}
+	return strings.TrimSpace(out.String())
 }
 
 var (

@@ -403,10 +403,14 @@ func AnalyzePosture(snap *unifi.Snapshot, findings []checks.Finding, netCfg conf
 		}
 	}
 
-	// Collect every host with a confirmed LAN service exposure sitting on a
-	// non-isolated (trusted/internal) network.
 	exposedInternalHosts := make(map[string]struct{})
 	for _, f := range findings {
+		// Port forwards and isolation findings for printer admin and BMC services
+		// identify client service ports even when the host is excluded from probing.
+		if strings.HasPrefix(f.CheckID, "UB-UNIFI-") && f.CheckID != "UB-UNIFI-PORTFWD" &&
+			f.CheckID != "UB-UNIFI-ISO-PRINTER-ADMIN" && !strings.HasPrefix(f.CheckID, "UB-UNIFI-ISO-BMC-") {
+			continue
+		}
 		if f.Port > 0 && !f.IsInventoryOnly() && matchesVLAN(f.Client, trustedSet) {
 			exposedInternalHosts[f.Client.DisplayName()] = struct{}{}
 		}
@@ -419,6 +423,11 @@ func AnalyzePosture(snap *unifi.Snapshot, findings []checks.Finding, netCfg conf
 			hostNames = append(hostNames, h)
 		}
 		sort.Strings(hostNames)
+		noun := "hosts"
+		if len(hostNames) == 1 {
+			noun = "host"
+		}
+		exposures := fmt.Sprintf("%d %s with confirmed LAN exposures (%s)", len(hostNames), noun, strings.Join(hostNames, ", "))
 
 		switch {
 		case len(isolatedNets) == 0 && len(snap.Networks) > 0:
@@ -426,7 +435,7 @@ func AnalyzePosture(snap *unifi.Snapshot, findings []checks.Finding, netCfg conf
 			notes = append(notes, PostureNote{
 				Severity: checks.SeverityMedium,
 				Title:    "Flat internal network topology with no isolated VLAN configured",
-				Detail:   fmt.Sprintf("No isolated, DMZ, or guest VLAN is configured in UniFi while %d host(s) with confirmed LAN exposures (%s) share the internal network. Creating an isolated VLAN/zone for untrusted or embedded appliances lowers lateral-movement blast radius.", len(hostNames), strings.Join(hostNames, ", ")),
+				Detail:   fmt.Sprintf("UniFi has no isolated, DMZ, or guest VLAN configured. The internal network has %s. Creating an isolated VLAN/zone for untrusted or embedded appliances lowers lateral-movement blast radius.", exposures),
 			})
 		case len(emptyIsolatedNets) > 0:
 			// One or more configured isolated networks currently hold zero clients.
@@ -439,10 +448,14 @@ func AnalyzePosture(snap *unifi.Snapshot, findings []checks.Finding, netCfg conf
 				netLabels = append(netLabels, label)
 			}
 			sort.Strings(netLabels)
+			network := "network"
+			if len(netLabels) > 1 {
+				network = "networks"
+			}
 			notes = append(notes, PostureNote{
 				Severity: checks.SeverityMedium,
-				Title:    fmt.Sprintf("Unused isolated network(s) (%s) while exposed hosts sit on Internal LAN", strings.Join(netLabels, ", ")),
-				Detail:   fmt.Sprintf("Isolated network(s) %s currently have 0 active clients, while %d host(s) with confirmed LAN exposures (%s) sit on internal networks. Moving untrusted or embedded appliances onto an isolated VLAN lowers blast radius.", strings.Join(netLabels, ", "), len(hostNames), strings.Join(hostNames, ", ")),
+				Title:    fmt.Sprintf("Unused isolated %s (%s) with %d exposed %s on the internal LAN", network, strings.Join(netLabels, ", "), len(hostNames), noun),
+				Detail:   fmt.Sprintf("No clients are active on %s. Internal networks have %s. Moving untrusted or embedded appliances onto an isolated VLAN lowers blast radius.", strings.Join(netLabels, ", "), exposures),
 			})
 		}
 	}

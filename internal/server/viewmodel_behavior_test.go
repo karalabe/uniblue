@@ -656,6 +656,7 @@ assert.equal(physicalSocketAlerts(vm).length, 2);
 const port = vm.entities[vm.physical[0].port_ids[0]];
 port.side = "outside";
 assert.match(page(), /Cables Going Outside Your House \(1\)/);
+assert.match(page(), /Closet Switch <span class="tag warn">Fix<\/span>/);
 assert.doesNotMatch(page(), /Indoor Switch Port Alerts/);
 port.reasons[0].override_status = "active";
 assert.match(page(), /Indoor Switch Port Alerts \(1\)/);
@@ -1800,7 +1801,8 @@ const primary = {id: "h1", label: "Files", kind: "host", state: "exposed", scann
   services: [{transport: "tcp", port: 443, exposed: true, label: "Old TLS", reachable: "wan"}]};
 const linked = {id: "h2", label: "Camera", kind: "host", state: "exposed", reasons: [{state: "exposed", secondary: true}]};
 const review = {id: "h3", label: "Printer", kind: "host", state: "review", scanned_at: "2026-01-01", reasons: [{kind: "placement", state: "review"}]};
-const net = {id: "net", kind: "network", label: "Work", state: "exposed", reasons: [{ref: "segmentation", state: "exposed"}]};
+const net = {id: "net", kind: "network", label: "Work", state: "exposed", reasons: [
+  {title: "Accepted path", override_status: "active"}, {ref: "segmentation", state: "exposed", title: "Open path from Guest"}]};
 const sw = {id: "switch", label: "In-Wall", kind: "device", state: "ok", child_ids: ["managed"]};
 const router = {id: "router", label: "Gateway", kind: "device", state: "exposed", reasons: [
   {state: "exposed", ref: "UB-UNIFI-SSH-PASSWORD", title: "SSH password"},
@@ -1811,7 +1813,7 @@ const p1 = {id: "port:sw/1", kind: "port", label: "Socket 1", port_idx: 1, side:
 const p2 = {...p1, id: "port:sw/2", port_idx: 2, side: "outside"};
 const rule = {id: "rule:wan", kind: "firewall", action_id: "act:gateway-local:web", state: "exposed", rule_name: "Public web", severity: "high"};
 const vm = {entities: Object.fromEntries([primary, linked, review, net, sw, p1, p2, router].map(e => [e.id, e])),
-  census: {review_count: 1, unassessed_count: 1},
+  census: {review_count: 1, unassessed_count: 1}, service_coverage: {total_observed_endpoints: 2, by_state: {"advertised-service": 1, unknown: 1}},
   logical: [{name: net.label, network_id: net.id, total_hosts: 3, pinned_host_ids: [primary.id, linked.id, review.id]}],
   physical: [{device_id: sw.id, name: sw.label, side: "outside", port_ids: [p1.id, p2.id], ssids: ["Work"], client_count: 3}, {device_id: router.id}],
   queue: [{category: "service", subject_id: net.id, reason_ref: "segmentation"},
@@ -1828,6 +1830,9 @@ assert.match(html("view-checkup"), /ring-center"[^>]*>6</);
 assert.match(html("view-checkup"), /Quick Router &amp; Wi-Fi Settings \(2\)/);
 assert.doesNotMatch(html("view-checkup"), /Indoor Switch Port Alerts|Cables Going Outside Your House/);
 assert.match(html("view-checkup"), /VLAN Isolation Alerts \(1\)/);
+assert.match(html("view-checkup"), /story-ico warn"><svg[^]*?VLAN Isolation Alerts \(1\)[^]*?Isolated VLANs where devices[^]*?1 isolation issue · Open path from Guest[^]*?Inspect VLAN →/);
+assert.match(html("view-checkup"), /Advertised services<\/div><div class="chk-hint">Announced locally \(mDNS \/ UPnP\)/);
+assert.match(html("view-checkup"), /Unknown evidence<\/div><div class="chk-hint">Awaiting evidence/);
 assert.equal(el("nb-dv").textContent, 2);
 assert.match(html("view-checkup"), /2 need attention/);
 assert.match(html("view-checkup"), /2 open doors to review/);
@@ -1862,6 +1867,10 @@ deviceFilter = "all";
 renderDevices();
 assert.match(html("view-devices"), /Needs attention \(0\)/);
 assert.match(html("view-devices"), /Worth checking \(1\)/);
+assert.doesNotMatch(html("view-devices"), /Checking \(0\)/);
+deviceFilter = "checking";
+renderDevices();
+assert.match(html("view-devices"), /active" data-action="device-filter" data-filter="checking">Checking \(0\)/);
 assert.doesNotMatch(html("view-devices"), /color:var\(--crit\)">\d+ needs? attention/);
 vm.wan_flows = [];
 vm.blast.actions = [{id: "act:patch:local", lane: "fix-now", highest_tier_reduced: "P1", title: "Update files"}];
@@ -1943,6 +1952,9 @@ renderOverridesTab();
 const page = el("view-overrides").innerHTML;
 for (const label of ["1 Active", "1 Inactive", "1 Drifted", "Risks (1)", "Locations (0)", "All sources (2)", "config.yaml (1)"]) assert.ok(page.includes(label), label);
 assert.equal((page.match(/<article /g) || []).length, 1);
+state.view.overrides = {counts: emptyOverrideCounts};
+renderOverridesTab();
+assert.match(el("view-overrides").innerHTML, />0 Active<[^]*No overrides are active\./);
 const time = "2026-01-03T08:00:00Z";
 const live = {log_id: "today", type: "ids_threat", time, ip: "192.0.2.1", summary: "Matched"};
 const history = {id: "today", kind: live.type, timestamp: time, src_ip: live.ip, message: live.summary};

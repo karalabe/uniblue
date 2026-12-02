@@ -379,7 +379,7 @@ func AnalyzeUniFiPosture(
 			notes = append(notes, PostureNote{
 				Severity: checks.SeverityInfo,
 				Title:    "UniFi Teleport VPN remote access is enabled",
-				Detail:   "Periodically audit active Teleport invitations and monitor live VPN session events in `uniblue serve`.",
+				Detail:   "Periodically audit active Teleport invitations and monitor live VPN session events in the Activity feed.",
 			})
 		}
 	}
@@ -411,14 +411,14 @@ func AnalyzeUniFiPosture(
 		notes = append(notes, PostureNote{
 			Severity: checks.SeverityInfo,
 			Title:    fmt.Sprintf("Gateway IDS/IPS blocked %d intrusion attempt(s) in the last 24h", counts.Threats),
-			Detail:   "Inspect individual source/destination IPs in the live event stream (`uniblue serve`) or UniFi Security Detections.",
+			Detail:   "Inspect individual source/destination IPs in the Activity feed or UniFi Security Detections.",
 		})
 	}
 	if counts.AdminActivity > 0 {
 		notes = append(notes, PostureNote{
 			Severity: checks.SeverityInfo,
 			Title:    fmt.Sprintf("%d UniFi admin console access event(s) in the last 24h", counts.AdminActivity),
-			Detail:   "Live admin logins and configuration edits are streamed in real time by `uniblue serve`.",
+			Detail:   "Live admin logins and configuration edits are tracked in the Activity feed.",
 		})
 	}
 
