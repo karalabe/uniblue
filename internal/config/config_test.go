@@ -7,12 +7,16 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // TestLoadZeroConfigFromEnv verifies that Load builds a valid configuration
@@ -528,6 +532,17 @@ overrides:
 		o.ProbeOptOuts[1].Host != "2001:db8::abcd" || o.AssetTiers[0] != (AssetTierOverrideConfig{Host: "Backup", Tier: "high"}) {
 		t.Fatalf("unexpected normalized overrides: %+v", o)
 	}
+	// The JSON representation must also be a valid strict YAML override declaration.
+	raw, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded OverridesConfig
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&decoded); err != nil || !reflect.DeepEqual(decoded, o) {
+		t.Fatalf("JSON and YAML override schemas disagree: %s (%v)", raw, err)
+	}
 	if err := os.WriteFile(path, []byte(strings.Replace(document, "mode:", "modes:", 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -586,8 +601,10 @@ func TestOverrideValidation(t *testing.T) {
 		o    OverridesConfig
 	}{
 		{"duplicate risk", OverridesConfig{Risks: []RiskOverrideConfig{risk, {ID: "act:wan-pf:web"}}}},
+		{"duplicate TCP check", OverridesConfig{Risks: []RiskOverrideConfig{{ID: "act:check:Rule:HOST:tcp/53"}, {ID: "act:check:rule:host:53"}}}},
+		{"conflicting UDP check", OverridesConfig{Risks: []RiskOverrideConfig{{ID: "act:check:Rule:2001:db8::1:udp/53"}, {ID: "act:check:rule:2001:db8::1:53:udp", Disposition: "false-positive", Reason: "verified"}}}},
 		{"invalid disposition", OverridesConfig{Risks: []RiskOverrideConfig{{ID: risk.ID, Disposition: "ignore"}}}},
-		{"missing reason", OverridesConfig{Risks: []RiskOverrideConfig{{ID: risk.ID, Disposition: "false_positive", Reason: " "}}}},
+		{"missing reason", OverridesConfig{Risks: []RiskOverrideConfig{{ID: risk.ID, Disposition: "false-positive", Reason: " "}}}},
 		{"long reason", OverridesConfig{Risks: []RiskOverrideConfig{{ID: risk.ID, Reason: long}}}},
 		{"empty device", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: " ", Location: "indoor"}}}},
 		{"negative port", OverridesConfig{PhysicalLocations: []PhysicalLocationOverrideConfig{{Device: "Switch", Port: -1, Location: "indoor"}}}},

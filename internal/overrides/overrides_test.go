@@ -122,7 +122,7 @@ func TestMergeAndExport(t *testing.T) {
 		Assets:        []config.AssetOverride{{ID: "NAS", MAC: mac, Tier: "high"}},
 	}
 	cfg.Overrides = config.OverridesConfig{
-		Risks:             []config.RiskOverrideConfig{{ID: "act:patch:Example:NAS", Disposition: "false_positive", Reason: "vendor backport"}},
+		Risks:             []config.RiskOverrideConfig{{ID: "act:patch:Example:NAS", Disposition: "false-positive", Reason: "vendor backport"}},
 		PhysicalLocations: []config.PhysicalLocationOverrideConfig{{Device: "garage", Location: "indoor", Reason: "locked"}},
 		ProbeOptOuts:      []config.ProbeOptOutConfig{{Host: "::ffff:192.0.2.1", Transport: "tcp", Port: 22, Mode: "skip-ssh-auth"}},
 	}
@@ -255,7 +255,7 @@ func TestUIAliasCollisions(t *testing.T) {
 		HostMACBySelector: map[string]string{"ControllerID": mac, "192.0.2.1": mac},
 	}
 	ui := File{
-		Risks:             []RiskOverride{{ID: "act:wan-pf:Web", Disposition: " FaLSe_PoSiTive ", Reason: "retired"}},
+		Risks:             []RiskOverride{{ID: "act:wan-pf:Web", Disposition: " FaLSe-PoSiTive ", Reason: "retired"}},
 		PhysicalLocations: []LocationOverride{{Device: "Annex", Port: 1, Location: " INDOOR "}, {Device: "Workshop", Port: 1, Location: "outdoor"}},
 		ProbeOptOuts: []ProbeOptOut{{Host: "ControllerID", Transport: "tcp", Port: 22, Mode: "skip-active-probe"},
 			{Host: "192.0.2.1", Transport: " TCP ", Port: 22, Mode: " Skip-SSH-Auth "}},
@@ -361,7 +361,7 @@ func TestStorePersistence(t *testing.T) {
 		got.ID != "act:wan-pf:Web" || got.Disposition != DispositionAccept || got.Source != SourceUI {
 		t.Fatalf("stored evidence or defaults changed: %+v", got)
 	}
-	original.ID, original.Reason, original.Disposition = "act:wan-pf:web", " reviewed ", " FALSE_POSITIVE "
+	original.ID, original.Reason, original.Disposition = "act:wan-pf:web", " reviewed ", " FALSE-POSITIVE "
 	stamp := original.CreatedAt
 	original.CreatedAt = time.Time{}
 	if err := s.UpsertRisk(original); err != nil {
@@ -430,7 +430,7 @@ func TestStorePersistence(t *testing.T) {
 func TestInvalidSidecar(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sidecar")
 	for _, raw := range []string{"{", "null", "{} {}", `{"version":2}`, `{"risk":[]}`,
-		`{"risks":[{"id":"act:check:rule:host","disposition":"false_positive"}]}`,
+		`{"risks":[{"id":"act:check:rule:host","disposition":"false-positive"}]}`,
 		`{"physical_locations":[{"device":"Office","location":"indoor"},{"device":"office","location":"outdoor"}]}`,
 		`{"probe_opt_outs":[{"host":"Host","transport":"tcp","mode":"skip-active-probe"}]}`,
 		`{"asset_tiers":[{"host":"Host","tier":"unknown"}]}`} {

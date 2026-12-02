@@ -2120,7 +2120,8 @@ func TestGatewaySSHScope(t *testing.T) {
 		want     Priority
 	}{
 		{nil, P3}, {&unifi.SiteSecuritySettings{SSHEnabled: true, SSHPasswordAuthKnown: true}, P3},
-		{&unifi.SiteSecuritySettings{SSHPasswordAuth: true}, P1},
+		{&unifi.SiteSecuritySettings{SSHEnabled: true, SSHPasswordAuth: true}, P1},
+		{&unifi.SiteSecuritySettings{SSHEnabled: false, SSHPasswordAuth: true}, P3},
 	} {
 		snap.SecuritySettings = tc.settings
 		r := Evaluate(in)
@@ -2721,7 +2722,7 @@ func TestDispositionTraversal(t *testing.T) {
 	}
 	s.ApplyRiskDispositions(func(id string) (string, string) {
 		if id == "excluded" {
-			return "false_positive", id
+			return "false-positive", id
 		}
 		return "accept", id
 	})

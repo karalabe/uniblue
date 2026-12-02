@@ -450,10 +450,10 @@ func TestWidePortRangeForwardMarksServiceWAN(t *testing.T) {
 	}
 	var sawTCP, sawWideUDP bool
 	for _, svc := range ent.Services {
-		if svc.Port == 8080 && svc.Proto == "tcp" && svc.Reachable == "wan" {
+		if svc.Port == 8080 && svc.Transport == "tcp" && svc.Reachable == "wan" {
 			sawTCP = true
 		}
-		if svc.Proto == "udp" && svc.Reachable == "wan" && svc.Label == "UDP :10000-20000" {
+		if svc.Transport == "udp" && svc.Reachable == "wan" && svc.Label == "UDP :10000-20000" {
 			sawWideUDP = true
 		}
 	}
@@ -1201,10 +1201,10 @@ func TestMixedWideUDPForwardSpecEmitsBothSingleAndRangeChips(t *testing.T) {
 	}
 	var saw5060, sawRange bool
 	for _, svc := range ent.Services {
-		if svc.Proto == "udp" && svc.Port == 5060 && svc.Label == "UDP :5060" && svc.Reachable == "wan-restricted" {
+		if svc.Transport == "udp" && svc.Port == 5060 && svc.Label == "UDP :5060" && svc.Reachable == "wan-restricted" {
 			saw5060 = true
 		}
-		if svc.Proto == "udp" && svc.Port == 10000 && svc.Label == "UDP :10000-20000" && svc.Reachable == "wan" {
+		if svc.Transport == "udp" && svc.Port == 10000 && svc.Label == "UDP :10000-20000" && svc.Reachable == "wan" {
 			sawRange = true
 		}
 	}
@@ -1225,7 +1225,7 @@ func TestMixedWideUDPForwardSpecEmitsBothSingleAndRangeChips(t *testing.T) {
 	entOutside := pmOutside.Entities["host:55:55:55:55:55:60"]
 	sawRange = false
 	for _, svc := range entOutside.Services {
-		if svc.Proto == "udp" && svc.Label == "UDP :10000-20000" {
+		if svc.Transport == "udp" && svc.Label == "UDP :10000-20000" {
 			sawRange = true
 		}
 	}

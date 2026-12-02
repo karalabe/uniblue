@@ -190,25 +190,6 @@ func serviceListener(id string) (listener, bool) {
 	return listener{tail[:i], proto, port}, err == nil && port > 0
 }
 
-// checkPortID returns the finding ID equivalent to a socket-form check action.
-func checkPortID(id string) string {
-	prefix, socket := id, ""
-	if i := strings.LastIndexByte(id, ':'); i >= 0 {
-		prefix, socket = id[:i], id[i+1:]
-	}
-	proto, port, ok := strings.Cut(socket, "/")
-	if !ok || !strings.HasPrefix(prefix, "act:check:") {
-		return ""
-	}
-	switch proto {
-	case "tcp":
-		return prefix + ":" + port
-	case "udp":
-		return prefix + ":" + port + ":udp"
-	}
-	return ""
-}
-
 // serviceEvidence indexes observed TLS/HTTP client-certificate and software
 // version facts by both asset and IP so publications select their exact backend.
 func serviceEvidence(profiles []probe.HostProfile) map[listener]*evidence {
@@ -357,7 +338,7 @@ func collectObservations(in EvaluateInput, t targets) observations {
 	// Blast names a hardening check by its socket (tcp/22), while its individual
 	// finding uses the port (22 or 22:udp). Both refer to the same observation.
 	for id, e := range o {
-		if alias := checkPortID(id); alias != "" {
+		if alias := riskIdentity(id); alias != id {
 			if f := o[alias]; f != nil {
 				e.add(f.DriftBaseline)
 				e.versions = append(e.versions, f.versions...)

@@ -1039,7 +1039,7 @@ func (s *Simulation) ApplyRiskDispositions(lookup func(actionID string) (disposi
 		for _, ids := range [][]string{e.CutIDs, e.RiskIDs} {
 			for _, id := range ids {
 				switch disposition, rule := lookup(id); disposition {
-				case "false_positive":
+				case "false-positive":
 					excluded[rule] = true
 					remove = true
 				case "accept":

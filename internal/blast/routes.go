@@ -112,12 +112,11 @@ func (b *builder) tcpOnlyPolicy(c risk.IsolationCell, ports ...int) bool {
 }
 
 // sshAccess returns the observed SSH authentication mode ("none", "password",
-// "publickey", or "") for listener s. Gateways consult the controller's
-// SecuritySettings.SSHPasswordAuth flag, while LAN and adopted hosts use
-// observed SSH probe results from b.Profiles.
+// "publickey", or "") for listener s. UniFi retains the password setting when Device SSH is
+// disabled, so only an enabled service is evidence of gateway password access.
 func (b *builder) sshAccess(s socket, cl unifi.Client) string {
 	if cl.NetworkID == risk.GatewayNetworkID {
-		if settings := b.Snapshot.SecuritySettings; settings != nil && settings.SSHPasswordAuth {
+		if settings := b.Snapshot.SecuritySettings; settings != nil && settings.SSHEnabled && settings.SSHPasswordAuth {
 			return "password"
 		}
 		return ""

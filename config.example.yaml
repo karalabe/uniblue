@@ -34,7 +34,7 @@ unifi:
   # (or set UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY):
   # insecure_skip_verify: false
 
-# --- Optional Overrides (derived from UniFi topology when omitted) ---
+# --- Optional Network Hints (derived from UniFi topology when omitted) ---
 
 # network:
 #   trusted_vlans: ["Default"]
@@ -57,7 +57,7 @@ unifi:
 #   external_devices: ["Garage Switch"]
 #   internal_devices: ["Garage Cabinet Switch"]
 #
-#   # Optional per-port physical perimeter overrides & MAC allowlists.
+#   # Use network.physical_ports for unused jacks or allowed_macs on a port.
 #   physical_ports:
 #     - device: "Main Switch"
 #       port: 12
@@ -105,8 +105,9 @@ unifi:
 #   # ignores are unsupported. Drift reopens both YAML and dashboard decisions.
 #   risks:
 #     - id: "act:wan-pf:pf-https"
-#       disposition: "accept"       # accept | false_positive
-#       reason: "Public HTTPS reverse proxy."  # Required for false_positive
+#       disposition: "accept"       # accept | false-positive
+#       reason: "Public HTTPS reverse proxy."  # Required for false-positive
+#   # Dashboard-exportable indoor/outdoor assignments for devices and jacks.
 #   physical_locations:
 #     - device: "Office Switch"
 #       port: 8                     # Omit for the whole switch or AP

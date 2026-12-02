@@ -135,7 +135,7 @@ func TestEngineNetworkOverrides(t *testing.T) {
 			t.Fatalf("switch port evaluation = %+v", ports)
 		}
 		for _, want := range []struct{ mac, side, source string }{
-			{sw, "inside", "config"}, {ap, side, "config"}, {e.snap.Devices[2].MAC, "outside", "auto"},
+			{sw, "inside", "config"}, {ap, side, "ui"}, {e.snap.Devices[2].MAC, "outside", "auto"},
 		} {
 			id := devEntityID(want.mac)
 			ent := state.View.Entities[id]

@@ -102,8 +102,8 @@ type ServiceView struct {
 	ProbeOptOutSource string `json:"probe_opt_out_source,omitempty"`
 	// Port is the TCP or UDP port number (or start port for a wide UDP forward range).
 	Port int `json:"port"`
-	// Proto is the transport protocol ("tcp" or "udp").
-	Proto string `json:"proto"`
+	// Transport is the transport protocol ("tcp" or "udp").
+	Transport string `json:"transport"`
 	// AddressFamily is "ipv4", "ipv6", "dual", or empty when merged or unknown/unspecified.
 	AddressFamily string `json:"address_family,omitempty"`
 	// Name is the detected protocol or well-known service name (e.g., "ssh", "https").
@@ -168,7 +168,7 @@ type Entity struct {
 	Role string `json:"role,omitempty"`
 	// Side indicates physical perimeter placement ("inside", "outside", or "unknown").
 	Side string `json:"side,omitempty"`
-	// ZoneSource records how Side or port zoning was determined ("config", "auto", "parent_link", or "default").
+	// ZoneSource records how Side or port zoning was determined ("config", "ui", "auto", "parent_link", or "default").
 	ZoneSource string `json:"zone_source,omitempty"`
 	// Weight is the priority multiplier used when ranking items in the Fix-Next queue.
 	Weight int `json:"weight"`
@@ -3049,7 +3049,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 			break
 		}
 		if !merged {
-			row := ServiceView{Port: svc.Port, Proto: t, AddressFamily: normFam, Name: name, State: svc.State,
+			row := ServiceView{Port: svc.Port, Transport: t, AddressFamily: normFam, Name: name, State: svc.State,
 				Reachable: reach, SourceRestricted: restricted}
 			if ip.IsValid() {
 				row.observedIPs = []netip.Addr{ip}
@@ -3105,7 +3105,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 					state = "connect-only"
 				}
 				svcs = append(svcs, ServiceView{
-					Port: port, Proto: transport, AddressFamily: openFamily, State: state,
+					Port: port, Transport: transport, AddressFamily: openFamily, State: state,
 					Reachable: reach, SourceRestricted: restricted, observedIPs: serviceAddrs(openIP),
 				})
 			}
@@ -3149,7 +3149,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		name := firstStr(commonPortLabel(p), "udp")
 		out = append(out, ServiceView{
 			Port:             p,
-			Proto:            "udp",
+			Transport:        "udp",
 			Name:             name,
 			Reachable:        info.reachLabel(behindCGNAT),
 			State:            "configured-forward",
@@ -3187,7 +3187,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 			}
 			out = append(out, ServiceView{
 				Port:             wf.startPort,
-				Proto:            "udp",
+				Transport:        "udp",
 				Name:             "udp",
 				Reachable:        wf.scope.reachLabel(behindCGNAT),
 				State:            "configured-forward",
@@ -3230,7 +3230,7 @@ func findMatchingServiceIndex(services []ServiceView, f checks.Finding) int {
 		if (family == "ipv4" || family == "ipv6") && svc.AddressFamily != "" && svc.AddressFamily != family {
 			continue
 		}
-		if svc.Port != f.Port || !strings.EqualFold(svc.Proto, proto) {
+		if svc.Port != f.Port || !strings.EqualFold(svc.Transport, proto) {
 			continue
 		}
 		if len(addrs) == 0 || len(svc.observedIPs) == 0 {
@@ -3263,7 +3263,7 @@ func appendFamilyTagIfNeeded(label, fam string, services []ServiceView, port int
 	}
 	count := 0
 	for _, s := range services {
-		if s.Port == port && strings.EqualFold(s.Proto, proto) {
+		if s.Port == port && strings.EqualFold(s.Transport, proto) {
 			count++
 		}
 	}
@@ -3307,7 +3307,7 @@ func recordObservedService(ent *Entity, f checks.Finding) {
 	}
 	ent.Services = append(ent.Services, ServiceView{
 		Port:          f.Port,
-		Proto:         proto,
+		Transport:     proto,
 		AddressFamily: probe.IPFamily(f.EndpointIPs()),
 		Name:          commonPortLabel(f.Port),
 		Reachable:     reach,
@@ -3357,7 +3357,7 @@ func markServiceExposed(ent *Entity, f checks.Finding, endpointWAN []risk.Exposu
 	}
 	ent.Services = append(ent.Services, ServiceView{
 		Port:             f.Port,
-		Proto:            proto,
+		Transport:        proto,
 		AddressFamily:    probe.IPFamily(f.EndpointIPs()),
 		Name:             commonPortLabel(f.Port),
 		Reachable:        reach,

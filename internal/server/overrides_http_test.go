@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -99,7 +100,9 @@ func TestOverrideRoundTrip(t *testing.T) {
 		}
 		select {
 		case ev := <-events:
-			if ev.Type != "override_updated" || ev.SubjectID == "" || ev.Severity != "info" || ev.Summary == "" {
+			collection, _, _ := strings.Cut(route, "?")
+			name := map[string]string{"risks": "risk", "physical_locations": "physical location", "probe_opt_outs": "probe opt-out", "asset_tiers": "asset tier"}[collection]
+			if ev.Type != "override_updated" || ev.SubjectID == "" || ev.Severity != "info" || !strings.Contains(ev.Summary, " "+name+" override for ") {
 				t.Fatalf("edit event: %+v", ev)
 			}
 		default:
@@ -137,10 +140,10 @@ func TestOverrideRoundTrip(t *testing.T) {
 	if r := assessed(initial); r.ActionID != id || r.Transport != "tcp" || r.OverrideID != "" {
 		t.Fatalf("initial reason: %+v", r)
 	}
-	body := fmt.Sprintf(`{"id":%q,"disposition":"false_positive","reason":"Verified local integration"}`, id)
+	body := fmt.Sprintf(`{"id":%q,"disposition":"false-positive","reason":"Verified local integration"}`, id)
 	pm := edit("PUT", "risks", body)
 	r := assessed(pm)
-	if r.OverrideID != id || r.OverrideDisposition != "false_positive" || r.OverrideSource != "ui" || r.OverrideStatus != "active" {
+	if r.OverrideID != id || r.OverrideDisposition != "false-positive" || r.OverrideSource != "ui" || r.OverrideStatus != "active" {
 		t.Fatalf("assessed reason: %+v", r)
 	}
 	rule := riskByID(t, pm.Overrides, id)
@@ -191,14 +194,14 @@ func TestOverrideRoundTrip(t *testing.T) {
 	if err := e.overrides.UpsertProbeOptOut(overrides.ProbeOptOut{Host: ip, Transport: "tcp", Port: 8060, Mode: "skip-active-probe"}); err != nil {
 		t.Fatal(err)
 	}
-	pm = edit("PUT", "locations", fmt.Sprintf(`{"device":%q,"port":24,"location":"outdoor"}`, sw))
-	if ent := pm.Entities[port]; ent.Side != "outside" || ent.AutoSide != "inside" || ent.LocationOverrideSource != "ui" || pm.Entities[host].Side != "outside" {
+	pm = edit("PUT", "physical_locations", fmt.Sprintf(`{"device":%q,"port":24,"location":"outdoor"}`, sw))
+	if ent := pm.Entities[port]; ent.Side != "outside" || ent.AutoSide != "inside" || ent.LocationOverrideSource != "ui" || ent.ZoneSource != "ui" || pm.Entities[host].Side != "outside" {
 		t.Fatalf("physical placement: %+v", ent)
 	}
-	pm = edit("PUT", "probes", fmt.Sprintf(`{"host":%q,"transport":"tcp","port":8060,"mode":"skip-active-probe"}`, mac))
+	pm = edit("PUT", "probe_opt_outs", fmt.Sprintf(`{"host":%q,"transport":"tcp","port":8060,"mode":"skip-active-probe"}`, mac))
 	service := func(pm *PresentationModel) ServiceView {
 		for _, s := range pm.Entities[host].Services {
-			if s.Port == 8060 && s.Proto == "tcp" {
+			if s.Port == 8060 && s.Transport == "tcp" {
 				return s
 			}
 		}
@@ -208,7 +211,16 @@ func TestOverrideRoundTrip(t *testing.T) {
 	if s := service(pm); s.ProbeOptOutSource != "ui" || s.ProbeOptOutMode != "skip-active-probe" {
 		t.Fatalf("probe metadata: %+v", s)
 	}
-	pm = edit("PUT", "tiers", fmt.Sprintf(`{"host":%q,"tier":"crown"}`, ip))
+	var detail struct {
+		Services []map[string]any
+	}
+	getBlastJSON(t, h, "hosts/"+mac, "", 200, &detail)
+	if !slices.ContainsFunc(detail.Services, func(s map[string]any) bool {
+		return s["port"] == float64(8060) && s["transport"] == "tcp" && s["proto"] == nil
+	}) {
+		t.Fatal("host detail did not identify the TCP listener by transport")
+	}
+	pm = edit("PUT", "asset_tiers", fmt.Sprintf(`{"host":%q,"tier":"crown"}`, ip))
 	if ent := pm.Entities[host]; ent.AssetTier != "crown" || ent.AutoAssetTier == "crown" || ent.AutoAssetTier == "" || ent.AssetTierSource != "ui" {
 		t.Fatalf("tier metadata: %+v", ent)
 	}
@@ -220,15 +232,15 @@ func TestOverrideRoundTrip(t *testing.T) {
 	if pm.Overrides.Writable || pm.Overrides.Counts.FromUI != 3 || !strings.Contains(pm.Overrides.ExportYAML, mac) || pm.Entities[host].AssetTierSource != "ui" {
 		t.Fatal("static export lost override metadata")
 	}
-	pm = edit("DELETE", "locations?device=Office+24+PoE+Switch&port=24", "")
+	pm = edit("DELETE", "physical_locations?device=Office+24+PoE+Switch&port=24", "")
 	if ent := pm.Entities[port]; ent.Side != ent.AutoSide || ent.LocationOverrideSource != "" {
 		t.Fatal("port placement was not restored")
 	}
-	pm = edit("DELETE", "probes?host="+ip+"&transport=tcp&port=8060", "")
+	pm = edit("DELETE", "probe_opt_outs?host="+ip+"&transport=tcp&port=8060", "")
 	if service(pm).ProbeOptOutMode != "" {
 		t.Fatal("probe opt-out survived deletion")
 	}
-	pm = edit("DELETE", "tiers?host="+mac, "")
+	pm = edit("DELETE", "asset_tiers?host="+mac, "")
 	if ent := pm.Entities[host]; ent.AssetTier != ent.AutoAssetTier || ent.AssetTierSource != "" || pm.Overrides.Counts.FromUI != 0 {
 		t.Fatal("tier survived deletion")
 	}
@@ -269,6 +281,33 @@ func TestDemoOverrideAPI(t *testing.T) {
 	}
 }
 
+// TestDeviceLocationInheritance checks which jacks take their zone from a dashboard edit.
+func TestDeviceLocationInheritance(t *testing.T) {
+	e := NewDemoEngineForTest(t)
+	const sw = "02:aa:bb:00:00:02"
+	e.cfg.Network.PhysicalPorts = []config.PhysicalPortRule{
+		{Device: "Office 24 PoE Switch", Port: 2, Zone: "internal"},
+		{Device: sw, Port: 3, Zone: "unused"},
+	}
+	e.recomputeAndPublish(t.Context(), false, nil)
+	overrideRequest(t, e.Handler(), "PUT", "overrides/physical_locations", fmt.Sprintf(`{"device":%q,"location":"outdoor"}`, sw), 200, nil)
+
+	entities := e.Snapshot().View.Entities
+	for _, tc := range []struct {
+		port                       int
+		zone, source, directSource string
+	}{
+		{1, "external", "ui", ""},
+		{2, "internal", "config", "config.yaml"},
+		{3, "unused", "config", ""},
+	} {
+		ent := entities[portEntityID(sw, tc.port)]
+		if ent == nil || ent.PortZone != tc.zone || ent.ZoneSource != tc.source || ent.LocationOverrideSource != tc.directSource {
+			t.Errorf("port %d: want zone %q, source %q and direct source %q, got %+v", tc.port, tc.zone, tc.source, tc.directSource, ent)
+		}
+	}
+}
+
 // TestOverrideErrors checks ownership, strict input validation and the API's security boundary.
 func TestOverrideErrors(t *testing.T) {
 	e := NewDemoEngineForTest(t)
@@ -283,11 +322,11 @@ func TestOverrideErrors(t *testing.T) {
 	h := e.Handler()
 	for _, tc := range []struct{ category, body, query string }{
 		{"risks", `{"id":"act:wan-pf:test"}`, "id=act:wan-pf:test"},
-		{"locations", `{"device":"02:aa:bb:00:00:02","location":"outdoor"}`, "device=02:aa:bb:00:00:02"},
-		{"locations", `{"device":"02:aa:bb:00:00:04","location":"indoor"}`, "device=02:aa:bb:00:00:04"},
-		{"locations", `{"device":"02:aa:bb:00:00:02","port":24,"location":"outdoor"}`, "device=02:aa:bb:00:00:02&port=24"},
-		{"probes", `{"host":"192.168.1.45","port":22,"transport":"tcp","mode":"skip-active-probe"}`, "host=192.168.1.45&port=22&transport=tcp"},
-		{"tiers", `{"host":"192.168.10.6","tier":"low"}`, "host=192.168.10.6"},
+		{"physical_locations", `{"device":"02:aa:bb:00:00:02","location":"outdoor"}`, "device=02:aa:bb:00:00:02"},
+		{"physical_locations", `{"device":"02:aa:bb:00:00:04","location":"indoor"}`, "device=02:aa:bb:00:00:04"},
+		{"physical_locations", `{"device":"02:aa:bb:00:00:02","port":24,"location":"outdoor"}`, "device=02:aa:bb:00:00:02&port=24"},
+		{"probe_opt_outs", `{"host":"192.168.1.45","port":22,"transport":"tcp","mode":"skip-active-probe"}`, "host=192.168.1.45&port=22&transport=tcp"},
+		{"asset_tiers", `{"host":"192.168.10.6","tier":"low"}`, "host=192.168.10.6"},
 	} {
 		var put, del apiError
 		overrideRequest(t, h, "PUT", "overrides/"+tc.category, tc.body, 409, &put)
@@ -296,25 +335,38 @@ func TestOverrideErrors(t *testing.T) {
 			t.Fatalf("wrong conflict code: %+v %+v", put, del)
 		}
 	}
-	for _, path := range []string{"risks?id=absent", "locations?device=absent", "probes?host=absent&port=1&transport=udp", "tiers?host=absent"} {
+	for _, path := range []string{"risks?id=act:wan-pf:absent", "physical_locations?device=absent", "probe_opt_outs?host=absent&port=1&transport=udp", "asset_tiers?host=absent"} {
 		var reply apiError
 		overrideRequest(t, h, "DELETE", "overrides/"+path, "", 404, &reply)
 		if reply.Error != "not_found" {
 			t.Fatal(reply)
 		}
 	}
-	for _, tc := range []struct{ path, body string }{
-		{"risks", `{"id":"act:vlan-egress:iot"}`}, {"risks", `{"id":"act:wan-pf:test","disposition":"false_positive"}`},
-		{"risks", `{"id":"act:wan-pf:new","source":"ui"}`}, {"risks", `{"id":"act:wan-pf:new","baseline":{}}`}, {"risks", "null"}, {"risks", "{"}, {"risks", "{} {}"},
-		{"risks", `{"id":"act:wan-pf:new"}` + strings.Repeat(" ", 64<<10)},
-		{"probes", `{"host":"host","transport":"udp","port":22,"mode":"skip-ssh-auth"}`}, {"probes", `{"host":"h","transport":"tcp","port":65536,"mode":"skip-active-probe"}`},
-		{"locations", `{"device":"sw","port":-1,"location":"indoor"}`}, {"tiers", `{"host":"target","tier":"unrecognized"}`},
-		{"tiers", fmt.Sprintf(`{"host":"target","tier":"high","reason":%q}`, strings.Repeat("a", 513))},
-	} {
-		overrideRequest(t, h, "PUT", "overrides/"+tc.path, tc.body, 400, nil)
+	checkError := func(method, path, body string, status int, code string) {
+		t.Helper()
+		var reply apiError
+		overrideRequest(t, h, method, "overrides/"+path, body, status, &reply)
+		if reply.Error != code || reply.Message == "" || strings.Contains(reply.Message, "config: ") {
+			t.Errorf("%s %s: got %+v, want %s", method, path, reply, code)
+		}
 	}
-	for _, path := range []string{"risks", "locations?device=s&port=bad", "probes?host=h&port=0&transport=tcp", "tiers"} {
-		overrideRequest(t, h, "DELETE", "overrides/"+path, "", 400, nil)
+	for _, tc := range []struct{ path, body string }{
+		{"risks", `{"id":"act:vlan-egress:iot"}`}, {"risks", `{"id":"act:wan-pf:test","disposition":"false-positive"}`},
+		{"risks", `{"id":"act:wan-pf:new","disposition":"false_positive","reason":"verified"}`},
+		{"probe_opt_outs", `{"host":"host","transport":"udp","port":22,"mode":"skip-ssh-auth"}`}, {"probe_opt_outs", `{"host":"h","transport":"tcp","port":65536,"mode":"skip-active-probe"}`},
+		{"physical_locations", `{"device":"sw","port":-1,"location":"indoor"}`}, {"asset_tiers", `{"host":"target","tier":"unrecognized"}`},
+		{"asset_tiers", fmt.Sprintf(`{"host":"target","tier":"high","reason":%q}`, strings.Repeat("a", 513))},
+	} {
+		checkError("PUT", tc.path, tc.body, 400, "invalid_override")
+	}
+	for _, body := range []string{`{"id":"act:wan-pf:new","source":"ui"}`, `{"id":"act:wan-pf:new","baseline":{}}`, "null", "{", "{} {}"} {
+		checkError("PUT", "risks", body, 400, "invalid_json")
+	}
+	for _, body := range []string{`{"id":"act:wan-pf:new"}` + strings.Repeat(" ", 64<<10), strings.Repeat(" ", 64<<10) + "{}"} {
+		checkError("PUT", "risks", body, 413, "payload_too_large")
+	}
+	for _, path := range []string{"risks", "risks?id=absent", "physical_locations?device=s&port=bad", "physical_locations?device=s&port=%zz", "probe_opt_outs?host=h&port=0&transport=tcp", "asset_tiers"} {
+		checkError("DELETE", path, "", 400, "invalid_parameter")
 	}
 	t.Setenv("UNIBLUE_API_TOKEN", "test-token")
 	overrideRequest(t, h, "PUT", "overrides/risks", "{}", 401, nil)
@@ -330,6 +382,31 @@ func TestOverrideErrors(t *testing.T) {
 	}
 	if !reflect.DeepEqual(e.overrides.Snapshot(), initial) || e.Snapshot().View.Overrides.Counts.FromUI != initialFromUI {
 		t.Fatal("rejected edits changed the store or published UI count")
+	}
+}
+
+// TestOverrideSaveFailure keeps filesystem details in the server log and the
+// published inventory at its last successful revision.
+func TestOverrideSaveFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "overrides.json")
+	store, err := overrides.OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the destination makes the final atomic rename fail.
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	e := &Engine{cfg: config.Default(), overrides: store, logger: slog.New(slog.NewTextHandler(&log, nil))}
+	e.cfg.State.Path = ""
+	var reply apiError
+	overrideRequest(t, e.Handler(), "PUT", "overrides/risks", `{"id":"act:wan-pf:test"}`, 500, &reply)
+	if reply.Error != "save_failed" || reply.Message != "failed to save override" || !strings.Contains(log.String(), path) {
+		t.Fatalf("unexpected save error %+v or log %q", reply, log.String())
+	}
+	if e.currentOverrides().Counts.Total != 0 {
+		t.Fatal("failed save published an override")
 	}
 }
 
@@ -349,11 +426,23 @@ func TestOverridesBeforeFirstScan(t *testing.T) {
 	h := e.Handler()
 	var view OverridesView
 	getBlastJSON(t, h, "overrides", "", 200, &view)
-	if !view.Writable || view.Counts.Tiers != overrides.MaxRulesPerCategory {
+	if !view.Writable || view.Counts.AssetTiers != overrides.MaxRulesPerCategory {
 		t.Fatal("missing initial sidecar")
 	}
-	overrideRequest(t, h, "PUT", "overrides/tiers", `{"host":"overflow","tier":"high"}`, 400, nil)
-	overrideRequest(t, h, "PUT", "overrides/risks", `{"id":"act:wan-pf:offline","device_name":"Offline host","title":"Review publication"}`, 200, nil)
+	overrideRequest(t, h, "PUT", "overrides/asset_tiers", `{"host":"overflow","tier":"high"}`, 400, nil)
+	var wire struct {
+		Counts map[string]int
+		Risks  []map[string]any
+	}
+	overrideRequest(t, h, "PUT", "overrides/risks", `{"id":"act:wan-pf:offline","device_name":"Offline host","title":"Review publication"}`, 200, &wire)
+	for _, name := range []string{"risks", "physical_locations", "probe_opt_outs", "asset_tiers", "false_positive"} {
+		if _, ok := wire.Counts[name]; !ok {
+			t.Errorf("missing override count %q", name)
+		}
+	}
+	if len(wire.Risks) != 1 || wire.Risks[0]["reason"] != nil {
+		t.Fatalf("expected one risk with an omitted reason: %+v", wire.Risks)
+	}
 	overrideRequest(t, h, "PUT", "overrides/risks", `{"id":"act:wan-pf:offline","reason":"Retain assessment"}`, 200, &view)
 	if len(view.Risks) != 1 || view.Risks[0].Status != "inactive" || view.Risks[0].EffectiveBaseline != nil || view.Risks[0].DeviceName != "Offline host" || view.Risks[0].Title != "Review publication" || view.Counts.Inactive != 1 {
 		t.Fatal("offline edit lost its audit trail or acquired a baseline")
@@ -433,7 +522,7 @@ func TestOverrideRegressions(t *testing.T) {
 	overrideRequest(t, h, "DELETE", "overrides/risks?id="+url.QueryEscape(tlsSocket), "", 200, nil)
 	e.cfg.Overrides.Risks = []config.RiskOverrideConfig{{ID: tlsSocket, Disposition: "accept"}}
 	e.recomputeAndPublish(t.Context(), false, nil)
-	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q,"disposition":"false_positive","reason":"bypass"}`, tlsPort), 409, nil)
+	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q,"disposition":"false-positive","reason":"bypass"}`, tlsPort), 409, nil)
 	overrideRequest(t, h, "DELETE", "overrides/risks?id="+url.QueryEscape(tlsPort), "", 409, nil)
 	// IP-keyed CVE override resolves onto Entity.CVEOverrides and config AutoTier/AutoSide stay distinct.
 	e.cfg.Overrides.Risks = []config.RiskOverrideConfig{{ID: "act:patch-product:openssh:192.168.10.5", Disposition: "accept"}}
@@ -448,8 +537,8 @@ func TestOverrideRegressions(t *testing.T) {
 	}
 	// Indoor jack on an outdoor switch (Detached Shed Switch port 1) shows AutoSide=outside, Side=inside.
 	const shedMAC = "02:aa:bb:00:00:04"
-	overrideRequest(t, h, "PUT", "overrides/locations", fmt.Sprintf(`{"device":%q,"port":1,"location":"indoor","title":""}`, shedMAC), 400, nil)
-	overrideRequest(t, h, "PUT", "overrides/locations", fmt.Sprintf(`{"device":%q,"port":1,"location":"indoor","device_name":%q}`, shedMAC, strings.Repeat("x", 400)), 200, nil)
+	overrideRequest(t, h, "PUT", "overrides/physical_locations", fmt.Sprintf(`{"device":%q,"port":1,"location":"indoor","title":""}`, shedMAC), 400, nil)
+	overrideRequest(t, h, "PUT", "overrides/physical_locations", fmt.Sprintf(`{"device":%q,"port":1,"location":"indoor","device_name":%q}`, shedMAC, strings.Repeat("x", 400)), 200, nil)
 	shedPort := e.Snapshot().View.Entities["port:"+shedMAC+"/1"]
 	if shedPort == nil || shedPort.AutoSide != "outside" || shedPort.Side != "inside" || shedPort.LocationOverrideSource != "ui" {
 		t.Fatalf("indoor jack on outdoor switch: %+v", shedPort)
@@ -457,7 +546,7 @@ func TestOverrideRegressions(t *testing.T) {
 	if r, ok := e.lastMerged.FindLocation(shedMAC, 1); !ok || len(r.DeviceName) != overrides.MaxAuditLabelLen {
 		t.Fatalf("unexpected shed port audit label length: %d", len(r.DeviceName))
 	}
-	overrideRequest(t, h, "DELETE", "overrides/locations?device="+shedMAC+"&port=1", "", 200, nil)
+	overrideRequest(t, h, "DELETE", "overrides/physical_locations?device="+shedMAC+"&port=1", "", 200, nil)
 
 	// 4. Shared switch name cannot bypass a config.yaml MAC-pinned location override.
 	e.snap.Devices = append(e.snap.Devices,
@@ -466,8 +555,8 @@ func TestOverrideRegressions(t *testing.T) {
 	)
 	e.cfg.Network.InternalDevices = append(e.cfg.Network.InternalDevices, "02:aa:bb:00:00:51")
 	e.recomputeAndPublish(t.Context(), false, nil)
-	overrideRequest(t, h, "PUT", "overrides/locations", `{"device":"Shared Switch","location":"outdoor"}`, 409, nil)
-	overrideRequest(t, h, "DELETE", "overrides/locations?device=Shared+Switch", "", 409, nil)
+	overrideRequest(t, h, "PUT", "overrides/physical_locations", `{"device":"Shared Switch","location":"outdoor"}`, 409, nil)
+	overrideRequest(t, h, "DELETE", "overrides/physical_locations?device=Shared+Switch", "", 409, nil)
 
 	// 5. Ambiguous host IP stays unresolved in indexOverrideTargets instead of misattributing.
 	dupSnap := &unifi.Snapshot{Clients: []unifi.Client{

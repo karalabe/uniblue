@@ -7,6 +7,7 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -25,6 +27,14 @@ var (
 	errConfigOwned     = errors.New("override is owned by config.yaml")
 	errOverrideMissing = errors.New("override not found")
 )
+
+// overrideCategories pairs each collection route with its name in the activity feed.
+var overrideCategories = map[string]string{
+	"risks":              "risk",
+	"physical_locations": "physical location",
+	"probe_opt_outs":     "probe opt-out",
+	"asset_tiers":        "asset tier",
+}
 
 // currentOverrides exposes declarations even before the controller's first snapshot.
 func (e *Engine) currentOverrides() *OverridesView {
@@ -52,14 +62,18 @@ func (e *Engine) handleOverrides(w http.ResponseWriter, r *http.Request) {
 // decodeOverride requires a single JSON object, including the body size limit
 // on trailing whitespace. Audit ownership, timestamps and baselines are server-owned.
 func decodeOverride[T any](w http.ResponseWriter, r *http.Request) (*T, error) {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	var req *T
 	if err := dec.Decode(&req); err != nil {
-		return nil, fmt.Errorf("%w: %v", overrides.ErrInvalidRule, err)
+		return nil, err
 	}
 	if req == nil || dec.Decode(new(json.RawMessage)) != io.EOF {
-		return nil, fmt.Errorf("%w: expected one JSON object", overrides.ErrInvalidRule)
+		return nil, errors.New("expected one JSON object")
 	}
 	return req, nil
 }
@@ -79,32 +93,35 @@ type overrideEdit struct {
 func readOverrideEdit(w http.ResponseWriter, r *http.Request, category string) (overrideEdit, error) {
 	edit := overrideEdit{category: category, remove: r.Method == http.MethodDelete}
 	if edit.remove {
-		q := r.URL.Query()
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return edit, err
+		}
 		id, host, device := strings.TrimSpace(q.Get("id")), strings.TrimSpace(q.Get("host")), strings.TrimSpace(q.Get("device"))
 		transport := strings.ToLower(strings.TrimSpace(q.Get("transport")))
 		port, err := strconv.Atoi(q.Get("port"))
 		switch category {
 		case "risks":
 			edit.risk.ID = id
-			if id == "" {
-				return edit, fmt.Errorf("%w: missing id", overrides.ErrInvalidRule)
+			if !config.ValidRiskActionID(strings.ToLower(id)) {
+				return edit, errors.New("expected an individual action id")
 			}
-		case "locations":
+		case "physical_locations":
 			if !q.Has("port") {
 				port, err = 0, nil
 			}
 			if device == "" || err != nil || port < 0 {
-				return edit, fmt.Errorf("%w: expected a device and non-negative port", overrides.ErrInvalidRule)
+				return edit, errors.New("expected a device and non-negative port")
 			}
 			edit.location.Device, edit.location.Port = device, port
-		case "probes":
+		case "probe_opt_outs":
 			if host == "" || (transport != "tcp" && transport != "udp") || err != nil || port < 1 || port > 65535 {
-				return edit, fmt.Errorf("%w: expected a host, tcp or udp transport and port in 1..65535", overrides.ErrInvalidRule)
+				return edit, errors.New("expected a host, tcp or udp transport and port in 1..65535")
 			}
 			edit.probe.Host, edit.probe.Transport, edit.probe.Port = host, transport, port
-		case "tiers":
+		case "asset_tiers":
 			if host == "" {
-				return edit, fmt.Errorf("%w: missing host", overrides.ErrInvalidRule)
+				return edit, errors.New("missing host")
 			}
 			edit.tier.Host = host
 		}
@@ -124,7 +141,7 @@ func readOverrideEdit(w http.ResponseWriter, r *http.Request, category string) (
 			return edit, err
 		}
 		edit.risk = overrides.RiskOverride{ID: req.ID, Disposition: overrides.Disposition(req.Disposition), Reason: req.Reason, DeviceName: req.DeviceName, IP: req.IP, PortLabel: req.PortLabel, RuleID: req.RuleID, Title: req.Title}
-	case "locations":
+	case "physical_locations":
 		req, err := decodeOverride[struct {
 			config.PhysicalLocationOverrideConfig
 			DeviceName string `json:"device_name"`
@@ -134,7 +151,7 @@ func readOverrideEdit(w http.ResponseWriter, r *http.Request, category string) (
 			return edit, err
 		}
 		edit.location = overrides.LocationOverride{Device: req.Device, Port: req.Port, Location: req.Location, Reason: req.Reason, DeviceName: req.DeviceName, PortLabel: req.PortLabel}
-	case "probes":
+	case "probe_opt_outs":
 		req, err := decodeOverride[struct {
 			config.ProbeOptOutConfig
 			DeviceName string `json:"device_name"`
@@ -145,7 +162,7 @@ func readOverrideEdit(w http.ResponseWriter, r *http.Request, category string) (
 			return edit, err
 		}
 		edit.probe = overrides.ProbeOptOut{Host: req.Host, Transport: req.Transport, Port: req.Port, Mode: req.Mode, Reason: req.Reason, DeviceName: req.DeviceName, IP: req.IP, PortLabel: req.PortLabel}
-	case "tiers":
+	case "asset_tiers":
 		req, err := decodeOverride[struct {
 			config.AssetTierOverrideConfig
 			DeviceName string `json:"device_name"`
@@ -162,7 +179,7 @@ func readOverrideEdit(w http.ResponseWriter, r *http.Request, category string) (
 // validate applies the sidecar schema before ownership checks, including resolution
 // of IP-keyed tier requests to the durable asset selector required by the classifier.
 func (edit *overrideEdit) validate(m overrides.Merged) error {
-	if edit.category == "tiers" {
+	if edit.category == "asset_tiers" {
 		edit.tier.Host = m.ResolveTierHost(edit.tier.Host)
 	}
 	if edit.remove {
@@ -172,11 +189,11 @@ func (edit *overrideEdit) validate(m overrides.Merged) error {
 	switch edit.category {
 	case "risks":
 		f.Risks = []overrides.RiskOverride{edit.risk}
-	case "locations":
+	case "physical_locations":
 		f.PhysicalLocations = []overrides.LocationOverride{edit.location}
-	case "probes":
+	case "probe_opt_outs":
 		f.ProbeOptOuts = []overrides.ProbeOptOut{edit.probe}
-	case "tiers":
+	case "asset_tiers":
 		f.AssetTiers = []overrides.AssetTierOverride{edit.tier}
 	}
 	if err := f.Validate(); err != nil {
@@ -186,11 +203,11 @@ func (edit *overrideEdit) validate(m overrides.Merged) error {
 	switch edit.category {
 	case "risks":
 		edit.risk = f.Risks[0]
-	case "locations":
+	case "physical_locations":
 		edit.location = f.PhysicalLocations[0]
-	case "probes":
+	case "probe_opt_outs":
 		edit.probe = f.ProbeOptOuts[0]
-	case "tiers":
+	case "asset_tiers":
 		edit.tier = f.AssetTiers[0]
 	}
 	return nil
@@ -224,7 +241,7 @@ func (edit overrideEdit) apply(store *overrides.Store, in overrides.EvaluateInpu
 		r.DeviceName, r.IP = cmp.Or(r.DeviceName, d.deviceName, previous.DeviceName), cmp.Or(r.IP, d.ip, previous.IP)
 		r.PortLabel, r.RuleID, r.Title = cmp.Or(r.PortLabel, d.portLabel, previous.PortLabel), cmp.Or(r.RuleID, d.ruleID, previous.RuleID), cmp.Or(r.Title, d.title, previous.Title)
 		return subject, label, store.UpsertRisk(r)
-	case "locations":
+	case "physical_locations":
 		r := edit.location
 		if m.IsConfigLocation(r.Device, r.Port) {
 			return "", "", errConfigOwned
@@ -239,7 +256,7 @@ func (edit overrideEdit) apply(store *overrides.Store, in overrides.EvaluateInpu
 		}
 		r.DeviceName, r.PortLabel = cmp.Or(r.DeviceName, d.deviceName, previous.DeviceName), cmp.Or(r.PortLabel, d.portLabel, previous.PortLabel)
 		return subject, label, store.UpsertLocation(r)
-	case "probes":
+	case "probe_opt_outs":
 		r := edit.probe
 		if m.IsConfigProbe(r.Host, r.Transport, r.Port) {
 			return "", "", errConfigOwned
@@ -313,7 +330,7 @@ func (e *Engine) updateOverrides(ctx context.Context, edit overrideEdit) (*Overr
 	if edit.remove {
 		verb = "Removed"
 	}
-	cat := strings.TrimSuffix(edit.category, "s")
+	cat := overrideCategories[edit.category]
 	ev := LiveEvent{Type: "override_updated", Severity: "info", SubjectID: subject, Summary: fmt.Sprintf("%s %s override for %s", verb, cat, label)}
 	e.publishAssessment(ctx, scan, false, []LiveEvent{ev})
 	return e.currentOverrides(), nil
@@ -325,10 +342,19 @@ func (e *Engine) handleOverrideEdit(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 	edit, err := readOverrideEdit(w, r, category)
-	var view *OverridesView
-	if err == nil {
-		view, err = e.updateOverrides(ctx, edit)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		switch {
+		case errors.As(err, &tooLarge):
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
+		case edit.remove:
+			writeAPIError(w, http.StatusBadRequest, "invalid_parameter", err.Error())
+		default:
+			writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		}
+		return
 	}
+	view, err := e.updateOverrides(ctx, edit)
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, view)
@@ -337,8 +363,12 @@ func (e *Engine) handleOverrideEdit(ctx context.Context, w http.ResponseWriter, 
 	case errors.Is(err, errOverrideMissing):
 		writeAPIError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, overrides.ErrInvalidRule):
-		writeAPIError(w, http.StatusBadRequest, "invalid_override", err.Error())
+		detail := strings.TrimPrefix(err.Error(), overrides.ErrInvalidRule.Error()+": ")
+		writeAPIError(w, http.StatusBadRequest, "invalid_override", strings.TrimPrefix(detail, "config: "))
 	default:
-		writeAPIError(w, http.StatusInternalServerError, "save_failed", err.Error())
+		if e.logger != nil {
+			e.logger.Error("failed to save override", "category", category, "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "save_failed", "failed to save override")
 	}
 }

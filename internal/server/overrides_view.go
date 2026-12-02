@@ -57,12 +57,12 @@ type OverridesCounts struct {
 	Drifted int `json:"drifted"`
 	// Inactive counts risks with no current evidence.
 	Inactive int `json:"inactive"`
-	// Locations counts device and jack assignments.
-	Locations int `json:"locations"`
-	// Probes counts per-listener probing restrictions.
-	Probes int `json:"probes"`
-	// Tiers counts asset value assignments.
-	Tiers int `json:"tiers"`
+	// PhysicalLocations counts device and jack assignments.
+	PhysicalLocations int `json:"physical_locations"`
+	// ProbeOptOuts counts per-listener probing restrictions.
+	ProbeOptOuts int `json:"probe_opt_outs"`
+	// AssetTiers counts asset value assignments.
+	AssetTiers int `json:"asset_tiers"`
 	// FromUI counts dashboard-owned decisions.
 	FromUI int `json:"from_ui"`
 	// FromConfig counts configuration-owned decisions.
@@ -76,7 +76,7 @@ type RiskOverrideView struct {
 	// Disposition records the operator's assessment.
 	Disposition string `json:"disposition"`
 	// Reason explains the assessment.
-	Reason string `json:"reason"`
+	Reason string `json:"reason,omitempty"`
 	// Source identifies the owner of the decision.
 	Source string `json:"source"`
 	// CreatedAt records when the dashboard decision was first saved.
@@ -421,7 +421,7 @@ func attachAssetOverrides(pm *PresentationModel, snap *unifi.Snapshot, profiles 
 			s := &ent.Services[i]
 			s.ProbeOptOutMode, s.ProbeOptOutSource = "", ""
 			for _, r := range rules {
-				if r.Transport == s.Proto && r.Port == s.Port {
+				if r.Transport == s.Transport && r.Port == s.Port {
 					s.ProbeOptOutMode, s.ProbeOptOutSource = r.Mode, string(r.Source)
 					break
 				}
@@ -454,10 +454,25 @@ func attachAutoSides(pm *PresentationModel, snap *unifi.Snapshot, base config.Ne
 			r, _ = merged.FindLocation(name, port)
 		}
 		ent.LocationOverrideSource = string(r.Source)
+		if r.Source == overrides.SourceUI {
+			ent.ZoneSource = string(r.Source)
+		} else if port > 0 && ent.ZoneSource == "config" && r.Source == "" && ent.PortZone != "unused" {
+			// A configured zone with no jack assignment comes from the device.
+			// An unused jack has its own YAML rule even though it has no location.
+			if device := pm.Entities[ent.DeviceID]; device != nil && device.LocationOverrideSource == string(overrides.SourceUI) {
+				ent.ZoneSource = device.LocationOverrideSource
+			}
+		}
 	}
 	for _, d := range snap.Devices {
 		outside, _ := risk.ClassifyDevicePerimeter(d, base)
 		setSide(pm.Entities[devEntityID(d.MAC)], outside, d.MAC, d.Name, 0)
+	}
+	for i := range pm.Physical {
+		row := &pm.Physical[i]
+		if ent := pm.Entities[row.DeviceID]; ent != nil {
+			row.ZoneSource = ent.ZoneSource
+		}
 	}
 	switches, _, _ := risk.AnalyzeSwitchPorts(snap, base, nil, nil)
 	for _, sw := range switches {
@@ -543,8 +558,8 @@ func AttachOverrides(pm *PresentationModel, snap *unifi.Snapshot, baseNetCfg con
 	v := &OverridesView{Writable: writable}
 	v.ExportYAML, _ = overrides.ExportYAML(merged)
 	c := &v.Counts
-	c.Risks, c.Locations, c.Probes, c.Tiers = len(merged.Risks), len(merged.PhysicalLocations), len(merged.ProbeOptOuts), len(merged.AssetTiers)
-	c.Total = c.Risks + c.Locations + c.Probes + c.Tiers
+	c.Risks, c.PhysicalLocations, c.ProbeOptOuts, c.AssetTiers = len(merged.Risks), len(merged.PhysicalLocations), len(merged.ProbeOptOuts), len(merged.AssetTiers)
+	c.Total = c.Risks + c.PhysicalLocations + c.ProbeOptOuts + c.AssetTiers
 	evaluated := make(map[string]overrides.EvaluatedRisk)
 	if eval != nil {
 		for _, r := range eval.Rules {

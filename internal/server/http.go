@@ -482,7 +482,7 @@ func (e *Engine) handler(ctx context.Context) http.Handler {
 	mux.HandleFunc("DELETE /api/v1/session", e.handleSessionDelete)
 	mux.HandleFunc("GET /api/v1/state", e.handleState)
 	mux.HandleFunc("GET /api/v1/overrides", e.handleOverrides)
-	for _, category := range []string{"risks", "locations", "probes", "tiers"} {
+	for category := range overrideCategories {
 		for _, method := range []string{http.MethodPut, http.MethodDelete} {
 			mux.HandleFunc(method+" /api/v1/overrides/"+category, func(w http.ResponseWriter, r *http.Request) {
 				e.handleOverrideEdit(ctx, w, r, category)
@@ -1302,7 +1302,8 @@ func resolveBlastHost(snap StateSnapshot, id string) (string, *Entity) {
 	if ip, err := netip.ParseAddr(id); err == nil {
 		key := ip.Unmap().String()
 		if slices.ContainsFunc(report.Exposures, func(x blast.Exposure) bool { return x.Asset == key }) ||
-			slices.ContainsFunc(report.Actions, func(a blast.Action) bool { return a.TargetsAsset(key) }) {
+			slices.ContainsFunc(report.Actions, func(a blast.Action) bool { return a.TargetsAsset(key) }) ||
+			slices.ContainsFunc(report.SuppressedActions, func(sa blast.SuppressedAction) bool { return sa.Action.TargetsAsset(key) }) {
 			return key, nil
 		}
 	}
@@ -1409,9 +1410,17 @@ func siteBlast(snap StateSnapshot, lane blast.Lane, priority blast.Priority, hos
 	matches := func(l blast.Lane, p blast.Priority) bool {
 		return (lane == "" || l == lane) && (priority == "" || p == priority)
 	}
+	matchesAction := func(a blast.Action) bool {
+		return matches(a.Lane, a.HighestTierReduced) && (key == "" || a.TargetsAsset(key))
+	}
 	for _, a := range report.Actions {
-		if matches(a.Lane, a.HighestTierReduced) && (key == "" || a.TargetsAsset(key)) {
+		if matchesAction(a) {
 			out.Actions = append(out.Actions, a)
+		}
+	}
+	for _, sa := range report.SuppressedActions {
+		if matchesAction(sa.Action) {
+			out.SuppressedActions = append(out.SuppressedActions, sa)
 		}
 	}
 	for _, x := range report.Exposures {
@@ -1488,16 +1497,35 @@ func (e *Engine) handleHostBlast(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusNotFound, "not_found", fmt.Sprintf("blast simulation unavailable for host %q", id))
 		return
 	}
+	wanted := make(map[string]bool)
+	for _, id := range sim.RelevantFixes {
+		wanted[id] = true
+	}
+	for _, id := range sim.AppliedFixes {
+		wanted[id] = true
+	}
 	actions := []blast.Action{}
 	for _, a := range snap.View.Blast.Actions {
-		if slices.Contains(sim.RelevantFixes, a.ID) || slices.Contains(sim.AppliedFixes, a.ID) {
+		if wanted[a.ID] {
 			actions = append(actions, a)
+			delete(wanted, a.ID)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	var suppressed []blast.SuppressedAction
+	for _, sa := range snap.View.Blast.SuppressedActions {
+		if wanted[sa.Action.ID] {
+			suppressed = append(suppressed, sa)
+			delete(wanted, sa.Action.ID)
+		}
+	}
+	resp := map[string]any{
 		"site": snap.Site, "updated_at": snap.UpdatedAt, "simulation": sim,
 		"relevant_actions": actions, "infra_blast": deviceInfraBlast(snap.View.InfraBlast, device, key),
-	})
+	}
+	if len(suppressed) > 0 {
+		resp["suppressed_actions"] = suppressed
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (e *Engine) handleDevices(w http.ResponseWriter, r *http.Request) {

@@ -806,10 +806,46 @@ func inventoryConfig(t *testing.T) (string, string) {
 	path := filepath.Join(dir, "site.yaml")
 	state := filepath.Join(dir, "state.json")
 	cfg := "unifi:\n  url: " + ctrl.URL + "\n  api_key: example\n  insecure_skip_verify: true\nstate:\n  path: " + state + "\n"
+	cfg += "cve:\n  cache_dir: " + filepath.Join(dir, "cve") + "\n"
 	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
 	return path, state
+}
+
+// TestStaticHTMLStdout checks that shell redirection captures a complete report
+// and that topology can skip correlation even when a local index is available.
+func TestStaticHTMLStdout(t *testing.T) {
+	path, _ := inventoryConfig(t)
+	dir := filepath.Dir(path)
+	t.Chdir(dir)
+	if err := os.MkdirAll(filepath.Join(dir, "cve", "vendors"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cve", "stats.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args      []string
+		cveLoaded bool
+	}{
+		{[]string{"demo", "-out", "-"}, true},
+		{[]string{"topology", "-config", path, "-no-probe", "-out", "-"}, true},
+		{[]string{"topology", "-config", path, "-no-probe", "-out", "-", "-no-cve"}, false},
+	} {
+		var out bytes.Buffer
+		if err := run(tc.args, &out, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		html := strings.TrimSpace(out.String())
+		if !strings.HasPrefix(html, "<!doctype html>") || !strings.HasSuffix(html, "</html>") ||
+			!strings.Contains(html, fmt.Sprintf(`"cve_loaded":%t`, tc.cveLoaded)) {
+			t.Errorf("%v did not write a standalone HTML report with cve_loaded=%t", tc.args, tc.cveLoaded)
+		}
+	}
+	if _, err := os.Stat("-"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected file for stdout destination: %v", err)
+	}
 }
 
 // TestBlastShadowCommand exercises both output modes against a controller that
@@ -1031,7 +1067,7 @@ overrides:
 
 func TestOverrideQueueOutput(t *testing.T) {
 	r := blast.Report{Actions: []blast.Action{{Title: "Update service", Lane: blast.LaneFixNow, HighestTierReduced: blast.P2, OverrideID: "patch", DriftReasons: []string{"New CVE detected: CVE-2026-1234"}}},
-		SuppressedActions: []blast.SuppressedAction{{Disposition: "accept"}, {Disposition: "false_positive"}},
+		SuppressedActions: []blast.SuppressedAction{{Disposition: "accept"}, {Disposition: "false-positive"}},
 		Simulation:        &blast.Simulation{ExcludedFalsePositiveCount: 2}}
 	for _, full := range []bool{false, true} {
 		var out bytes.Buffer

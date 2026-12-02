@@ -1843,7 +1843,7 @@
     <div class="ov-disp-grid" role="radiogroup" aria-label="Disposition">
       <label><input type="radio" name="disposition" value="accept" checked><strong>Accept risk (real, intentional)</strong>
         <span class="small">Silences Checkup priorities &amp; webhooks until drift. Stays visible (dashed) on Blast Radius.</span></label>
-      <label><input type="radio" name="disposition" value="false_positive"><strong>False positive / Already mitigated</strong>
+      <label><input type="radio" name="disposition" value="false-positive"><strong>False positive / Already mitigated</strong>
         <span class="small">Excludes from Blast Radius traversal, Checkup priorities, and webhooks until drift. Reason required.</span></label>
     </div>
     <div id="ov-risk-tradeoff" class="ov-tradeoff" aria-live="polite"></div>
@@ -3286,7 +3286,7 @@ function renderCheckup() {
   if (top.length) html += `<div class="priority-pages"><span>${start + 1}-${start + top.length} of ${priorities.length}</span>
     <button class="btn sm" data-action="checkup-page" data-value="-1" ${start ? "" : "disabled"}>Prev</button>
     <button class="btn sm" data-action="checkup-page" data-value="1" ${start + top.length < priorities.length ? "" : "disabled"}>Next</button></div>`;
-  if (ovCounts.total) html += `<div class="ov-queue-strip"><span><strong>${ovCounts.accepted} accepted</strong> · ${ovCounts.false_positive} false positive · ${ovCounts.drifted} drifted · ${ovCounts.locations + ovCounts.probes + ovCounts.tiers} device/probe overrides</span>
+  if (ovCounts.total) html += `<div class="ov-queue-strip"><span><strong>${ovCounts.accepted} accepted</strong> · ${ovCounts.false_positive} false positive · ${ovCounts.drifted} drifted · ${ovCounts.physical_locations + ovCounts.probe_opt_outs + ovCounts.asset_tiers} device/probe overrides</span>
     <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="risk">Review in Overrides →</button></div>`;
   html += '</div><div class="section-kicker">Details by Category</div>';
 
@@ -3558,8 +3558,8 @@ function renderCheckup() {
       val: !hasPosture ? "Unknown" : (posture.evil_twin_count ? `${posture.evil_twin_count} suspicious!` : `All clear (${posture.neighbor_aps || 0} nearby)`)
     },
     {
-      name: "Router Admin Login",
-      hint: "SSH password protection",
+      name: "Device SSH Access",
+      hint: "SSH into switches & APs",
       tone: !hasSettings ? settingsUnknownTone : sshModeUnknown ? "neutral" : (s.ssh_enabled && s.ssh_password_auth ? "warn" : "ok"),
       val: !hasSettings ? settingsUnknownVal : sshModeUnknown ? "Unknown" : !s.ssh_enabled ? "Turned off" : s.ssh_password_auth ? "Password on" : "Key-only"
     },
@@ -3670,9 +3670,9 @@ function renderCheckup() {
 
   const summaries = [
     ["risk", "Risk overrides", "Accepted & false positive rules", ovCounts.drifted ? `${ovCounts.risks} (${ovCounts.drifted} drifted)` : ovCounts.risks, ovCounts.drifted ? "crit" : "warn"],
-    ["location", "Physical location overrides", "Indoor / outdoor hardware placement", ovCounts.locations, "blue"],
-    ["probe", "Per-port probe opt-outs", "Fail2ban / fragile port exclusions", ovCounts.probes, "blue"],
-    ["tier", "Asset value tier overrides", "Blast Radius priority weighting", ovCounts.tiers, "ok"]
+    ["location", "Physical location overrides", "Indoor / outdoor hardware placement", ovCounts.physical_locations, "blue"],
+    ["probe", "Per-port probe opt-outs", "Fail2ban / fragile port exclusions", ovCounts.probe_opt_outs, "blue"],
+    ["tier", "Asset value tier overrides", "Blast Radius priority weighting", ovCounts.asset_tiers, "ok"]
   ];
   html += `<div class="card ov-sidebar"><div class="card-hd"><div class="card-title">Overrides &amp; Accepted Risks</div>
     <button class="btn sm ghost" data-action="open-overrides" data-ov-filter="all">${ovCounts.total} active →</button></div>
@@ -4753,7 +4753,7 @@ function renderActivity() {
 /* ============================================================================
    TAB 6: OVERRIDES
    ============================================================================ */
-const emptyOverrideCounts = {total: 0, risks: 0, accepted: 0, false_positive: 0, drifted: 0, locations: 0, probes: 0, tiers: 0, from_ui: 0, from_config: 0};
+const emptyOverrideCounts = {total: 0, risks: 0, accepted: 0, false_positive: 0, drifted: 0, physical_locations: 0, probe_opt_outs: 0, asset_tiers: 0, from_ui: 0, from_config: 0};
 
 function isIndividualOverrideActionID(id) {
   return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags):.+/.test(id);
@@ -4924,7 +4924,7 @@ function riskScopeFingerprint(c) {
 }
 
 function riskTradeoff(disposition) {
-  if (disposition === "false_positive") {
+  if (disposition === "false-positive") {
     return '<strong>False positive tradeoff:</strong> While active, this rule excludes the path from Blast Radius traversal, Top Priorities, and webhooks until drift. If the mitigation fails without detectable drift, UniBlue can understate reachable exposure.';
   }
   return '<strong>Accepted risk tradeoff:</strong> While active, this rule silences Top Priorities and webhooks until drift. The path stays visible as dashed on Blast Radius because attackers can still traverse it.';
@@ -4934,7 +4934,7 @@ function riskStatusTag(ref, acceptedLabel = "Accepted risk") {
   if (ref?.status === "drifted") return blastTag("crit", "Drifted");
   if (ref?.status !== "active") return "";
   if (!ref.disposition) return blastTag("neutral", "Overridden");
-  return ref.disposition === "false_positive" ? blastTag("blue", "False positive") : blastTag("warn", acceptedLabel);
+  return ref.disposition === "false-positive" ? blastTag("blue", "False positive") : blastTag("warn", acceptedLabel);
 }
 
 function riskDriftBox(reasons) {
@@ -4959,11 +4959,11 @@ function overrideRuleCard(vm, category, r) {
   let tradeoffClass = "";
   switch (category) {
     case "risk":
-      kind = r.disposition === "false_positive" ? blastTag("blue", "False Positive") : blastTag("warn", "Accepted Risk");
+      kind = r.disposition === "false-positive" ? blastTag("blue", "False Positive") : blastTag("warn", "Accepted Risk");
       headline = [name, r.title].filter(Boolean).join(" - ") || r.id;
       scope = [r.ip, r.port_label, r.rule_id].filter(Boolean).map(s => blastTag("neutral mono", s)).join("");
       note = riskTradeoff(r.disposition);
-      if (r.disposition === "false_positive") tradeoffClass = " strong";
+      if (r.disposition === "false-positive") tradeoffClass = " strong";
       path = "risks?" + new URLSearchParams({id: r.id});
       restore = "Restore alert";
       break;
@@ -4975,7 +4975,7 @@ function overrideRuleCard(vm, category, r) {
       note = r.location === "indoor"
         ? "<strong>Physical tradeoff:</strong> UniBlue treats this hardware as secure indoors. Outdoor cable alerts can be silenced even if someone can reach the cable from outside."
         : "<strong>Physical tradeoff:</strong> UniBlue treats this hardware as reachable from outside and evaluates it for exposed cable risks.";
-      path = "locations?" + new URLSearchParams({device: r.device, port: r.port || 0});
+      path = "physical_locations?" + new URLSearchParams({device: r.device, port: r.port || 0});
       restore = "Reset to Auto";
       break;
     }
@@ -4985,7 +4985,7 @@ function overrideRuleCard(vm, category, r) {
       const listener = r.transport + "/" + r.port;
       scope = (r.ip ? blastTag("neutral mono", r.ip) : "") + blastTag("blue mono", listener + (r.port_label && r.port_label !== listener ? " (" + r.port_label + ")" : ""));
       note = "<strong>Blind spot:</strong> " + (r.mode === "skip-ssh-auth" ? "SSH authentication checks are skipped" : "Active service checks are skipped") + " only on this port. Other and newly discovered ports are still probed.";
-      path = "probes?" + new URLSearchParams({host: r.host, transport: r.transport, port: r.port});
+      path = "probe_opt_outs?" + new URLSearchParams({host: r.host, transport: r.transport, port: r.port});
       restore = "Re-enable probe";
       break;
     }
@@ -4994,7 +4994,7 @@ function overrideRuleCard(vm, category, r) {
       headline = name;
       scope = (r.auto_tier ? blastTag("neutral", "Auto: " + r.auto_tier.toUpperCase()) : "") + blastTag("blue", "Override: " + r.tier.toUpperCase());
       note = "<strong>Blast weighting:</strong> Blast Radius uses this tier to prioritize paths that put this device at risk.";
-      path = "tiers?" + new URLSearchParams({host: r.host});
+      path = "asset_tiers?" + new URLSearchParams({host: r.host});
       restore = "Reset to Auto";
       break;
   }
@@ -5020,7 +5020,7 @@ function renderOverridesTab() {
   const c = ov.counts || emptyOverrideCounts;
   const segments = (action, selected, options) => options.map(([key, label]) =>
     `<button id="${action}-${key.replace(/[^a-z0-9_-]/gi, "-")}" class="seg-b${key === selected ? " active" : ""}" data-action="${action}" data-value="${key}" aria-pressed="${key === selected}">${esc(label)}</button>`).join("");
-  const categories = [["all", `All (${c.total})`], ["risk", `Risks (${c.risks})`], ["location", `Locations (${c.locations})`], ["probe", `Probe Opt-Outs (${c.probes})`], ["tier", `Asset Tiers (${c.tiers})`]];
+  const categories = [["all", `All (${c.total})`], ["risk", `Risks (${c.risks})`], ["location", `Locations (${c.physical_locations})`], ["probe", `Probe Opt-Outs (${c.probe_opt_outs})`], ["tier", `Asset Tiers (${c.asset_tiers})`]];
   const sources = [["all", "All sources"], ["ui", `UI (${c.from_ui})`], ["config.yaml", `config.yaml (${c.from_config})`]];
   const query = ovSearch.trim().toLowerCase();
   const statusOrder = {drifted: 0, active: 1, inactive: 2};
@@ -5032,7 +5032,7 @@ function renderOverridesTab() {
       if (ovSourceFilter !== "all" && ovSourceFilter !== r.source) continue;
       if (query) {
         const terms = [r.device_name, r.device, r.host, r.ip, r.port, r.port_label, r.rule_id, r.title, r.id, r.reason, r.location, r.tier,
-          r.mode, r.source, r.status, r.disposition?.replace("_", " "), ...(r.drift_reasons || []), r.transport && r.transport + "/" + r.port];
+          r.mode, r.source, r.status, r.disposition?.replace("-", " "), ...(r.drift_reasons || []), r.transport && r.transport + "/" + r.port];
         if (!terms.join(" ").toLowerCase().includes(query)) continue;
       }
       cards.push(overrideRuleCard(vm, category, r));
@@ -5121,7 +5121,7 @@ function renderRiskScopeBox(candidate) {
 function updateRiskDisposition() {
   const form = document.getElementById("ov-risk-form");
   const disposition = form.elements.disposition.value;
-  const fp = disposition === "false_positive";
+  const fp = disposition === "false-positive";
   const tradeoff = document.getElementById("ov-risk-tradeoff");
   tradeoff.classList.toggle("strong", fp);
   tradeoff.innerHTML = riskTradeoff(disposition);
@@ -5195,9 +5195,10 @@ function overrideToast(summary, severity = "info") {
 }
 
 async function apiOverrideRequest(method, path, body) {
+  const headers = {"X-UniBlue-Request": "1"};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   const resp = await fetch("/api/v1/overrides/" + path, {
-    method, credentials: "same-origin",
-    headers: {"Content-Type": "application/json", "X-UniBlue-Request": "1"},
+    method, credentials: "same-origin", headers,
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   if (resp.status === 401) {
@@ -5243,7 +5244,7 @@ document.getElementById("ov-risk-form").addEventListener("submit", async e => {
   const disposition = form.elements.disposition.value;
   const input = form.elements["ov-risk-reason"];
   const reason = input.value.trim();
-  if (disposition === "false_positive" && !reason) {
+  if (disposition === "false-positive" && !reason) {
     setRiskOverrideError("Enter a brief reason for marking this risk as a false positive.");
     input.focus();
     return;
@@ -5456,7 +5457,7 @@ function locationSetting(vm, ent) {
     ? (!hasDirect ? ent.side : (parent?.side === "outside" ? "outside" : (ent.auto_side || parent?.side || "inside")))
     : (ent.auto_side || ent.side);
   return {
-    path: device && (!isPort || port > 0) ? "locations?" + new URLSearchParams({device, port}) : "",
+    path: device && (!isPort || port > 0) ? "physical_locations?" + new URLSearchParams({device, port}) : "",
     current: hasDirect ? rule?.location || (ent.side === "outside" ? "outdoor" : "indoor") : "auto",
     autoLabel: effectiveAuto === "outside" ? "Auto (Outside)" : "Auto (Inside)",
     source, body: {device, port, reason: rule?.reason || "", device_name: parent?.label || ent.label, port_label: isPort ? ent.subtitle || ent.label : ""}
@@ -5469,7 +5470,7 @@ function tierSetting(vm, ent) {
   const source = ent.asset_tier_source || rule?.source;
   const auto = (ent.auto_asset_tier || ent.asset_tier || "medium").toLowerCase();
   return {
-    path: durableHost ? "tiers?" + new URLSearchParams({host: durableHost}) : "",
+    path: durableHost ? "asset_tiers?" + new URLSearchParams({host: durableHost}) : "",
     current: source || rule ? (rule?.tier || ent.asset_tier || "medium").toLowerCase() : "auto",
     autoLabel: "Auto (" + auto.charAt(0).toUpperCase() + auto.slice(1) + ")",
     source, body: {host: durableHost, reason: rule?.reason || "", device_name: ent.label, ip: ent.ip || ent.ipv6?.[0] || ""}
@@ -5505,10 +5506,10 @@ function changeDrawerSetting(button) {
 function drawerProbeCard(vm, ent) {
   // Keep silent listeners in the list so a saved opt-out can always be reversed.
   const rows = new Map();
-  const hostIPs = new Set([ent.ip, ...(ent.ipv6 || [])].filter(Boolean));
+  const hostIPs = new Set([ent.ip, ...(ent.ipv6 || [])].map(canonicalLogIP).filter(Boolean));
   for (const svc of ent.services || []) {
     if (!(svc.port > 0)) continue;
-    const transport = (svc.proto || "tcp").toLowerCase() === "udp" ? "udp" : "tcp";
+    const transport = (svc.transport || "tcp").toLowerCase() === "udp" ? "udp" : "tcp";
     const key = transport + "/" + svc.port;
     const svcSSH = transport === "tcp" && (svc.port === 22 || (svc.name || "").toLowerCase() === "ssh" || (svc.label || "").toLowerCase().includes("ssh"));
     const existing = rows.get(key);
@@ -5535,7 +5536,7 @@ function drawerProbeCard(vm, ent) {
     const rawLabel = svc?.label || rule?.port_label || key;
     const rangeNote = svc?.state === "configured-forward" && /\d+-\d+/.test(rawLabel) ? ` (port ${port} only)` : "";
     const label = rawLabel + rangeNote;
-    const path = "probes?" + new URLSearchParams({host, transport, port});
+    const path = "probe_opt_outs?" + new URLSearchParams({host, transport, port});
     const pending = ovPendingChanges.has(path);
     const selected = pending ? ovPendingChanges.get(path)?.mode || "normal" : mode;
     const disabled = pending || !host || isStaticMode || !vm.overrides?.writable || source === "config.yaml" || Boolean(sharedRule);
@@ -5567,7 +5568,7 @@ function changeDrawerProbe(select) {
   const {ovProbeHost: host, ovProbeTransport: transport, ovProbePort, ovProbeLabel: port_label, ovProbeReason: reason, ovProbePrev} = select.dataset;
   const port = Number(ovProbePort), mode = select.value;
   if (select.disabled || ent?.kind !== "host" || mode === ovProbePrev) return;
-  const path = "probes?" + new URLSearchParams({host, transport, port});
+  const path = "probe_opt_outs?" + new URLSearchParams({host, transport, port});
   const body = mode === "normal" ? undefined : {host, transport, port, mode, reason, port_label, device_name: ent.label, ip: ent.ip || ent.ipv6?.[0] || ""};
   mutateOverride(path, body, body ? "Saved per-port probe opt-out" : "Restored normal probing");
 }
@@ -5802,7 +5803,7 @@ function renderDrawer() {
     b += `<div class="dsec-t" style="margin-top:8px">Network Services &amp; Ports (${ent.services.length})</div>
       <div class="pills" style="margin-bottom:12px">
         ${ent.services.map(svc => `<span class="tag ${svc.exposed ? humanStateTone(svc.severity) : (svc.reachable === "wan" || svc.reachable === "wan-restricted" ? "blue" : "neutral")}">
-          <span class="mono">${esc(svc.exposed ? humanServiceChip(svc) : (svc.label || (svc.proto + ":" + svc.port)))}</span> · ${esc(reachMap[svc.reachable] || svc.reachable)}${svc.state && svc.state !== "observed-protocol" ? ` (${esc(svc.state)})` : ""}
+          <span class="mono">${esc(svc.exposed ? humanServiceChip(svc) : (svc.label || (svc.transport + ":" + svc.port)))}</span> · ${esc(reachMap[svc.reachable] || svc.reachable)}${svc.state && svc.state !== "observed-protocol" ? ` (${esc(svc.state)})` : ""}
         </span>`).join("")}
       </div>`;
   }

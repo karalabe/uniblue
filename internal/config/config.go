@@ -205,59 +205,59 @@ type AssetOverride struct {
 // OverridesConfig holds the operator decisions that can also be exported from the dashboard.
 type OverridesConfig struct {
 	// Risks records dispositions for individual remediation actions.
-	Risks []RiskOverrideConfig `yaml:"risks,omitempty"`
+	Risks []RiskOverrideConfig `yaml:"risks,omitempty" json:"risks,omitempty"`
 	// PhysicalLocations declares the exposure of devices and individual switch ports.
-	PhysicalLocations []PhysicalLocationOverrideConfig `yaml:"physical_locations,omitempty"`
+	PhysicalLocations []PhysicalLocationOverrideConfig `yaml:"physical_locations,omitempty" json:"physical_locations,omitempty"`
 	// ProbeOptOuts limits active probing of specific services.
-	ProbeOptOuts []ProbeOptOutConfig `yaml:"probe_opt_outs,omitempty"`
+	ProbeOptOuts []ProbeOptOutConfig `yaml:"probe_opt_outs,omitempty" json:"probe_opt_outs,omitempty"`
 	// AssetTiers assigns an impact tier to individual hosts.
-	AssetTiers []AssetTierOverrideConfig `yaml:"asset_tiers,omitempty"`
+	AssetTiers []AssetTierOverrideConfig `yaml:"asset_tiers,omitempty" json:"asset_tiers,omitempty"`
 }
 
 // RiskOverrideConfig records an operator's assessment of an action.
 type RiskOverrideConfig struct {
 	// ID is the individual remediation action ID.
-	ID string `yaml:"id"`
-	// Disposition defaults to "accept" and can also be "false_positive".
-	Disposition string `yaml:"disposition,omitempty"`
+	ID string `yaml:"id" json:"id"`
+	// Disposition defaults to "accept" and can also be "false-positive".
+	Disposition string `yaml:"disposition,omitempty" json:"disposition,omitempty"`
 	// Reason explains the decision and is required for a false positive.
-	Reason string `yaml:"reason,omitempty"`
+	Reason string `yaml:"reason,omitempty" json:"reason,omitempty"`
 }
 
 // PhysicalLocationOverrideConfig declares where a device or cable drop is installed.
 type PhysicalLocationOverrideConfig struct {
 	// Device is a switch or AP name or MAC address.
-	Device string `yaml:"device"`
+	Device string `yaml:"device" json:"device"`
 	// Port is the physical port number, or zero for the whole device.
-	Port int `yaml:"port,omitempty"`
+	Port int `yaml:"port,omitempty" json:"port,omitempty"`
 	// Location is "indoor" or "outdoor".
-	Location string `yaml:"location"`
+	Location string `yaml:"location" json:"location"`
 	// Reason explains the location assignment.
-	Reason string `yaml:"reason,omitempty"`
+	Reason string `yaml:"reason,omitempty" json:"reason,omitempty"`
 }
 
 // ProbeOptOutConfig limits probing on one host, transport, and port.
 type ProbeOptOutConfig struct {
 	// Host identifies a device by MAC, IP, or controller ID.
-	Host string `yaml:"host"`
+	Host string `yaml:"host" json:"host"`
 	// Transport is "tcp" or "udp".
-	Transport string `yaml:"transport"`
+	Transport string `yaml:"transport" json:"transport"`
 	// Port is the service port in the range 1 through 65535.
-	Port int `yaml:"port"`
+	Port int `yaml:"port" json:"port"`
 	// Mode selects which probe to skip.
-	Mode string `yaml:"mode"`
+	Mode string `yaml:"mode" json:"mode"`
 	// Reason explains why probing is limited.
-	Reason string `yaml:"reason,omitempty"`
+	Reason string `yaml:"reason,omitempty" json:"reason,omitempty"`
 }
 
 // AssetTierOverrideConfig sets the impact tier for one host.
 type AssetTierOverrideConfig struct {
 	// Host is a MAC address or case-sensitive controller ID.
-	Host string `yaml:"host"`
+	Host string `yaml:"host" json:"host"`
 	// Tier is the operator-assigned asset value tier.
-	Tier string `yaml:"tier"`
+	Tier string `yaml:"tier" json:"tier"`
 	// Reason explains the tier assignment.
-	Reason string `yaml:"reason,omitempty"`
+	Reason string `yaml:"reason,omitempty" json:"reason,omitempty"`
 }
 
 // BridgeInventoryConfig points to one owner-supplied bridge/recorder inventory file.
@@ -808,7 +808,26 @@ func ValidAssetTier(tier string) bool {
 
 // ValidRiskDisposition reports whether d is an explicit risk disposition.
 func ValidRiskDisposition(d string) bool {
-	return d == "accept" || d == "false_positive"
+	return d == "accept" || d == "false-positive"
+}
+
+// CanonicalRiskActionKey identifies equivalent decisions across the Blast queue
+// and findings, which use different spellings for the same check listener.
+func CanonicalRiskActionKey(id string) string {
+	key := strings.ToLower(strings.TrimSpace(id))
+	if !strings.HasPrefix(key, "act:check:") {
+		return key
+	}
+	// Split only the final component because a MAC or IPv6 host contains colons.
+	i := strings.LastIndexByte(key, ':') + 1
+	socket := key[i:]
+	if port, ok := strings.CutPrefix(socket, "tcp/"); ok {
+		return key[:i] + port
+	}
+	if port, ok := strings.CutPrefix(socket, "udp/"); ok {
+		return key[:i] + port + ":udp"
+	}
+	return key
 }
 
 // ValidRiskActionID reports whether id addresses an individual remediation target.
@@ -902,11 +921,11 @@ func (o *OverridesConfig) Validate(n NetworkConfig) error {
 		if !ValidRiskActionID(r.ID) || !ValidRiskDisposition(r.Disposition) {
 			return fmt.Errorf("config: overrides.risks[%d] has invalid action ID %q or disposition %q", i, r.ID, r.Disposition)
 		}
-		if err := recordOverride(risks, strings.ToLower(r.ID), true, &r.Reason); err != nil {
+		if err := recordOverride(risks, CanonicalRiskActionKey(r.ID), true, &r.Reason); err != nil {
 			return fmt.Errorf("config: overrides.risks[%d]: %w", i, err)
 		}
-		if r.Disposition == "false_positive" && r.Reason == "" {
-			return fmt.Errorf("config: overrides.risks[%d] requires a reason for false_positive", i)
+		if r.Disposition == "false-positive" && r.Reason == "" {
+			return fmt.Errorf("config: overrides.risks[%d] requires a reason for false-positive", i)
 		}
 	}
 	if err := o.validateLocations(n); err != nil {

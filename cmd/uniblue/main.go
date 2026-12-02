@@ -2560,6 +2560,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	outPath := fs.String("out", "", "path to write self-contained interactive HTML report (use '-' for stdout)")
 	jsonOut := fs.Bool("json", false, "output topology model as JSON")
 	noProbe := fs.Bool("no-probe", false, "skip active LAN port probing (classify from UniFi + IEEE OUI only)")
+	noCVE := fs.Bool("no-cve", false, "skip local CVE cache correlation in the HTML report")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -2639,14 +2640,16 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		var exportCVEs []cve.Match
 		var exportSignals []blast.TargetSignal
 		cveLoaded := false
-		if matches, signals, err := localCVEMatchesAndSignals(cfg, snap, profiles); err == nil {
-			cveLoaded = true
-			exportCVEs, exportSignals = matches, signals
-			for _, s := range cve.RollupMatches(matches) {
-				if s.Confidence == cve.ConfidenceExact {
-					exactCVEs = append(exactCVEs, s)
-				} else {
-					potentialCVEs = append(potentialCVEs, s)
+		if !*noCVE {
+			if matches, signals, err := localCVEMatchesAndSignals(cfg, snap, profiles); err == nil {
+				cveLoaded = true
+				exportCVEs, exportSignals = matches, signals
+				for _, s := range cve.RollupMatches(matches) {
+					if s.Confidence == cve.ConfidenceExact {
+						exactCVEs = append(exactCVEs, s)
+					} else {
+						potentialCVEs = append(potentialCVEs, s)
+					}
 				}
 			}
 		}
@@ -2822,12 +2825,16 @@ func runDemo(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", "127.0.0.1:8080", "HTTP listen address for the built-in demo web UI")
-	outPath := fs.String("out", "", "optional path to export a self-contained static demo HTML file instead of serving")
+	outPath := fs.String("out", "", "path to write a self-contained static demo HTML file (use '-' for stdout)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	logger := slog.New(slog.NewTextHandler(stdout, nil))
+	logOutput := stdout
+	if *outPath == "-" {
+		logOutput = stderr
+	}
+	logger := slog.New(slog.NewTextHandler(logOutput, nil))
 	eng, err := server.NewDemoEngine(server.Options{
 		ListenAddr: *listen,
 		Logger:     logger,
@@ -2836,6 +2843,9 @@ func runDemo(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	if *outPath != "" {
+		if *outPath == "-" {
+			return server.RenderStaticHTML(stdout, eng.Snapshot())
+		}
 		f, err := os.Create(*outPath)
 		if err != nil {
 			return err

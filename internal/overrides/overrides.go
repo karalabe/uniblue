@@ -41,7 +41,7 @@ const (
 	// DispositionAccept records that the operator accepts the risk.
 	DispositionAccept Disposition = "accept"
 	// DispositionFalsePositive records that the finding does not apply.
-	DispositionFalsePositive Disposition = "false_positive"
+	DispositionFalsePositive Disposition = "false-positive"
 )
 
 // DriftBaseline records the evidence available when the operator assessed a risk.
@@ -177,11 +177,7 @@ func (r RiskOverride) key(_ map[string]string) string { return riskIdentity(r.ID
 // riskIdentity treats the socket (tcp/445) and port (445) spellings of a check
 // action as one decision so ownership, merging, and edits cannot diverge.
 func riskIdentity(id string) string {
-	key := RiskKey(id)
-	if alias := checkPortID(key); alias != "" {
-		return alias
-	}
-	return key
+	return config.CanonicalRiskActionKey(id)
 }
 func (r LocationOverride) key(aliases map[string]string) string {
 	return locationKey(r.Device, r.Port, aliases)
@@ -583,8 +579,8 @@ func (m Merged) ProbeOptOutsForClient(cl unifi.Client) []ProbeOptOut {
 		// match the same listener (for example a shared-IP rule and a MAC rule),
 		// keep the stricter opt-out mode, preferring config over UI on ties.
 		if prev, ok := matches[key]; ok {
-			prevStrict := prev.Mode == "skip-active-probe"
-			curStrict := r.Mode == "skip-active-probe"
+			prevStrict := prev.Mode == probe.ProbeOptOutSkipActiveProbe
+			curStrict := r.Mode == probe.ProbeOptOutSkipActiveProbe
 			if (prevStrict && !curStrict) || (prevStrict == curStrict && prev.Source == SourceConfig) {
 				continue
 			}

@@ -60,7 +60,7 @@ func TestNewDemoEngineBuildsCompletePresentationModel(t *testing.T) {
 	}
 	c := ov.Counts
 	if c.Risks == 0 || c.Accepted == 0 || c.FalsePositive == 0 || c.Drifted != 0 || c.Inactive != 0 ||
-		c.Locations == 0 || c.Probes == 0 || c.Tiers == 0 || c.FromUI == 0 || c.FromConfig == 0 {
+		c.PhysicalLocations == 0 || c.ProbeOptOuts == 0 || c.AssetTiers == 0 || c.FromUI == 0 || c.FromConfig == 0 {
 		t.Errorf("unexpected demo override counts: %+v", c)
 	}
 	for _, rule := range eng.overrides.Snapshot().Risks {

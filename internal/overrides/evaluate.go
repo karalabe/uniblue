@@ -39,7 +39,7 @@ type EvaluatedRisk struct {
 	// Status determines whether the rule can silence alerts and graph edges.
 	Status RiskStatus `json:"status"`
 	// Observed holds the evidence from this scan, when present.
-	Observed *DriftBaseline `json:"observed,omitempty"`
+	Observed *DriftBaseline `json:"observed_baseline,omitempty"`
 	// Effective holds the baseline against which this decision was evaluated.
 	Effective *DriftBaseline `json:"effective_baseline,omitempty"`
 	// DriftReasons explains each regression in a stable order.
@@ -316,8 +316,8 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 	// A check drawer and the Blast queue can address the same listener using
 	// different ID forms. Preserve explicit decisions on either spelling.
 	for id := range obs {
-		alias := checkPortID(id)
-		if alias == "" || direct[id] && direct[alias] {
+		alias := riskIdentity(id)
+		if alias == id || direct[id] && direct[alias] {
 			continue
 		}
 		// Prefer a direct assessment over inherited bundle membership.

@@ -927,6 +927,7 @@ func TestBlastAPI(t *testing.T) {
 		if strings.Contains(body, `"simulation":`) != include || include && !reflect.DeepEqual(got.Simulation, snap.View.Blast.Simulation) ||
 			got.Site != snap.Site || !got.UpdatedAt.Equal(snap.UpdatedAt) ||
 			len(got.Actions) != len(snap.View.Blast.Actions) || len(got.InfraBlast) != len(snap.View.InfraBlast) ||
+			len(got.SuppressedActions) != len(snap.View.Blast.SuppressedActions) ||
 			len(got.Cloud) != len(snap.View.Blast.Cloud) || len(got.Exposures) != len(snap.View.Blast.Exposures) {
 			t.Fatalf("incorrect snapshot or graph for %q", opt)
 		}
@@ -1037,8 +1038,10 @@ func TestHostBlastAPI(t *testing.T) {
 		UpdatedAt time.Time `json:"updated_at"`
 		// Simulation holds reach and predecessor paths from Patient Zero.
 		Simulation blast.HostSimulation `json:"simulation"`
-		// RelevantActions lists the selected remediations in queue order.
+		// RelevantActions lists the selected open remediations in queue order.
 		RelevantActions []blast.Action `json:"relevant_actions"`
+		// SuppressedActions includes the decisions covering selected remediations.
+		SuppressedActions []blast.SuppressedAction `json:"suppressed_actions"`
 		// InfraBlast contains infrastructure scopes for this host.
 		InfraBlast []apiInfraTarget `json:"infra_blast"`
 	}
@@ -1076,11 +1079,31 @@ func TestHostBlastAPI(t *testing.T) {
 			wantIDs = append(wantIDs, a.ID)
 		}
 	}
+	if !slices.Contains(sim.RelevantFixes, cuts[1]) || len(base.SuppressedActions) != 1 {
+		t.Fatal("expected the accepted SMB fix in the simulation and one suppressed action")
+	}
+	smb := base.SuppressedActions[0]
+	if smb.Action.ID != cuts[1] || smb.OverrideID != cuts[1] || smb.Disposition != "accept" || smb.Source != "config.yaml" || smb.Reason == "" {
+		t.Fatalf("accepted SMB fix lost its decision: %+v", smb)
+	}
+	if !reflect.DeepEqual(fixed.SuppressedActions, base.SuppressedActions) {
+		t.Fatalf("applying the accepted fix changed its suppressed action: %+v", fixed.SuppressedActions)
+	}
 	for _, a := range fixed.RelevantActions {
 		gotIDs = append(gotIDs, a.ID)
 	}
 	if !slices.Equal(gotIDs, wantIDs) || !slices.Contains(gotIDs, other) {
 		t.Fatalf("relevant actions %v, want %v", gotIDs, wantIDs)
+	}
+	// The guest has no baseline SMB path, but can still request the accepted fix.
+	const guest = "192.168.50.11/blast?mode=proven"
+	var fields map[string]json.RawMessage
+	getBlastJSON(t, h, "hosts/"+guest, "", http.StatusOK, &fields)
+	if _, ok := fields["suppressed_actions"]; ok {
+		t.Fatal("guest response included suppressed actions without a matching fix")
+	}
+	if got := get(guest + "&fix=" + url.QueryEscape(cuts[1])); !reflect.DeepEqual(got.SuppressedActions, base.SuppressedActions) {
+		t.Fatalf("missing applied SMB decision for guest: %+v", got.SuppressedActions)
 	}
 	if got := get(proxy + "?fix=act:wan-pf:pf-https").Simulation.Host.EntryExposure; got != "Local LAN" {
 		t.Errorf("entry after closing proxy forward = %q", got)
@@ -1156,7 +1179,8 @@ func TestHostBlastWithoutMAC(t *testing.T) {
 	}
 }
 
-// TestBlastOfflineForward checks that an offline backend can be found through either report list.
+// TestBlastOfflineForward checks that an offline backend can be found even when
+// its only remaining reference is a suppressed action.
 func TestBlastOfflineForward(t *testing.T) {
 	const backend = "192.0.2.42"
 	eng := newTestEngine()
@@ -1180,6 +1204,23 @@ func TestBlastOfflineForward(t *testing.T) {
 	for _, want := range []string{"act:wan-pf:offline", "act:verify:upnp-leases:site"} {
 		if !slices.ContainsFunc(got.Actions, func(a blast.Action) bool { return a.ID == want }) {
 			t.Errorf("missing %s for offline backend", want)
+		}
+	}
+	sa := blast.SuppressedAction{Action: blast.Action{
+		ID: "act:wan-pf:offline", AffectedAssets: []string{backend}, Lane: blast.LaneReduceExposure, HighestTierReduced: blast.P2,
+	}, OverrideID: "act:wan-pf:offline", Disposition: "accept"}
+	other := blast.SuppressedAction{Action: blast.Action{
+		ID: "act:wan-pf:other", AffectedAssets: []string{"192.0.2.44"}, Lane: blast.LaneReduceExposure, HighestTierReduced: blast.P2,
+	}, OverrideID: "act:wan-pf:other", Disposition: "false-positive"}
+	eng.current.View.Blast = &blast.Report{SuppressedActions: []blast.SuppressedAction{sa, other}}
+	if got := get(); !reflect.DeepEqual(got.SuppressedActions, []blast.SuppressedAction{sa}) || len(got.Actions) != 0 {
+		t.Fatalf("missing suppressed remedy for offline backend: %+v", got)
+	}
+	for _, filter := range []string{"lane=fix-now", "priority=P3", "host=192.0.2.43"} {
+		var got blast.Report
+		body := getBlastJSON(t, h, "blast?"+filter, "", http.StatusOK, &got)
+		if strings.Contains(body, `"suppressed_actions"`) {
+			t.Errorf("%s returned suppressed actions: %+v", filter, got.SuppressedActions)
 		}
 	}
 }
@@ -1298,8 +1339,9 @@ func TestDashboardSimulationControls(t *testing.T) {
 	}
 }
 
-// TestDashboardFirewallLogs exercises the Activity and host drawer with overlapping live and saved logs.
-func TestDashboardFirewallLogs(t *testing.T) {
+// runDashboardScript loads the embedded UI without starting its network or render loops.
+func runDashboardScript(t *testing.T, run string) {
+	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("Node.js is required to render the dashboard JavaScript")
@@ -1316,7 +1358,37 @@ const document = {addEventListener() {}, querySelectorAll: () => [], getElementB
   return elements.get(id);
 }};
 const window = document, ResizeObserver = class {};`
-	const run = `
+	cmd := exec.Command(node)
+	cmd.Stdin = strings.NewReader(dom + "\n" + script + "\n" + run)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("run dashboard script: %v\n%s", err, out)
+	}
+}
+
+// TestDashboardOverrideRequests checks shared-IP rules and the wire format used for edits.
+func TestDashboardOverrideRequests(t *testing.T) {
+	runDashboardScript(t, `
+const rule = {host: "2001:db8::1", transport: "udp", port: 53, mode: "skip-active-probe", source: "ui"};
+const ent = {id: "host:resolver", ipv6: ["2001:0DB8:0:0::1"], services: [{transport: "udp", port: 53, probe_opt_out_mode: rule.mode}]};
+const card = drawerProbeCard({overrides: {writable: true, probe_opt_outs: [rule]}}, ent);
+assert.match(card, /Shared IP rule/);
+assert.match(card, /aria-label="Probe mode for udp\/53"[^>]+disabled/);
+const calls = [];
+globalThis.fetch = async (url, opts) => { calls.push(opts); return {ok: true}; };
+(async () => {
+  await apiOverrideRequest("PUT", "probe_opt_outs", rule);
+  await apiOverrideRequest("DELETE", "probe_opt_outs?host=2001:db8::1&transport=udp&port=53");
+  assert.equal(calls[0].headers["Content-Type"], "application/json");
+  assert.deepEqual(JSON.parse(calls[0].body), rule);
+  assert.equal(calls[1].headers["Content-Type"], undefined);
+  assert.equal(calls[1].body, undefined);
+  assert.equal(calls[1].headers["X-UniBlue-Request"], "1");
+})();`)
+}
+
+// TestDashboardFirewallLogs exercises the Activity and host drawer with overlapping live and saved logs.
+func TestDashboardFirewallLogs(t *testing.T) {
+	runDashboardScript(t, `
 const host = {id: "host:plug", kind: "host", ip: "192.0.2.10", label: "Plug", state: "ok"};
 const log = {category: "SECURITY", src_ip: host.ip, message: "Plug was blocked from accessing Gateway by the Guest rules Firewall Policy."};
 const recent = Array.from({length: 50}, (_, i) => ({...log, id: String(i), timestamp: new Date(Date.UTC(2026, 0, 1, 12, 0, i)).toISOString()}));
@@ -1376,12 +1448,7 @@ assert.match(html("drawer-body"), /Blocked outbound threat[^<]*198\.51\.100\.5/)
 assert.match(html("drawer-body"), /Inspect running apps/);
 renderActivity();
 assert.match(html("view-activity"), /Blocked threat/);
-assert.doesNotMatch(html("view-activity"), /Scan blocked by IPS|Live scan notice/);`
-	cmd := exec.Command(node)
-	cmd.Stdin = strings.NewReader(dom + "\n" + script + "\n" + run)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("render router activity: %v\n%s", err, out)
-	}
+assert.doesNotMatch(html("view-activity"), /Scan blocked by IPS|Live scan notice/);`)
 }
 
 // TestDashboardPatchAdvisories renders the drawer fragment with each kind of

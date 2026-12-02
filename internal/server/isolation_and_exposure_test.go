@@ -399,10 +399,10 @@ func TestUDPForwardDoesNotPromoteTCPAdminOnSamePort(t *testing.T) {
 	}
 	tcpReach, udpReach := "", ""
 	for _, svc := range ent.Services {
-		if svc.Port == 27015 && svc.Proto == "tcp" {
+		if svc.Port == 27015 && svc.Transport == "tcp" {
 			tcpReach = svc.Reachable
 		}
-		if svc.Port == 27015 && svc.Proto == "udp" {
+		if svc.Port == 27015 && svc.Transport == "udp" {
 			udpReach = svc.Reachable
 		}
 	}

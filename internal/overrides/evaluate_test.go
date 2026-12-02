@@ -7,6 +7,8 @@
 package overrides
 
 import (
+	"bytes"
+	"encoding/json"
 	"reflect"
 	"slices"
 	"testing"
@@ -41,6 +43,10 @@ func TestRiskDispositions(t *testing.T) {
 			if len(rep.Actions) != 0 || len(rep.SuppressedActions) != 1 || rep.SuppressedActions[0].Reason != "reviewed" || e.Rules[0].Observed.ExposureScope != "wan" {
 				t.Fatalf("queue and evidence: %+v %+v", rep, e.Rules[0])
 			}
+			raw, err := json.Marshal(e.Rules[0])
+			if err != nil || !bytes.Contains(raw, []byte(`"observed_baseline":`)) {
+				t.Fatalf("missing observed baseline: %s (%v)", raw, err)
+			}
 			host, _ := rep.Simulation.SimulateHost("guest", blast.ModeRealistic, nil)
 			if d == DispositionAccept {
 				if host.TotalReach != 1 || host.Paths[0].OverrideState != "accepted" || !slices.Equal(host.Paths[0].OverrideIDs, []string{id}) || slices.Contains(host.RelevantFixes, id) {
@@ -55,7 +61,7 @@ func TestRiskDispositions(t *testing.T) {
 				}
 				// Removing the only WAN edge refreshes the node's top-level EntryExposure directly.
 				if rep.Simulation.Nodes[1].EntryExposure != "Local LAN" {
-					t.Fatalf("stale WAN EntryExposure survived false_positive: %+v", rep.Simulation.Nodes[1])
+					t.Fatalf("stale WAN EntryExposure survived false-positive: %+v", rep.Simulation.Nodes[1])
 				}
 			}
 		})
@@ -317,7 +323,7 @@ func TestWANServiceScopingAndRetarget(t *testing.T) {
 		}
 	}
 
-	// Dual-protocol tcp_udp DNS forward: false_positive on udp/53 must leave tcp/53 routes & finding intact.
+	// Dual-protocol tcp_udp DNS forward: false-positive on udp/53 must leave tcp/53 routes & finding intact.
 	dnsBoth := unifi.PortForward{ID: "dns-both", Name: "dns-both", Enabled: true, Proto: "tcp_udp", DstPort: "53", FwdIP: web.IP, FwdPort: "53"}
 	dnsUDP := unifi.PortForward{ID: "dns-udp", Name: "dns-udp", Enabled: true, Proto: "udp", DstPort: "53", FwdIP: web.IPv6[0], FwdPort: "53"}
 	udpRule := []RiskOverride{{ID: "act:wan-service:" + web.MAC + ":udp/53", Disposition: DispositionFalsePositive, Source: SourceUI, Reason: "udp filtered upstream"}}
@@ -326,10 +332,10 @@ func TestWANServiceScopingAndRetarget(t *testing.T) {
 		return e.Tier == "wan" && slices.Contains(e.CutIDs, "act:wan-pf:dns-both")
 	})
 	if !hasTCP {
-		t.Fatalf("false_positive on udp/53 erased tcp/53 WAN route: %+v", repDNS.Simulation.Edges)
+		t.Fatalf("false-positive on udp/53 erased tcp/53 WAN route: %+v", repDNS.Simulation.Edges)
 	}
 	if evDNS.IsFindingSuppressed(snapDNS, checks.Finding{CheckID: "UB-UNIFI-PORTFWD", Property: "portfwd:dns-both", Client: web, Port: 53}) {
-		t.Fatal("false_positive on udp/53 suppressed dual-protocol UB-UNIFI-PORTFWD")
+		t.Fatal("false-positive on udp/53 suppressed dual-protocol UB-UNIFI-PORTFWD")
 	}
 
 	// Direct act:wan-pf:<id> retarget AND act:gateway-local:<id> port-widen both trigger Published target changed drift.

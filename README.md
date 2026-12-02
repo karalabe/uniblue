@@ -24,7 +24,7 @@ Most network scanners dump hundreds of cryptic port numbers and leave you guessi
 
 ## Demo
 
-You can quickly look around in demo mode: `./uniblue demo -listen 127.0.0.1:8080`.
+Run `./uniblue demo -listen 127.0.0.1:8080` to explore the demo dashboard, or save an offline copy with `./uniblue demo -out - > demo.html`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/demo/checkup-dark.png">
@@ -34,7 +34,7 @@ You can quickly look around in demo mode: `./uniblue demo -listen 127.0.0.1:8080
 
 ## What makes UniBlue different?
 
-- **Human-first UI with full technical proof one click away:** The built-in web dashboard organizes your network into five calm tabs: **Checkup**, **House & Cables**, **Blast Radius**, **Devices & Wi-Fi**, and **Activity**. Click any alert, device, switch port, or isolation check for clear fix steps, with collapsible raw technical details underneath.
+- **Human-first UI with full technical proof one click away:** The built-in web dashboard organizes your network into six calm tabs: **Checkup**, **House & Cables**, **Blast Radius**, **Devices & Wi-Fi**, **Activity**, and **Overrides**. Click any alert, device, switch port, or isolation check for clear fix steps, with collapsible raw technical details underneath.
 - **Blast-radius simulation & What-If fixes:** Trace lateral reach across your VLANs in **Proven**, **Realistic**, or **Worst-Case** mode, and toggle simulatable fixes to see which firewall rule, switch port, or software update cuts the most exposure.
 - **UniFi-aware risk scoring:** An exposed service on an isolated IoT VLAN is very different from the same service sitting next to your personal laptop or forwarded to the internet. UniBlue reads your UniFi networks, Firewall Zones, port forwards (distinguishing TCP vs. UDP), and switch ports automatically.
 - **Honest about what it knows:** UniBlue never flashes a fake green "all clear" while devices are still being checked, never assumes "blocked" when firewall or switch ACL telemetry is missing, and never guesses an application name behind opaque TLS or a shared CDN.
@@ -81,7 +81,7 @@ Prefer the terminal or scheduled checks? Every feature works from the CLI too:
 # Audit every physical switch port, outdoor cable, and PoE drop
 ./uniblue ports -config config.yaml
 
-# Export a self-contained offline HTML dashboard you can open or archive anywhere
+# Export a self-contained offline dashboard (add -no-cve to skip local CVE matching)
 ./uniblue topology -config config.yaml -out network-checkup.html
 
 # Run quietly in the background and notify only when something new changes
@@ -130,7 +130,7 @@ scan:
   disable_ssh_auth_probe: true
 ```
 
-`uniblue check test` honors `scan.disable_ssh_auth_probe` and skips `scan.ssh_key_audit`. During full and targeted rescans, an explicitly configured key audit still runs on its selected targets. Those rescans share answers for one hour and keep the last answer during the five-minute cooldown after a failed refresh.
+`uniblue check test` honors `scan.disable_ssh_auth_probe` and per-listener opt-outs from `overrides.probe_opt_outs` and `<state>.overrides.json`. It skips `scan.ssh_key_audit`. During full and targeted rescans, an explicitly configured key audit still runs on its selected targets. Those rescans share answers for one hour and keep the last answer during the five-minute cooldown after a failed refresh.
 
 ### 5. Offline security bug (CVE) & hardware vendor databases
 
@@ -207,7 +207,7 @@ Common `uniblue serve` flags:
 
 ### Overrides
 
-In Checkup, mark an individual action `accept` or `false_positive` to remove it from Top Priorities and silence its webhook alerts. Blast Radius draws accepted paths as dashed lines and keeps them reachable. A false positive requires a reason. Blast Radius excludes those edges from traversal and counts them in the review banner.
+In Checkup, mark an individual action `accept` or `false-positive` to remove it from Top Priorities and silence its webhook alerts. Blast Radius draws accepted paths as dashed lines and keeps them reachable. A false positive requires a reason. Blast Radius excludes those edges from traversal and counts them in the review banner.
 
 UniBlue reopens dashboard and YAML decisions when severity or priority rises, exposure widens to Guest or WAN, a service drops mTLS, a new CVE appears, a patch target's version changes, or a published target changes or expands.
 
@@ -233,15 +233,19 @@ All `/api/v1/*` endpoints return JSON (except the SSE stream) and share one erro
 | `GET /api/v1/cves` | Exact and potential CVE rollups (`?host=<ip\|mac>&kev=true&severity=...`) |
 | `GET /api/v1/hosts` | Host inventory (`?vlan=<name>&state=exposed\|review\|ok\|unknown&role=...`) |
 | `GET /api/v1/hosts/{id}` | Single host or UniFi device detail by entity ID (`host:<mac>` / `dev:<mac>`), MAC, or IPv4/IPv6 (including gateway WAN IP) |
-| `GET /api/v1/hosts/{id}/blast` | Per-host blast simulation (`?mode=realistic\|proven\|worst`, repeatable `&fix=<action-id>`) with reached paths, L2 exposure, and applicable What-If actions |
-| `GET /api/v1/devices` | UniFi infrastructure device inventory (gateways, switches, APs) |
+| `GET /api/v1/hosts/{id}/blast` | Per-host blast simulation (`?mode=realistic\|proven\|worst`, repeatable `&fix=<action-id>`) with reached paths, L2 exposure, open What-If actions in `relevant_actions`, and matching override decisions in `suppressed_actions` when present |
+| `GET /api/v1/devices` | UniFi infrastructure device inventory (gateways, switches, APs), filterable by `?state=&role=` |
 | `GET /api/v1/devices/{id}` | Single UniFi device detail by entity ID (`dev:<mac>`), MAC, or LAN/WAN IP |
 | `GET /api/v1/isolation` | Effective VLAN/zone isolation matrix (`?verdict=violation&source=...&dest=...`) |
-| `GET /api/v1/blast` | Prioritized action queue, exposures, cloud egress, and UniFi gear scopes (`?lane=fix-now\|reduce-exposure\|verify&priority=P1..P5&host=<id\|mac\|ip>&include_simulation=true`) |
+| `GET /api/v1/blast` | Prioritized and suppressed actions, exposures, cloud egress, and UniFi gear scopes (`?lane=fix-now\|reduce-exposure\|verify&priority=P1..P5&host=<id\|mac\|ip>&include_simulation=true`) |
 | `GET /api/v1/overrides` | Effective overrides, ownership, drift status, and YAML export |
-| `PUT` / `DELETE /api/v1/overrides/{risks\|locations\|probes\|tiers}` | Create or update a dashboard override by JSON body, or delete one by key in the query string |
+| `PUT /api/v1/overrides/{risks\|physical_locations\|probe_opt_outs\|asset_tiers}` | Create or update one dashboard override. Send the rule as a JSON object in the request body. |
+| `DELETE /api/v1/overrides/risks?id=` | Remove the disposition for an action ID |
+| `DELETE /api/v1/overrides/physical_locations?device=&port=` | Remove a jack assignment. Omit the port or use zero for a whole device. |
+| `DELETE /api/v1/overrides/probe_opt_outs?host=&transport=&port=` | Remove the opt-out for a host listener |
+| `DELETE /api/v1/overrides/asset_tiers?host=` | Remove a host's tier assignment |
 | `GET /api/v1/events` | Recent live events as JSON (`?since_id=42&type=...&severity=...&limit=50`) |
-| `GET /api/v1/events/stream` | Live Server-Sent Events stream (`Last-Event-ID` replay supported) |
+| `GET /api/v1/events/stream` | Live Server-Sent Events stream. Resume after an event with the `Last-Event-ID` header or `?last_event_id=`. |
 | `GET /api/v1/state` | Full atomic snapshot powering the built-in web dashboard |
 | `POST /api/v1/scans` | Queue a full rescan (or single-host scan with `{"host": "<id\|mac\|ip>"}`) |
 | `POST /api/v1/hosts/{id}/scan` | Queue a targeted single-host scan by entity ID, MAC, or IP |
