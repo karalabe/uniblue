@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1753,6 +1754,217 @@ func TestSnapshotIPv6Prefixes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestGlobalSwitchSnapshots checks the same global settings through both controller APIs.
+func TestGlobalSwitchSnapshots(t *testing.T) {
+	mux := http.NewServeMux()
+	serve := func(path, body string) {
+		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) })
+	}
+	const legacy = "/proxy/network/api/s/default/"
+	const site = integrationV1Prefix + "/sites/site/"
+	serve("/api/auth/login", "{}")
+	serve(integrationV1Prefix+"/sites", `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+	serve(site+"clients", `{"offset":0,"count":0,"totalCount":0,"data":[]}`)
+	serve(legacy+"stat/sta", `{"data":[]}`)
+	serve(legacy+"stat/device", `{"data":[
+		{"mac":"02:00:00:00:00:a1","switch_caps":{"max_global_acls":8,"max_custom_ip_acls":"4","max_custom_mac_acls":{"unexpected":1},"max_l3_intf":4}},
+		{"mac":"02-00-00-00-00-A2","switch_caps":{"max_global_acls":8,"max_custom_mac_acls":4}},
+		{"mac":"02:00:00:00:00:a3","_id":"excluded","switch_caps":{"max_global_acls":8,"max_l3_intf":4}},
+		{"mac":"02:00:00:00:00:a4","model":"USW-Flex-Mini","switch_caps":{}},{"mac":"02:00:00:00:00:a5"},{"mac":"02:00:00:00:00:a6","switch_caps":{"max_global_acls":8,"max_l3_intf":4}}]}`)
+	serve(site+"devices", `{"offset":0,"count":6,"totalCount":6,"data":[
+		{"macAddress":"02:00:00:00:00:A1"},{"macAddress":"02:00:00:00:00:A2"},{"macAddress":"02:00:00:00:00:A3"},
+		{"macAddress":"02:00:00:00:00:A4","model":"USW-Flex-Mini"},{"macAddress":"02:00:00:00:00:A5"},{"macAddress":"02:00:00:00:00:A6"}]}`)
+	serve(legacy+"rest/networkconf", `{"data":[{"_id":"old1","external_id":"net1","name":"Guest"},{"_id":"old2","external_id":"net2","name":"IoT"}]}`)
+	serve(site+"networks", `{"offset":0,"count":2,"totalCount":2,"data":[{"id":"net1","name":"Guest"},{"id":"net2","name":"IoT"}]}`)
+	serve(legacy+"rest/setting", `{"data":[{"key":"mgmt","x_ssh_enabled":true},{"key":"global_switch",
+		"switch_exclusions":["excluded"," 02-00-00-00-00-A6 ","invalid"],
+		"acl_device_isolation":["old2"," old1 ","net1",""," stale "],
+		"acl_l3_isolation":[{"source_network":"old2","destination_networks":["old1"]},{"source_network":"net1","destination_networks":["old2"]},
+			{"source_network":"old1","destination_networks":[" stale ","net2",""]},{"source_network":"","destination_networks":["old2"]},
+			{"source_network":"empty","destination_networks":[]}]}]}`)
+	serve(site+"acl-rules", `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"custom","name":"Custom","index":600000000,"enabled":true,"type":"MAC","action":"ALLOW"}]}`)
+	serve("/proxy/network/v2/api/site/default/acl-rules", `[{"_id":"custom","name":"Custom","acl_index":600000000,"enabled":true,"type":"MAC","action":"ALLOW","traffic_source":{"type":"ANY"},"traffic_destination":{"type":"ANY"}}]`)
+	var malformed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if malformed.Load() && r.URL.Path == legacy+"rest/setting" {
+			io.WriteString(w, `{"data":[{"key":"global_switch","switch_exclusions":42}]}`)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	for _, mode := range []string{"session", "integration"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := config.UniFiConfig{URL: server.URL, Site: "default", Username: "reader", Password: "fixture"}
+			one, two := "old1", "old2"
+			if mode == "integration" {
+				cfg.APIKey = "fixture"
+				one, two = "net1", "net2"
+			}
+			c, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := c.FetchSnapshot(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, want := range [][4]bool{{true, false, true, true}, {true, true, false, false}, {true, false, false, true}, {false, false, false, false}} {
+				d := s.Devices[i]
+				for j, ptr := range []*bool{d.SupportsGlobalACLs, d.SupportsCustomMACACLs, d.SupportsCustomIPACLs, d.SupportsL3Routing} {
+					if ptr == nil || *ptr != want[j] {
+						t.Errorf("device %d capability %d: want %t", i, j, want[j])
+					}
+				}
+			}
+			if d := s.Devices[4]; d.SupportsGlobalACLs != nil || d.SupportsCustomMACACLs != nil || d.SupportsCustomIPACLs != nil || d.SupportsL3Routing != nil {
+				t.Errorf("invented capabilities for %+v", d)
+			}
+			wantNets := []string{one, two, "stale"}
+			wantL3 := []L3IsolationRule{{one, []string{two, "stale"}}, {two, []string{one}}}
+			settings := s.SecuritySettings
+			if settings == nil || !settings.SSHEnabled || !slices.Equal(settings.DeviceIsolationNetworkIDs, wantNets) ||
+				!slices.Equal(settings.SwitchACLExclusions, []string{"02:00:00:00:00:a3", "02:00:00:00:00:a6"}) || !reflect.DeepEqual(settings.L3Isolation, wantL3) {
+				t.Fatalf("global settings: %+v", settings)
+			}
+			if s.SwitchACLCoverage.Status != "complete" || len(s.SwitchACLs) != 6 || s.SwitchACLs[0].ID != "custom" {
+				t.Fatalf("ACLs: %+v, coverage %+v", s.SwitchACLs, s.SwitchACLCoverage)
+			}
+			global := []string{"02:00:00:00:00:a1", "02:00:00:00:00:a2"}
+			for i, acl := range s.SwitchACLs[1:] {
+				if acl.Index <= s.SwitchACLs[0].Index || acl.Action != "BLOCK" || !acl.Enabled || acl.Protocol != "all" || !acl.Source.AnyPort || !acl.Destination.AnyPort || acl.Source.AnyTarget || acl.Destination.AnyTarget {
+					t.Fatalf("invalid built-in ACL: %+v", acl)
+				}
+				if i < len(wantNets) {
+					net := []string{wantNets[i]}
+					if acl.ID != "global-switch:device-isolation:"+net[0] || acl.Name != "Device Isolation (ACL)" || acl.RuleType != "MAC" || acl.IPVersion != "both" ||
+						!slices.Equal(acl.NetworkIDs, net) || !slices.Equal(acl.Source.NetworkIDs, net) || !slices.Equal(acl.Destination.NetworkIDs, net) || !slices.Equal(acl.DeviceMACs, global) {
+						t.Errorf("device isolation ACL: %+v", acl)
+					}
+				} else {
+					r := wantL3[i-len(wantNets)]
+					if acl.ID != "global-switch:l3-isolation:"+r.SourceNetworkID || acl.Name != "L3 Network Isolation (ACL)" || acl.RuleType != "IPV4" || acl.IPVersion != "ipv4" ||
+						len(acl.NetworkIDs) != 0 || !slices.Equal(acl.Source.NetworkIDs, []string{r.SourceNetworkID}) || !slices.Equal(acl.Destination.NetworkIDs, r.DestinationNetworkIDs) || !slices.Equal(acl.DeviceMACs, global[:1]) {
+						t.Errorf("L3 isolation ACL: %+v", acl)
+					}
+				}
+			}
+			malformed.Store(true)
+			defer malformed.Store(false)
+			s, err = c.FetchSnapshot(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.SwitchACLCoverage.Status != "partial" || !strings.Contains(s.SwitchACLCoverage.Reason, "global_switch") ||
+				!slices.Contains(s.Visibility.MissingFeeds, malformedGlobalSwitchFeed) || len(s.SwitchACLs) != 1 || s.SwitchACLs[0].ID != "custom" {
+				t.Fatalf("malformed settings: coverage %+v, missing %v, rules %+v", s.SwitchACLCoverage, s.Visibility.MissingFeeds, s.SwitchACLs)
+			}
+		})
+	}
+}
+
+// TestGlobalSwitchACLGuards ensures incomplete coverage or missing hardware
+// cannot turn a configured built-in block into a rule for every switch.
+func TestGlobalSwitchACLGuards(t *testing.T) {
+	var gs rawGlobalSwitch
+	if err := json.Unmarshal([]byte(`{"acl_device_isolation":["net"],"acl_l3_isolation":[{"source_network":"net","destination_networks":["other"]}]}`), &gs); err != nil {
+		t.Fatal(err)
+	}
+	for _, coverage := range []*SwitchACLCoverage{nil, {Status: "partial"}, {Status: "unavailable"}, {Status: "complete"}} {
+		for _, caps := range []*bool{nil, new(false), new(true)} {
+			d := Device{MAC: "02-00-00-00-00-A1", SupportsGlobalACLs: caps}
+			s := Snapshot{Devices: []Device{d, d, {MAC: "", SupportsGlobalACLs: new(true)}}, SwitchACLCoverage: coverage}
+			applyGlobalSwitchACLs(&s, nil, nil, nil)
+			if s.SecuritySettings != nil {
+				t.Fatal("absent global settings were allocated")
+			}
+			applyGlobalSwitchACLs(&s, &gs, nil, nil)
+			if !slices.Equal(s.SecuritySettings.DeviceIsolationNetworkIDs, []string{"net"}) || len(s.SecuritySettings.L3Isolation) != 1 {
+				t.Fatal("configured settings lost")
+			}
+			if coverage != nil && coverage.Status == "complete" && caps != nil && *caps {
+				if len(s.SwitchACLs) != 1 || s.SwitchACLs[0].Index != 0 || !slices.Equal(s.SwitchACLs[0].DeviceMACs, []string{"02:00:00:00:00:a1"}) {
+					t.Fatalf("wrong switch scope: %+v", s.SwitchACLs)
+				}
+			} else if len(s.SwitchACLs) != 0 {
+				t.Fatalf("credited built-ins: %+v", s.SwitchACLs)
+			}
+		}
+	}
+	if gs, err := readGlobalSwitch([]map[string]any{{"key": "global_switch", "acl_device_isolation": []string{"net"}, "switch_exclusions": 42}}); err == nil || gs != nil {
+		t.Fatal("malformed exclusions should invalidate global switch settings")
+	}
+	gs.SwitchExclusions = []string{"02-00-00-00-00-A1"}
+	s := Snapshot{Devices: []Device{
+		{MAC: "02:00:00:00:00:a1", SupportsGlobalACLs: new(true), SupportsL3Routing: new(true)},
+		{MAC: "02:00:00:00:00:a2", SupportsGlobalACLs: new(false), SupportsL3Routing: new(true)},
+	}, SwitchACLCoverage: &SwitchACLCoverage{Status: "complete"}}
+	applyGlobalSwitchACLs(&s, &gs, nil, nil)
+	if len(s.SwitchACLs) != 0 {
+		t.Fatalf("no eligible switch should never become an all-switch block: %+v", s.SwitchACLs)
+	}
+	acls := []SwitchACL{{Index: math.MaxInt}, {Index: 2}, {Index: math.MaxInt - 1}, {Index: math.MaxInt}}
+	if idx := trailingACLIndex(acls); idx != math.MaxInt || acls[0].Index != idx-1 || acls[1].Index != 2 || acls[2].Index != idx-2 || acls[3].Index != idx-1 {
+		t.Fatalf("extreme custom priorities lost their order: %d, %+v", idx, acls)
+	}
+}
+
+// TestGlobalSwitchACLSupplement refreshes built-ins after each change to the
+// custom table or its coverage and keeps borrowed custom priorities intact.
+func TestGlobalSwitchACLSupplement(t *testing.T) {
+	s := &Snapshot{
+		Devices:           []Device{{MAC: "02:00:00:00:00:a1", SupportsGlobalACLs: new(true), SupportsL3Routing: new(true)}},
+		SecuritySettings:  &SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{"a"}, L3Isolation: []L3IsolationRule{{"a", []string{"b"}}}},
+		SwitchACLCoverage: &SwitchACLCoverage{Status: "unavailable"},
+	}
+	path := filepath.Join(t.TempDir(), "supplement.json")
+	for _, tc := range []struct {
+		data, custom string
+		builtIns     int
+		index        int
+	}{
+		{`{"switch_acls":[{"id":"one","index":5}],"switch_acl_coverage":{"status":"partial"}}`, "one", 0, 5},
+		{`{"switch_acl_coverage":{"status":"complete"}}`, "one", 2, 5},
+		{`{"switch_acls":[{"id":"two","index":9}]}`, "two", 2, 9},
+		{`{"switch_acl_coverage":{"status":"partial"}}`, "two", 0, 9},
+		{`{"switch_acls":[]}`, "", 2, -1},
+	} {
+		if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplySiteSupplement(s, path); err != nil {
+			t.Fatal(err)
+		}
+		custom := 0
+		for _, acl := range s.SwitchACLs {
+			if IsGlobalSwitchACL(acl) {
+				if acl.Index != tc.index+1 {
+					t.Fatalf("built-in priority %d after %s", acl.Index, tc.data)
+				}
+			} else {
+				custom++
+				if acl.ID != tc.custom || acl.Index != tc.index {
+					t.Fatalf("unexpected custom rule %+v", acl)
+				}
+			}
+		}
+		if (tc.custom != "") != (custom == 1) || len(s.SwitchACLs)-custom != tc.builtIns {
+			t.Fatalf("unexpected ACLs after %s: %+v", tc.data, s.SwitchACLs)
+		}
+		before := slices.Clone(s.SwitchACLs)
+		SyncGlobalSwitchACLs(s)
+		if !reflect.DeepEqual(before, s.SwitchACLs) {
+			t.Fatalf("repeated sync changed the rules after %s", tc.data)
+		}
+	}
+	borrowed := []SwitchACL{{ID: "highest", Index: math.MaxInt}}
+	s.SwitchACLs = borrowed
+	SyncGlobalSwitchACLs(s)
+	if borrowed[0].Index != math.MaxInt || s.SwitchACLs[0].Index != math.MaxInt-1 {
+		t.Fatalf("refresh altered the caller's priorities: %v, %v", borrowed, s.SwitchACLs)
 	}
 }
 

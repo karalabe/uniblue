@@ -4529,7 +4529,9 @@ function renderDevices() {
       ? ({ guest: "Guest", iot: "IoT", camera: "Cameras" }[cont.archetype] || cont.archetype)
       : "";
     const peerState = cont?.peers?.state;
-    const peerIssue = ["open", "partial", "unknown"].includes(peerState);
+    const netEnt = lane.network_id ? vm.entities?.[lane.network_id] : null;
+    const peerIssue = ["open", "partial"].includes(peerState) ||
+      (peerState === "unknown" && netEnt?.reasons?.some(r => r.id === "peer-coverage:" + netEnt.id));
     const zoneExplain = peerIssue ? cont.peers.detail
       : (lane.isolated ? "Inter-network isolation configured." : "Shared network.");
     const axisChip = (label, axis, openIsOK) => {
@@ -4551,7 +4553,6 @@ function renderDevices() {
         </div>`
       : "";
 
-    const netEnt = lane.network_id ? vm.entities?.[lane.network_id] : null;
     const netIssueCount = (netEnt?.reasons || []).filter(r => r.override_status !== "active").length;
     html += `<div class="zone-card">
       <div class="zone-hd" style="border-left-color:${vlanColor(lane.name)}">
@@ -5981,6 +5982,10 @@ function renderDrawer() {
       <div class="kv"><div class="k">MAC Address</div><div class="v mono">${esc(ent.mac || "-")}</div></div>
       <div class="kv"><div class="k">Network / VLAN</div><div class="v">${esc(ent.network_name || "-")}</div></div>
       <div class="kv"><div class="k">${ent.kind === "device" ? "Firmware" : "Last Checked"}</div><div class="v mono">${esc(ent.kind === "device" ? (ent.firmware || "-") : (ent.scanned_at ? fmtTime(ent.scanned_at) : (ent.skipped ? (ent.state_label || "Skipped") : "Not yet scanned")))}</div></div>`;
+  }
+  if (ent.kind === "device" && ent.switch_acl_support) {
+    const labels = {supported: "Supported", unsupported: "Not supported by hardware", excluded: "Excluded from Global Switch Settings"};
+    b += `<div class="kv" style="grid-column:1 / -1"><div class="k">Device Isolation (ACL)</div><div class="v">${esc(labels[ent.switch_acl_support])}</div></div>`;
   }
   b += `</div>`;
 

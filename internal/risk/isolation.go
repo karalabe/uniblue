@@ -1011,19 +1011,41 @@ func orderedSwitchACLs(acls []unifi.SwitchACL) []unifi.SwitchACL {
 	return sorted
 }
 
+// switchEnforcesACL checks hardware capability even for rules assigned to all
+// switches. Older snapshots omit capabilities and retain their declared scope.
+func (o *Oracle) switchEnforcesACL(mac string, acl *unifi.SwitchACL) bool {
+	if dev := o.devicesByMAC[mac]; dev != nil {
+		var supported *bool
+		switch {
+		case unifi.IsGlobalSwitchACL(*acl):
+			supported = dev.SupportsGlobalACLs
+		case strings.EqualFold(acl.RuleType, "MAC"):
+			supported = dev.SupportsCustomMACACLs
+		case strings.EqualFold(acl.RuleType, "IPV4"), strings.EqualFold(acl.RuleType, "IPV6"):
+			supported = dev.SupportsCustomIPACLs
+		default:
+			// A rule of unknown class needs both types of hardware support.
+			if dev.SupportsCustomMACACLs != nil && !*dev.SupportsCustomMACACLs {
+				return false
+			}
+			supported = dev.SupportsCustomIPACLs
+		}
+		if supported != nil && !*supported {
+			return false
+		}
+	}
+	return len(acl.DeviceMACs) == 0 || mac != "" && slices.Contains(acl.DeviceMACs, mac)
+}
+
 // evaluateSwitchACLs evaluates ordered UniFi switch ACL rules scoped to
 // switchMAC for the directed query q, returning the first matching verdict or
 // the default switch forwarding allow when no rule matches.
-func evaluateSwitchACLs(acls []unifi.SwitchACL, switchMAC string, q pathQuery) policyDecision {
-	swLower := strings.ToLower(strings.TrimSpace(switchMAC))
-	for _, acl := range acls {
-		if !acl.Enabled {
+func (o *Oracle) evaluateSwitchACLs(switchMAC string, q pathQuery) policyDecision {
+	switchMAC = config.CanonicalMAC(switchMAC)
+	for i := range o.sortedACLs {
+		acl := &o.sortedACLs[i]
+		if !acl.Enabled || !o.switchEnforcesACL(switchMAC, acl) {
 			continue
-		}
-		if len(acl.DeviceMACs) > 0 {
-			if swLower == "" || !containsFold(acl.DeviceMACs, swLower) {
-				continue
-			}
 		}
 		if len(acl.NetworkIDs) > 0 {
 			netHit := (q.srcNetID != "" && containsFold(acl.NetworkIDs, q.srcNetID)) ||
@@ -1049,6 +1071,14 @@ func evaluateSwitchACLs(acls []unifi.SwitchACL, switchMAC string, q pathQuery) p
 			return policyDecision{action: "allow", permits: []policyPermit{{name: acl.Name}}, ruleID: acl.ID, ruleName: acl.Name, reason: "matched switch ACL ALLOW"}
 		}
 		return policyDecision{action: "deny", ruleID: acl.ID, ruleName: acl.Name, reason: "matched switch ACL BLOCK"}
+	}
+	// An unverified built-in block can change the default for this VLAN even
+	// when the custom ACL table is complete.
+	if q.srcNetID == q.dstNetID && o.snap.SecuritySettings.HasDeviceIsolation(q.srcNetID) {
+		dev := o.devicesByMAC[switchMAC]
+		if (dev == nil || dev.SupportsGlobalACLs == nil) && !slices.Contains(o.snap.SecuritySettings.SwitchACLExclusions, switchMAC) {
+			return policyDecision{action: "unknown", missingInput: fmt.Sprintf("Device Isolation (ACL) is enabled for %s, but switch ACL capability could not be verified on %s.", q.srcNetName, o.deviceNameByMAC(switchMAC))}
+		}
 	}
 	return policyDecision{action: "allow", ruleName: "Switch L2/L3 Default", reason: "default switch forwarding without explicit deny ACL"}
 }
@@ -1151,7 +1181,7 @@ func matchesEndpoint(ep unifi.PolicyEndpoint, zone, netID, netName, ip, mac stri
 				}
 			}
 			// Even an unidentified gateway interface has a unicast address.
-			if m == matchUnknown && ip == "" && strings.EqualFold(zone, "Gateway") && ipFamily != "" && unicastSelectorFamily(ep.IPs, ipFamily) == matchNo {
+			if m == matchUnknown && ip == "" && strings.EqualFold(zone, "Gateway") && ipFamily != "" && unicastSelectorFamily(ep.IPs, ipFamily, true) == matchNo {
 				m = matchNo
 			}
 			combine(m)
@@ -1390,7 +1420,7 @@ func matchesProtocol(ruleProto, queryProto string) bool {
 }
 
 // siteHasIPv6Context checks both VLANs, the target client, and IPv6 policies.
-// On-link queries also consider clients whose only IPv6 address is link-local.
+// Link-local addresses and predefined IPv6 policies also describe on-link traffic.
 func siteHasIPv6Context(snap *unifi.Snapshot, a, b unifi.Network, cl unifi.Client, onLink bool) bool {
 	if len(networkPrefixesForFamily(a, "ipv6")) > 0 || len(networkPrefixesForFamily(b, "ipv6")) > 0 {
 		return true
@@ -1401,12 +1431,16 @@ func siteHasIPv6Context(snap *unifi.Snapshot, a, b unifi.Network, cl unifi.Clien
 			return true
 		}
 	}
-	for _, pol := range snap.FirewallPolicies {
-		if !pol.Enabled {
+	for i := range snap.FirewallPolicies {
+		pol := &snap.FirewallPolicies[i]
+		if !pol.Enabled || !matchesIPFamily(pol.IPVersion, "ipv6") {
 			continue
 		}
-		if strings.EqualFold(pol.IPVersion, "ipv6") || matchesIPFamily(pol.IPVersion, "ipv6") &&
-			(gatewayIPv6Target(pol.Source) == matchYes || gatewayIPv6Target(pol.Destination) == matchYes) {
+		// Predefined DHCPv6 and ICMPv6 templates exist even on IPv4-only sites.
+		if strings.EqualFold(pol.IPVersion, "ipv6") && (onLink || !strings.EqualFold(pol.Origin, "SYSTEM_DEFINED")) {
+			return true
+		}
+		if ipv6PolicyTarget(pol.Source, onLink) == matchYes || ipv6PolicyTarget(pol.Destination, onLink) == matchYes {
 			return true
 		}
 	}
@@ -1824,7 +1858,7 @@ func gatewayHasIPv6Context(snap *unifi.Snapshot, srcNet unifi.Network, policies 
 		if srcNet.ID != "" && len(pol.Source.NetworkIDs) > 0 && containsFold(pol.Source.NetworkIDs, srcNet.ID) == pol.Source.NegateTarget {
 			continue
 		}
-		src, dst := gatewayIPv6Target(pol.Source), gatewayIPv6Target(pol.Destination)
+		src, dst := ipv6PolicyTarget(pol.Source, true), ipv6PolicyTarget(pol.Destination, true)
 		if src != matchNo && dst != matchNo && (src == matchYes || dst == matchYes || strings.EqualFold(pol.IPVersion, "ipv6")) {
 			return true
 		}
@@ -1832,13 +1866,13 @@ func gatewayHasIPv6Context(snap *unifi.Snapshot, srcNet unifi.Network, policies 
 	return false
 }
 
-// gatewayIPv6Target distinguishes an IPv6 selector from an endpoint that leaves
-// the family unspecified. A multicast-only selector cannot match an admin socket.
-func gatewayIPv6Target(ep unifi.PolicyEndpoint) triMatch {
+// ipv6PolicyTarget distinguishes an IPv6 unicast selector from an endpoint
+// that leaves the family unspecified. Link-local selectors only apply on-link.
+func ipv6PolicyTarget(ep unifi.PolicyEndpoint, onLink bool) triMatch {
 	if ep.AnyTarget || len(ep.IPs) == 0 {
 		return matchUnknown
 	}
-	state := unicastSelectorFamily(ep.IPs, "ipv6")
+	state := unicastSelectorFamily(ep.IPs, "ipv6", onLink)
 	if ep.NegateTarget && state == matchNo {
 		return matchUnknown
 	}
@@ -1847,11 +1881,12 @@ func gatewayIPv6Target(ep unifi.PolicyEndpoint) triMatch {
 
 // unicastSelectorFamily reports whether any selector contains a unicast address
 // in fam. An unparseable selector leaves the answer unknown.
-func unicastSelectorFamily(selectors []string, fam string) triMatch {
+func unicastSelectorFamily(selectors []string, fam string, onLink bool) triMatch {
 	state := matchNo
 	for _, sel := range selectors {
 		if iv, ok := parseSelectorInterval(sel, fam); ok {
-			if iv.containsUnicast() {
+			// A range wholly inside fe80::/10 cannot establish routed IPv6 context.
+			if iv.containsUnicast() && (onLink || !(iv.lo.IsLinkLocalUnicast() && iv.hi.IsLinkLocalUnicast())) {
 				return matchYes
 			}
 		} else if selectorFamilyTri(sel) == "" {
@@ -2984,8 +3019,9 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 	var sortedACLs []unifi.SwitchACL
 	if useSwitch {
 		sortedACLs = o.sortedACLs
-		for _, acl := range sortedACLs {
-			if acl.Enabled && matchesIPFamily(acl.IPVersion, fam) && path.includesACL(acl.DeviceMACs) {
+		for i := range sortedACLs {
+			acl := &sortedACLs[i]
+			if acl.Enabled && matchesIPFamily(acl.IPVersion, fam) && o.pathEnforcesACL(path, acl) {
 				addProto(acl.Protocol)
 			}
 		}
@@ -3179,11 +3215,12 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 			}
 		}
 
-		for _, acl := range sortedACLs {
+		for i := range sortedACLs {
+			acl := &sortedACLs[i]
 			if !acl.Enabled || !matchesIPFamily(acl.IPVersion, fam) || !matchesProtocol(acl.Protocol, pr) {
 				continue
 			}
-			if !path.includesACL(acl.DeviceMACs) {
+			if !o.pathEnforcesACL(path, acl) {
 				continue
 			}
 			if len(acl.NetworkIDs) > 0 {
@@ -3953,15 +3990,6 @@ func (o *Oracle) identifyPrinterClients(rawFindings []checks.Finding) []unifi.Cl
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].IP < out[j].IP })
 	return out
-}
-
-func deviceNameByMAC(snap *unifi.Snapshot, mac string) string {
-	for _, d := range snap.Devices {
-		if strings.EqualFold(d.MAC, mac) {
-			return firstNonEmptyStr(d.Name, d.Model, d.MAC)
-		}
-	}
-	return mac
 }
 
 func containsFold(list []string, target string) bool {

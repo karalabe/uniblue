@@ -683,8 +683,15 @@ func ParseCanonicalMAC(raw string) (string, bool) {
 	if n != 12 {
 		return "", false
 	}
-	return fmt.Sprintf("%s:%s:%s:%s:%s:%s",
-		hexBuf[0:2], hexBuf[2:4], hexBuf[4:6], hexBuf[6:8], hexBuf[8:10], hexBuf[10:12]), true
+	// Reuse canonical controller addresses on repeated packet-path lookups.
+	formatted := [17]byte{2: ':', 5: ':', 8: ':', 11: ':', 14: ':'}
+	for i := 0; i < 6; i++ {
+		copy(formatted[3*i:], hexBuf[2*i:2*i+2])
+	}
+	if s == string(formatted[:]) {
+		return s, true
+	}
+	return string(formatted[:]), true
 }
 
 // CanonicalMAC returns the canonical lowercase colon-separated MAC when raw is

@@ -798,6 +798,7 @@ func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) bool 
 	if !nextSnap.Visibility.SettingsAvailable && nextSnap.SecuritySettings == nil && prevSnap.SecuritySettings != nil {
 		cp := *prevSnap.SecuritySettings
 		nextSnap.SecuritySettings = &cp
+		unifi.SyncGlobalSwitchACLs(nextSnap)
 		changed = true
 	}
 	if !nextSnap.Visibility.WLANsAvailable && len(nextSnap.WLANs) == 0 && len(prevSnap.WLANs) > 0 {

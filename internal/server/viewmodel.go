@@ -146,6 +146,8 @@ type ServiceView struct {
 //	rule:<idx>  (includes the finding's slice index and can shift between snapshots)
 //	child:<parentID>/<childID>
 type Entity struct {
+	// SwitchACLSupport describes built-in ACL availability in device technical details.
+	SwitchACLSupport string `json:"switch_acl_support,omitempty"`
 	// AssetTier is the resolved asset value used by Blast.
 	AssetTier string `json:"asset_tier,omitempty"`
 	// AutoAssetTier is the inferred value before operator assignments.
@@ -1190,6 +1192,8 @@ func BuildPresentationModel(
 		pm.GatewayID = devEntityID(gwMAC)
 	}
 
+	settings := snap.SecuritySettings
+	usesSwitchIsolation := settings != nil && (len(settings.DeviceIsolationNetworkIDs) > 0 || len(settings.L3Isolation) > 0)
 	for _, d := range snap.Devices {
 		mac := strings.ToLower(d.MAC)
 		id := devEntityID(mac)
@@ -1235,6 +1239,16 @@ func BuildPresentationModel(
 			Firmware:    d.Version,
 
 			controllerID: d.ID,
+		}
+		if usesSwitchIsolation && (len(d.Ports) > 0 || t == "usw") && d.SupportsGlobalACLs != nil {
+			switch {
+			case !*d.SupportsGlobalACLs:
+				ent.SwitchACLSupport = "unsupported"
+			case settings.ExcludesSwitch(d.MAC):
+				ent.SwitchACLSupport = "excluded"
+			default:
+				ent.SwitchACLSupport = "supported"
+			}
 		}
 		if d.Upgradable {
 			ent.Reasons = append(ent.Reasons, Reason{
@@ -2139,7 +2153,7 @@ func BuildPresentationModel(
 			}
 		}
 		for _, n := range report.Isolation.Containment {
-			if !missing[n.NetworkName] && n.Peers.State != "unknown" {
+			if !missing[n.NetworkName] {
 				continue
 			}
 			if ent := pm.Entities[netEntByName[strings.ToLower(n.NetworkName)]]; ent != nil {

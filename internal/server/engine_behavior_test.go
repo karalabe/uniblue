@@ -891,11 +891,11 @@ func TestWebhookFailureDoesNotSpamFindingNewOrBlockRecompute(t *testing.T) {
 func TestPreserveUnavailableTelemetryAndFullScanGhostEviction(t *testing.T) {
 	prevSnap := &unifi.Snapshot{
 		Site:             "default",
-		SecuritySettings: &unifi.SiteSecuritySettings{SSHEnabled: true, SSHPasswordAuth: true, UPnPEnabled: true},
+		SecuritySettings: &unifi.SiteSecuritySettings{SSHEnabled: true, SSHPasswordAuth: true, UPnPEnabled: true, DeviceIsolationNetworkIDs: []string{"iot"}},
 		WLANs:            []unifi.WLANConfig{{ID: "w1", Name: "Home", Enabled: true, Security: "wpapsk"}},
 		Devices: []unifi.Device{
 			{
-				MAC: "aa:00:00:00:00:02", Name: "Switch", Type: "usw",
+				MAC: "aa:00:00:00:00:02", Name: "Switch", Type: "usw", SupportsGlobalACLs: new(true),
 				Ports: []unifi.SwitchPort{
 					{PortIdx: 1, Enabled: true, Up: true, NativeNetworkName: "IoT", TaggedVLANMgmt: "block_all", PortConfID: "prof-iot", ProfileManaged: true, PortSecurityEnabled: true},
 				},
@@ -907,10 +907,11 @@ func TestPreserveUnavailableTelemetryAndFullScanGhostEviction(t *testing.T) {
 	// Simulate transient failure of settings, WLANs, and rest/portconf where
 	// profile-derived port fields fall back while direct per-port fields stay unchanged.
 	failSnap := &unifi.Snapshot{
-		Site: "default",
+		SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
+		Site:              "default",
 		Devices: []unifi.Device{
 			{
-				MAC: "aa:00:00:00:00:02", Name: "Switch", Type: "usw",
+				MAC: "aa:00:00:00:00:02", Name: "Switch", Type: "usw", SupportsGlobalACLs: new(true),
 				Ports: []unifi.SwitchPort{
 					{PortIdx: 1, Enabled: true, Up: true, NativeNetworkName: "", TaggedVLANMgmt: "auto", PortConfID: "prof-iot", ProfileManaged: true, PortSecurityEnabled: true},
 				},
@@ -922,6 +923,10 @@ func TestPreserveUnavailableTelemetryAndFullScanGhostEviction(t *testing.T) {
 	preserveUnavailableTelemetry(prevSnap, failSnap)
 	if failSnap.SecuritySettings == nil || !failSnap.SecuritySettings.UPnPEnabled {
 		t.Fatalf("expected last-known SecuritySettings preserved, got %+v", failSnap.SecuritySettings)
+	}
+	if len(failSnap.SwitchACLs) != 1 || !unifi.IsGlobalSwitchACL(failSnap.SwitchACLs[0]) ||
+		!slices.Equal(failSnap.SwitchACLs[0].DeviceMACs, []string{failSnap.Devices[0].MAC}) {
+		t.Fatalf("carried settings lost switch scope: %+v", failSnap.SwitchACLs)
 	}
 	if len(failSnap.WLANs) != 1 || failSnap.WLANs[0].Name != "Home" {
 		t.Fatalf("expected last-known WLANs preserved, got %+v", failSnap.WLANs)

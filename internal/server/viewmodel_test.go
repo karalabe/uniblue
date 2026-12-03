@@ -20,6 +20,55 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
+// TestDeviceSwitchACLSupport keeps reported hardware capability in technical
+// details without raising a finding or changing the hardware card verdict.
+func TestDeviceSwitchACLSupport(t *testing.T) {
+	s := &unifi.Snapshot{Devices: []unifi.Device{
+		{MAC: "02:00:00:00:00:01", Type: "udm", SupportsGlobalACLs: new(false)},
+		{MAC: "02:00:00:00:00:02", Type: "usw", SupportsGlobalACLs: new(true)},
+		{MAC: "02-00-00-00-00-A3", Type: "usw", SupportsGlobalACLs: new(false)},
+		{MAC: "02:00:00:00:00:04", Type: "uap"},
+		{MAC: "02:00:00:00:00:05", Type: "uap", Ports: []unifi.SwitchPort{{PortIdx: 1}}, SupportsGlobalACLs: new(true)},
+	}, SecuritySettings: &unifi.SiteSecuritySettings{SwitchACLExclusions: []string{"02:00:00:00:00:a3", "02:00:00:00:00:05"}}}
+	for _, mode := range []string{"unused", "peers", "l3"} {
+		s.SecuritySettings.DeviceIsolationNetworkIDs = nil
+		switch mode {
+		case "peers":
+			s.SecuritySettings.DeviceIsolationNetworkIDs = []string{"a"}
+		case "l3":
+			s.SecuritySettings.L3Isolation = []unifi.L3IsolationRule{{SourceNetworkID: "a", DestinationNetworkIDs: []string{"b"}}}
+		}
+		pm := BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+		for i, want := range []string{"", "supported", "unsupported", "", "excluded"} {
+			if mode == "unused" {
+				want = ""
+			}
+			e := pm.Entities[devEntityID(s.Devices[i].MAC)]
+			if e == nil || e.SwitchACLSupport != want || len(e.Reasons) != 0 || e.State != VerdictOK {
+				t.Errorf("%s/device %d: %+v, want healthy with support %q", mode, i, e, want)
+			}
+		}
+	}
+}
+
+// TestEmptyDeviceIsolationVLAN keeps an empty peer matrix out of the fix queue.
+func TestEmptyDeviceIsolationVLAN(t *testing.T) {
+	n := unifi.Network{ID: "empty", Name: "Office"}
+	s := &unifi.Snapshot{Networks: []unifi.Network{n}, SecuritySettings: &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{n.ID}}}
+	cfg := config.NetworkConfig{TrustedVLANs: []string{n.Name}}
+	report := risk.Evaluate(s, nil, cfg)
+	pm := BuildPresentationModel(s, report, cfg, nil, nil, nil, nil, nil)
+	ent := pm.Entities[netEntityID(n.ID, n.Name)]
+	if len(report.Isolation.Containment) != 1 || report.Isolation.Containment[0].Peers.State != "unknown" || ent == nil {
+		t.Fatalf("empty VLAN missing from containment: %+v", report.Isolation)
+	}
+	for _, r := range ent.Reasons {
+		if r.Title == "Peer isolation unverified" {
+			t.Fatalf("empty VLAN acquired a coverage finding: %+v", r)
+		}
+	}
+}
+
 // TestHostPatchAdvisories keeps each verification step visible for a single
 // packaged OpenSSH release, including client advisories on an sshd listener.
 func TestHostPatchAdvisories(t *testing.T) {

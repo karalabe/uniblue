@@ -12,9 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net/http"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -212,6 +215,157 @@ func deviceAliases(devices []integrationDevice, legacy []rawDevice) aliases {
 		a.add(m, m, d.ID, d.ExternalID, d.DeviceID)
 	}
 	return a
+}
+
+// applyGlobalSwitchACLs resolves the settings even when custom ACL collection
+// failed. A built-in block can only settle a path after all earlier rules are known.
+func applyGlobalSwitchACLs(snap *Snapshot, gs *rawGlobalSwitch, netIDs, devMACByID aliases) {
+	if gs != nil {
+		if snap.SecuritySettings == nil {
+			snap.SecuritySettings = new(SiteSecuritySettings)
+		}
+		gs.resolve(snap.SecuritySettings, netIDs, devMACByID)
+	}
+	SyncGlobalSwitchACLs(snap)
+}
+
+// resolve joins controller references to site inventory before settings are
+// persisted, so later refreshes can rebuild ACLs from a normalized snapshot.
+func (gs *rawGlobalSwitch) resolve(settings *SiteSecuritySettings, netIDs, devMACByID aliases) {
+	networkID := func(raw string) string {
+		id := strings.TrimSpace(raw)
+		if resolved, ok := netIDs[id]; ok {
+			return resolved
+		}
+		return id
+	}
+	resolve := func(ids []string, lookup func(string) string) []string {
+		seen := make(map[string]bool)
+		for _, raw := range ids {
+			if id := lookup(raw); id != "" {
+				seen[id] = true
+			}
+		}
+		return slices.Sorted(maps.Keys(seen))
+	}
+	settings.DeviceIsolationNetworkIDs = resolve(gs.DeviceIsolation, networkID)
+	settings.SwitchACLExclusions = resolve(gs.SwitchExclusions, func(raw string) string {
+		id := strings.TrimSpace(raw)
+		return canonicalMAC(firstNonEmpty(devMACByID[id], id))
+	})
+	// Multiple rows for one source describe a single directed block with a
+	// union of destinations, regardless of controller response order.
+	bySource := make(map[string][]string)
+	for _, row := range gs.L3Isolation {
+		if src := networkID(row.SourceNetwork); src != "" {
+			bySource[src] = append(bySource[src], row.DestinationNetworks...)
+		}
+	}
+	settings.L3Isolation = nil
+	for _, src := range slices.Sorted(maps.Keys(bySource)) {
+		if dest := resolve(bySource[src], networkID); len(dest) > 0 {
+			settings.L3Isolation = append(settings.L3Isolation, L3IsolationRule{SourceNetworkID: src, DestinationNetworkIDs: dest})
+		}
+	}
+}
+
+const globalSwitchACLPrefix = "global-switch:"
+
+// IsGlobalSwitchACL reports whether a rule represents a built-in global switch setting.
+func IsGlobalSwitchACL(acl SwitchACL) bool {
+	return strings.HasPrefix(acl.ID, globalSwitchACLPrefix)
+}
+
+// SyncGlobalSwitchACLs rebuilds built-in rules from the current settings and
+// hardware scope. A trailing block is meaningful only with complete ACL coverage.
+func SyncGlobalSwitchACLs(snap *Snapshot) {
+	// Refreshes can share a custom rule slice with the previous snapshot.
+	// Keep its order, indices, and backing array intact.
+	snap.SwitchACLs = slices.DeleteFunc(slices.Clone(snap.SwitchACLs), IsGlobalSwitchACL)
+	settings := snap.SecuritySettings
+	if settings == nil {
+		return
+	}
+	complete := snap.SwitchACLCoverage != nil && strings.EqualFold(snap.SwitchACLCoverage.Status, "complete")
+	if settings.GlobalSwitchSettingsUnknown {
+		// Supplements can restore the custom table, but cannot supply global settings.
+		recordMissingFeed(snap, malformedGlobalSwitchFeed)
+		if complete {
+			snap.SwitchACLCoverage = &SwitchACLCoverage{Status: "partial", Reason: malformedGlobalSwitchFeed}
+		}
+		return
+	}
+	if !complete || len(settings.DeviceIsolationNetworkIDs)+len(settings.L3Isolation) == 0 {
+		return
+	}
+	var global, l3 []string
+	for _, dev := range snap.Devices {
+		mac := canonicalMAC(strings.TrimSpace(dev.MAC))
+		if dev.SupportsGlobalACLs == nil || !*dev.SupportsGlobalACLs || mac == "" || slices.Contains(settings.SwitchACLExclusions, mac) {
+			continue
+		}
+		global = append(global, mac)
+		if dev.SupportsL3Routing != nil && *dev.SupportsL3Routing {
+			l3 = append(l3, mac)
+		}
+	}
+	slices.Sort(global)
+	global = slices.Compact(global)
+	slices.Sort(l3)
+	l3 = slices.Compact(l3)
+	if (len(global) == 0 || len(settings.DeviceIsolationNetworkIDs) == 0) && (len(l3) == 0 || len(settings.L3Isolation) == 0) {
+		return
+	}
+	index := trailingACLIndex(snap.SwitchACLs)
+	if len(global) > 0 {
+		for _, id := range settings.DeviceIsolationNetworkIDs {
+			snap.SwitchACLs = append(snap.SwitchACLs, SwitchACL{
+				ID: globalSwitchACLPrefix + "device-isolation:" + id, Name: "Device Isolation (ACL)",
+				Enabled: true, RuleType: "MAC", Index: index, Action: "BLOCK", IPVersion: "both", Protocol: "all",
+				Source:      PolicyEndpoint{NetworkIDs: []string{id}, AnyPort: true},
+				Destination: PolicyEndpoint{NetworkIDs: []string{id}, AnyPort: true},
+				DeviceMACs:  slices.Clone(global), NetworkIDs: []string{id},
+			})
+		}
+	}
+	if len(l3) > 0 {
+		for _, rule := range settings.L3Isolation {
+			snap.SwitchACLs = append(snap.SwitchACLs, SwitchACL{
+				ID: globalSwitchACLPrefix + "l3-isolation:" + rule.SourceNetworkID, Name: "L3 Network Isolation (ACL)",
+				Enabled: true, RuleType: "IPV4", Index: index, Action: "BLOCK", IPVersion: "ipv4", Protocol: "all",
+				Source:      PolicyEndpoint{NetworkIDs: []string{rule.SourceNetworkID}, AnyPort: true},
+				Destination: PolicyEndpoint{NetworkIDs: slices.Clone(rule.DestinationNetworkIDs), AnyPort: true},
+				DeviceMACs:  slices.Clone(l3),
+			})
+		}
+	}
+}
+
+// trailingACLIndex uses a single priority above the maximum across all classes.
+func trailingACLIndex(acls []SwitchACL) int {
+	last := -1
+	for _, acl := range acls {
+		last = max(last, acl.Index)
+	}
+	if last < math.MaxInt {
+		return last + 1
+	}
+	// If a custom rule already occupies MaxInt, shift only the contiguous
+	// priorities at the top down one slot. Their relative order and ties survive.
+	used := make(map[int]bool, len(acls))
+	for _, acl := range acls {
+		used[acl.Index] = true
+	}
+	gap := last
+	for used[gap] {
+		gap--
+	}
+	for i := range acls {
+		if acls[i].Index > gap {
+			acls[i].Index--
+		}
+	}
+	return last
 }
 
 // fixedAliases prefers active DHCP reservations (use_fixedip=true) and falls

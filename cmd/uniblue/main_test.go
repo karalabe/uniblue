@@ -1155,6 +1155,22 @@ func TestWatchSessionRiskOverrides(t *testing.T) {
 	}
 }
 
+// TestWatchGlobalSwitchACLRefresh applies carried settings to the current
+// switch inventory after a settings outage, even as the custom table changes.
+func TestWatchGlobalSwitchACLRefresh(t *testing.T) {
+	prev := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{"office"}}}
+	next := &unifi.Snapshot{
+		Visibility:        &unifi.SiteVisibility{SwitchACLsAvailable: true},
+		Devices:           []unifi.Device{{MAC: "02:00:00:00:00:a1", SupportsGlobalACLs: new(true)}},
+		SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
+		SwitchACLs:        []unifi.SwitchACL{{ID: "custom", Index: 20}},
+	}
+	if !preserveUnavailableWatchTelemetry(cloneWatchTelemetrySnapshot(prev), next) || len(next.SwitchACLs) != 2 ||
+		!unifi.IsGlobalSwitchACL(next.SwitchACLs[1]) || next.SwitchACLs[1].Index != 21 {
+		t.Fatalf("missing built-in after watch refresh: %+v", next.SwitchACLs)
+	}
+}
+
 // TestWatchDeviceLock checks that a profile outage cannot restore a removed binding.
 func TestWatchDeviceLock(t *testing.T) {
 	prev := &unifi.Snapshot{Devices: []unifi.Device{{MAC: "00:00:5e:00:53:01", Ports: []unifi.SwitchPort{{

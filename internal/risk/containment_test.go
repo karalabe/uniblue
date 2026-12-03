@@ -614,6 +614,224 @@ func TestWiredPeerAttributionAndSummary(t *testing.T) {
 	}
 }
 
+// TestGlobalDeviceIsolationPeerGap checks evidence and remediation for a
+// switch carrying actual isolated peers, including crossings between AP uplinks.
+func TestGlobalDeviceIsolationPeerGap(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		deviceIsolation, capable, excluded bool
+	}{
+		{"unsupported", true, false, false},
+		{"unsupported and excluded", true, false, true},
+		{"excluded", true, true, true},
+		{"custom ACL unavailable", false, false, false},
+	} {
+		for _, path := range []string{"access", "wired uplink", "cross-ap"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				s := wiredPeerSite(2)
+				sw := &s.Devices[0]
+				sw.Name, sw.Model = "", "USW-Flex-Mini"
+				if tc.capable {
+					sw.Name, sw.Model = "Studio", "USW-Pro"
+				}
+				sw.SupportsGlobalACLs, sw.SupportsCustomMACACLs, sw.SupportsCustomIPACLs = new(tc.capable), new(tc.capable), new(tc.capable)
+				s.SecuritySettings = &unifi.SiteSecuritySettings{}
+				if tc.deviceIsolation {
+					s.SecuritySettings.DeviceIsolationNetworkIDs = []string{"c"}
+				}
+				if tc.excluded {
+					s.SecuritySettings.SwitchACLExclusions = []string{sw.MAC}
+				}
+				for i := range sw.Ports {
+					sw.Ports[i].NativeNetworkID, sw.Ports[i].Forward = "c", "all"
+				}
+				if path == "wired uplink" {
+					sw.Ports[0].IsUplink = true
+				}
+				property := "isolation-wired-cameras"
+				if path == "cross-ap" {
+					s.Clients = nil
+					s.WLANs = []unifi.WLANConfig{{Enabled: true, L2Isolation: true, Name: "Patio", NetworkName: "Cameras"}}
+					s.Devices = append(s.Devices, unifi.Device{Type: "uap", Name: "AP A", UplinkMAC: sw.MAC, UplinkPort: 1}, unifi.Device{Type: "uap", Name: "AP B", UplinkMAC: sw.MAC, UplinkPort: 2})
+					property = "isolation-cross-ap-cameras"
+				}
+				matrix, findings, notes := EvaluateIsolation(s, nil, config.NetworkConfig{IsolatedVLANs: []string{"Cameras"}})
+				f := findPeerGap(t, findings, property)
+				reason := "USW-Flex-Mini does not support hardware switch ACLs."
+				if tc.deviceIsolation {
+					reason = "Device Isolation (ACL) is enabled for Cameras, but USW-Flex-Mini does not support the built-in switch ACLs."
+				}
+				if tc.capable {
+					reason = "Device Isolation (ACL) is enabled for Cameras, but Studio is excluded from Global Switch Settings."
+				}
+				checkFix := func(summary string) {
+					t.Helper()
+					if strings.Contains(summary, "peer isolation ACL") || strings.Contains(summary, "Switch Exclusions") != tc.capable ||
+						strings.Contains(summary, "Switch Port Isolation") != (path == "access") ||
+						strings.Contains(summary, "AP uplink") != (!tc.capable && path == "cross-ap") {
+						t.Errorf("unexpected remediation %q", summary)
+					}
+					if tc.capable && path == "access" && !strings.Contains(summary, "Remove Studio from Switch Exclusions, or enable Switch Port Isolation") {
+						t.Errorf("missing alternative remediation in %q", summary)
+					}
+				}
+				checkFix(f.Remediation.Summary)
+				if !strings.Contains(f.Evidence, reason) || slices.Contains(f.Remediation.UniFiActions, "add_switch_l2_isolation_acl") {
+					t.Fatalf("unexpected finding: %+v", f)
+				}
+				if path == "access" {
+					want := []checks.SwitchPortRef{{SwitchMAC: sw.MAC, PortIdx: 1}, {SwitchMAC: sw.MAC, PortIdx: 2}}
+					if !slices.Equal(f.AffectedSwitchPorts, want) || !slices.Contains(f.Remediation.UniFiActions, "enable_switch_port_isolation") {
+						t.Errorf("default access ports lost their remediation: %+v", f)
+					}
+				}
+				seen := 0
+				for _, cell := range matrix.Cells {
+					if cell.DecisiveRuleName != "Switch L2/L3 Default" || cell.SourceNetwork != cell.DestNetwork {
+						continue
+					}
+					if !strings.Contains(cell.DecisiveReason, reason) {
+						t.Errorf("cell evidence: %q", cell.DecisiveReason)
+					}
+					checkFix(cell.RecommendedFix)
+					seen++
+				}
+				if seen != 2 {
+					t.Errorf("got %d peer cells", seen)
+				}
+				for _, note := range notes {
+					if strings.Contains(note.Title, "Device Isolation") {
+						t.Errorf("duplicate hardware note: %+v", note)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestIPv6PeerGapWithLinkLocalPolicy covers IPv6 on the local link when
+// the only configured switch block and all observed client addresses are IPv4.
+func TestIPv6PeerGapWithLinkLocalPolicy(t *testing.T) {
+	s := wiredPeerSite(2)
+	s.Networks[0].IPv6Subnet = ""
+	for i := range s.Clients {
+		s.Clients[i].IPv6 = nil
+	}
+	s.FirewallPolicies = []unifi.FirewallPolicy{{Name: "Allow Link-Local DHCPv6", Origin: "SYSTEM_DEFINED", Enabled: true, IPVersion: "ipv6",
+		Source: unifi.PolicyEndpoint{ZoneName: "External", IPs: []string{"fe80::/10"}}, Destination: unifi.PolicyEndpoint{ZoneName: "Gateway"}}}
+	anyEndpoint := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+	s.SwitchACLs = []unifi.SwitchACL{{ID: "block-v4", Enabled: true, Action: "BLOCK", RuleType: "IPV4", IPVersion: "ipv4", Source: anyEndpoint, Destination: anyEndpoint}}
+	o := NewOracle(s, config.NetworkConfig{})
+	_, cells, findings := o.evaluatePeerContainmentAxis(s.Networks[0])
+	if !slices.Equal(o.Families(s.Clients[0]), []string{"ipv4", "ipv6"}) || len(cells) != 2 ||
+		cells[0].IPFamily != "ipv4" || cells[0].Verdict != IsolationBlockedOK || cells[1].IPFamily != "ipv6" || cells[1].Verdict != IsolationViolation {
+		t.Fatalf("unexpected peer paths: %+v", cells)
+	}
+	f := findPeerGap(t, findings, "isolation-wired-cameras")
+	if !strings.Contains(f.Evidence, "permits IPv6 traffic") || strings.Contains(f.Evidence, "permits IPv4") {
+		t.Fatal(f.Evidence)
+	}
+}
+
+// TestPeersOnlyIsolation follows a trusted VLAN with two wired clients through
+// the full report. Only verified switch hardware can settle its default path.
+func TestPeersOnlyIsolation(t *testing.T) {
+	s := wiredPeerSite(2)
+	n := &s.Networks[0]
+	n.Name, n.ZoneName = "Office", "Internal"
+	for i := range s.Clients {
+		s.Clients[i].NetworkID, s.Clients[i].NetworkName = n.ID, n.Name
+	}
+	s.SecuritySettings = &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{n.ID}}
+	for _, cap := range []*bool{nil, new(true), new(false)} {
+		s.Devices[0].SupportsGlobalACLs = cap
+		unifi.SyncGlobalSwitchACLs(s)
+		report := Evaluate(s, nil, config.NetworkConfig{TrustedVLANs: []string{n.Name}})
+		containment := report.Isolation.Containment
+		if len(containment) != 1 || containment[0].ArchetypeReason != "Device Isolation (ACL)" ||
+			containment[0].LANEgress.State != "" || containment[0].LANInbound.State != "" || containment[0].InternetEgress.State != "" {
+			t.Fatalf("unexpected policy for trusted VLAN: %+v", containment)
+		}
+		want := IsolationUnknown
+		if cap != nil && *cap {
+			want = IsolationBlockedOK
+		} else if cap != nil {
+			want = IsolationViolation
+		}
+		count := 0
+		for _, c := range report.Isolation.Cells {
+			if c.PathKind != "wired-same-vlan" {
+				continue
+			}
+			count++
+			if c.Verdict != want || c.SourceNetwork != n.Name || c.DestNetwork != n.Name ||
+				(cap == nil && (!strings.Contains(c.MissingInput, "Device Isolation (ACL) is enabled for Office") || !strings.Contains(c.MissingInput, "capability could not be verified") || c.RecommendedFix != "")) {
+				t.Errorf("want %s: %+v", want, c)
+			}
+		}
+		found := slices.ContainsFunc(report.Findings, func(f checks.Finding) bool { return f.Property == "isolation-wired-office" })
+		if count != 2 || found != (want == IsolationViolation) {
+			t.Errorf("%s: got %d cells, peer finding=%t", want, count, found)
+		}
+	}
+}
+
+// TestSwitchIsolationNotes reports only carried VLANs and ports, including
+// enabled ports with no active link and trunks with exclusion-only membership.
+func TestSwitchIsolationNotes(t *testing.T) {
+	s := &unifi.Snapshot{
+		SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
+		Networks:          []unifi.Network{{ID: "a", Name: "Guest"}, {ID: "b", Name: "Cameras"}, {ID: "c", Name: "Lab"}},
+		SecuritySettings:  &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{"b", "a", "missing-id"}},
+	}
+	ports := []unifi.SwitchPort{
+		{PortIdx: 12, Enabled: true, NativeNetworkID: "a"},
+		{PortIdx: 3, Enabled: true, NativeNetworkName: "Cameras", Forward: "native"},
+		{PortIdx: 8, Enabled: true, TaggedVLANMgmt: "custom", TaggedNetworkIDs: []string{"b"}, ExcludedNetworkIDs: []string{"b"}},
+		{PortIdx: 7, Enabled: true, TaggedVLANMgmt: "custom", ExcludedNetworkIDs: []string{"a"}},
+		{PortIdx: 1, Enabled: true, TaggedVLANMgmt: "custom", TaggedNetworkIDs: []string{"a"}},
+		{PortIdx: 6, Enabled: true, Forward: "all"},
+		{PortIdx: 11, Enabled: true, Forward: "all", IsUplink: true},
+		{PortIdx: 2, Forward: "all", NativeNetworkID: "b"},
+		{PortIdx: 4, Enabled: true, TaggedVLANMgmt: "custom", TaggedNetworkIDs: []string{}},
+		{PortIdx: 5, Enabled: true, TaggedVLANUnknown: true, Forward: "all"},
+		{PortIdx: 9, Enabled: true, NativeNetworkID: "c", NativeNetworkName: "Cameras", Forward: "native"},
+	}
+	for i, typ := range []string{"USW", "usw", "usw", "uap", "udm", "usw", "usw"} {
+		s.Devices = append(s.Devices, unifi.Device{Type: typ, Name: fmt.Sprintf("Switch %d", i), Model: "USW-Flex-Mini", MAC: fmt.Sprintf("02:00:00:00:00:%02x", i), SupportsGlobalACLs: new(false), Ports: ports})
+	}
+	s.Devices[1].SupportsGlobalACLs = new(true)
+	s.SecuritySettings.SwitchACLExclusions = []string{s.Devices[0].MAC, s.Devices[1].MAC}
+	s.Devices[1].Ports = ports[:1]
+	s.Devices[2].SupportsGlobalACLs = nil
+	s.Devices[5].SupportsGlobalACLs = new(true)
+	s.Devices[6].Ports = ports[6:]
+	containment, cells, _, notes := NewOracle(s, config.NetworkConfig{}).evaluateNetworkContainment(nil, nil, nil, nil)
+	if len(containment) != 2 || len(cells) != 0 {
+		t.Errorf("peer-only policy evaluated unrelated boundaries: %+v", cells)
+	}
+	if len(notes) != 2 {
+		t.Fatalf("expected one note per affected switch, got %+v", notes)
+	}
+	if n := notes[0]; n.Severity != checks.SeverityInfo || n.Title != "Switch 0 (USW-Flex-Mini) cannot enforce Device Isolation (ACL)" ||
+		n.Detail != "Device Isolation (ACL) is enabled for Cameras and Guest, but Switch 0 does not support the built-in switch ACLs. This affects enabled ports #1, #3, +3 more ports. Restrict its ports or uplink to trusted VLANs, or use Switch Port Isolation on access ports if you attach isolated devices." {
+		t.Errorf("hardware note: %+v", n)
+	}
+	if n := notes[1]; n.Severity != checks.SeverityInfo || n.Title != "Switch 1 is excluded from Global Switch Settings (Device Isolation ACL)" ||
+		n.Detail != "Device Isolation (ACL) is enabled for Guest, but Switch 1 is in Switch Exclusions. This affects enabled port #12. Remove the switch from Switch Exclusions or restrict its carried VLANs." {
+		t.Errorf("exclusion note: %+v", n)
+	}
+	s.Clients = []unifi.Client{{NetworkID: "a", SwitchMAC: s.Devices[0].MAC, SwitchPort: 12, IsWired: true}}
+	_, _, _, notes = NewOracle(s, config.NetworkConfig{}).evaluateNetworkContainment(nil, nil, nil, nil)
+	if len(notes) != 2 || !strings.Contains(notes[0].Detail, "enabled for Cameras,") || strings.Contains(notes[0].Detail, "Guest") {
+		t.Errorf("a Guest violation suppressed another VLAN's limitation: %+v", notes)
+	}
+	s.SecuritySettings.DeviceIsolationNetworkIDs = nil
+	if notes := NewOracle(s, config.NetworkConfig{}).switchIsolationNotes(nil); len(notes) != 0 {
+		t.Fatal(notes)
+	}
+}
+
 // TestPeerRuleSummaries keeps the two directions and families associated with
 // their own rules, even when the first direction already establishes exposure.
 func TestPeerRuleSummaries(t *testing.T) {

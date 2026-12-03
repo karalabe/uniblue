@@ -63,15 +63,16 @@ func ApplySiteSupplement(snap *Snapshot, path string) error {
 		recordMissingFeed(snap, fmt.Sprintf("site-supplement (%s: parse error)", path))
 		return fmt.Errorf("parse site supplement %q: %w", path, err)
 	}
-	if len(sup.SwitchACLs) > 0 {
+	if sup.SwitchACLs != nil {
 		snap.SwitchACLs = append([]SwitchACL(nil), sup.SwitchACLs...)
 	}
 	if sup.SwitchACLCoverage != nil {
 		cp := *sup.SwitchACLCoverage
 		snap.SwitchACLCoverage = &cp
-	} else if len(sup.SwitchACLs) > 0 {
+	} else if sup.SwitchACLs != nil {
 		snap.SwitchACLCoverage = &SwitchACLCoverage{Status: "complete"}
 	}
+	SyncGlobalSwitchACLs(snap)
 	// Once the supplement provides complete switch ACL coverage, mark the feed
 	// available and clear any controller-recorded "switch-acls..." entries from
 	// MissingFeeds so posture notes no longer report switch ACLs as missing.

@@ -197,6 +197,7 @@ type siteTelemetry struct {
 	rogueAPs     []rawRogueAP
 	settings     *SiteSecuritySettings
 	guest        guestRestrictions
+	globalSwitch *rawGlobalSwitch
 	settingsOK   bool
 	health       *SystemHealth
 	vpnOK        bool
@@ -255,6 +256,11 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 		t.settingsOK = true
 		t.settings = parseSecuritySettings(s.items)
 		t.guest = readGuestRestrictions(s.items)
+		var err error
+		t.globalSwitch, err = readGlobalSwitch(s.items)
+		if err != nil {
+			t.settings.GlobalSwitchSettingsUnknown = true
+		}
 	}
 	if len(h.items) > 0 || v2OK || rvOK {
 		t.health = &SystemHealth{}
@@ -285,6 +291,42 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 		t.health.ActiveVPNUsers = max(t.health.ActiveVPNUsers, len(t.health.VPNConnections))
 	}
 	return t
+}
+
+const malformedGlobalSwitchFeed = "global-switch-settings (could not decode global_switch in /rest/setting)"
+
+// rawGlobalSwitch retains the controller references until site inventory is available.
+type rawGlobalSwitch struct {
+	// SwitchExclusions identifies devices exempt from global switch settings.
+	SwitchExclusions []string `json:"switch_exclusions"`
+	// DeviceIsolation lists legacy network IDs with peer isolation enabled.
+	DeviceIsolation []string `json:"acl_device_isolation"`
+	// L3Isolation holds the directed source and destination network references.
+	L3Isolation []struct {
+		// SourceNetwork identifies the originating network.
+		SourceNetwork string `json:"source_network"`
+		// DestinationNetworks lists the networks blocked from the source.
+		DestinationNetworks []string `json:"destination_networks"`
+	} `json:"acl_l3_isolation"`
+}
+
+// readGlobalSwitch decodes the whole setting together so an unreadable
+// exclusion list cannot accidentally extend isolation to an excluded switch.
+func readGlobalSwitch(rows []map[string]any) (*rawGlobalSwitch, error) {
+	for _, row := range rows {
+		if row["key"] == "global_switch" {
+			raw, err := json.Marshal(row)
+			if err != nil {
+				return nil, err
+			}
+			var gs rawGlobalSwitch
+			if err := json.Unmarshal(raw, &gs); err != nil {
+				return nil, err
+			}
+			return &gs, nil
+		}
+	}
+	return nil, nil
 }
 
 // isOptionalEndpointUnsupported recognizes endpoints unavailable for this controller or role.

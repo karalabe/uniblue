@@ -970,7 +970,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	}
 	legacyDevByMAC := make(map[string]rawDevice, len(ldr.items))
 	for _, ld := range ldr.items {
-		if m := strings.ToLower(strings.TrimSpace(ld.MAC)); m != "" {
+		if m := config.CanonicalMAC(ld.MAC); m != "" {
 			legacyDevByMAC[m] = ld
 		}
 	}
@@ -1109,7 +1109,8 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			Version:    rd.FirmwareVersion,
 			Upgradable: rd.FirmwareUpdatable,
 		}
-		if ld, ok := legacyDevByMAC[mac]; ok {
+		if ld, ok := legacyDevByMAC[config.CanonicalMAC(mac)]; ok {
+			applySwitchCaps(&dev, ld.SwitchCaps)
 			dev.ID = firstNonEmpty(dev.ID, ld.ExternalID, ld.ID, ld.DeviceID)
 			if ld.Type != "" {
 				dev.Type = strings.ToLower(ld.Type)
@@ -1181,7 +1182,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	if switchACLCov.Status != "complete" {
 		missingFeeds = append(missingFeeds, "switch-acls ("+switchACLCov.Reason+")")
 	}
-	return &Snapshot{
+	snap := &Snapshot{
 		CollectedAt:       time.Now().UTC(),
 		Site:              c.snapshotSiteName(),
 		ControllerType:    c.currentControllerType(),
@@ -1212,7 +1213,9 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			MDNSReflectorKnown:       hasMDNS,
 			MissingFeeds:             missingFeeds,
 		},
-	}, nil
+	}
+	applyGlobalSwitchACLs(snap, telem.globalSwitch, netIDs, devMACByID)
+	return snap, nil
 }
 
 // fetchLegacySnapshot queries the classic /api/s/<site>/... endpoints (proxied
@@ -1391,6 +1394,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			Ports:      convertSwitchPorts(rd, netByID, portConfByID, defaultNetName),
 			BSSIDs:     extractDeviceBSSIDs(rd),
 		}
+		applySwitchCaps(&dev, rd.SwitchCaps)
 		if rd.Uplink != nil {
 			dev.UplinkMAC = strings.ToLower(strings.TrimSpace(rd.Uplink.UplinkMAC))
 			dev.UplinkName = strings.TrimSpace(rd.Uplink.UplinkDeviceName)
@@ -1444,8 +1448,21 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 		},
 	}
 	groups := feeds.apply(snap, nr.items, devIDs, telem.guest)
+	applyGlobalSwitchACLs(snap, telem.globalSwitch, netIDs, devIDs)
 	snap.PortForwards = convertPortForwards(fr.items, groups)
 	return snap, nil
+}
+
+// applySwitchCaps leaves capabilities unknown when switch_caps is absent.
+// Flex Mini, UDM Pro, and In-Wall AP hardware can report switch_caps while
+// omitting the ACL and L3 limits. Each omitted limit has zero capacity.
+func applySwitchCaps(dev *Device, caps *rawSwitchCaps) {
+	if caps != nil {
+		dev.SupportsGlobalACLs = new(caps.MaxGlobalACLs > 0)
+		dev.SupportsCustomMACACLs = new(caps.MaxCustomMACACLs > 0)
+		dev.SupportsCustomIPACLs = new(caps.MaxCustomIPACLs > 0)
+		dev.SupportsL3Routing = new(caps.MaxL3Intf > 0)
+	}
 }
 
 // sameOrigin compares scheme, hostname, and effective port (treating default

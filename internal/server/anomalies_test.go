@@ -18,6 +18,30 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
+// TestGlobalSwitchSettingsDrift detects each isolation setting change while
+// a missing or malformed settings row cannot establish a new drift baseline.
+func TestGlobalSwitchSettingsDrift(t *testing.T) {
+	for _, settings := range []unifi.SiteSecuritySettings{
+		{DeviceIsolationNetworkIDs: []string{"office"}},
+		{SwitchACLExclusions: []string{"02:00:00:00:00:01"}},
+		{L3Isolation: []unifi.L3IsolationRule{{SourceNetworkID: "office", DestinationNetworkIDs: []string{"guest"}}}},
+	} {
+		s := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{}}
+		tr := newAnomalyTracker()
+		tr.Seed(s, nil, time.Now())
+		for _, update := range []struct {
+			settings *unifi.SiteSecuritySettings
+			drift    bool
+		}{{&settings, true}, {nil, false}, {&unifi.SiteSecuritySettings{GlobalSwitchSettingsUnknown: true}, false}, {&settings, false}, {&unifi.SiteSecuritySettings{}, true}} {
+			s.SecuritySettings = update.settings
+			events := tr.EvaluateSiteTelemetry(s, nil)
+			if slices.ContainsFunc(events, func(e LiveEvent) bool { return e.Type == "config_drift" }) != update.drift {
+				t.Errorf("settings %+v: events %+v", update.settings, events)
+			}
+		}
+	}
+}
+
 // TestVPNMergedFeedHiccupsDoNotFlap checks that a partial list from either
 // endpoint cannot replace the complete baseline, even if its session IDs differ.
 func TestVPNMergedFeedHiccupsDoNotFlap(t *testing.T) {

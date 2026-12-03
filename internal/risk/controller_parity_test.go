@@ -27,12 +27,19 @@ func TestControllerPolicyParity(t *testing.T) {
 	for _, router := range []string{"gateway", "switch"} {
 		t.Run(router, func(t *testing.T) {
 			legacy := map[string]string{
-				"stat/sta": "[]", "rest/portforward": "[]", "rest/firewallgroup": "[]",
-				"stat/device":      `[{"_id":"oid-sw","external_id":"dev-sw","device_id":"device-local","mac":"` + mac + `","type":"usw","name":"Switch"}]`,
+				"stat/sta": `[
+					{"mac":"02:00:00:00:01:01","ip":"198.51.100.11","network_id":"oid-lan","is_wired":true,"sw_mac":"` + mac + `","sw_port":1},
+					{"mac":"02:00:00:00:01:02","ip":"198.51.100.12","network_id":"oid-lan","is_wired":true,"sw_mac":"` + mac + `","sw_port":2}]`,
+				"rest/portforward": "[]", "rest/firewallgroup": "[]",
+				"stat/device":      `[{"_id":"oid-sw","external_id":"dev-sw","device_id":"device-local","mac":"` + mac + `","type":"usw","name":"Switch","port_table":[{"port_idx":1,"forward":"all"},{"port_idx":2,"forward":"all"}],"switch_caps":{"max_global_acls":8,"max_custom_ip_acls":8,"max_l3_intf":4}}]`,
+				"rest/setting":     `[{"key":"global_switch","acl_device_isolation":["oid-iot","oid-lan"],"acl_l3_isolation":[{"source_network":"oid-iot","destination_networks":["oid-lan"]}]}]`,
 				"rest/networkconf": `[{"_id":"oid-iot","external_id":"net-iot","name":"IoT","purpose":"corporate","ip_subnet":"192.0.2.1/24","network_isolation_enabled":true,"gateway_type":"` + router + `","gateway_device":"device-local","firewall_zone_id":"oid-z1"},{"_id":"oid-lan","external_id":"net-lan","name":"LAN","purpose":"corporate","ip_subnet":"198.51.100.1/24","firewall_zone_id":"oid-z2"}]`,
 			}
 			v1 := map[string]string{
-				"clients": "[]", "devices": `[{"id":"dev-sw","macAddress":"` + mac + `","model":"USW","name":"Switch"}]`,
+				"clients": `[
+					{"macAddress":"02:00:00:00:01:01","ipAddress":"198.51.100.11","type":"WIRED"},
+					{"macAddress":"02:00:00:00:01:02","ipAddress":"198.51.100.12","type":"WIRED"}]`,
+				"devices":                `[{"id":"dev-sw","macAddress":"` + mac + `","model":"USW","name":"Switch"}]`,
 				"networks":               `[{"id":"net-iot","name":"IoT","zoneId":"z1","management":"GATEWAY"},{"id":"net-lan","name":"LAN","zoneId":"z2","management":"GATEWAY"}]`,
 				"traffic-matching-lists": "[]",
 				"firewall/zones":         `[{"id":"z1","name":"IoT","networkIds":["net-iot"]},{"id":"z2","name":"Internal","networkIds":["net-lan"]}]`,
@@ -104,7 +111,7 @@ func TestControllerPolicyParity(t *testing.T) {
 				if err != nil {
 					t.Fatal(mode, err)
 				}
-				if !s.Visibility.GatewayPoliciesAvailable || s.SwitchACLCoverage.Status != "complete" || len(s.FirewallPolicies) != 1 || len(s.SwitchACLs) != 1 || s.FirewallPolicies[0].Index != 0 || s.Networks[0].ZoneName != "IoT" {
+				if !s.Visibility.GatewayPoliciesAvailable || s.SwitchACLCoverage.Status != "complete" || len(s.FirewallPolicies) != 1 || len(s.SwitchACLs) != 4 || s.FirewallPolicies[0].Index != 0 || s.Networks[0].ZoneName != "IoT" {
 					t.Fatalf("%s incomplete snapshot: %+v", mode, s.Visibility)
 				}
 				if mode == "key" {
@@ -114,7 +121,7 @@ func TestControllerPolicyParity(t *testing.T) {
 					}
 				}
 				report := Evaluate(s, nil, config.NetworkConfig{TrustedVLANs: []string{"LAN"}, IsolatedVLANs: []string{"IoT"}})
-				found := false
+				foundTransit, foundPeers := false, false
 				for _, cell := range report.Isolation.Cells {
 					if cell.SourceNetwork == "IoT" && cell.DestNetwork == "LAN" && cell.IPFamily == "ipv4" && cell.DestFunction == "trusted-lan-transit" {
 						want := "Transit"
@@ -124,22 +131,106 @@ func TestControllerPolicyParity(t *testing.T) {
 						if cell.Verdict != IsolationViolation || cell.DecisiveRuleName != want {
 							t.Fatalf("%s: unexpected verdict: %+v", mode, cell)
 						}
-						found = true
+						foundTransit = true
+					}
+					if cell.SourceNetwork == "LAN" && cell.DestNetwork == "LAN" && cell.PathKind == "wired-same-vlan" {
+						if cell.Verdict != IsolationBlockedOK || cell.DecisiveRuleName != "Device Isolation (ACL)" {
+							t.Fatalf("%s: unexpected LAN peer verdict: %+v", mode, cell)
+						}
+						foundPeers = true
 					}
 				}
-				if !found {
-					t.Fatal(mode, "missing transit cell")
+				if len(s.Clients) != 2 || !foundTransit || !foundPeers {
+					t.Fatalf("%s: clients=%d, transit=%t, peers=%t", mode, len(s.Clients), foundTransit, foundPeers)
+				}
+				// With the earlier IPv4 exception disabled, only the configured
+				// direction is blocked. The MAC peer block covers both families.
+				s.SwitchACLs[0].Enabled = false
+				o := NewOracle(s, config.NetworkConfig{})
+				iot, lan := s.Networks[0], s.Networks[1]
+				for _, fam := range []string{"ipv4", "ipv6"} {
+					q := pathQuery{srcNetID: iot.ID, dstNetID: iot.ID, ipFamily: fam}
+					if dec := o.evaluateSwitchACLs(mac, q); dec.ruleName != "Device Isolation (ACL)" || dec.action != "deny" {
+						t.Fatalf("%s %s peer decision: %+v", mode, fam, dec)
+					}
+					q.dstNetID = lan.ID
+					if dec := o.evaluateSwitchACLs(mac, q); (dec.ruleName == "L3 Network Isolation (ACL)") != (fam == "ipv4") || (dec.action == "deny") != (fam == "ipv4") {
+						t.Fatalf("%s %s L3 decision: %+v", mode, fam, dec)
+					}
+					q.srcNetID, q.dstNetID = lan.ID, iot.ID
+					if dec := o.evaluateSwitchACLs(mac, q); dec.action != "allow" {
+						t.Fatalf("%s reverse L3 decision: %+v", mode, dec)
+					}
 				}
 			}
 		})
 	}
 }
 
+// TestSwitchACLCapabilities checks both all-switch and explicitly scoped ACLs
+// against each class of hardware limit, including older snapshots without telemetry.
+func TestSwitchACLCapabilities(t *testing.T) {
+	const sw = "02:00:00:00:00:af"
+	const queryMAC = "02-00-00-00-00-AF"
+	anyEndpoint := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+	for _, scope := range [][]string{nil, {queryMAC}} {
+		for _, tc := range []struct {
+			global, custom *bool
+			want           string
+		}{
+			{nil, nil, "custom"}, {new(true), new(true), "custom"}, {new(false), new(true), "custom"},
+			{new(true), new(false), "global-switch:device-isolation:net"}, {new(false), new(false), ""}, {new(false), nil, "custom"},
+		} {
+			s := &unifi.Snapshot{Devices: []unifi.Device{{MAC: sw, SupportsGlobalACLs: tc.global, SupportsCustomMACACLs: tc.custom}}}
+			for i, id := range []string{"global-switch:device-isolation:net", "custom"} {
+				action := "BLOCK"
+				if id == "custom" {
+					action = "ALLOW"
+				}
+				s.SwitchACLs = append(s.SwitchACLs, unifi.SwitchACL{ID: id, Name: id, Enabled: true, RuleType: "MAC", Index: 2 - i, Action: action, DeviceMACs: scope, Source: anyEndpoint, Destination: anyEndpoint})
+			}
+			o := NewOracle(s, config.NetworkConfig{})
+			d := o.evaluateSwitchACLs(queryMAC, pathQuery{ipFamily: "ipv4"})
+			if d.ruleID != tc.want || (d.action == "deny") != unifi.IsGlobalSwitchACL(unifi.SwitchACL{ID: tc.want}) {
+				t.Fatalf("scope %v: got %+v, want %q", scope, d, tc.want)
+			}
+			unknown := o.evaluateSwitchACLs("02:00:00:00:00:ff", pathQuery{ipFamily: "ipv4"})
+			if (unknown.ruleID == "custom") != (len(scope) == 0) {
+				t.Fatalf("unknown switch scope %v: %+v", scope, unknown)
+			}
+		}
+	}
+}
+
+// TestCustomACLHardwareClasses ensures a block is credited only to switches
+// that can enforce its class, including custom rules from older exports.
+func TestCustomACLHardwareClasses(t *testing.T) {
+	const sw = "02:00:00:00:00:af"
+	anyEndpoint := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+	for _, macOnly := range []bool{false, true} {
+		for _, class := range []string{"mac", "ipv4", "IPv6", "", "other"} {
+			s := &unifi.Snapshot{
+				Devices:    []unifi.Device{{MAC: sw, SupportsCustomMACACLs: new(macOnly), SupportsCustomIPACLs: new(!macOnly)}},
+				SwitchACLs: []unifi.SwitchACL{{Enabled: true, Action: "BLOCK", RuleType: class, Source: anyEndpoint, Destination: anyEndpoint}},
+			}
+			wantBlock := (macOnly && class == "mac") || (!macOnly && (class == "ipv4" || class == "IPv6"))
+			family := "ipv4"
+			if class == "IPv6" {
+				family = "ipv6"
+			}
+			d := newPolicyOracle(s).evaluateSwitchACLs(sw, pathQuery{ipFamily: family})
+			if (d.action == "deny") != wantBlock {
+				t.Errorf("MAC-only=%t, class=%q: %+v", macOnly, class, d)
+			}
+		}
+	}
+}
+
 // TestACLClassAndCompoundTargets checks hardware precedence and three-valued conjunction.
 func TestACLClassAndCompoundTargets(t *testing.T) {
-	any := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
-	acls := []unifi.SwitchACL{{Enabled: true, RuleType: "IPV4", Index: 0, Action: "ALLOW", Source: any, Destination: any}, {Enabled: true, RuleType: "MAC", Index: 12, Action: "BLOCK", Source: any, Destination: any}}
-	if got := evaluateSwitchACLs(orderedSwitchACLs(acls), "", pathQuery{ipFamily: "ipv4"}); got.action != "deny" {
+	anyEndpoint := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+	acls := []unifi.SwitchACL{{Enabled: true, RuleType: "IPV4", Index: 0, Action: "ALLOW", Source: anyEndpoint, Destination: anyEndpoint}, {Enabled: true, RuleType: "MAC", Index: 12, Action: "BLOCK", Source: anyEndpoint, Destination: anyEndpoint}}
+	if got := newPolicyOracle(&unifi.Snapshot{SwitchACLs: acls}).evaluateSwitchACLs("", pathQuery{ipFamily: "ipv4"}); got.action != "deny" {
 		t.Fatal(got)
 	}
 	ep := unifi.PolicyEndpoint{AnyPort: true, IPs: []string{"192.0.2.4"}, MACs: []string{"02:00:00:00:00:01"}, NetworkIDs: []string{"iot"}}
@@ -158,8 +249,8 @@ func TestACLClassAndCompoundTargets(t *testing.T) {
 		p.Action = "ALLOW"
 		p.Enabled = true
 		p.MatchReturnTraffic = true
-		p.Source = any
-		p.Destination = any
+		p.Source = anyEndpoint
+		p.Destination = anyEndpoint
 		if d := evaluateGatewayPolicies([]unifi.FirewallPolicy{p}, pathQuery{state: "established"}); d.action != "unknown" {
 			t.Fatal(d)
 		}
@@ -167,8 +258,8 @@ func TestACLClassAndCompoundTargets(t *testing.T) {
 
 	// Conflicting ALLOW and BLOCK rules sharing the exact same Index must yield
 	// unknown regardless of response order, including through public Evaluate().
-	tieAllow := unifi.FirewallPolicy{ID: "a", Name: "Allow", Enabled: true, Index: 100, Action: "ALLOW", IPVersion: "ipv4", Protocol: "all", Source: any, Destination: any}
-	tieBlock := unifi.FirewallPolicy{ID: "b", Name: "Block", Enabled: true, Index: 100, Action: "BLOCK", IPVersion: "ipv4", Protocol: "all", Source: any, Destination: any}
+	tieAllow := unifi.FirewallPolicy{ID: "a", Name: "Allow", Enabled: true, Index: 100, Action: "ALLOW", IPVersion: "ipv4", Protocol: "all", Source: anyEndpoint, Destination: anyEndpoint}
+	tieBlock := unifi.FirewallPolicy{ID: "b", Name: "Block", Enabled: true, Index: 100, Action: "BLOCK", IPVersion: "ipv4", Protocol: "all", Source: anyEndpoint, Destination: anyEndpoint}
 	for _, order := range [][]unifi.FirewallPolicy{{tieAllow, tieBlock}, {tieBlock, tieAllow}} {
 		if d := evaluateGatewayPolicies(order, pathQuery{ipFamily: "ipv4", state: "new", proto: "tcp", port: 443}); d.action != "unknown" {
 			t.Fatalf("expected ambiguous same-index tie to return unknown, got %+v", d)

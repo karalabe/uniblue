@@ -2160,6 +2160,60 @@ func TestGatewayAdminLinkLocalContext(t *testing.T) {
 	}
 }
 
+// TestSiteIPv6Context ignores family-only predefined templates while retaining
+// explicit unicast selectors, user policy intent and observed IPv6 addresses.
+func TestSiteIPv6Context(t *testing.T) {
+	a, b := unifi.Network{ID: "a", Name: "Guest"}, unifi.Network{ID: "b", Name: "Office"}
+	for _, tc := range []struct {
+		name, origin, family, source, dest string
+		routed, onLink                     bool
+	}{
+		{"Allow ICMPv6", "system_defined", "IPV6", "", "", false, true},
+		{"Allow DHCPv6", "SYSTEM_DEFINED", "ipv6", "", "ff02::1:2", false, true},
+		{"Allow Link-Local DHCPv6", "SYSTEM_DEFINED", "ipv6", "fe80::/10", "", false, true},
+		{"User v6", "USER_DEFINED", "IPv6", "", "", true, true},
+		{"Unknown origin", "", "ipv6", "", "", true, true},
+		{"User dual-stack", "USER_DEFINED", "both", "", "", false, false},
+		{"Explicit source", "SYSTEM_DEFINED", "both", "2001:db8::/64", "", true, true},
+		{"Explicit destination", "SYSTEM_DEFINED", "ipv6", "", "fd00::1", true, true},
+		{"Wrong family", "SYSTEM_DEFINED", "ipv4", "", "fd00::1", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := unifi.FirewallPolicy{Enabled: true, Name: tc.name, Origin: tc.origin, IPVersion: tc.family}
+			if tc.source != "" {
+				p.Source.IPs = []string{tc.source}
+			}
+			if tc.dest != "" {
+				p.Destination.IPs = []string{tc.dest}
+			}
+			s := &unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{p}}
+			for onLink, want := range map[bool]bool{false: tc.routed, true: tc.onLink} {
+				if got := siteHasIPv6Context(s, a, b, unifi.Client{}, onLink); got != want {
+					t.Errorf("onLink=%t: got context %t, want %t", onLink, got, want)
+				}
+			}
+			s.FirewallPolicies[0].Enabled = false
+			if siteHasIPv6Context(s, a, b, unifi.Client{}, true) || siteHasIPv6Context(s, a, b, unifi.Client{}, false) {
+				t.Fatal("disabled policy supplied IPv6 context")
+			}
+		})
+	}
+	s := &unifi.Snapshot{}
+	cl := unifi.Client{NetworkID: b.ID, IPv6: []string{"fe80::a"}}
+	for _, inInventory := range []bool{false, true} {
+		target := cl
+		if inInventory {
+			s.Clients = []unifi.Client{cl}
+			target = unifi.Client{}
+		}
+		for _, onLink := range []bool{false, true} {
+			if got := siteHasIPv6Context(s, a, b, target, onLink); got != onLink {
+				t.Errorf("link-local inventory=%t, onLink=%t: %t", inInventory, onLink, got)
+			}
+		}
+	}
+}
+
 // TestGatewayAdminSelectors checks the address evidence supplied by gateway policies.
 func TestGatewayAdminSelectors(t *testing.T) {
 	src := unifi.Network{ID: "guest", ZoneName: "Guest", Subnet: "192.0.2.1/24"}

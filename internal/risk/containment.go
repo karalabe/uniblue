@@ -277,14 +277,11 @@ func (o *Oracle) evaluateNetworkContainment(
 	existingCells []IsolationCell,
 ) ([]NetworkContainment, []IsolationCell, []checks.Finding, []PostureNote) {
 	snap, intent := o.snap, o.intent
-	if len(untrustedNets) == 0 {
-		return nil, nil, nil, nil
-	}
-
 	var containments []NetworkContainment
 	var cells []IsolationCell
 	var findings []checks.Finding
 	var notes []PostureNote
+	activePeerSwitches := make(map[switchNetwork]bool)
 
 	noInternetSet := toLowerSet(intent.NoInternetVLANs)
 	strictInboundSet := toLowerSet(intent.StrictInboundVLANs)
@@ -295,6 +292,7 @@ func (o *Oracle) evaluateNetworkContainment(
 		archetype    string
 		reason       string
 		misplacedIoT []string
+		peersOnly    bool
 	}
 	entries := make([]netEntry, 0, len(untrustedNets))
 	zoneMembers := make(map[string][]netEntry)
@@ -308,6 +306,16 @@ func (o *Oracle) evaluateNetworkContainment(
 		}
 		if arch == "iot" {
 			hasDedicatedIoTNet = true
+		}
+	}
+
+	// Device Isolation on an otherwise trusted VLAN establishes a peer policy
+	// without imposing new expectations on LAN or Internet access.
+	if settings := snap.SecuritySettings; settings != nil {
+		for _, id := range settings.DeviceIsolationNetworkIDs {
+			if n, ok := o.netByID[id]; ok && !slices.ContainsFunc(entries, func(e netEntry) bool { return e.net.ID == id }) {
+				entries = append(entries, netEntry{net: n, archetype: "isolated", reason: "Device Isolation (ACL)", peersOnly: true})
+			}
 		}
 	}
 
@@ -345,6 +353,17 @@ func (o *Oracle) evaluateNetworkContainment(
 		nc.Peers = peerAxis
 		cells = append(cells, peerCells...)
 		findings = append(findings, peerFindings...)
+		for _, c := range peerCells {
+			if c.Verdict == IsolationViolation {
+				for _, mac := range c.EnforcerMACs {
+					activePeerSwitches[switchNetwork{mac, n.ID}] = true
+				}
+			}
+		}
+		if ent.peersOnly {
+			containments = append(containments, nc)
+			continue
+		}
 
 		// Axis 2: LAN Egress (VLAN -> Internal / Gateway).
 		nc.LANEgress = summarizeLANEgressAxis(n.Name, existingCells)
@@ -395,7 +414,116 @@ func (o *Oracle) evaluateNetworkContainment(
 	sort.Slice(containments, func(i, j int) bool {
 		return strings.ToLower(containments[i].NetworkName) < strings.ToLower(containments[j].NetworkName)
 	})
-	return containments, cells, findings, notes
+	return containments, cells, findings, append(notes, o.switchIsolationNotes(activePeerSwitches)...)
+}
+
+// switchNetwork identifies the VLAN for which a switch has an active peer violation.
+type switchNetwork struct {
+	mac, networkID string
+}
+
+// switchACLLimit describes a hardware or configuration limit on peer enforcement.
+type switchACLLimit struct {
+	name, model string
+	excluded    bool
+	builtIn     bool
+}
+
+// globalSwitchLimit identifies the limitation that must be resolved to enable
+// built-in isolation. Removing an exclusion only helps on capable hardware.
+func globalSwitchLimit(settings *unifi.SiteSecuritySettings, dev *unifi.Device) switchACLLimit {
+	if dev != nil {
+		limit := switchACLLimit{name: firstNonEmptyStr(dev.Name, dev.Model, dev.MAC), model: dev.Model, builtIn: true}
+		if dev.SupportsGlobalACLs != nil && !*dev.SupportsGlobalACLs {
+			return limit
+		}
+		if settings.ExcludesSwitch(dev.MAC) {
+			limit.excluded = true
+			return limit
+		}
+	}
+	return switchACLLimit{}
+}
+
+// hardwareName includes the model when it helps identify the hardware limitation.
+func (l switchACLLimit) hardwareName() string {
+	if l.model != "" && l.model != l.name {
+		return l.name + " (" + l.model + ")"
+	}
+	return l.name
+}
+
+// reason explains why the site's configured peer isolation did not settle a crossing.
+func (l switchACLLimit) reason(network string) string {
+	if !l.builtIn {
+		return l.hardwareName() + " does not support hardware switch ACLs."
+	}
+	prefix := "Device Isolation (ACL) is enabled for " + network + ", but "
+	if l.excluded {
+		return prefix + l.name + " is excluded from Global Switch Settings."
+	}
+	return prefix + l.hardwareName() + " does not support the built-in switch ACLs."
+}
+
+// switchIsolationNotes surfaces a latent limitation only where an enabled
+// downstream port carries an affected VLAN and no peer violation already identifies that switch and VLAN.
+func (o *Oracle) switchIsolationNotes(active map[switchNetwork]bool) []PostureNote {
+	settings := o.snap.SecuritySettings
+	if settings == nil || len(settings.DeviceIsolationNetworkIDs) == 0 {
+		return nil
+	}
+	var notes []PostureNote
+	for _, mac := range slices.Sorted(maps.Keys(o.devicesByMAC)) {
+		dev := o.devicesByMAC[mac]
+		limit := globalSwitchLimit(settings, dev)
+		if !strings.EqualFold(dev.Type, "usw") || limit.name == "" {
+			continue
+		}
+		networks := make(map[string]bool)
+		ports := make(map[int]bool)
+		for _, p := range dev.Ports {
+			if !p.Enabled || p.IsUplink {
+				continue
+			}
+			mode := p.TaggedPolicy()
+			for _, id := range settings.DeviceIsolationNetworkIDs {
+				n, ok := o.netByID[id]
+				if !ok || n.Name == "" || active[switchNetwork{mac, id}] {
+					continue
+				}
+				// Exclusion-only trunks carry every VLAN outside their exclusion list.
+				custom := mode == "custom" && !slices.Contains(p.ExcludedNetworkIDs, id) &&
+					(p.TaggedNetworkIDs == nil || slices.Contains(p.TaggedNetworkIDs, id))
+				if n.MatchesIdentity(p.NativeNetworkID, p.NativeNetworkName) || mode == "all" || custom {
+					networks[n.Name] = true
+					ports[p.PortIdx] = true
+				}
+			}
+		}
+		if len(ports) == 0 {
+			continue
+		}
+		var labels []string
+		for _, idx := range slices.Sorted(maps.Keys(ports)) {
+			labels = append(labels, "#"+strconv.Itoa(idx))
+		}
+		prefix := "Device Isolation (ACL) is enabled for " + peerList(slices.Sorted(maps.Keys(networks)), 6, "networks") + ", but " + limit.name
+		noun := "port"
+		if len(labels) > 1 {
+			noun = "ports"
+		}
+		affected := ". This affects enabled " + noun + " " + peerList(labels, 2, "ports") + ". "
+		note := PostureNote{Severity: checks.SeverityInfo}
+		if limit.excluded {
+			note.Title = limit.name + " is excluded from Global Switch Settings (Device Isolation ACL)"
+			note.Detail = prefix + " is in Switch Exclusions" + affected + "Remove the switch from Switch Exclusions or restrict its carried VLANs."
+		} else {
+			note.Title = limit.hardwareName() + " cannot enforce Device Isolation (ACL)"
+			note.Detail = prefix + " does not support the built-in switch ACLs" + affected + "Restrict its ports or uplink to trusted VLANs, or use Switch Port Isolation on access ports if you attach isolated devices."
+		}
+		notes = append(notes, note)
+	}
+	return notes
 }
 
 // peerGap aggregates same-VLAN peer-isolation evidence for one attachment path
@@ -410,15 +538,17 @@ type peerGap struct {
 	ports                map[checks.SwitchPortRef]string
 	ssids                map[string]bool
 	rules                map[[3]string]*peerPermit // switch MAC, rule ID, rule name
-	requiresACL, limited bool
+	limited              bool
 }
 
-// peerPermit tracks how many evaluated IPv4 (v4) and IPv6 (v6) paths a given
-// switch ACL or default forwarding disposition permitted, plus one directional
-// example flow for named ACL exceptions (default forwarding needs no example).
+// peerPermit counts permitted paths by address family. Named ACLs retain one
+// example flow. Default forwarding retains the switch limitation and whether
+// any crossing needs a remedy beyond isolating the affected access ports.
 type peerPermit struct {
-	name, example string
-	v4, v6        int
+	name, example     string
+	v4, v6            int
+	limit             switchACLLimit
+	portsInsufficient bool
 }
 
 // peerFamilies formats the witnessed IPv4/IPv6 flags for display, defaulting
@@ -468,7 +598,7 @@ func peerList(items []string, limit int, noun string) string {
 // peerPortList groups switch ports by switch and caps the total ports shown
 // across switches. The caller sorts by switch MAC and numeric port index so
 // trimming is deterministic.
-func peerPortList(snap *unifi.Snapshot, refs []checks.SwitchPortRef, labels map[checks.SwitchPortRef]string, limit int) string {
+func (o *Oracle) peerPortList(refs []checks.SwitchPortRef, labels map[checks.SwitchPortRef]string, limit int) string {
 	var groups []string
 	shown := refs[:min(limit, len(refs))]
 	for len(shown) > 0 {
@@ -487,7 +617,7 @@ func peerPortList(snap *unifi.Snapshot, refs []checks.SwitchPortRef, labels map[
 		if len(numbers) > 1 {
 			noun = " ports "
 		}
-		groups = append(groups, peerLabel(deviceNameByMAC(snap, sw))+noun+peerList(numbers, limit, "ports"))
+		groups = append(groups, peerLabel(o.deviceNameByMAC(sw))+noun+peerList(numbers, limit, "ports"))
 	}
 	if len(refs) > limit {
 		noun := "ports"
@@ -499,34 +629,54 @@ func peerPortList(snap *unifi.Snapshot, refs []checks.SwitchPortRef, labels map[
 	return strings.Join(groups, ", ")
 }
 
-// peerRemediation builds switch-isolation remediation guidance. It recommends
-// enabling Switch Port Isolation only when ports is non-empty (meaning access-port
-// isolation alone closes every reported crossing), and adds ACL-narrowing steps
-// whenever named permit exceptions exist.
-func peerRemediation(network, families, ports, exceptions string, defaultAllow bool) checks.Remediation {
-	var steps, actions []string
-	if defaultAllow {
-		acl := "a " + peerLabel(network) + " peer isolation ACL covering " + families
-		if ports == "" {
-			steps = append(steps, "Apply "+acl+".")
-		} else {
-			steps = append(steps, "Enable Switch Port Isolation on "+ports+", or apply "+acl+".")
-			actions = append(actions, "enable_switch_port_isolation")
+// defaultPeerFix offers port isolation only when the affected access ports
+// can close the crossing without isolating an infrastructure link.
+func (g *peerGap) defaultPeerFix(network, families, ports string, limit switchACLLimit) checks.Remediation {
+	var r checks.Remediation
+	switch {
+	case limit.excluded:
+		r.Summary = "Remove " + limit.name + " from Switch Exclusions."
+		r.UniFiActions = []string{"remove_switch_exclusion"}
+		if ports != "" {
+			r.Summary = "Remove " + limit.name + " from Switch Exclusions, or enable Switch Port Isolation on " + ports + "."
 		}
-		actions = append(actions, "add_switch_l2_isolation_acl")
+	case limit.name != "":
+		if ports == "" {
+			devices := "these devices"
+			if g.kind == "cross-ap-wifi" || g.kind == "mixed-same-vlan" {
+				devices = "the affected AP uplinks or devices"
+			}
+			r.Summary = "Move " + devices + " from " + limit.name + " to an ACL-capable switch."
+		} else {
+			r.Summary = "Enable Switch Port Isolation on " + ports + ", or move these devices to an ACL-capable switch."
+		}
+	default:
+		acl := "a " + peerLabel(network) + " peer isolation ACL covering " + families
+		r.Summary = "Apply " + acl + "."
+		if ports != "" {
+			r.Summary = "Enable Switch Port Isolation on " + ports + ", or apply " + acl + "."
+		}
+		r.UniFiActions = []string{"add_switch_l2_isolation_acl"}
 	}
-	if exceptions != "" {
-		steps = append(steps, "Narrow "+exceptions+" and ensure remaining peer traffic on "+peerLabel(network)+" is denied.")
-		actions = append(actions, "restrict_switch_acl")
+	if ports != "" {
+		r.UniFiActions = append(r.UniFiActions, "enable_switch_port_isolation")
 	}
-	return checks.Remediation{Summary: strings.Join(steps, " "), UniFiActions: actions}
+	return r
+}
+
+// peerExceptionFix identifies the permits that must be narrowed ahead of a block.
+func peerExceptionFix(network, exceptions string) checks.Remediation {
+	return checks.Remediation{
+		Summary:      "Narrow " + exceptions + " and ensure remaining peer traffic on " + peerLabel(network) + " is denied.",
+		UniFiActions: []string{"restrict_switch_acl"},
+	}
 }
 
 // recordPermit increments the permitting rule's per-family path counter, saves
 // a representative directional witness for named ACL exceptions, and populates
 // cell.DecisiveReason and cell.RecommendedFix. The caller invokes it once per
 // distinct rule on a pair and family even when both directions match.
-func (g *peerGap) recordPermit(cell *IsolationCell, sw, from, to, fixPorts string) {
+func (g *peerGap) recordPermit(cell *IsolationCell, sw, from, to, fixPorts string, limit switchACLLimit) {
 	key := [3]string{sw, cell.DecisiveRuleID, cell.DecisiveRuleName}
 	rule := g.rules[key]
 	if rule == nil {
@@ -547,19 +697,24 @@ func (g *peerGap) recordPermit(cell *IsolationCell, sw, from, to, fixPorts strin
 	witness := fmt.Sprintf("%s %s from %s to %s", family, protocol, from, to)
 	cell.DecisiveReason = rule.name + " permits " + witness
 	isDefault := cell.DecisiveRuleID == "" && cell.DecisiveRuleName == "Switch L2/L3 Default"
-	var exception string
-	if !isDefault {
-		exception = rule.name
+	if isDefault {
+		rule.limit = limit
+		rule.portsInsufficient = rule.portsInsufficient || fixPorts == ""
+		if limit.name != "" {
+			cell.DecisiveReason += ". " + limit.reason(cell.SourceNetwork)
+		}
+		cell.RecommendedFix = g.defaultPeerFix(cell.SourceNetwork, family, fixPorts, limit).Summary
+	} else {
+		cell.RecommendedFix = peerExceptionFix(cell.SourceNetwork, rule.name).Summary
 		if rule.example == "" {
 			rule.example = witness
 		}
 	}
-	cell.RecommendedFix = peerRemediation(cell.SourceNetwork, family, fixPorts, exception, isDefault).Summary
 }
 
 // finding renders one VLAN-owned alert and a shorter containment-axis detail.
 // Only the display lists are capped; entity references remain complete.
-func (g *peerGap) finding(snap *unifi.Snapshot, n unifi.Network) (checks.Finding, string) {
+func (g *peerGap) finding(o *Oracle, n unifi.Network) (checks.Finding, string) {
 	f := checks.Finding{
 		CheckID:            "UB-UNIFI-ISO-SAME-VLAN",
 		Title:              g.title + " peer isolation gap on " + n.Name,
@@ -606,30 +761,40 @@ func (g *peerGap) finding(snap *unifi.Snapshot, n unifi.Network) (checks.Finding
 	f.AffectedSwitchPorts = refs
 	detail := count
 	var evidence []string
-	var fixPorts string
+	bySwitch := make(map[string][]checks.SwitchPortRef)
+	for _, ref := range refs {
+		bySwitch[ref.SwitchMAC] = append(bySwitch[ref.SwitchMAC], ref)
+	}
 	if len(refs) > 0 {
-		evidence = append(evidence, "Switch Port Isolation is off on "+peerPortList(snap, refs, g.ports, 6)+".")
-		detail += " Port isolation is off on " + peerPortList(snap, refs, nil, 2) + "."
-		if !g.requiresACL {
-			fixPorts = peerPortList(snap, refs, nil, 6)
-		}
+		evidence = append(evidence, "Switch Port Isolation is off on "+o.peerPortList(refs, g.ports, 6)+".")
+		detail += " Port isolation is off on " + o.peerPortList(refs, nil, 2) + "."
 	}
 
-	var permits, exceptions []string
-	var v4, v6, defaultAllow, countInRule bool
+	var permits, exceptions, fixes, actions, limitations []string
+	var countInRule bool
 	for key, rule := range g.rules {
 		families := peerFamilies(rule.v4 > 0, rule.v6 > 0)
-		v4, v6 = v4 || rule.v4 > 0, v6 || rule.v6 > 0
 		name := rule.name
 		if len(g.rules) > 1 {
-			name += " on " + peerLabel(deviceNameByMAC(snap, key[0]))
+			name += " on " + peerLabel(o.deviceNameByMAC(key[0]))
 		}
 		desc := name + " permits " + families + " traffic"
 		if rule.example != "" {
 			desc += " (e.g. " + rule.example + ")"
 			exceptions = append(exceptions, name)
 		} else {
-			defaultAllow = true
+			var ports string
+			if !rule.portsInsufficient {
+				ports = o.peerPortList(bySwitch[key[0]], nil, 6)
+			}
+			fix := g.defaultPeerFix(n.Name, families, ports, rule.limit)
+			if rule.limit.name != "" {
+				limitations = append(limitations, rule.limit.reason(n.Name))
+			} else if len(g.rules) > 1 && ports == "" {
+				fix.Summary = strings.TrimSuffix(fix.Summary, ".") + " on " + peerLabel(o.deviceNameByMAC(key[0])) + "."
+			}
+			fixes = append(fixes, fix.Summary)
+			actions = append(actions, fix.UniFiActions...)
 			// Combine the count with the rule only if every named family
 			// was permitted on every one of the counted paths.
 			if len(g.rules) == 1 && (rule.v4 == 0 || rule.v4 == g.permitted) && (rule.v6 == 0 || rule.v6 == g.permitted) {
@@ -644,6 +809,8 @@ func (g *peerGap) finding(snap *unifi.Snapshot, n unifi.Network) (checks.Finding
 	}
 	slices.Sort(permits)
 	evidence = append(evidence, peerList(permits, 6, "rules")+".")
+	slices.Sort(limitations)
+	evidence = append(evidence, limitations...)
 	f.Evidence = strings.Join(evidence, " ")
 	if len(refs) == 0 {
 		if countInRule {
@@ -652,8 +819,14 @@ func (g *peerGap) finding(snap *unifi.Snapshot, n unifi.Network) (checks.Finding
 			detail += " " + peerList(permits, 2, "rules") + "."
 		}
 	}
-	slices.Sort(exceptions)
-	f.Remediation = peerRemediation(n.Name, peerFamilies(v4, v6), fixPorts, peerList(exceptions, 6, "rules"), defaultAllow)
+	slices.Sort(fixes)
+	if len(exceptions) > 0 {
+		slices.Sort(exceptions)
+		fix := peerExceptionFix(n.Name, peerList(exceptions, 6, "rules"))
+		fixes = append(fixes, fix.Summary)
+		actions = append(actions, fix.UniFiActions...)
+	}
+	f.Remediation = checks.Remediation{Summary: strings.Join(fixes, " "), UniFiActions: dedupeSortedStrings(actions)}
 	return f, detail
 }
 
@@ -707,6 +880,7 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 	coverage := make(map[string]bool)
 	allowed, blocked, unknown := false, false, false
 	zone := firstNonEmptyStr(n.ZoneName, n.Name)
+	deviceIsolation := snap.SecuritySettings.HasDeviceIsolation(n.ID)
 	// Stamp network/zone metadata onto each cell and roll its verdict into the
 	// axis posture flags independently of the per-gap finding summaries.
 	record := func(c IsolationCell) {
@@ -771,7 +945,7 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 			continue
 		}
 		shared[ref] = true
-		socket := fmt.Sprintf("%s port %d", peerLabel(deviceNameByMAC(snap, ref.SwitchMAC)), ref.PortIdx)
+		socket := fmt.Sprintf("%s port %d", peerLabel(o.deviceNameByMAC(ref.SwitchMAC)), ref.PortIdx)
 		reason := fmt.Sprintf("%d attached clients", count)
 		if p.MACTableCount > 1 {
 			reason = fmt.Sprintf("%d learned MACs", p.MACTableCount)
@@ -820,20 +994,28 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 			endpoints = append(endpoints, b)
 		}
 		var fixPorts []peerAttachment
-		requiresACL := false
+		var limit switchACLLimit
+		dev := o.devicesByMAC[a.ref.SwitchMAC]
+		if deviceIsolation {
+			limit = globalSwitchLimit(snap.SecuritySettings, dev)
+		} else if dev != nil && dev.SupportsGlobalACLs != nil && !*dev.SupportsGlobalACLs &&
+			dev.SupportsCustomMACACLs != nil && !*dev.SupportsCustomMACACLs && dev.SupportsCustomIPACLs != nil && !*dev.SupportsCustomIPACLs {
+			limit = switchACLLimit{name: o.deviceNameByMAC(a.ref.SwitchMAC), model: dev.Model}
+		}
+		portsInsufficient := false
 		for _, x := range endpoints {
 			if o.ports[x.ref].Isolation {
 				continue
 			}
-			if x.client.IsWired && !o.infrastructure[x.ref] {
+			if x.client.IsWired && !o.infrastructure[x.ref] && !shared[x.ref] {
 				fixPorts = append(fixPorts, x)
 			} else {
-				// Enabling isolation on an AP trunk affects every carried VLAN.
-				requiresACL = true
+				// Infrastructure and shared ports also serve other endpoints.
+				portsInsufficient = true
 			}
 		}
 		var names []string
-		if !requiresACL {
+		if !portsInsufficient {
 			for _, x := range fixPorts {
 				names = append(names, o.peerLabel(x))
 			}
@@ -864,7 +1046,7 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 				if cell.Verdict == IsolationViolation {
 					if knownPorts && reverse.Verdict == IsolationViolation &&
 						(reverse.DecisiveRuleID != cell.DecisiveRuleID || reverse.DecisiveRuleName != cell.DecisiveRuleName) {
-						g.recordPermit(&reverse, a.ref.SwitchMAC, to, from, fixSockets)
+						g.recordPermit(&reverse, a.ref.SwitchMAC, to, from, fixSockets, limit)
 					}
 				} else if reverse.Verdict == IsolationViolation || reverse.Verdict == IsolationUnknown {
 					cell, from, to = reverse, to, from
@@ -878,24 +1060,19 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 			}
 			if cell.Verdict == IsolationViolation {
 				permitted = true
-				g.recordPermit(&cell, a.ref.SwitchMAC, from, to, fixSockets)
+				g.recordPermit(&cell, a.ref.SwitchMAC, from, to, fixSockets, limit)
 			}
 			record(cell)
 		}
 		if permitted {
 			g.permitted++
-			g.requiresACL = g.requiresACL || requiresACL
 			for _, x := range endpoints {
 				if x.client.MAC != "" {
 					g.clients[x.client.MAC] = true
 				}
 			}
 			for _, x := range fixPorts {
-				if wiredCount[x.ref] > 1 {
-					g.ports[x.ref] = o.ports[x.ref].Name
-				} else {
-					g.ports[x.ref] = x.label
-				}
+				g.ports[x.ref] = x.label
 			}
 		}
 	}
@@ -978,13 +1155,13 @@ evalPairs:
 	var details []string
 	for _, g := range gaps {
 		if g.permitted > 0 {
-			f, detail := g.finding(snap, n)
+			f, detail := g.finding(o, n)
 			findings = append(findings, f)
 			details = append(details, detail)
 		}
 	}
 	if len(downstream) > 0 {
-		details = append(details, "Downstream peer isolation is unverified on "+peerPortList(snap, downstream, nil, 2)+".")
+		details = append(details, "Downstream peer isolation is unverified on "+o.peerPortList(downstream, nil, 2)+".")
 	}
 	if len(coverage) > 0 {
 		details = append(details, "Unverified peer evidence ("+peerList(slices.Sorted(maps.Keys(coverage)), 2, "coverage gaps")+").")

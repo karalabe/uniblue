@@ -118,7 +118,7 @@ func (a *anomalyTracker) Seed(snap *unifi.Snapshot, ports map[string]portLiveSta
 			a.lastVPNKeys = indexVPNConnections(snap.Health.VPNConnections)
 		}
 	}
-	if snap.SecuritySettings != nil {
+	if snap.SecuritySettings != nil && !snap.SecuritySettings.GlobalSwitchSettingsUnknown {
 		a.lastSettingsSig = settingsOnlySignature(snap.SecuritySettings)
 	}
 	// Likewise, avoid seeding an empty WLAN config signature after a known WLAN
@@ -508,7 +508,7 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 	// only comparing each feed when it was actually retrieved cleanly so a
 	// transient fetch failure never fires false config_drift alerts.
 	driftDetected := false
-	settingsAvail := snap.SecuritySettings != nil && (snap.Visibility == nil || snap.Visibility.SettingsAvailable)
+	settingsAvail := snap.SecuritySettings != nil && !snap.SecuritySettings.GlobalSwitchSettingsUnknown && (snap.Visibility == nil || snap.Visibility.SettingsAvailable)
 	if settingsAvail {
 		sig := settingsOnlySignature(snap.SecuritySettings)
 		if a.lastSettingsSig != "" && sig != a.lastSettingsSig {
@@ -585,10 +585,13 @@ func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 	if s == nil {
 		return ""
 	}
-	return fmt.Sprintf("sec:%v|%v|%d|%v|%v|%s|%v|%s|%v",
+	// The controller collector sorts network IDs, excluded MACs, and both
+	// sides of the directed L3 rules before publishing the settings.
+	return fmt.Sprintf("sec:%v|%v|%d|%v|%v|%s|%v|%s|%v|%q|%q|%q",
 		s.SSHEnabled, s.SSHPasswordAuth, s.SSHKeyCount,
 		s.UPnPEnabled, s.UPnPNATPMPEnabled, s.IPSMode,
-		s.HoneypotEnabled, s.DoHState, s.TeleportEnabled)
+		s.HoneypotEnabled, s.DoHState, s.TeleportEnabled,
+		s.DeviceIsolationNetworkIDs, s.SwitchACLExclusions, s.L3Isolation)
 }
 
 // wlansOnlySignature computes a sorted, deterministic digest string over the

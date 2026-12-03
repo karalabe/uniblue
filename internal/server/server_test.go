@@ -1513,6 +1513,16 @@ const sw = {id: "device:switch", label: "Switch", kind: "device", side: "inside"
 const port = {id: "port:2", kind: "port", device_id: sw.id, port_idx: 2, port_zone: "external_uplink", port_state: "active", speed: 10, state: "exposed"};
 const vm = {entities: {[sw.id]: sw, [port.id]: port}};
 const row = {device_id: sw.id, name: sw.label, port_ids: [port.id]};
+state = {view: vm}; drawerStack = [sw.id];
+const originalCard = renderHWCard(vm, row);
+for (const [support, label] of [["unsupported", "Not supported by hardware"], ["excluded", "Excluded from Global Switch Settings"], ["supported", "Supported"], ["", ""]]) {
+  sw.switch_acl_support = support;
+  renderDrawer();
+  const body = document.getElementById("drawer-body").innerHTML;
+  assert.equal(body.includes('<div class="k">Device Isolation (ACL)</div>'), Boolean(support));
+  if (label) assert.ok(body.includes('<div class="kv" style="grid-column:1 / -1"><div class="k">Device Isolation (ACL)</div><div class="v">' + label + '</div></div>'));
+  assert.equal(renderHWCard(vm, row), originalCard);
+}
 assert.equal(plainSummaryForEntity(vm, port), "This socket is on an indoor switch and feeds a cable running outside your house. An unidentified device is linked (10M).");
 assert.match(renderHWCard(vm, row), /#2 \(active link\)/);
 assert.match(drawerOverrideSection(vm, port), /Where does this socket or cable run\?/);

@@ -536,6 +536,19 @@ type Device struct {
 	// Upgradable reports whether the controller knows of a newer firmware release.
 	Upgradable bool `json:"upgradable"`
 
+	// SupportsGlobalACLs reports hardware support for the built-in switch ACLs.
+	// A nil value means the controller omitted switch capabilities.
+	SupportsGlobalACLs *bool `json:"supports_global_acls,omitempty"`
+
+	// SupportsCustomMACACLs reports hardware support for custom MAC ACLs when known.
+	SupportsCustomMACACLs *bool `json:"supports_custom_mac_acls,omitempty"`
+
+	// SupportsCustomIPACLs reports hardware support for custom IPv4 and IPv6 ACLs when known.
+	SupportsCustomIPACLs *bool `json:"supports_custom_ip_acls,omitempty"`
+
+	// SupportsL3Routing reports hardware support for routed interfaces when known.
+	SupportsL3Routing *bool `json:"supports_l3_routing,omitempty"`
+
 	// UplinkMAC is the parent UniFi device MAC discovered via LLDP, if any.
 	UplinkMAC string `json:"uplink_mac,omitempty"`
 
@@ -785,9 +798,27 @@ type RogueAP struct {
 	LastSeen int64 `json:"last_seen,omitempty"`
 }
 
-// SiteSecuritySettings summarizes non-secret controller/gateway security posture
-// parsed from /rest/setting (mgmt, usg, ips, doh, teleport).
+// L3IsolationRule describes the directed IPv4 block between switch-routed networks.
+type L3IsolationRule struct {
+	// SourceNetworkID identifies the network originating the isolated traffic.
+	SourceNetworkID string `json:"source_network_id"`
+	// DestinationNetworkIDs lists the networks blocked from the source.
+	DestinationNetworkIDs []string `json:"destination_network_ids,omitempty"`
+}
+
+// SiteSecuritySettings summarizes non-secret controller, gateway and switch
+// security settings collected from /rest/setting.
 type SiteSecuritySettings struct {
+	// GlobalSwitchSettingsUnknown marks an unreadable global_switch row so a
+	// supplement or a later settings outage cannot turn it into verified coverage.
+	GlobalSwitchSettingsUnknown bool `json:"global_switch_settings_unknown,omitempty"`
+	// DeviceIsolationNetworkIDs lists networks with built-in switch peer isolation.
+	DeviceIsolationNetworkIDs []string `json:"device_isolation_network_ids,omitempty"`
+	// SwitchACLExclusions lists the canonical MACs excluded from Global Switch Settings.
+	SwitchACLExclusions []string `json:"switch_acl_exclusions,omitempty"`
+	// L3Isolation lists the configured network isolation rules in source network order.
+	L3Isolation []L3IsolationRule `json:"l3_isolation,omitempty"`
+
 	// SSHEnabled reports whether UniFi Device SSH is enabled site-wide.
 	SSHEnabled bool `json:"ssh_enabled"`
 
@@ -826,6 +857,20 @@ type SiteSecuritySettings struct {
 
 	// TeleportEnabled reports whether UniFi Teleport remote-access VPN is enabled.
 	TeleportEnabled bool `json:"teleport_enabled"`
+}
+
+// HasDeviceIsolation reports whether the built-in peer ACL is enabled for a network.
+func (s *SiteSecuritySettings) HasDeviceIsolation(networkID string) bool {
+	return s != nil && networkID != "" && slices.Contains(s.DeviceIsolationNetworkIDs, networkID)
+}
+
+// ExcludesSwitch reports whether Global Switch Settings exempt this device.
+func (s *SiteSecuritySettings) ExcludesSwitch(mac string) bool {
+	if s == nil || len(s.SwitchACLExclusions) == 0 {
+		return false
+	}
+	mac = canonicalMAC(strings.TrimSpace(mac))
+	return mac != "" && slices.Contains(s.SwitchACLExclusions, mac)
 }
 
 // VPNConnection describes one currently active remote-access VPN session.
@@ -1512,6 +1557,8 @@ type rawClient struct {
 
 // rawDevice maps the wire fields returned by /api/s/<site>/stat/device.
 type rawDevice struct {
+	// SwitchCaps is absent when the controller omits hardware capacity information.
+	SwitchCaps *rawSwitchCaps `json:"switch_caps"`
 	// ID is the local inventory identifier.
 	ID string `json:"_id"`
 	// ExternalID is the integration inventory identifier.
@@ -1537,6 +1584,34 @@ type rawDevice struct {
 	} `json:"vap_table"`
 	// NetworkTable reports the prefixes currently installed on gateway interfaces.
 	NetworkTable []rawNetworkTableEntry `json:"network_table"`
+}
+
+// rawSwitchCaps records the switch hardware limits advertised by the controller.
+type rawSwitchCaps struct {
+	// MaxGlobalACLs counts available built-in ACL entries.
+	MaxGlobalACLs flexInt `json:"max_global_acls"`
+	// MaxCustomMACACLs counts available custom MAC ACL entries.
+	MaxCustomMACACLs flexInt `json:"max_custom_mac_acls"`
+	// MaxCustomIPACLs counts available custom IP ACL entries.
+	MaxCustomIPACLs flexInt `json:"max_custom_ip_acls"`
+	// MaxL3Intf counts available routed interfaces.
+	MaxL3Intf flexInt `json:"max_l3_intf"`
+}
+
+// flexInt accepts integer limits from firmware that also reports them as strings.
+type flexInt int
+
+// UnmarshalJSON treats unrecognized limits as zero so one optional capability
+// cannot invalidate the device inventory or imply hardware support.
+func (v *flexInt) UnmarshalJSON(raw []byte) error {
+	var value flexString
+	_ = value.UnmarshalJSON(raw)
+	n, err := strconv.Atoi(strings.TrimSpace(string(value)))
+	if err != nil {
+		n = 0
+	}
+	*v = flexInt(n)
+	return nil
 }
 
 // rawNetworkTableEntry identifies a network in the gateway's live interface inventory.

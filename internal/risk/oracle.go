@@ -36,6 +36,7 @@ type Oracle struct {
 	sortedACLs          []unifi.SwitchACL
 	serviceSourcePorts  []int
 	netByID, netByName  map[string]unifi.Network
+	devicesByMAC        map[string]*unifi.Device
 	clientsByMAC        map[string]unifi.Client
 	clientsByIP         map[string][]unifi.Client
 	ports               map[checks.SwitchPortRef]unifi.SwitchPort
@@ -113,6 +114,21 @@ func newPolicyOracle(snap *unifi.Snapshot) *Oracle {
 		snap = &unifi.Snapshot{}
 	}
 	o := &Oracle{snap: snap, sortedACLs: orderedSwitchACLs(snap.SwitchACLs)}
+	// Work on private scope slices so normalization never modifies the snapshot.
+	for i := range o.sortedACLs {
+		scope := slices.Clone(o.sortedACLs[i].DeviceMACs)
+		for j := range scope {
+			scope[j] = config.CanonicalMAC(scope[j])
+		}
+		o.sortedACLs[i].DeviceMACs = scope
+	}
+	o.devicesByMAC = make(map[string]*unifi.Device, len(snap.Devices))
+	for i := range snap.Devices {
+		d := &snap.Devices[i]
+		if mac := config.CanonicalMAC(d.MAC); mac != "" {
+			o.devicesByMAC[mac] = d
+		}
+	}
 	o.gwName, o.gwMAC, o.gwIP = findGatewayIdentity(snap)
 	o.sortedPolicies = orderedFirewallPolicies(snap.FirewallPolicies)
 	// Missing policy telemetry cannot establish a default deny.
@@ -248,7 +264,10 @@ func (o *Oracle) AllowsApprovedEgress(n unifi.Network, ap config.ApprovedPath) b
 	if !strings.EqualFold(ap.DestZone, "External") && !strings.EqualFold(ap.DestZone, "Internet") {
 		return false
 	}
-	for _, fam := range o.Families(unifi.Client{NetworkID: n.ID, NetworkName: n.Name}) {
+	for _, fam := range []string{"ipv4", "ipv6"} {
+		if fam == "ipv6" && !siteHasIPv6Context(o.snap, n, n, unifi.Client{}, false) {
+			continue
+		}
 		if approvalScope(ap, n.ZoneName, n.Name, "External", "Internet", ap.Transport, fam) &&
 			o.internetEgress(n, peerEndpoints{}, fam, &ap).Verdict == IsolationViolation {
 			return true
@@ -1156,13 +1175,25 @@ type peerAttachment struct {
 
 // portRef canonicalizes a switch MAC and port index for lookup maps.
 func portRef(mac string, idx int) checks.SwitchPortRef {
-	return checks.SwitchPortRef{SwitchMAC: strings.ToLower(strings.TrimSpace(mac)), PortIdx: idx}
+	return checks.SwitchPortRef{SwitchMAC: config.CanonicalMAC(mac), PortIdx: idx}
+}
+
+// deviceNameByMAC keeps the switch identifiable when inventory omits a friendly name.
+func (o *Oracle) deviceNameByMAC(mac string) string {
+	d := o.devicesByMAC[mac]
+	if d == nil {
+		d = o.devicesByMAC[config.CanonicalMAC(mac)]
+	}
+	if d != nil {
+		return firstNonEmptyStr(d.Name, d.Model, d.MAC)
+	}
+	return mac
 }
 
 // peerLabel includes the attachment to distinguish clients with the same name.
 func (o *Oracle) peerLabel(x peerAttachment) string {
 	if x.ref.SwitchMAC != "" && x.ref.PortIdx > 0 {
-		return fmt.Sprintf("%s (%s port %d)", peerLabel(x.label), peerLabel(deviceNameByMAC(o.snap, x.ref.SwitchMAC)), x.ref.PortIdx)
+		return fmt.Sprintf("%s (%s port %d)", peerLabel(x.label), peerLabel(o.deviceNameByMAC(x.ref.SwitchMAC)), x.ref.PortIdx)
 	}
 	return peerLabel(x.label)
 }
@@ -1262,7 +1293,7 @@ func (o *Oracle) peerACL(n unifi.Network, peers peerEndpoints, sw, fam, proto st
 	} else {
 		cell = fabric.firstServicePath(n, n, zone, zone, peers, proto, port, fam)
 	}
-	cell.Enforcer = deviceNameByMAC(o.snap, sw) + " (switch ACL)"
+	cell.Enforcer = o.deviceNameByMAC(sw) + " (switch ACL)"
 	return cell
 }
 
@@ -1314,7 +1345,7 @@ func routingOwners(src, dst unifi.Network, srcZone, dstZone string) routingPath 
 		if src.RouterUnresolved {
 			return nil
 		}
-		if a := strings.TrimSpace(src.RouterDeviceMAC); a != "" {
+		if a := config.CanonicalMAC(src.RouterDeviceMAC); a != "" {
 			return routingPath{a, gatewayOwner}
 		}
 		return routingPath{gatewayOwner}
@@ -1325,7 +1356,7 @@ func routingOwners(src, dst unifi.Network, srcZone, dstZone string) routingPath 
 	if src.RouterUnresolved || dst.RouterUnresolved {
 		return nil
 	}
-	a, b := strings.TrimSpace(src.RouterDeviceMAC), strings.TrimSpace(dst.RouterDeviceMAC)
+	a, b := config.CanonicalMAC(src.RouterDeviceMAC), config.CanonicalMAC(dst.RouterDeviceMAC)
 	switch {
 	case strings.EqualFold(a, b):
 		return routingPath{a}
@@ -1340,10 +1371,10 @@ func routingOwners(src, dst unifi.Network, srcZone, dstZone string) routingPath 
 	}
 }
 
-// includesACL reports whether a switch on the path is in the rule's device scope.
-func (path routingPath) includesACL(deviceMACs []string) bool {
+// pathEnforcesACL limits packet partitions to ACLs a switch on the path can enforce.
+func (o *Oracle) pathEnforcesACL(path routingPath, acl *unifi.SwitchACL) bool {
 	for _, mac := range path {
-		if mac != gatewayOwner && (len(deviceMACs) == 0 || containsFold(deviceMACs, mac)) {
+		if mac != gatewayOwner && o.switchEnforcesACL(mac, acl) {
 			return true
 		}
 	}
@@ -1419,7 +1450,7 @@ func (o *Oracle) routedCell(srcNet, dstNet unifi.Network, q pathQuery, destHost,
 // enforcerCell attributes a packet decision and its evidence to one routing owner.
 func (o *Oracle) enforcerCell(cell IsolationCell, owner string, q pathQuery) IsolationCell {
 	if owner != "" {
-		name := deviceNameByMAC(o.snap, owner)
+		name := o.deviceNameByMAC(owner)
 		cell.PathKind, cell.Enforcer = "switch-routed", name+" (L3 Switch ACL)"
 		cell.EnforcerMACs = enforcerMACs(owner)
 		if o.bypass(&cell, owner) {
@@ -1429,7 +1460,7 @@ func (o *Oracle) enforcerCell(cell IsolationCell, owner string, q pathQuery) Iso
 			applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: fmt.Sprintf("Switch ACL unavailable for L3 switch %s (%s).", name, o.switchACLReason)})
 			cell.RecommendedFix = fmt.Sprintf("Collect switch ACL configuration from %s to verify effective isolation.", name)
 		} else {
-			applyDecisionToCell(&cell, evaluateSwitchACLs(o.sortedACLs, owner, q))
+			applyDecisionToCell(&cell, o.evaluateSwitchACLs(owner, q))
 		}
 		return cell
 	}
@@ -1498,8 +1529,9 @@ func (o *Oracle) sourceRepresentatives(srcNet, dstNet unifi.Network, q pathQuery
 			collectEndpoint(pol.Source)
 		}
 	}
-	for _, acl := range o.sortedACLs {
-		if o.switchACLStatus == "complete" && acl.Enabled && matchesIPFamily(acl.IPVersion, q.ipFamily) && path.includesACL(acl.DeviceMACs) {
+	for i := range o.sortedACLs {
+		acl := &o.sortedACLs[i]
+		if o.switchACLStatus == "complete" && acl.Enabled && matchesIPFamily(acl.IPVersion, q.ipFamily) && o.pathEnforcesACL(path, acl) {
 			collectEndpoint(acl.Source)
 		}
 	}
