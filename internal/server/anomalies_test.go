@@ -385,3 +385,26 @@ func TestEvaluateIoTUploadSpikesIPv6OnlyClient(t *testing.T) {
 		t.Fatalf("expected IPv6 address in spike summary, got %q", evs[0].Summary)
 	}
 }
+
+// TestWirelessConfigurationDrift keeps WPA and VLAN changes visible while
+// tolerating a missing optional AP group membership feed.
+func TestWirelessConfigurationDrift(t *testing.T) {
+	w := unifi.WLANConfig{ID: "w", Enabled: true, Name: "Shared", NetworkID: "office", Security: "wpapsk", WPAEnc: "ccmp",
+		PPSKEnabled: true, PPSKNetworkIDs: []string{"iot"}, APGroupIDs: []string{"group"}, BroadcastAPMACs: []string{"02:00:00:00:00:01"}}
+	base := wlansOnlySignature([]unifi.WLANConfig{w})
+	for _, change := range []func(*unifi.WLANConfig){
+		func(w *unifi.WLANConfig) { w.WPAEnc = "tkip" },
+		func(w *unifi.WLANConfig) { w.PPSKNetworkIDs = []string{"guest"} },
+		func(w *unifi.WLANConfig) { w.APGroupIDs = []string{"other"} },
+	} {
+		changed := w
+		change(&changed)
+		if wlansOnlySignature([]unifi.WLANConfig{changed}) == base {
+			t.Error("configuration change went undetected")
+		}
+	}
+	w.BroadcastAPMACs = nil
+	if wlansOnlySignature([]unifi.WLANConfig{w}) != base {
+		t.Error("missing optional AP groups triggered drift")
+	}
+}

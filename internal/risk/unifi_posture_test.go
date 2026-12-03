@@ -309,3 +309,95 @@ func TestGlobalSwitchPortPosture(t *testing.T) {
 		}
 	}
 }
+
+// TestWiFiEncryptionPosture checks findings and notes on primary and PPSK
+// networks, including owner-defined tiers identified by VLAN tag.
+func TestWiFiEncryptionPosture(t *testing.T) {
+	for _, tc := range []struct {
+		name, security, mode, cipher              string
+		ppsk, modern, transition, disabled, guest bool
+		evidence, network                         string
+		finding, note                             string
+		severity                                  checks.Severity
+	}{
+		{name: "open", security: "open", finding: "UB-UNIFI-WIFI-OPEN", severity: checks.SeverityCritical},
+		{name: "WEP", security: "wep", finding: "UB-UNIFI-WIFI-OPEN", severity: checks.SeverityCritical},
+		{name: "trusted OWE", security: "owe", ppsk: true, finding: "UB-UNIFI-WIFI-OPEN", evidence: "without credentials", network: "Office", severity: checks.SeverityHigh},
+		{name: "isolated OWE", security: "owe", finding: "UB-UNIFI-WIFI-OPEN", evidence: "without credentials", network: "Sensors", severity: checks.SeverityMedium},
+		{name: "guest OWE", security: "owe", guest: true},
+		{name: "OWE fallback", security: "owe_transition", ppsk: true, finding: "UB-UNIFI-WIFI-OPEN", evidence: "unencrypted open fallback", network: "Office", severity: checks.SeverityCritical},
+		{name: "guest OWE fallback", guest: true, security: "owe_transition", finding: "UB-UNIFI-WIFI-OPEN", evidence: "unencrypted open fallback", network: "Sensors", severity: checks.SeverityHigh},
+		{name: "unknown mode", security: "undocumented", note: "encryption mode could not be determined", severity: checks.SeverityInfo},
+		{name: "trusted WPA1", security: "wpapsk", mode: "wpa1", ppsk: true, finding: "UB-UNIFI-WIFI-WEAK-CIPHER", severity: checks.SeverityHigh},
+		{name: "isolated TKIP", security: "wpapsk", mode: "wpa2", cipher: "tkip", finding: "UB-UNIFI-WIFI-WEAK-CIPHER", severity: checks.SeverityMedium},
+		{name: "auto cipher", security: "wpaeap", cipher: "auto", finding: "UB-UNIFI-WIFI-WEAK-CIPHER", severity: checks.SeverityMedium},
+		{name: "disabled", security: "open", disabled: true},
+		{name: "WPA2 personal", security: "wpapsk", note: "WPA2-only"},
+		{name: "WPA2 enterprise", security: "wpaeap", note: "WPA2-only"},
+		{name: "WPA3 only", security: "wpapsk", modern: true},
+		{name: "WPA3 transition", security: "wpaeap", modern: true, transition: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := unifi.WLANConfig{ID: "w", Name: "Shared", NetworkID: "iot", PPSKEnabled: tc.ppsk, PPSKNetworkIDs: []string{"office"},
+				Enabled: !tc.disabled, IsGuest: tc.guest, L2Isolation: true, Security: tc.security, WPAMode: tc.mode, WPAEnc: tc.cipher, WPA3Support: tc.modern, WPA3Transition: tc.transition}
+			s := &unifi.Snapshot{WLANs: []unifi.WLANConfig{w}, Networks: []unifi.Network{{ID: "iot", Name: "Sensors", VLAN: "20"}, {ID: "office", Name: "Office", VLAN: "10"}}}
+			_, fs, notes := AnalyzeUniFiPosture(s, map[string]struct{}{"10": {}}, map[string]struct{}{"20": {}})
+			if tc.finding == "" {
+				if len(fs) != 0 {
+					t.Fatalf("unexpected findings: %+v", fs)
+				}
+			} else if len(fs) != 1 || fs[0].CheckID != tc.finding || fs[0].BaseSeverity != tc.severity || fs[0].Property != "wlan:w" || fs[0].EffectiveSeverity != tc.severity || !strings.Contains(fs[0].Evidence, tc.evidence) || tc.network != "" && fs[0].Client.NetworkName != tc.network {
+				t.Fatalf("wrong wireless findings: %+v", fs)
+			}
+			found := false
+			for _, note := range notes {
+				if !strings.Contains(note.Title, w.Name) {
+					continue
+				}
+				if tc.note != "" && strings.Contains(note.Title, tc.note) && note.Severity == tc.severity {
+					found = true
+					continue
+				}
+				if tc.finding == "" {
+					t.Errorf("unexpected WLAN note: %+v", note)
+				}
+			}
+			if tc.note != "" && !found {
+				t.Errorf("missing %q note: %+v", tc.note, notes)
+			}
+		})
+	}
+}
+
+// TestPPSKPlacement distinguishes guest policy from an SSID name shared by multiple VLANs.
+func TestPPSKPlacement(t *testing.T) {
+	w := unifi.WLANConfig{ID: "w", Name: "IoT", NetworkName: "Office", Enabled: true, PPSKEnabled: true, PPSKNetworkNames: []string{"Sensors"}, Security: "wpapsk"}
+	for _, guest := range []bool{false, true} {
+		w.IsGuest = guest
+		_, fs, _ := AnalyzeUniFiPosture(&unifi.Snapshot{WLANs: []unifi.WLANConfig{w}}, map[string]struct{}{"office": {}}, map[string]struct{}{"sensors": {}})
+		var placement, isolation bool
+		for _, f := range fs {
+			switch f.CheckID {
+			case "UB-UNIFI-WIFI-IOT-ON-TRUSTED":
+				placement = f.Client.NetworkName == "Office"
+			case "UB-UNIFI-WIFI-NO-L2-ISOLATION":
+				isolation = f.Client.NetworkName == "Sensors" && strings.Contains(f.Remediation.Summary, "dedicated isolated SSID")
+			}
+		}
+		if placement != guest || !isolation {
+			t.Fatalf("guest=%v: %+v", guest, fs)
+		}
+	}
+	w.PPSKNetworkNames = nil
+	w.PPSKNetworksUnknown = true
+	for _, enabled := range []bool{true, false} {
+		w.Enabled = enabled
+		_, _, notes := AnalyzeUniFiPosture(&unifi.Snapshot{WLANs: []unifi.WLANConfig{w}}, nil, nil)
+		found := slices.ContainsFunc(notes, func(n PostureNote) bool {
+			return n.Severity == checks.SeverityInfo && strings.Contains(n.Title, "PPSK VLAN assignments") && strings.Contains(n.Title, w.Name)
+		})
+		if found != enabled {
+			t.Fatalf("enabled=%v: %+v", enabled, notes)
+		}
+	}
+}

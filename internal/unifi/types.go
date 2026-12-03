@@ -565,6 +565,11 @@ type Device struct {
 	// BSSIDs holds the exact wireless radio BSSIDs advertised by this UniFi AP
 	// (extracted from stat/device vap_table) for exact evil-twin matching.
 	BSSIDs []string `json:"bssids,omitempty"`
+
+	// BroadcastSSIDs lists active client-facing SSIDs. Nil means broadcast names were unavailable.
+	BroadcastSSIDs []string `json:"broadcast_ssids,omitzero"`
+	// BroadcastWLANIDs identifies the WLAN configurations behind those SSIDs.
+	BroadcastWLANIDs []string `json:"broadcast_wlan_ids,omitempty"`
 }
 
 // SwitchPort describes one physical Ethernet or SFP port on a UniFi switch,
@@ -591,6 +596,8 @@ type SwitchPort struct {
 
 	// Speed is the negotiated link rate in Mbps (0 when link is down).
 	Speed int `json:"speed"`
+	// MaxSpeedMbps is the rated port speed when the controller reports it.
+	MaxSpeedMbps int `json:"max_speed_mbps,omitempty"`
 
 	// Media is the physical port type (e.g., "GE", "2.5GE", "SFP", "SFP+").
 	Media string `json:"media,omitempty"`
@@ -868,6 +875,120 @@ type WLANConfig struct {
 
 	// NetworkName is the resolved human-readable VLAN/network name for this SSID.
 	NetworkName string `json:"network_name,omitempty"`
+	// WPAEnc identifies the ciphers allowed by the WLAN.
+	WPAEnc string `json:"wpa_enc,omitempty"`
+	// WPA3Transition allows WPA2 clients to join a WPA3-capable SSID.
+	WPA3Transition bool `json:"wpa3_transition,omitempty"`
+	// WPA3Enhanced192 enables the 192-bit WPA3 Enterprise security mode.
+	WPA3Enhanced192 bool `json:"wpa3_enhanced_192,omitempty"`
+	// OWE indicates opportunistic per-client encryption on an open SSID.
+	OWE bool `json:"owe,omitempty"`
+	// PPSKEnabled allows individual pre-shared keys to select different VLANs.
+	PPSKEnabled bool `json:"ppsk_enabled,omitempty"`
+	// PPSKNetworksUnknown indicates the controller omitted per-key VLAN assignments.
+	PPSKNetworksUnknown bool `json:"ppsk_networks_unknown,omitempty"`
+	// PPSKNetworkIDs lists the network IDs assigned through private keys.
+	PPSKNetworkIDs []string `json:"ppsk_network_ids,omitempty"`
+	// PPSKNetworkNames lists the resolved names of networks assigned through private keys.
+	PPSKNetworkNames []string `json:"ppsk_network_names,omitempty"`
+	// APGroupIDs identifies the configured groups of broadcasting APs.
+	APGroupIDs []string `json:"ap_group_ids,omitempty"`
+	// APGroupMode selects all APs or a custom set of AP groups.
+	APGroupMode string `json:"ap_group_mode,omitempty"`
+	// BroadcastAPMACs lists the APs in a resolved custom scope. Nil allows any AP when the WLAN is unscoped or group membership is unknown.
+	BroadcastAPMACs []string `json:"broadcast_ap_macs,omitzero"`
+}
+
+// ServesNetwork reports whether the primary assignment or an enabled PPSK maps to the network.
+func (w WLANConfig) ServesNetwork(netID, netName string) bool {
+	if (Network{ID: w.NetworkID, Name: w.NetworkName}).MatchesIdentity(netID, netName) {
+		return true
+	}
+	if !w.PPSKEnabled {
+		return false
+	}
+	if netID != "" && len(w.PPSKNetworkIDs) > 0 {
+		return slices.Contains(w.PPSKNetworkIDs, netID)
+	}
+	return netName != "" && slices.ContainsFunc(w.PPSKNetworkNames, func(name string) bool { return strings.EqualFold(name, netName) })
+}
+
+// AllNetworkNames returns the distinct resolved network names served by this WLAN.
+func (w WLANConfig) AllNetworkNames() []string {
+	names := []string{w.NetworkName}
+	if w.PPSKEnabled {
+		names = append(names, w.PPSKNetworkNames...)
+	}
+	return sortedNonempty(names)
+}
+
+// sortedNonempty canonicalizes a collected list in place for stable snapshots.
+func sortedNonempty(values []string) []string {
+	slices.Sort(values)
+	return slices.Compact(slices.DeleteFunc(values, func(s string) bool { return s == "" }))
+}
+
+// MayBroadcastOn reports whether radio or AP group evidence includes the AP.
+// Without either source of scope, the AP remains a possible attachment.
+func (w WLANConfig) MayBroadcastOn(d Device, wlans []WLANConfig) bool {
+	if w.ID != "" && slices.Contains(d.BroadcastWLANIDs, w.ID) {
+		return true
+	}
+	if d.BroadcastSSIDs != nil || len(d.BroadcastWLANIDs) > 0 {
+		if !slices.Contains(d.BroadcastSSIDs, w.Name) {
+			return false
+		}
+		// Different WLANs can reuse an SSID on disjoint APs. Prefer a known
+		// radio ID over the name, but allow name matches across API namespaces.
+		if w.ID != "" && slices.ContainsFunc(wlans, func(other WLANConfig) bool {
+			return other.Name == w.Name && other.ID != "" && slices.Contains(d.BroadcastWLANIDs, other.ID)
+		}) {
+			return false
+		}
+		if !slices.ContainsFunc(wlans, func(other WLANConfig) bool { return other.Name == w.Name && other.ID != w.ID }) {
+			return true
+		}
+		// A radio name alone cannot distinguish WLANs that reuse it. Their AP
+		// groups may still resolve which configuration applies on this AP.
+	}
+	if w.BroadcastAPMACs != nil {
+		return slices.Contains(w.BroadcastAPMACs, canonicalMAC(d.MAC))
+	}
+	return true
+}
+
+// EffectiveSecurityClass identifies the weakest configured Wi-Fi mode a client can use.
+func (w WLANConfig) EffectiveSecurityClass() string {
+	sec, mode := strings.ToLower(w.Security), strings.ToLower(w.WPAMode)
+	switch {
+	case w.OWE || sec == "owe" || sec == "owe_transition" || mode == "owe":
+		return "owe"
+	case sec == "open" || sec == "wep":
+		return sec
+	case mode == "wpa1" || mode == "auto":
+		return "wpa1"
+	}
+	var auth string
+	switch sec {
+	case "wpapsk":
+		auth = "psk"
+	case "wpaeap":
+		auth = "eap"
+	}
+	// WPA3-only associations require AES even when a migrated WLAN retains an old WPA2 cipher setting.
+	wpa3 := mode == "wpa3" || w.WPA3Support || w.WPA3Enhanced192 && auth == "eap"
+	switch {
+	case auth != "" && wpa3 && !w.WPA3Transition:
+		return "wpa3-" + auth
+	case strings.EqualFold(w.WPAEnc, "tkip") || strings.EqualFold(w.WPAEnc, "auto"):
+		return "wpa2-tkip"
+	case auth == "":
+		return "unknown"
+	case wpa3:
+		return "wpa2-wpa3-" + auth
+	default:
+		return "wpa2-" + auth
+	}
 }
 
 // RogueAP represents a neighboring or foreign wireless BSSID observed by UniFi APs.
@@ -1711,6 +1832,14 @@ type rawDevice struct {
 	PortOverrides []rawPort `json:"port_overrides"`
 	VAPTable      []struct {
 		BSSID string `json:"bssid"`
+		// ESSID identifies the broadcast name. Older BSSID-only rows omit it.
+		ESSID *string `json:"essid"`
+		// WLANConfID identifies the configured WLAN even when names are reused.
+		WLANConfID string `json:"wlanconf_id"`
+		// Up is absent on older controllers.
+		Up *bool `json:"up"`
+		// Usage distinguishes client-facing radios from wireless uplinks.
+		Usage string `json:"usage"`
 	} `json:"vap_table"`
 	// NetworkTable reports the prefixes currently installed on gateway interfaces.
 	NetworkTable []rawNetworkTableEntry `json:"network_table"`
@@ -1998,6 +2127,103 @@ type integrationDevice struct {
 	State             string `json:"state"`
 	FirmwareVersion   string `json:"firmwareVersion"`
 	FirmwareUpdatable bool   `json:"firmwareUpdatable"`
+}
+
+// wifiNetworkRef identifies either a specific VLAN or the site's native network.
+type wifiNetworkRef struct {
+	// Type distinguishes SPECIFIC and NATIVE references.
+	Type string `json:"type"`
+	// NetworkID identifies a specific network.
+	NetworkID string `json:"networkId"`
+}
+
+// UnmarshalJSON accepts both the typed network reference and older string IDs.
+func (ref *wifiNetworkRef) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		var id string
+		if err := json.Unmarshal(data, &id); err != nil {
+			return err
+		}
+		*ref = wifiNetworkRef{Type: "SPECIFIC", NetworkID: id}
+		return nil
+	}
+	type object wifiNetworkRef
+	var decoded object
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*ref = wifiNetworkRef(decoded)
+	return nil
+}
+
+// integrationBroadcast contains only the inventory fields needed from Wi-Fi list and detail responses.
+type integrationBroadcast struct {
+	// ID is the Integration broadcast identifier.
+	ID string `json:"id"`
+	// Name is the advertised SSID.
+	Name string `json:"name"`
+	// Enabled distinguishes disabled broadcasts from incomplete responses.
+	Enabled *bool `json:"enabled"`
+	// ClientIsolationEnabled is available on broadcast details.
+	ClientIsolationEnabled *bool `json:"clientIsolationEnabled"`
+	// Network identifies a specific backing network or the native network.
+	Network wifiNetworkRef `json:"network"`
+	// BroadcastingDeviceFilter can scope the broadcast to individual adopted APs.
+	BroadcastingDeviceFilter struct {
+		// Type distinguishes device lists from tag-based filters.
+		Type string `json:"type"`
+		// DeviceIDs identifies the members of a DEVICES filter.
+		DeviceIDs []string `json:"deviceIds"`
+	} `json:"broadcastingDeviceFilter"`
+	// SecurityConfiguration decodes security metadata without key material.
+	SecurityConfiguration struct {
+		// Type identifies the WPA generation and authentication mechanism.
+		Type string `json:"type"`
+		// Encryption distinguishes Enhanced Open variants from plain open Wi-Fi.
+		Encryption string `json:"encryption"`
+		// PMFMode identifies the management frame protection policy.
+		PMFMode string `json:"pmfMode"`
+		// SecurityMode identifies the 192-bit Enterprise suite.
+		SecurityMode string `json:"securityMode"`
+		// PresharedKeysEnabled can identify private keys even if their assignments are hidden.
+		PresharedKeysEnabled bool `json:"presharedKeysEnabled"`
+		// PPSKNetworks lists per-key network assignments on the overview.
+		PPSKNetworks []wifiNetworkRef `json:"presharedKeyNetworkIds"`
+		// PresharedKeys decodes only network references from the detail response.
+		PresharedKeys []struct {
+			// Network selects the VLAN assigned to this key.
+			Network wifiNetworkRef `json:"network"`
+		} `json:"presharedKeys"`
+	} `json:"securityConfiguration"`
+	// HotspotConfiguration is present for captive portals and Passpoint broadcasts.
+	HotspotConfiguration *struct{} `json:"hotspotConfiguration"`
+}
+
+// integrationDeviceDetail provides physical links when legacy switch settings are unavailable.
+type integrationDeviceDetail struct {
+	// ID identifies the device that owns the interfaces.
+	ID string `json:"id"`
+	// Uplink identifies the parent through the Integration inventory.
+	Uplink struct {
+		// DeviceID refers to the upstream adopted device.
+		DeviceID string `json:"deviceId"`
+	} `json:"uplink"`
+	// Interfaces contains the reported physical ports.
+	Interfaces struct {
+		// Ports lists link telemetry for Ethernet and optical interfaces.
+		Ports []struct {
+			// Idx is the physical port number.
+			Idx int `json:"idx"`
+			// State is the current link state.
+			State string `json:"state"`
+			// MaxSpeedMbps is the rated speed of the interface.
+			MaxSpeedMbps int `json:"maxSpeedMbps"`
+			// SpeedMbps is the negotiated speed when supplied.
+			SpeedMbps int `json:"speedMbps"`
+			// Connector identifies the physical media.
+			Connector string `json:"connector"`
+		} `json:"ports"`
+	} `json:"interfaces"`
 }
 
 // integrationNetwork maps a network/VLAN entry returned by GET /integration/v1/sites/{id}/networks.

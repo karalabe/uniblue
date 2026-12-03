@@ -8,6 +8,7 @@ package blast
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -2867,4 +2868,176 @@ func TestOutdoorFallbackAndLAG(t *testing.T) {
 	}
 	s.SecuritySettings.Dot1XFallbackNetworkID = "missing"
 	action(t, run("external_uplink"), "act:verify:dot1x-fallback:"+sw+":2")
+}
+
+// TestWiFiEntryAssignments checks every seeded wireless position so a
+// secondary VLAN or an idle broadcasting AP cannot disappear from Blast.
+func TestWiFiEntryAssignments(t *testing.T) {
+	const live, group, observed, other = "02:00:00:00:00:a1", "02:00:00:00:00:a2", "02:00:00:00:00:a3", "02:00:00:00:00:a4"
+	shared := unifi.WLANConfig{ID: "w", Name: "Shared", Enabled: true, IsGuest: true, NetworkID: "a",
+		PPSKEnabled: true, PPSKNetworkIDs: []string{"b"}, BroadcastAPMACs: []string{group}}
+	s := &unifi.Snapshot{Networks: []unifi.Network{network("a"), network("b"), network("c")},
+		WLANs: []unifi.WLANConfig{shared, {Name: "Enhanced", Security: "owe", NetworkID: "c", Enabled: true, BroadcastAPMACs: []string{group}},
+			{Name: "Disabled", Security: "open", NetworkID: "c"}, {Name: "Staff", Security: "wpaeap", NetworkID: "c", Enabled: true}},
+		Devices: []unifi.Device{{Type: "uap", MAC: live, BroadcastWLANIDs: []string{"w"}},
+			{Type: "uap", MAC: group}, {Type: "uap", MAC: observed, BroadcastSSIDs: []string{"Other"}}, {Type: "uap", MAC: other, BroadcastSSIDs: []string{"Other"}}},
+		Clients: []unifi.Client{{APMAC: observed, ESSID: "Shared", NetworkID: "b"}, {APMAC: other, ESSID: "Shared", NetworkID: "c"}}}
+	positions := func() []string {
+		b := builder{Input: Input{Snapshot: s}, graph: &graph{ids: map[fact]int{}}, positions: map[risk.Position]fact{}}
+		b.entries()
+		var result []string
+		for p := range b.positions {
+			result = append(result, p.NetworkID+"/"+p.SSID+"/"+p.APMAC)
+		}
+		slices.Sort(result)
+		return result
+	}
+	want := []string{"a/Shared/" + live, "a/Shared/" + group, "a/Shared/" + observed, "b/Shared/" + live, "b/Shared/" + group, "b/Shared/" + observed, "c/Enhanced/" + group}
+	if got := positions(); !slices.Equal(got, want) {
+		t.Fatalf("Wi-Fi entry positions = %v, want %v", got, want)
+	}
+	s.Clients = nil
+	s.WLANs = s.WLANs[:1]
+	s.WLANs[0].BroadcastAPMACs = nil
+	s.WLANs[0].PPSKEnabled = false
+	s.Devices = []unifi.Device{{Type: "uap", MAC: live}, {Type: "uap", MAC: other}}
+	if got := positions(); !slices.Equal(got, []string{"a/Shared/" + live, "a/Shared/" + other}) {
+		t.Fatalf("unscoped APs = %v", got)
+	}
+	s.Devices = nil
+	if got := positions(); !slices.Equal(got, []string{"a/Shared/"}) {
+		t.Fatalf("unknown attachment = %v", got)
+	}
+}
+
+// TestWirelessProtection checks the confidentiality explanation for clients
+// using a secondary PPSK network and rejects unrelated WLANs of the same name.
+func TestWirelessProtection(t *testing.T) {
+	for _, tc := range []struct {
+		w    unifi.WLANConfig
+		want string
+	}{
+		{unifi.WLANConfig{Security: "owe"}, "opportunistically"},
+		{unifi.WLANConfig{Security: "owe_transition"}, "unencrypted fallback"},
+		{unifi.WLANConfig{Security: "open"}, "no wireless link encryption"},
+		{unifi.WLANConfig{Security: "wep"}, "WEP"},
+		{unifi.WLANConfig{Security: "wpapsk", WPAEnc: "tkip"}, "TKIP"},
+		{unifi.WLANConfig{Security: "wpapsk"}, "WPA2-PSK"},
+		{unifi.WLANConfig{Security: "wpapsk", WPA3Support: true}, "WPA3-SAE"},
+		{unifi.WLANConfig{Security: "wpapsk", WPA3Support: true, WPA3Transition: true}, "WPA2 fallback"},
+		{unifi.WLANConfig{Security: "wpaeap"}, "WPA2 Enterprise"},
+		{unifi.WLANConfig{Security: "wpaeap", WPA3Support: true, WPA3Transition: true}, "WPA2/WPA3 Enterprise"},
+		{unifi.WLANConfig{Security: "wpaeap", WPA3Enhanced192: true}, "WPA3 Enterprise"},
+	} {
+		w := tc.w
+		w.Enabled, w.NetworkID, w.Name, w.PPSKEnabled, w.PPSKNetworkIDs = true, "office", "Shared", true, []string{"sensors"}
+		wrong := unifi.WLANConfig{Name: "Shared", Enabled: true, Security: "open", NetworkID: "other"}
+		got := wirelessProtection([]unifi.WLANConfig{wrong, w}, unifi.Client{ESSID: "Shared", NetworkID: "sensors"})
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %s", w.EffectiveSecurityClass(), got)
+		}
+		if w.EffectiveSecurityClass() == "wpa2-psk" || w.EffectiveSecurityClass() == "wpa2-wpa3-psk" {
+			if !strings.Contains(got, "Each key has its own passphrase") || !strings.Contains(got, "Only clients sharing the same key") {
+				t.Error(got)
+			}
+			w.PPSKEnabled = false
+			plain := wirelessProtection([]unifi.WLANConfig{w}, unifi.Client{ESSID: w.Name, NetworkID: w.NetworkID})
+			if strings.Contains(plain, "private pre-shared keys") || !strings.Contains(plain, "shared passphrase") {
+				t.Error(plain)
+			}
+		}
+	}
+}
+
+// TestWiFiEntryCrossSSID checks the end-to-end remedy for a guest broadcast
+// that shares a secondary VLAN and AP with an isolated staff SSID.
+func TestWiFiEntryCrossSSID(t *testing.T) {
+	const ap = "02:00:00:00:00:0a"
+	cl := client("service", "192.0.2.10", "office")
+	cl.APMAC, cl.ESSID = ap, "Staff"
+	s := &unifi.Snapshot{Networks: []unifi.Network{network("guest"), network("office")}, Clients: []unifi.Client{cl},
+		Devices: []unifi.Device{{Type: "uap", MAC: ap, BroadcastSSIDs: []string{"Lobby", "Staff"}}},
+		WLANs: []unifi.WLANConfig{
+			{Name: "Lobby", Enabled: true, IsGuest: true, L2Isolation: true, NetworkID: "guest", PPSKEnabled: true, PPSKNetworkIDs: []string{"office"}},
+			{Name: "Staff", Enabled: true, L2Isolation: true, NetworkID: "office", Security: "wpaeap"},
+		}}
+	in := Input{Snapshot: s, Assets: map[string]classify.AssetProfile{cl.ID: {Tier: classify.TierCrown}}}
+	observed(&in, cl, 443, checks.GrantControl)
+	r := Evaluate(in)
+	if x := exposure(t, r, WiFi, cl.ID, "control"); x.State != "unknown" {
+		t.Fatalf("unverified cross-SSID access: %+v", x)
+	}
+	if a := action(t, r, "act:verify:cross-ssid:office"); a.Lane != LaneVerify || !strings.Contains(a.Reason, "cross-SSID blocking") {
+		t.Fatal(a)
+	}
+	s.WLANs[0].L2Isolation = false
+	r = Evaluate(in)
+	if x := exposure(t, r, WiFi, cl.ID, "control"); x.State != "exposed" {
+		t.Fatal(x)
+	}
+	a := action(t, r, "act:l2-peers:office:cross-ssid")
+	if !strings.Contains(a.Reason, "separate VLANs") {
+		t.Fatalf("incorrect cross-SSID remedy: %+v", a)
+	}
+	s.WLANs[0].PPSKEnabled = false
+	if x := exposure(t, Evaluate(in), WiFi, cl.ID, "control"); x.State == "exposed" {
+		t.Fatalf("inactive PPSK still grants access: %+v", x)
+	}
+}
+
+// TestWiFiHiddenPPSKAssignments requests verification only for active wireless entry points.
+func TestWiFiHiddenPPSKAssignments(t *testing.T) {
+	s := &unifi.Snapshot{Networks: []unifi.Network{network("guest")}, WLANs: []unifi.WLANConfig{{ID: "w", Name: "Lobby", NetworkID: "guest", Security: "wpapsk", PPSKEnabled: true, PPSKNetworksUnknown: true}}}
+	for _, tc := range []struct{ enabled, guest, want bool }{{true, true, true}, {true, false, false}, {false, true, false}} {
+		s.WLANs[0].Enabled, s.WLANs[0].IsGuest = tc.enabled, tc.guest
+		got := slices.ContainsFunc(Evaluate(Input{Snapshot: s}).Actions, func(a Action) bool {
+			return a.ID == "act:verify:ppsk-networks:w" && a.Lane == LaneVerify && strings.Contains(a.Title, "Lobby")
+		})
+		if got != tc.want {
+			t.Errorf("enabled=%v guest=%v: verification=%v", tc.enabled, tc.guest, got)
+		}
+	}
+}
+
+// TestMultiAPServiceCache verifies a single routed decision for all anonymous AP
+// positions, while local peer attachments and concrete source selectors remain distinct.
+func TestMultiAPServiceCache(t *testing.T) {
+	dst := client("service", "192.0.2.10", "office")
+	rule := allow("guest", "office")
+	snap := &unifi.Snapshot{Networks: []unifi.Network{network("guest"), network("office")}, FirewallPolicies: []unifi.FirewallPolicy{rule}, Clients: []unifi.Client{dst}}
+	o := risk.NewOracle(snap, config.NetworkConfig{})
+	cache := routedServiceCache{}
+	calls := 0
+	query := func(p risk.Position, dst unifi.Client, proto string, port int, family string) risk.IsolationCell {
+		calls++
+		return o.Service(p, dst, proto, port, family)
+	}
+	s := socket{dst.ID, dst.IP, "tcp", 443}
+	for i := 1; i <= 8; i++ {
+		p := risk.Position{NetworkID: "guest", APMAC: fmt.Sprintf("02:00:00:00:00:%02x", i), SSID: "Lobby"}
+		cell := cache.service(query, p, "guest", false, dst, s, "ipv4")
+		if cell.Effective != "allow" || calls != 1 {
+			t.Fatalf("AP %d: %+v, %d oracle queries", i, cell, calls)
+		}
+	}
+	for _, p := range []risk.Position{{NetworkID: "office", SSID: "Office"}, {NetworkID: "guest", IP: "192.0.2.99"}, {NetworkID: "guest", Zone: "External"}} {
+		want := o.Service(p, pin(dst, s.ip), s.proto, s.port, "ipv4")
+		got := cache.service(query, p, p.NetworkID, p.NetworkID == "office", dst, s, "ipv4")
+		if got.Effective != want.Effective || got.PathKind != want.PathKind || got.SourceIP != want.SourceIP || len(cache) != 1 {
+			t.Fatalf("source %+v: %+v, want %+v", p, got, want)
+		}
+	}
+	// Unpinned gateway management queries must keep IPv4 and IPv6 decisions independent.
+	gateway := socket{host: "gateway", proto: "tcp", port: 443}
+	p := risk.Position{NetworkID: "guest"}
+	before := calls
+	for _, fam := range []string{"ipv4", "ipv6", "ipv4", "ipv6"} {
+		cell := cache.service(query, p, "guest", false, dst, gateway, fam)
+		if cell.IPFamily != fam {
+			t.Fatalf("wrong gateway family: %+v", cell)
+		}
+	}
+	if calls != before+2 {
+		t.Fatalf("queried gateway management %d times", calls-before)
+	}
 }

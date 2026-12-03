@@ -474,12 +474,50 @@ func (b *builder) allGatewayAllows(query func(*risk.Oracle) []risk.IsolationCell
 	return out
 }
 
+// routedServiceCache shares decisions between anonymous attachment positions
+// on a VLAN. Concrete source addresses, zone overrides and same-VLAN paths
+// can change the policy decision even for the same destination socket.
+type routedServiceCache map[routedServiceKey]risk.IsolationCell
+
+type routedServiceKey struct {
+	srcNet, family string
+	socket
+}
+
+type serviceQuery func(risk.Position, unifi.Client, string, int, string) risk.IsolationCell
+
+// service evaluates each routed socket once for equivalent source positions.
+// Gateway management queries can span several addresses and are cached separately by family.
+func (cache routedServiceCache) service(query serviceQuery, pos risk.Position, srcNet string, sameNet bool, dst unifi.Client, s socket, fam string) risk.IsolationCell {
+	cacheable := !sameNet && srcNet != "" && pos.IP == "" && pos.MAC == "" && pos.Zone == ""
+	key := routedServiceKey{srcNet, fam, s}
+	if cacheable {
+		if cell, ok := cache[key]; ok {
+			return cell
+		}
+	}
+	if s.ip != "" {
+		dst = pin(dst, s.ip)
+	}
+	cell := query(pos, dst, s.proto, s.port, fam)
+	if cacheable {
+		cache[key] = cell
+	}
+	return cell
+}
+
 // routes queries the Oracle for WAN ingress and lateral reachability and builds
 // the static edge graph consumed by counterfactual ranking.
 func (b *builder) routes() {
 	visibility := b.Snapshot.Visibility
 	if visibility != nil && !visibility.WLANsAvailable {
 		b.verify(root(WiFi), "wireless", "site", "Check wireless network settings", "The controller did not supply current Wi-Fi security and client-isolation settings.")
+	}
+	for _, w := range b.Snapshot.WLANs {
+		if wifiEntry(w) && w.PPSKNetworksUnknown {
+			b.verify(root(WiFi), "ppsk-networks", cmp.Or(w.ID, w.Name), "Verify PPSK VLAN assignments for "+w.Name,
+				"The controller did not report all private key VLAN assignments. Check which networks a wireless client can join with each key.")
+		}
 	}
 	upnpUnknown := b.Snapshot.SecuritySettings != nil && b.Snapshot.SecuritySettings.UPnPEnabled && len(b.Snapshot.DynamicMappings) == 0
 	if upnpUnknown {
@@ -613,6 +651,7 @@ func (b *builder) routes() {
 		dstNet := b.network(a.client.NetworkID, a.client.NetworkName)
 		dstNetKey := networkKey(dstNet)
 		dstMAC := canonicalMAC(a.client.MAC)
+		serviceCache := routedServiceCache{}
 		dstScoped := scopeIdx.matchesClient(a.client)
 		dstFamilies := b.Oracle.Families(a.client)
 		dstRoutable := make(map[string]bool, 2)
@@ -633,7 +672,9 @@ func (b *builder) routes() {
 				if a.client.NetworkID == risk.GatewayNetworkID {
 					// DNS and DHCP on the gateway do not grant administrative access.
 					for _, port := range gatewayManagementPorts {
-						b.boundaryFact(pos, from, a.host, a.client.NetworkID, "network management", b.Oracle.Service(pos, a.client, "tcp", port, fam), &deferredEgress)
+						s := socket{host: a.host, proto: "tcp", port: port}
+						c := serviceCache.service(b.Oracle.Service, pos, pm.netKey, sameNet, a.client, s, fam)
+						b.boundaryFact(pos, from, a.host, a.client.NetworkID, "network management", c, &deferredEgress)
 					}
 				} else {
 					var cell risk.IsolationCell
@@ -688,8 +729,7 @@ func (b *builder) routes() {
 				if _, observed := b.ids[to]; !observed || !owns(a.client, s.ip) {
 					continue
 				}
-				dst := pin(a.client, s.ip)
-				c := b.Oracle.Service(pos, dst, s.proto, s.port, family(s.ip))
+				c := serviceCache.service(b.Oracle.Service, pos, pm.netKey, sameNet, a.client, s, family(s.ip))
 				b.lateral(pos, from, to, a.client.NetworkID, c, &deferredEgress)
 				// SameNetwork grants attach to localEndpoint so only peers on the
 				// same VLAN can link to them.
@@ -785,6 +825,8 @@ func owns(cl unifi.Client, ip string) bool {
 func (b *builder) boundary(pos risk.Position, dstID string, c risk.IsolationCell) (cut int, srcName, dstKey, dstName string) {
 	id, from, dk, to := b.boundaryID(pos, dstID, c)
 	switch c.PathKind {
+	case "same-ap-cross-ssid":
+		return b.action(id, "Separate SSIDs sharing "+from, c.RecommendedFix, LaneReduceExposure, 2), "", "", ""
 	case "same-ap-wifi":
 		return b.action(id, "Turn on client isolation for "+pos.SSID, "This prevents wireless devices on the same access point from talking directly to each other.", LaneReduceExposure, 1), "", "", ""
 	case "wired-same-vlan", "mixed-same-vlan", "cross-ap-wifi":
@@ -808,6 +850,8 @@ func (b *builder) boundaryID(pos risk.Position, dstID string, c risk.IsolationCe
 	from, to = cmp.Or(src.Name, c.SourceNetwork, "the source network"), cmp.Or(dst.Name, c.DestNetwork, "the destination network")
 	key := cmp.Or(networkKey(src), from)
 	switch c.PathKind {
+	case "same-ap-cross-ssid":
+		return "act:l2-peers:" + key + ":cross-ssid", from, "", to
 	case "same-ap-wifi":
 		return "act:l2-peers:" + key + ":wifi:" + pos.SSID, from, "", to
 	case "wired-same-vlan", "mixed-same-vlan", "cross-ap-wifi":
@@ -832,6 +876,10 @@ func (b *builder) missing(from fact, c risk.IsolationCell, host string) {
 	why := strings.ToLower(c.MissingInput)
 	code, title, reason := "route", "Check how traffic reaches "+label, "The controller did not provide enough information to verify this path."
 	switch {
+	case c.PathKind == "same-ap-cross-ssid":
+		code = "cross-ssid"
+		title = "Verify cross-SSID isolation on " + label
+		reason = c.DecisiveReason + " " + c.MissingInput + " " + c.RecommendedFix
 	case strings.Contains(why, "switch acl"):
 		code = "switch-acls"
 		title = "Check switch ACL rules for " + label

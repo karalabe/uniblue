@@ -116,48 +116,114 @@ func AnalyzeUniFiPosture(
 		}
 
 		wlanProp := "wlan:" + firstNonEmptyStr(w.ID, strings.ToLower(strings.TrimSpace(w.Name)))
-		// Open or legacy WEP Wi-Fi network.
-		if w.Security == "open" || w.Security == "wep" || w.Security == "" {
+		var trusted, isolated []string
+		names := w.AllNetworkNames()
+		for _, name := range names {
+			if isNetworkInSet(name, trustedSet) {
+				trusted = append(trusted, name)
+			}
+			if isNetworkInSet(name, isolatedSet) {
+				isolated = append(isolated, name)
+			}
+		}
+		// Owner-configured tiers can identify a VLAN by tag or ID even when
+		// the WLAN record contains only its network assignment.
+		for _, n := range snap.Networks {
+			if !w.ServesNetwork(n.ID, n.Name) {
+				continue
+			}
+			names = append(names, n.Name)
+			if networkInTier(n, trustedSet) {
+				trusted = append(trusted, n.Name)
+			}
+			if networkInTier(n, isolatedSet) {
+				isolated = append(isolated, n.Name)
+			}
+		}
+		trusted = dedupeSortedStrings(trusted)
+		isolated = dedupeSortedStrings(isolated)
+		networkNames := strings.Join(dedupeSortedStrings(names), ", ")
+		if w.PPSKNetworksUnknown {
+			notes = append(notes, PostureNote{Severity: checks.SeverityInfo,
+				Title:  fmt.Sprintf("PPSK VLAN assignments unavailable (%s)", w.Name),
+				Detail: "The controller did not report all VLAN assignments for this SSID's private pre-shared keys."})
+		}
+		class := w.EffectiveSecurityClass()
+		switch class {
+		case "open", "wep", "owe":
+			transition := strings.EqualFold(w.Security, "owe_transition")
+			if class == "owe" && w.IsGuest && !transition {
+				break
+			}
+			affected := w.NetworkName
+			if len(trusted) > 0 {
+				affected = trusted[0]
+			} else if len(isolated) > 0 {
+				affected = isolated[0]
+			}
 			sev := checks.SeverityCritical
 			if w.IsGuest {
 				sev = checks.SeverityHigh
 			}
+			title := "Unencrypted or Weak Wi-Fi Network"
+			evidence := fmt.Sprintf("SSID %q is enabled with security=%q on %q (is_guest=%v).", w.Name, w.Security, networkNames, w.IsGuest)
+			fix := "Enable WPA2/WPA3 authentication and encryption on this SSID."
+			switch {
+			case transition:
+				title = "OWE Transition offers an unencrypted open fallback"
+				evidence = fmt.Sprintf("SSID %q offers an unencrypted open fallback on %q. Nearby devices can join without credentials and their fallback sessions have no wireless encryption.", w.Name, networkNames)
+				fix = "Disable the unencrypted open fallback. Use WPA2/WPA3 authentication for private networks or pure Enhanced Open on a guest VLAN."
+			case class == "owe":
+				sev = checks.SeverityMedium
+				if len(trusted) > 0 {
+					sev = checks.SeverityHigh
+				}
+				title = "Unauthenticated Enhanced Open access on a non-guest network"
+				evidence = fmt.Sprintf("SSID %q encrypts wireless traffic with OWE. Anyone in radio range can join the non-guest network %q without credentials.", w.Name, affected)
+				fix = "Require WPA2/WPA3 authentication or move this SSID to a guest VLAN."
+			}
 			findings = append(findings, checks.Finding{
-				CheckID:           "UB-UNIFI-WIFI-OPEN",
-				Title:             fmt.Sprintf("Unencrypted or Weak Wi-Fi Network (%s)", w.Name),
-				Category:          "wifi-security",
-				Property:          wlanProp,
-				BaseSeverity:      sev,
-				EffectiveSeverity: sev,
-				Client: unifi.Client{
-					MAC:         gw.MAC,
-					IP:          gw.IP,
-					Name:        "Wi-Fi: " + w.Name,
-					NetworkName: w.NetworkName,
-				},
-				Evidence: fmt.Sprintf("SSID %q is enabled with security=%q on network %q (is_guest=%v)", w.Name, w.Security, w.NetworkName, w.IsGuest),
-				Remediation: checks.Remediation{
-					Summary: "Enable WPA2/WPA3 encryption on this SSID. Open or WEP wireless networks allow passive sniffing and unauthorized LAN access.",
-					UniFiActions: []string{
-						"enable_wpa2_wpa3_on_ssid",
-					},
-				},
+				CheckID: "UB-UNIFI-WIFI-OPEN", Title: fmt.Sprintf("%s (%s)", title, w.Name),
+				Category: "wifi-security", Property: wlanProp, BaseSeverity: sev, EffectiveSeverity: sev,
+				Client:   unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: "Wi-Fi: " + w.Name, NetworkName: affected},
+				Evidence: evidence, Remediation: checks.Remediation{Summary: fix, UniFiActions: []string{"enable_wpa2_wpa3_on_ssid"}},
 			})
-		} else {
-			if !w.WPA3Support && w.WPAMode != "wpa3" {
-				wpa2OnlySSIDs = append(wpa2OnlySSIDs, w.Name)
+		case "unknown":
+			notes = append(notes, PostureNote{Severity: checks.SeverityInfo,
+				Title:  fmt.Sprintf("Wi-Fi encryption mode could not be determined (%s)", w.Name),
+				Detail: "The controller did not report a recognized security mode for this SSID."})
+		case "wpa1", "wpa2-tkip":
+			sev := checks.SeverityMedium
+			affected := w.NetworkName
+			if len(trusted) > 0 {
+				sev = checks.SeverityHigh
+				affected = trusted[0]
 			}
-			if w.PMFMode == "disabled" || w.PMFMode == "" {
-				noPMFSSIDs = append(noPMFSSIDs, w.Name)
-			}
+			findings = append(findings, checks.Finding{
+				CheckID:  "UB-UNIFI-WIFI-WEAK-CIPHER",
+				Title:    fmt.Sprintf("Legacy WPA1 or TKIP Wi-Fi Encryption Enabled (%s)", w.Name),
+				Category: "wifi-security", Property: wlanProp, BaseSeverity: sev, EffectiveSeverity: sev,
+				Client:   unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: "Wi-Fi: " + w.Name, NetworkName: affected},
+				Evidence: fmt.Sprintf("SSID %q allows %s (WPA mode %q, cipher %q) on %s.", w.Name, class, w.WPAMode, w.WPAEnc, firstNonEmptyStr(networkNames, "an unresolved network")),
+				Remediation: checks.Remediation{Summary: "Disable WPA1 and TKIP. Use WPA2-AES (CCMP) or WPA2/WPA3 Transition with AES.",
+					UniFiActions: []string{"enable_wpa2_wpa3_on_ssid"}},
+			})
+		}
+		if class == "wpa2-psk" || class == "wpa2-eap" || class == "wpa2-tkip" && !w.WPA3Transition {
+			wpa2OnlySSIDs = append(wpa2OnlySSIDs, w.Name)
+		}
+		if strings.HasPrefix(class, "wpa") && w.PMFMode == "disabled" {
+			noPMFSSIDs = append(noPMFSSIDs, w.Name)
 		}
 
 		// Guest / IoT SSID accidentally mapped onto a Trusted/Internal VLAN.
-		isIntendedIsolated := w.IsGuest || isolatedSSIDPattern.MatchString(w.Name)
-		if isIntendedIsolated && isNetworkInSet(w.NetworkName, trustedSet) {
+		isolatedName := isolatedSSIDPattern.MatchString(w.Name)
+		mixedPPSK := w.PPSKEnabled && len(isolated) > 0 && len(trusted) > 0
+		if len(trusted) > 0 && (w.IsGuest || isolatedName && !mixedPPSK) {
+			trustedNames := strings.Join(trusted, ", ")
 			findings = append(findings, checks.Finding{
 				CheckID:           "UB-UNIFI-WIFI-IOT-ON-TRUSTED",
-				Title:             fmt.Sprintf("Guest/IoT Wi-Fi SSID Mapped to Trusted VLAN (%s -> %s)", w.Name, w.NetworkName),
+				Title:             fmt.Sprintf("Guest/IoT Wi-Fi SSID Mapped to Trusted VLAN (%s -> %s)", w.Name, trustedNames),
 				Category:          "wifi-security",
 				Property:          wlanProp,
 				BaseSeverity:      checks.SeverityHigh,
@@ -166,9 +232,9 @@ func AnalyzeUniFiPosture(
 					MAC:         gw.MAC,
 					IP:          gw.IP,
 					Name:        "Wi-Fi: " + w.Name,
-					NetworkName: w.NetworkName,
+					NetworkName: trusted[0],
 				},
-				Evidence: fmt.Sprintf("SSID %q (is_guest=%v) is bridged directly onto trusted/internal VLAN %q", w.Name, w.IsGuest, w.NetworkName),
+				Evidence: fmt.Sprintf("SSID %q (is_guest=%v) is bridged directly onto trusted/internal VLAN %q", w.Name, w.IsGuest, trustedNames),
 				Remediation: checks.Remediation{
 					Summary: "Assign Guest and IoT SSIDs to an isolated VLAN with Zone-Based Firewall isolation rather than your primary Trusted LAN.",
 					UniFiActions: []string{
@@ -180,8 +246,15 @@ func AnalyzeUniFiPosture(
 
 		// Guest or IoT SSID missing Layer-2 Client Device Isolation (also applies to
 		// any SSID mapped onto an isolated VLAN even if the SSID name itself is generic).
-		isOnIsolatedVLAN := isNetworkInSet(w.NetworkName, isolatedSet)
-		if (isIntendedIsolated || isOnIsolatedVLAN) && !w.L2Isolation {
+		if (w.IsGuest || isolatedName || len(isolated) > 0) && !w.L2Isolation {
+			affected := w.NetworkName
+			if len(isolated) > 0 {
+				affected = firstNonEmptyStr(isolated[0], w.NetworkName)
+			}
+			fix := "Enable Client Device Isolation on Guest and untrusted IoT SSIDs so a compromised device cannot laterally scan other wireless clients."
+			if w.PPSKEnabled && len(trusted) > 0 {
+				fix = "Move the isolated VLANs to a dedicated isolated SSID or enable Client Device Isolation on this shared SSID."
+			}
 			findings = append(findings, checks.Finding{
 				CheckID:           "UB-UNIFI-WIFI-NO-L2-ISOLATION",
 				Title:             fmt.Sprintf("Guest/IoT Wi-Fi Missing Client Device Isolation (%s)", w.Name),
@@ -193,11 +266,11 @@ func AnalyzeUniFiPosture(
 					MAC:         gw.MAC,
 					IP:          gw.IP,
 					Name:        "Wi-Fi: " + w.Name,
-					NetworkName: w.NetworkName,
+					NetworkName: affected,
 				},
-				Evidence: fmt.Sprintf("SSID %q (network=%q, is_guest=%v) has l2_isolation=false, allowing wireless clients to talk directly peer-to-peer", w.Name, w.NetworkName, w.IsGuest),
+				Evidence: fmt.Sprintf("SSID %q (network=%q, is_guest=%v) has l2_isolation=false, allowing wireless clients to talk directly peer-to-peer", w.Name, networkNames, w.IsGuest),
 				Remediation: checks.Remediation{
-					Summary: "Enable Client Device Isolation on Guest and untrusted IoT SSIDs so a compromised device cannot laterally scan other wireless clients.",
+					Summary: fix,
 					UniFiActions: []string{
 						"enable_wifi_client_isolation",
 					},
@@ -211,7 +284,7 @@ func AnalyzeUniFiPosture(
 		notes = append(notes, PostureNote{
 			Severity: checks.SeverityInfo,
 			Title:    fmt.Sprintf("Wi-Fi SSID(s) running WPA2-only without WPA3 transition (%s)", strings.Join(wpa2OnlySSIDs, ", ")),
-			Detail:   "Enabling WPA2/WPA3 Transition Mode with PMF=Optional hardens modern phones and laptops against offline handshake cracking while keeping legacy IoT compatible.",
+			Detail:   "WPA2/WPA3 transition mode lets compatible clients use WPA3 while older clients continue to use WPA2.",
 		})
 	} else if len(noPMFSSIDs) > 0 {
 		sort.Strings(noPMFSSIDs)

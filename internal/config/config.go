@@ -852,8 +852,8 @@ func ValidRiskActionID(id string) bool {
 	switch kind {
 	case "switch-config":
 		return target == "dot1x-fallback" || target == "stp"
-	case "wan-pf", "gateway-local", "gateway-routed":
-		// Controller rules may be identified by ID or display name.
+	case "wan-pf", "gateway-local", "gateway-routed", "wifi-security":
+		// Controller rules and WLANs may be identified by ID or display name.
 		return target[len(target)-1] != ':' && !strings.Contains(target, "*")
 	case "dynamic-mapping":
 		// Lease IDs use protocol:transport:ext-port:ip:int-port:source and end

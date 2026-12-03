@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -3132,5 +3133,116 @@ func TestAggregateLinkEvents(t *testing.T) {
 		if events[portEntityID(sw, 1)] != "info" || events[portEntityID(sw, 2)] != feeder {
 			t.Fatalf("link up=%t: %v", up, events)
 		}
+	}
+}
+
+// TestWirelessCollectionOutage follows complete, failed and recovered polls through
+// the collector and the engine so an optional feed cannot replace a live baseline.
+func TestWirelessCollectionOutage(t *testing.T) {
+	const base = "/proxy/network/integration/v1/sites"
+	for _, tc := range []struct {
+		name        string
+		integration bool
+	}{{"transient legacy failure", false}, {"incomplete Integration broadcasts", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var outage atomic.Bool
+			mux := http.NewServeMux()
+			page := func(w http.ResponseWriter, rows ...string) {
+				fmt.Fprintf(w, `{"offset":0,"count":%d,"totalCount":%d,"data":[%s]}`, len(rows), len(rows), strings.Join(rows, ","))
+			}
+			mux.HandleFunc(base, func(w http.ResponseWriter, r *http.Request) { page(w, `{"id":"site","internalReference":"default"}`) })
+			mux.HandleFunc(base+"/site/", func(w http.ResponseWriter, r *http.Request) { page(w) })
+			mux.HandleFunc(base+"/site/devices", func(w http.ResponseWriter, r *http.Request) {
+				page(w, `{"id":"sw","macAddress":"02:00:00:00:00:01","model":"USW"}`)
+			})
+			mux.HandleFunc(base+"/site/devices/sw", func(w http.ResponseWriter, r *http.Request) {
+				t.Error("device detail requested during a transient outage")
+				io.WriteString(w, `{"id":"sw","interfaces":{"ports":[{"idx":1,"state":"UP"},{"idx":2,"state":"UP"}]}}`)
+			})
+			mux.HandleFunc("/proxy/network/api/s/default/stat/device", func(w http.ResponseWriter, r *http.Request) {
+				if !tc.integration && outage.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				io.WriteString(w, `{"data":[{"mac":"02:00:00:00:00:01","type":"usw","port_table":[{"port_idx":1,"up":true,"port_security_enabled":true},{"port_idx":2,"up":true,"port_security_enabled":true}]}]}`)
+			})
+			mux.HandleFunc("/proxy/network/api/s/default/rest/wlanconf", func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case tc.integration:
+					w.WriteHeader(http.StatusForbidden)
+				case outage.Load():
+					w.WriteHeader(http.StatusServiceUnavailable)
+				default:
+					io.WriteString(w, `{"data":[{"_id":"legacy-a","external_id":"a","name":"Office","enabled":true,"security":"wpapsk","wpa_mode":"wpa1"},{"_id":"legacy-b","external_id":"b","name":"Other","enabled":true,"security":"wpapsk","wpa_enc":"tkip"}]}`)
+				}
+			})
+			mux.HandleFunc(base+"/site/wifi/broadcasts", func(w http.ResponseWriter, r *http.Request) {
+				if !tc.integration {
+					t.Error("broadcast fallback requested during a transient outage")
+				}
+				page(w, `{"id":"a","name":"Office","enabled":true}`, `{"id":"b","name":"Other","enabled":true}`)
+			})
+			mux.HandleFunc(base+"/site/wifi/broadcasts/", func(w http.ResponseWriter, r *http.Request) {
+				id := strings.TrimPrefix(r.URL.Path, base+"/site/wifi/broadcasts/")
+				if id == "b" && outage.Load() {
+					io.WriteString(w, `{"id":"b","securityConfiguration":{"type":"OPEN"}}`)
+					return
+				}
+				fmt.Fprintf(w, `{"id":%q,"clientIsolationEnabled":true,"securityConfiguration":{"type":"WPA2_PERSONAL"}}`, id)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			cfg := config.Default()
+			cfg.UniFi.URL, cfg.UniFi.APIKey = srv.URL, "test"
+			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+			e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetch := func() *unifi.Snapshot {
+				t.Helper()
+				s, err := e.ctrl.FetchSnapshot(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			first := fetch()
+			if !first.Visibility.WLANsAvailable || len(first.WLANs) != 2 || len(first.Devices) != 1 || len(first.Devices[0].Ports) != 2 {
+				t.Fatal("missing initial inventory")
+			}
+			if !tc.integration && (first.WLANs[0].ID != "legacy-a" || first.WLANs[1].ID != "legacy-b" || first.WLANs[0].EffectiveSecurityClass() != "wpa1" || first.WLANs[1].EffectiveSecurityClass() != "wpa2-tkip") {
+				t.Fatal(first.WLANs)
+			}
+			e.snap = first
+			e.lastPorts = snapshotPortStates(first, cfg.Network)
+			e.anomalies.Seed(first, e.lastPorts, time.Now())
+			for _, failed := range []bool{true, false} {
+				outage.Store(failed)
+				next := fetch()
+				if next.Visibility.WLANsAvailable == failed || failed && next.WLANs != nil {
+					t.Fatalf("invalid collection during outage=%v: %+v", failed, next.WLANs)
+				}
+				if failed {
+					startup := newAnomalyTracker()
+					startup.Seed(next, nil, time.Now())
+					if startup.lastWLANSig != "" {
+						t.Fatal("seeded an incomplete startup WLAN baseline")
+					}
+					if !tc.integration && len(next.Devices[0].Ports) != 0 {
+						t.Fatal("transient outage synthesized switch ports")
+					}
+				}
+				e.applySnapshotDelta(t.Context(), next, time.Now())
+				if !reflect.DeepEqual(e.snap.WLANs, first.WLANs) {
+					t.Fatalf("WLAN inventory changed during outage=%v: %+v", failed, e.snap.WLANs)
+				}
+				for _, ev := range e.Snapshot().Events {
+					if ev.Type == "port_config_changed" || ev.Type == "config_drift" {
+						t.Fatalf("outage=%v: %+v", failed, ev)
+					}
+				}
+			}
+		})
 	}
 }

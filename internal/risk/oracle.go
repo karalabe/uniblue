@@ -42,7 +42,6 @@ type Oracle struct {
 	ports               map[checks.SwitchPortRef]unifi.SwitchPort
 	infrastructure      map[checks.SwitchPortRef]bool
 	aps                 map[string]peerAttachment
-	apUplinks           []peerAttachment
 }
 
 // NewOracle builds a reachability evaluator over an immutable snapshot and
@@ -96,10 +95,9 @@ func NewOracle(snap *unifi.Snapshot, netCfg config.NetworkConfig) *Oracle {
 		if ref.SwitchMAC != "" && ref.PortIdx > 0 {
 			o.infrastructure[ref] = true
 		}
-		if strings.EqualFold(d.Type, "uap") {
+		if strings.EqualFold(d.Type, "uap") || len(d.BroadcastSSIDs) > 0 {
 			ap := peerAttachment{label: firstNonEmptyStr(d.Name, d.MAC), ref: ref}
 			o.aps[strings.ToLower(strings.TrimSpace(d.MAC))] = ap
-			o.apUplinks = append(o.apUplinks, ap)
 		}
 	}
 	return o
@@ -1051,6 +1049,23 @@ func (o *Oracle) attachment(cl unifi.Client) peerAttachment {
 	return peerAttachment{label: cl.DisplayName(), ref: ref, client: cl}
 }
 
+// peerWLAN resolves a station's SSID within the AP's broadcast scope. If the
+// inventory cannot distinguish two WLANs, isolation requires both to enforce it.
+func (o *Oracle) peerWLAN(n unifi.Network, ap *unifi.Device, ssid string) *unifi.WLANConfig {
+	var match *unifi.WLANConfig
+	for i := range o.snap.WLANs {
+		w := &o.snap.WLANs[i]
+		if !w.Enabled || w.Name == "" || w.Name != ssid || !w.ServesNetwork(n.ID, n.Name) || ap != nil && !w.MayBroadcastOn(*ap, o.snap.WLANs) {
+			continue
+		}
+		if !w.L2Isolation {
+			return w
+		}
+		match = w
+	}
+	return match
+}
+
 // peerPath evaluates a directional pair of clients on the same VLAN, handling
 // same-AP Wi-Fi isolation directly and forwarding cross-port or cross-AP pairs
 // through switch port isolation and switch ACL evaluation.
@@ -1061,19 +1076,35 @@ func (o *Oracle) peerPath(n unifi.Network, peers peerEndpoints, proto string, po
 			MissingInput: "Controller did not resolve all peer attachments on " + n.Name}
 	}
 	if !a.IsWired && !b.IsWired && a.APMAC != "" && strings.EqualFold(a.APMAC, b.APMAC) {
-		cell := IsolationCell{PathKind: "same-ap-wifi", DestFunction: "same-vlan-wifi-peers", EnforcerMACs: enforcerMACs(a.APMAC), Transport: "all"}
+		cell := IsolationCell{PathKind: "same-ap-wifi", DestFunction: "same-vlan-wifi-peers", EnforcerMACs: enforcerMACs(a.APMAC), Transport: "all", IPFamily: "both"}
 		if o.bypass(&cell, a.APMAC) {
 			return cell
 		}
-		for _, w := range o.snap.WLANs {
-			if w.Enabled && strings.EqualFold(w.NetworkName, n.Name) && a.ESSID != "" && a.ESSID == b.ESSID && w.Name == a.ESSID {
-				cell := o.sameAP(w)
-				cell.EnforcerMACs = enforcerMACs(a.APMAC)
-				return cell
-			}
+		ap := o.devicesByMAC[config.CanonicalMAC(a.APMAC)]
+		src := o.peerWLAN(n, ap, a.ESSID)
+		if src != nil && a.ESSID == b.ESSID {
+			cell = o.sameAP(*src)
+			cell.EnforcerMACs = enforcerMACs(a.APMAC)
+			return cell
 		}
-		return IsolationCell{PathKind: "same-ap-wifi", DestFunction: "same-vlan-wifi-peers", EnforcerMACs: enforcerMACs(a.APMAC),
-			Effective: "unknown", Verdict: IsolationUnknown, MissingInput: "Shared WLAN isolation settings unavailable", Transport: "all"}
+		dst := o.peerWLAN(n, ap, b.ESSID)
+		if src != nil && dst != nil {
+			cell.PathKind = "same-ap-cross-ssid"
+			cell.Enforcer = src.Name + " / " + dst.Name
+			cell.RecommendedFix = "Place separate SSIDs on separate VLANs or verify cross-SSID blocking on the AP."
+			if src.L2Isolation && dst.L2Isolation {
+				cell.Effective, cell.Verdict = "unknown", IsolationUnknown
+				cell.DecisiveReason = fmt.Sprintf("Both %s and %s enable Client Device Isolation on VLAN %s.", src.Name, dst.Name, n.Name)
+				cell.MissingInput = "Controller policy alone cannot verify cross-SSID blocking on the same AP and VLAN."
+			} else {
+				cell.Effective, cell.Verdict = "allow", IsolationViolation
+				cell.DecisiveReason = fmt.Sprintf("Clients on %s and %s share VLAN %s on the same AP. At least one SSID has Client Device Isolation disabled, allowing the AP to bridge traffic between them.", src.Name, dst.Name, n.Name)
+			}
+			return cell
+		}
+		cell.Effective, cell.Verdict = "unknown", IsolationUnknown
+		cell.MissingInput = "Shared WLAN isolation settings unavailable"
+		return cell
 	}
 	kind, function := "wired-same-vlan", "same-vlan-wired-peers"
 	switch {

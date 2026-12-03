@@ -38,6 +38,35 @@ type rawWLAN struct {
 	L2Isolation   bool   `json:"l2_isolation"`
 	IsGuest       bool   `json:"is_guest"`
 	NetworkConfID string `json:"networkconf_id"`
+	// WPAEnc identifies ciphers allowed by the WLAN.
+	WPAEnc string `json:"wpa_enc"`
+	// WPA3Transition allows WPA2 fallback.
+	WPA3Transition bool `json:"wpa3_transition"`
+	// WPA3Enhanced192 enables the 192-bit Enterprise suite.
+	WPA3Enhanced192 bool `json:"wpa3_enhanced_192"`
+	// OWE enables Enhanced Open on controllers using a separate flag.
+	OWE bool `json:"owe"`
+	// PPSKEnabled activates per-key network assignments.
+	PPSKEnabled bool `json:"private_preshared_keys_enabled"`
+	// PrivatePresharedKeys decodes only the network assignment of each key.
+	PrivatePresharedKeys []struct {
+		// NetworkConfID identifies the network selected by this assignment.
+		NetworkConfID string `json:"networkconf_id"`
+	} `json:"private_preshared_keys"`
+	// APGroupIDs selects groups when the WLAN uses a custom broadcast scope.
+	APGroupIDs []string `json:"ap_group_ids"`
+	// APGroupMode selects all APs or specific groups.
+	APGroupMode string `json:"ap_group_mode"`
+}
+
+// rawAPGroup maps a v2 AP group to its inventory members.
+type rawAPGroup struct {
+	// ID is the group identifier used by WLAN configurations.
+	ID string `json:"_id"`
+	// Name identifies the built-in All APs group.
+	Name string `json:"name"`
+	// DeviceMACs lists the physical APs assigned to the group.
+	DeviceMACs []string `json:"device_macs"`
 }
 
 // rawRogueAP maps /api/s/<site>/stat/rogueap entries.
@@ -194,6 +223,8 @@ type siteTelemetry struct {
 	missing      []string
 	wlans        []rawWLAN
 	wlansOK      bool
+	wlansErr     error
+	apGroups     []rawAPGroup
 	rogueAPs     []rawRogueAP
 	settings     *SiteSecuritySettings
 	guest        guestRestrictions
@@ -218,6 +249,9 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 	ref := url.PathEscape(site)
 	base := prefix + "/api/s/" + ref + "/"
 	wlans := asyncFeed(func() ([]rawWLAN, error) { return getLegacyRows[rawWLAN](ctx, c, base+"rest/wlanconf") })
+	groups := asyncFeed(func() ([]rawAPGroup, error) {
+		return getJSONArray[rawAPGroup](ctx, c, prefix+"/v2/api/site/"+ref+"/apgroups")
+	})
 	aps := asyncFeed(func() ([]rawRogueAP, error) { return getLegacyRows[rawRogueAP](ctx, c, base+"stat/rogueap") })
 	users := asyncFeed(func() ([]rawHistoricalUser, error) { return getLegacyRows[rawHistoricalUser](ctx, c, base+"rest/user") })
 	profiles := asyncFeed(func() ([]rawPortConf, error) { return getLegacyRows[rawPortConf](ctx, c, base+"rest/portconf") })
@@ -240,7 +274,10 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 	v2OK, rvOK := vpnErr == nil, rv.err == nil
 	v2Unsup, rvUnsup := isOptionalEndpointUnsupported(vpnErr), isOptionalEndpointUnsupported(rv.err)
 	vpnOK := (v2OK || v2Unsup) && (rvOK || rvUnsup) && (v2OK || rvOK)
-	t := siteTelemetry{wlans: w.items, wlansOK: w.err == nil, rogueAPs: r.items, knownUsers: u.items, portConfs: p.items, portConfsOK: p.err == nil, portConfsErr: p.err, recentLogs: l.items, vpnOK: vpnOK}
+	t := siteTelemetry{wlans: w.items, wlansOK: w.err == nil, wlansErr: w.err, rogueAPs: r.items, knownUsers: u.items, portConfs: p.items, portConfsOK: p.err == nil, portConfsErr: p.err, recentLogs: l.items, vpnOK: vpnOK}
+	if groups := <-groups; groups.err == nil {
+		t.apGroups = groups.items
+	}
 	t.missing = appendFeedError(t.missing, "rogue-aps", r.err)
 	t.missing = appendFeedError(t.missing, "known-clients", u.err)
 	t.missing = appendFeedError(t.missing, "health", h.err)
@@ -666,7 +703,39 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 	return s
 }
 
-func convertWLANs(raw []rawWLAN, netByID map[string]Network) []WLANConfig {
+// broadcastAPMACs resolves the entire group selection before using it to exclude APs.
+func broadcastAPMACs(w rawWLAN, groups []rawAPGroup) []string {
+	if strings.EqualFold(w.APGroupMode, "all") || len(w.APGroupIDs) == 0 {
+		return nil
+	}
+	var found []string
+	macs := []string{}
+	for _, g := range groups {
+		if !slices.Contains(w.APGroupIDs, g.ID) {
+			continue
+		}
+		if g.DeviceMACs == nil {
+			return nil
+		}
+		found = append(found, g.ID)
+		for _, addr := range g.DeviceMACs {
+			mac := canonicalMAC(strings.TrimSpace(addr))
+			if mac == "" {
+				return nil
+			}
+			macs = append(macs, mac)
+		}
+	}
+	for _, id := range w.APGroupIDs {
+		if !slices.Contains(found, id) {
+			return nil
+		}
+	}
+	return sortedNonempty(macs)
+}
+
+// convertWLANs joins WLAN network and broadcast assignments against this site's inventory.
+func convertWLANs(raw []rawWLAN, netByID map[string]Network, groups []rawAPGroup) []WLANConfig {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -676,22 +745,58 @@ func convertWLANs(raw []rawWLAN, netByID map[string]Network) []WLANConfig {
 		if n, ok := netByID[w.NetworkConfID]; ok {
 			netID, netName = n.ID, n.Name
 		}
-		out = append(out, WLANConfig{
-			ID:          w.ID,
-			Name:        strings.TrimSpace(w.Name),
-			Enabled:     w.Enabled,
-			Security:    strings.ToLower(strings.TrimSpace(w.Security)),
-			WPAMode:     strings.ToLower(strings.TrimSpace(w.WPAMode)),
-			WPA3Support: w.WPA3Support,
-			PMFMode:     strings.ToLower(strings.TrimSpace(w.PMFMode)),
-			L2Isolation: w.L2Isolation,
-			IsGuest:     w.IsGuest,
-			NetworkID:   netID,
-			NetworkName: netName,
-		})
+		wlan := WLANConfig{
+			ID:              w.ID,
+			Name:            strings.TrimSpace(w.Name),
+			Enabled:         w.Enabled,
+			Security:        strings.ToLower(strings.TrimSpace(w.Security)),
+			WPAMode:         strings.ToLower(strings.TrimSpace(w.WPAMode)),
+			WPA3Support:     w.WPA3Support,
+			WPAEnc:          strings.ToLower(strings.TrimSpace(w.WPAEnc)),
+			WPA3Transition:  w.WPA3Transition,
+			WPA3Enhanced192: w.WPA3Enhanced192,
+			OWE:             w.OWE,
+			PPSKEnabled:     w.PPSKEnabled,
+			APGroupMode:     strings.ToLower(strings.TrimSpace(w.APGroupMode)),
+			BroadcastAPMACs: broadcastAPMACs(w, groups),
+			APGroupIDs:      sortedNonempty(w.APGroupIDs),
+			PMFMode:         strings.ToLower(strings.TrimSpace(w.PMFMode)),
+			L2Isolation:     w.L2Isolation,
+			IsGuest:         w.IsGuest,
+			NetworkID:       netID,
+			NetworkName:     netName,
+		}
+		wlan.OWE = wlan.EffectiveSecurityClass() == "owe"
+		var ids []string
+		for _, key := range w.PrivatePresharedKeys {
+			ids = append(ids, key.NetworkConfID)
+		}
+		wlan.setPPSKNetworks(ids, netByID)
+		out = append(out, wlan)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// setPPSKNetworks resolves assignments independently of the primary network.
+// Retaining unresolved IDs lets callers match clients when network inventory is incomplete.
+func (w *WLANConfig) setPPSKNetworks(ids []string, netByID map[string]Network) {
+	for _, id := range ids {
+		if id == "" {
+			w.PPSKNetworksUnknown = w.PPSKEnabled
+			continue
+		}
+		if n, ok := netByID[id]; ok {
+			id = n.ID
+			w.PPSKNetworkNames = append(w.PPSKNetworkNames, n.Name)
+		}
+		w.PPSKNetworkIDs = append(w.PPSKNetworkIDs, id)
+	}
+	if w.PPSKEnabled && len(ids) == 0 {
+		w.PPSKNetworksUnknown = true
+	}
+	w.PPSKNetworkIDs = sortedNonempty(w.PPSKNetworkIDs)
+	w.PPSKNetworkNames = sortedNonempty(w.PPSKNetworkNames)
 }
 
 func convertRogueAPs(raw []rawRogueAP) []RogueAP {

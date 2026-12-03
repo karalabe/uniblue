@@ -511,14 +511,39 @@ func EvaluateInfraCompromise(in Input, targetMAC string) (InfraReport, error) {
 // compromise.
 func wirelessProtection(wlans []unifi.WLANConfig, cl unifi.Client) string {
 	for _, w := range wlans {
-		if !w.Enabled || w.Name != cl.ESSID || (w.NetworkID != "" && cl.NetworkID != "" && w.NetworkID != cl.NetworkID) {
+		if !w.Enabled || w.Name != cl.ESSID || !w.ServesNetwork(cl.NetworkID, cl.NetworkName) {
 			continue
 		}
-		if w.WPAMode == "wpa3" && w.Security == "wpapsk" {
+		class := w.EffectiveSecurityClass()
+		switch class {
+		case "open":
+			return "Open Wi-Fi provides no wireless link encryption. Other clients and the AP can read unprotected traffic."
+		case "wep":
+			return "WEP provides obsolete wireless encryption and cannot protect peer traffic."
+		case "wpa1", "wpa2-tkip":
+			return "Legacy WPA1 or TKIP weakens wireless confidentiality. The AP itself sees the traffic."
+		case "owe":
+			if strings.EqualFold(w.Security, "owe_transition") {
+				return "Enhanced Open (OWE) encrypts compatible clients' sessions, but unencrypted fallback is available. The AP itself sees the traffic."
+			}
+			return "Enhanced Open (OWE) encrypts per-client sessions opportunistically without authentication. The AP itself sees the traffic."
+		case "wpa2-eap", "wpa2-wpa3-eap", "wpa3-eap":
+			protocol := strings.ReplaceAll(strings.ToUpper(strings.TrimSuffix(class, "-eap")), "-", "/")
+			return protocol + " Enterprise uses 802.1X/EAP and unique per-client session keys. The AP itself sees the traffic."
+		case "wpa2-wpa3-psk", "wpa2-psk":
+			if w.PPSKEnabled {
+				prefix := "WPA2-PSK uses private pre-shared keys."
+				if class == "wpa2-wpa3-psk" {
+					prefix = "WPA3 clients use SAE. WPA2 fallback uses private pre-shared keys."
+				}
+				return prefix + " Each key has its own passphrase. Only clients sharing the same key can decrypt a peer's WPA2 traffic with a captured handshake. The AP itself sees the traffic."
+			}
+			if class == "wpa2-psk" {
+				return "Peer privacy is conditional. With WPA2-PSK, a shared passphrase and a captured handshake can expose a peer's wireless traffic."
+			}
+			return "WPA3 clients get SAE protection. For WPA2 fallback clients, a shared passphrase and a captured handshake can expose peer traffic. The AP itself sees the traffic."
+		case "wpa3-psk":
 			return "WPA3-SAE protects peer sessions from someone who only has the passphrase. The AP itself sees the traffic."
-		}
-		if w.Security == "wpapsk" {
-			return "Peer privacy is conditional. With WPA2-PSK, a shared passphrase and a captured handshake can expose a peer's wireless traffic."
 		}
 	}
 	return "The AP can read the wireless link. Peer protection depends on the Wi-Fi settings."

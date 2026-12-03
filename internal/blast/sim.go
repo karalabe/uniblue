@@ -747,7 +747,7 @@ func (b *builder) simNodes() []SimNode {
 			local = "IoT / appliance"
 		}
 		for _, w := range b.Snapshot.WLANs {
-			if w.Enabled && w.Name != "" && w.Name == cl.ESSID && (w.IsGuest || strings.EqualFold(w.Security, "open")) {
+			if wifiEntry(w) && w.Name != "" && w.Name == cl.ESSID && w.ServesNetwork(n.ID, n.Name) {
 				local = "Open / guest Wi-Fi"
 			}
 		}
@@ -943,7 +943,9 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 		}
 		cut, from, dst, to := b.boundaryID(pos, dstID, cell)
 		e.From, e.Via = src.host, cmp.Or(cell.DecisiveRuleName, cell.PathKind+" via "+from+" -> "+to)
-		if e.Via == "Switch L2/L3 Default" {
+		if cell.PathKind == "same-ap-cross-ssid" {
+			e.Via = "Same network across SSIDs on one AP"
+		} else if e.Via == "Switch L2/L3 Default" {
 			switch cell.PathKind {
 			case "wired-same-vlan", "mixed-same-vlan", "cross-ap-wifi", "same-ap-wifi":
 				e.Via = "Same network (no client isolation)"

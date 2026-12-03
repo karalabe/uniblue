@@ -893,7 +893,7 @@ func TestDashboardHTMLInvariants(t *testing.T) {
 	}
 
 	// Wi-Fi security badges must handle WEP, open, WPA1, WPA3, and disabled SSIDs.
-	for _, needle := range []string{"function wifiSecurityBadge(", `"Legacy (WEP)"`, `"Legacy (WPA1)"`, "w.enabled === false", ">Disabled<"} {
+	for _, needle := range []string{"function wifiSecurityBadge(", `"Legacy (WEP)"`, `"Legacy (WPA1/TKIP)"`, "w.enabled === false", ">Disabled<"} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("index.html missing Wi-Fi security marker %q", needle)
 		}
@@ -1986,4 +1986,55 @@ blastAppliedFixes.add("isolate");
 assert.match(map(), /1 accepted rule<\/strong> · 1 reachable path in this mode/);
 assert.match(map(), /1 false positive rule<\/strong> excluded/);
 assert.doesNotMatch(map(), /70 false positive/);`)
+}
+
+// TestPhysicalWirelessBroadcasts checks per-AP rows for observed, scoped,
+// unavailable and explicitly empty radio inventories.
+func TestPhysicalWirelessBroadcasts(t *testing.T) {
+	s := &unifi.Snapshot{Devices: []unifi.Device{{MAC: "ap1", Type: "uap", BroadcastSSIDs: []string{"Observed"}},
+		{MAC: "ap2", Type: "uap"}, {MAC: "ap3", Type: "uap", BroadcastSSIDs: []string{}}, {MAC: "ap4", Type: "uap", BroadcastWLANIDs: []string{"w"}}},
+		WLANs: []unifi.WLANConfig{{ID: "w", Name: "Lobby", Enabled: true}, {Name: "Staff", Enabled: true}, {Name: "Staff", Enabled: true}, {Name: "Disabled"}}}
+	entities := map[string]*Entity{}
+	for _, d := range s.Devices {
+		id := devEntityID(d.MAC)
+		entities[id] = &Entity{ID: id}
+	}
+	want := map[string][]string{"dev:ap1": {"Observed"}, "dev:ap2": {"Lobby", "Staff"}, "dev:ap3": {}, "dev:ap4": {"Lobby"}}
+	rows := buildPhysicalRows(s, nil, "ap1", nil, entities)
+	if len(rows) != len(want) {
+		t.Fatal("missing AP rows")
+	}
+	for _, row := range rows {
+		if !slices.Equal(row.SSIDs, want[row.DeviceID]) {
+			t.Errorf("%s: SSIDs = %v", row.DeviceID, row.SSIDs)
+		}
+	}
+}
+
+// TestDashboardWirelessSecurity executes the badge and remedy code used by the
+// live dashboard and offline exports.
+func TestDashboardWirelessSecurity(t *testing.T) {
+	runDashboardScript(t, `
+for (const [w, label, tone] of [
+  [{security:"open"}, "Open (no password)", "crit"],
+  [{security:"open",owe:true}, "Enhanced Open (OWE)", "warn"],
+  [{security:"owe",is_guest:true}, "Enhanced Open (OWE)", "ok"],
+  [{security:"owe_transition",is_guest:true}, "OWE Transition (open fallback)", "crit"],
+  [{security:"wpapsk",wpa_enc:"auto"}, "Legacy (WPA1/TKIP)", "warn"],
+  [{security:"wpapsk",wpa_mode:"wpa1"}, "Legacy (WPA1/TKIP)", "warn"],
+  [{security:"wpapsk",wpa_enc:"tkip"}, "Legacy (WPA1/TKIP)", "warn"],
+  [{wpa_enc:"tkip"}, "Legacy (WPA1/TKIP)", "warn"],
+  [{security:"wpapsk"}, "Personal (WPA2)", "neutral"],
+  [{security:"wpapsk",wpa3_support:true,wpa3_transition:true}, "Personal (WPA2/WPA3)", "ok"],
+  [{security:"wpapsk",wpa3_support:true,wpa3_transition:true,wpa_enc:"auto"}, "Legacy (WPA1/TKIP)", "warn"],
+  [{security:"wpapsk",wpa_mode:"wpa3",wpa_enc:"auto"}, "Personal (WPA3)", "ok"],
+  [{security:"wpaeap"}, "Enterprise (WPA2)", "neutral"],
+  [{security:"wpaeap",wpa3_support:true,wpa3_transition:true}, "Enterprise (WPA2/WPA3)", "ok"],
+  [{security:"wpaeap",wpa3_enhanced_192:true}, "Enterprise (WPA3)", "ok"],
+  [{}, "Unknown", "neutral"],
+]) assert.deepEqual(wifiSecurityBadge(w), {label, tone});
+assert.match(humanReason({ref:"UB-UNIFI-WIFI-WEAK-CIPHER"}, {}).fix, /Disable WPA1 and TKIP/);
+assert.ok(isIndividualOverrideActionID("act:wifi-security:open:office"));
+assert.ok(isIndividualOverrideActionID("act:wifi-security:weak-cipher:office"));
+assert.equal(humanReason({ref:"UB-UNIFI-WIFI-OPEN", evidence:"Anyone in range can join."}, {}).why, "Anyone in range can join.");`)
 }

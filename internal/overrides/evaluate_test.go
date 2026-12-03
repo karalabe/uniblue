@@ -629,3 +629,31 @@ func TestSwitchFindingActions(t *testing.T) {
 		}
 	}
 }
+
+// TestWirelessFindingOverride checks that one SSID's encryption decision
+// reaches its finding while another SSID and isolation findings stay independent.
+func TestWirelessFindingOverride(t *testing.T) {
+	for checkID, kind := range map[string]string{"UB-UNIFI-WIFI-OPEN": "open", "UB-UNIFI-WIFI-WEAK-CIPHER": "weak-cipher"} {
+		f := checks.Finding{CheckID: checkID, Property: "wlan:office", BaseSeverity: checks.SeverityHigh, EffectiveSeverity: checks.SeverityHigh}
+		other, iso, sibling := f, f, f
+		sibling.CheckID = "UB-UNIFI-WIFI-OPEN"
+		if checkID == sibling.CheckID {
+			sibling.CheckID = "UB-UNIFI-WIFI-WEAK-CIPHER"
+		}
+		other.Property = "wlan:visitors"
+		iso.CheckID = "UB-UNIFI-WIFI-NO-L2-ISOLATION"
+		id := FindingActionID(f, nil)
+		if id != "act:wifi-security:"+kind+":office" {
+			t.Fatalf("action ID = %q", id)
+		}
+		e := EvaluateRisks(EvaluateInput{Findings: []checks.Finding{f, other, iso, sibling}, Merged: Merged{Risks: []RiskOverride{{ID: id, Source: SourceConfig, Disposition: DispositionAccept}}}})
+		if _, ok := e.FindingRule(f.Key()); !ok {
+			t.Fatalf("decision missing for %s", checkID)
+		}
+		for _, unrelated := range []checks.Finding{other, iso, sibling} {
+			if _, ok := e.FindingRule(unrelated.Key()); ok {
+				t.Fatalf("decision leaked to %s", unrelated.Key())
+			}
+		}
+	}
+}

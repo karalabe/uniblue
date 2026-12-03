@@ -77,12 +77,6 @@ func (b *builder) entries() {
 	for _, cl := range b.Snapshot.Clients {
 		siteClients[hostKey(cl)] = true
 	}
-	guestSSID := map[string]bool{}
-	for _, w := range b.Snapshot.WLANs {
-		if w.Enabled && w.IsGuest {
-			guestSSID[w.Name] = true
-		}
-	}
 	compromised := map[string]bool{}
 	for _, a := range b.clients {
 		cl := a.client
@@ -90,7 +84,10 @@ func (b *builder) entries() {
 		k := networkKey(n)
 		role := roles[k]
 		isAppliance := appliance(b.roles[a.host].Category) || role == "camera" || role == "iot"
-		if role == "guest" || role == "isolated" || isAppliance || guestSSID[cl.ESSID] || namesNetwork(b.NetCfg.IsolatedVLANs, n) {
+		guest := cl.ESSID != "" && slices.ContainsFunc(b.Snapshot.WLANs, func(w unifi.WLANConfig) bool {
+			return w.Enabled && w.IsGuest && w.Name == cl.ESSID && w.ServesNetwork(n.ID, n.Name)
+		})
+		if role == "guest" || role == "isolated" || isAppliance || guest || namesNetwork(b.NetCfg.IsolatedVLANs, n) {
 			occupied[k] = true
 			compromised[a.host] = true
 		}
@@ -143,25 +140,49 @@ func (b *builder) entries() {
 		}
 	}
 	for _, w := range b.Snapshot.WLANs {
-		if !w.Enabled || (!w.IsGuest && !strings.EqualFold(w.Security, "open")) {
+		if !wifiEntry(w) {
 			continue
 		}
-		n := b.network(w.NetworkID, w.NetworkName)
-		// A wireless entrant can associate on any AP serving the SSID.
+		// Every AP serving this SSID offers the same configured VLAN assignments.
 		aps := map[string]bool{}
-		for _, a := range b.clients {
-			if a.client.ESSID == w.Name && a.client.APMAC != "" {
-				aps[a.client.APMAC] = true
+		hasAP := false
+		for _, d := range b.Snapshot.Devices {
+			if strings.EqualFold(d.Type, "uap") || len(d.BroadcastSSIDs) > 0 {
+				hasAP = true
+				if w.MayBroadcastOn(d, b.Snapshot.WLANs) {
+					aps[canonicalMAC(d.MAC)] = true
+				}
 			}
 		}
-		if len(aps) == 0 {
-			aps[""] = true
+		for _, cl := range b.Snapshot.Clients {
+			if !cl.IsWired && cl.APMAC != "" && cl.ESSID == w.Name && w.ServesNetwork(cl.NetworkID, cl.NetworkName) {
+				aps[canonicalMAC(cl.APMAC)] = true
+			}
 		}
-		for ap := range aps {
-			b.link(root(WiFi), b.position(risk.Position{NetworkID: n.ID, NetworkName: n.Name, SSID: w.Name, APMAC: ap}), trivial, 0, 0)
+		if !hasAP {
+			for _, mac := range w.BroadcastAPMACs {
+				aps[mac] = true
+			}
+			if len(aps) == 0 && w.BroadcastAPMACs == nil {
+				aps[""] = true
+			}
+		}
+		for _, n := range b.Snapshot.Networks {
+			if w.ServesNetwork(n.ID, n.Name) {
+				for _, ap := range sortedKeys(aps) {
+					b.link(root(WiFi), b.position(risk.Position{NetworkID: n.ID, NetworkName: n.Name, SSID: w.Name, APMAC: ap}), trivial, 0, 0)
+				}
+			}
 		}
 	}
 	b.outdoor()
+}
+
+// wifiEntry includes guest access and unauthenticated associations, including
+// Enhanced Open where encryption does not restrict who can join the network.
+func wifiEntry(w unifi.WLANConfig) bool {
+	class := w.EffectiveSecurityClass()
+	return w.Enabled && (w.IsGuest || class == "open" || class == "owe")
 }
 
 const (

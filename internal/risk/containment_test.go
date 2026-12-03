@@ -1055,3 +1055,167 @@ func TestApprovedInboundParity(t *testing.T) {
 		}
 	}
 }
+
+// TestPeerPathAcrossSSIDs checks station isolation on a PPSK-assigned VLAN
+// through the public oracle and the containment matrix.
+func TestPeerPathAcrossSSIDs(t *testing.T) {
+	const ap = "02:00:00:00:01:aa"
+	for _, tc := range []struct {
+		name, other                                      string
+		enabled, ppsk, visible, srcIsolated, dstIsolated bool
+		want                                             IsolationVerdict
+	}{
+		{"same SSID", "Shared", true, true, true, true, true, IsolationBlockedOK},
+		{"isolated SSIDs", "Second", true, true, true, true, true, IsolationUnknown},
+		{"unisolated source", "Second", true, true, true, false, true, IsolationViolation},
+		{"unisolated destination", "Second", true, true, true, true, false, IsolationViolation},
+		{"unisolated pair", "Second", true, true, true, false, false, IsolationViolation},
+		{"disabled SSID", "Second", false, true, true, true, true, IsolationUnknown},
+		{"unassigned VLAN", "Second", true, false, true, true, true, IsolationUnknown},
+		{"SSID absent", "", true, true, true, true, true, IsolationUnknown},
+		{"isolated SSIDs during WLAN outage", "Second", true, true, false, true, true, IsolationUnknown},
+		{"unisolated destination during WLAN outage", "Second", true, true, false, true, false, IsolationViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := wiredPeerSite(2)
+			s.Visibility = &unifi.SiteVisibility{WLANsAvailable: tc.visible}
+			s.WLANs = []unifi.WLANConfig{
+				{Name: "Shared", Enabled: true, IsGuest: true, L2Isolation: tc.srcIsolated, NetworkID: "primary", PPSKEnabled: true, PPSKNetworkIDs: []string{"c"}},
+				{Name: "Second", Enabled: tc.enabled, L2Isolation: tc.dstIsolated, NetworkID: "primary", PPSKEnabled: tc.ppsk, PPSKNetworkIDs: []string{"c"}},
+			}
+			for i := range s.Clients {
+				c := &s.Clients[i]
+				c.IsWired, c.APMAC, c.ESSID, c.SwitchMAC, c.SwitchPort = false, ap, "Shared", "", 0
+			}
+			s.Clients[1].ESSID = tc.other
+			o := NewOracle(s, config.NetworkConfig{})
+			cell := o.Service(PositionForClient(s.Clients[0]), s.Clients[1], "tcp", 443, "ipv4")
+			if cell.Verdict != tc.want || !slices.Equal(cell.EnforcerMACs, []string{ap}) {
+				t.Fatalf("unexpected peer path: %+v", cell)
+			}
+			if tc.name == "isolated SSIDs" {
+				ax, _, findings := o.evaluatePeerContainmentAxis(s.Networks[0])
+				if cell.PathKind != "same-ap-cross-ssid" || cell.Enforcer != "Shared / Second" || cell.Effective != "unknown" || cell.MissingInput == "" ||
+					!strings.Contains(cell.DecisiveReason, "Client Device Isolation") || !strings.Contains(cell.RecommendedFix, "separate VLANs") ||
+					ax.Violation || ax.State != "partial" || !strings.Contains(ax.Detail, "cross-SSID AP isolation enforcement") || len(findings) != 0 {
+					t.Fatalf("cross-SSID uncertainty lost: %+v %+v", cell, ax)
+				}
+			}
+			if tc.want == IsolationViolation {
+				ax, cells, findings := o.evaluatePeerContainmentAxis(s.Networks[0])
+				if !strings.Contains(cell.RecommendedFix, "separate VLANs") || !ax.Violation ||
+					!slices.ContainsFunc(cells, func(c IsolationCell) bool { return c.PathKind == cell.PathKind && c.Verdict == tc.want }) ||
+					!slices.ContainsFunc(findings, func(f checks.Finding) bool { return strings.Contains(f.Remediation.Summary, "separate VLANs") }) {
+					t.Fatalf("cross-SSID evidence missing: %+v %v", ax, findings)
+				}
+			}
+			if role, _, _ := classifyIsolatedArchetype(s, s.Networks[0], config.IsolationIntent{}); role != "guest" {
+				t.Errorf("PPSK captive portal role = %q", role)
+			}
+		})
+	}
+}
+
+// TestPeerAPBroadcastScope checks mixed and cross-AP paths with observed,
+// configured and unavailable broadcast membership on the secondary VLAN.
+func TestPeerAPBroadcastScope(t *testing.T) {
+	const ap1, ap2 = "02:00:00:00:01:ab", "02:00:00:00:01:bc"
+	for _, tc := range []struct {
+		name              string
+		ssids, ids, group []string
+		associated, cross bool
+	}{
+		{name: "unknown fallback", cross: true},
+		{name: "different live SSID", ssids: []string{"Other"}},
+		{name: "active WLAN ID", ids: []string{"w"}, cross: true},
+		{name: "active SSID", ssids: []string{"Shared"}, cross: true},
+		{name: "no active VAPs", ssids: []string{}},
+		{name: "group excludes AP", group: []string{ap1}},
+		{name: "group includes AP", group: []string{ap1, ap2}, cross: true},
+		{name: "association overrides stale scope", ssids: []string{"Other"}, group: []string{ap1}, associated: true, cross: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := wiredPeerSite(3)
+			s.Clients = s.Clients[:1]
+			s.Devices = append(s.Devices, unifi.Device{Type: "uap", MAC: ap1, UplinkMAC: s.Devices[0].MAC, UplinkPort: 2, BroadcastSSIDs: []string{"Shared"}},
+				unifi.Device{Type: "uap", MAC: ap2, UplinkMAC: s.Devices[0].MAC, UplinkPort: 3, BroadcastSSIDs: tc.ssids, BroadcastWLANIDs: tc.ids})
+			s.WLANs = []unifi.WLANConfig{{ID: "w", Name: "Shared", Enabled: true, NetworkID: "primary", PPSKEnabled: true, PPSKNetworkIDs: []string{"c"}, BroadcastAPMACs: tc.group},
+				{Name: "Other", Enabled: true, NetworkID: "elsewhere"}, {Name: "Other", NetworkID: "c"}}
+			s.Clients = append(s.Clients, unifi.Client{NetworkID: "c", APMAC: ap1, ESSID: "Shared"})
+			if tc.associated {
+				s.Clients = append(s.Clients, unifi.Client{NetworkID: "c", APMAC: ap2})
+			}
+			o := NewOracle(s, config.NetworkConfig{})
+			_, cells, _ := o.evaluatePeerContainmentAxis(s.Networks[0])
+			has := func(kind string) bool {
+				return slices.ContainsFunc(cells, func(c IsolationCell) bool { return c.PathKind == kind })
+			}
+			if !has("same-ap-wifi") || !has("mixed-same-vlan") || has("cross-ap-wifi") != tc.cross {
+				t.Errorf("cross AP = %t, mixed = %t", has("cross-ap-wifi"), has("mixed-same-vlan"))
+			}
+		})
+	}
+}
+
+// TestPeerWLANScope resolves duplicate names using AP groups and fails open on ambiguous isolation settings.
+func TestPeerWLANScope(t *testing.T) {
+	const ap, other = "02:00:00:00:00:a1", "02:00:00:00:00:a2"
+	s := wiredPeerSite(2)
+	s.Devices = []unifi.Device{{MAC: ap, Type: "uap", BroadcastSSIDs: []string{"Shared"}}}
+	s.WLANs = []unifi.WLANConfig{
+		{ID: "elsewhere", Name: "Shared", Enabled: true, NetworkID: "c", BroadcastAPMACs: []string{other}},
+		{ID: "here", Name: "Shared", Enabled: true, NetworkID: "c", L2Isolation: true, BroadcastAPMACs: []string{ap}},
+	}
+	for i := range s.Clients {
+		cl := &s.Clients[i]
+		cl.IsWired, cl.APMAC, cl.ESSID, cl.SwitchMAC, cl.SwitchPort = false, ap, "Shared", "", 0
+	}
+	for _, overlap := range []bool{false, true} {
+		want := IsolationBlockedOK
+		if overlap {
+			s.WLANs[0].BroadcastAPMACs = []string{ap, other}
+			want = IsolationViolation
+		}
+		for range 2 {
+			cell := NewOracle(s, config.NetworkConfig{}).Service(PositionForClient(s.Clients[0]), s.Clients[1], "tcp", 443, "ipv4")
+			if cell.Verdict != want {
+				t.Fatalf("overlap=%v: %+v", overlap, cell)
+			}
+			slices.Reverse(s.WLANs)
+		}
+	}
+}
+
+// TestPeerCrossSSIDThirdUnisolated checks every observed broadcast for an unisolated witness.
+func TestPeerCrossSSIDThirdUnisolated(t *testing.T) {
+	const ap = "02:00:00:00:00:a1"
+	s := wiredPeerSite(0)
+	s.Devices = []unifi.Device{{MAC: ap, Type: "uap"}}
+	for _, name := range []string{"A", "B", "C"} {
+		s.WLANs = append(s.WLANs, unifi.WLANConfig{Name: name, NetworkID: "c", Enabled: true, L2Isolation: name != "C"})
+		s.Clients = append(s.Clients, unifi.Client{ESSID: name, APMAC: ap, NetworkID: "c"})
+	}
+	_, cells, fs := NewOracle(s, config.NetworkConfig{}).evaluatePeerContainmentAxis(s.Networks[0])
+	if !slices.ContainsFunc(cells, func(c IsolationCell) bool {
+		return c.PathKind == "same-ap-cross-ssid" && c.Verdict == IsolationViolation
+	}) ||
+		!slices.ContainsFunc(fs, func(f checks.Finding) bool { return strings.HasPrefix(f.Property, "isolation-cross-ssid-") }) {
+		t.Fatalf("missing cross-SSID gap: %+v", cells)
+	}
+}
+
+// TestPeerHiddenPPSKAssignments covers VLANs outside the SSID's visible primary assignment.
+func TestPeerHiddenPPSKAssignments(t *testing.T) {
+	s := wiredPeerSite(0)
+	s.WLANs = []unifi.WLANConfig{{Name: "Known", NetworkID: "c", Enabled: true, L2Isolation: true}, {Name: "Shared", NetworkID: "other", Enabled: true, PPSKEnabled: true, PPSKNetworksUnknown: true}}
+	for _, enabled := range []bool{true, false} {
+		s.WLANs[1].Enabled = enabled
+		axis, cells, fs := NewOracle(s, config.NetworkConfig{}).evaluatePeerContainmentAxis(s.Networks[0])
+		hidden := slices.ContainsFunc(cells, func(c IsolationCell) bool {
+			return c.Verdict == IsolationUnknown && c.PathKind == "peer-attachment" && strings.Contains(c.MissingInput, "Shared")
+		})
+		if hidden != enabled || strings.Contains(axis.Detail, "PPSK VLAN assignments") != enabled || (axis.State == "partial") != enabled || len(fs) > 0 {
+			t.Fatalf("enabled=%v: %+v %+v", enabled, axis, cells)
+		}
+	}
+}

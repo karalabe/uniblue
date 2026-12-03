@@ -3579,8 +3579,8 @@ func preserveUnavailableTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 		nextSnap.SecuritySettings = &cp
 		unifi.SyncGlobalSwitchACLs(nextSnap)
 	}
-	if !nextSnap.Visibility.WLANsAvailable && len(nextSnap.WLANs) == 0 && len(prevSnap.WLANs) > 0 {
-		nextSnap.WLANs = append([]unifi.WLANConfig(nil), prevSnap.WLANs...)
+	if !nextSnap.Visibility.WLANsAvailable {
+		nextSnap.WLANs = slices.Clone(prevSnap.WLANs)
 	}
 	// A failed or partial log fetch is not evidence that older alerts left the
 	// controller window, so keep the last complete window until it ages out.

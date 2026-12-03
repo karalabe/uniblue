@@ -111,7 +111,7 @@ func classifyIsolatedArchetype(
 	// An active captive portal / Hotspot guest SSID is a definitive Guest signal
 	// because unattended IoT appliances cannot complete captive portals.
 	for _, w := range snap.WLANs {
-		if w.Enabled && strings.EqualFold(w.NetworkName, n.Name) && w.IsGuest {
+		if w.Enabled && w.ServesNetwork(n.ID, n.Name) && w.IsGuest {
 			return "guest", fmt.Sprintf("captive portal SSID %q", w.Name), nil
 		}
 	}
@@ -735,6 +735,12 @@ func (g *peerGap) finding(o *Oracle, n unifi.Network) (checks.Finding, string) {
 		if len(names) > 1 {
 			ssids = "SSIDs "
 		}
+		if g.kind == "same-ap-cross-ssid" {
+			detail := "Clients on different SSIDs share the same AP and VLAN with Client Device Isolation disabled on at least one SSID"
+			f.Evidence = detail + ": " + peerList(names, 6, "SSIDs") + "."
+			f.Remediation = checks.Remediation{Summary: "Place separate SSIDs on separate VLANs or consolidate clients onto one isolated SSID."}
+			return f, detail + "."
+		}
 		detail := "Client Device Isolation is off on " + ssids
 		f.Evidence = detail + peerList(names, 6, "SSIDs") + "."
 		f.Remediation = checks.Remediation{
@@ -836,7 +842,7 @@ func (g *peerGap) finding(o *Oracle, n unifi.Network) (checks.Finding, string) {
 func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, []IsolationCell, []checks.Finding) {
 	snap := o.snap
 	var wired []peerAttachment
-	aps := slices.Clone(o.apUplinks)
+	observedAP := make(map[string]bool)
 	wiredCount := make(map[checks.SwitchPortRef]int)
 	seenClients := make(map[string]bool)
 	wifiClients, unresolvedMedium := false, false
@@ -859,6 +865,7 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 			wifiClients = true
 			if mac, ok := config.ParseCanonicalMAC(cl.APMAC); ok {
 				apMACs[cl.ESSID] = append(apMACs[cl.ESSID], mac)
+				observedAP[mac] = true
 			}
 		} else {
 			unresolvedMedium = true
@@ -869,7 +876,8 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 	mixed := peerGap{kind: "mixed-same-vlan", property: "mixed", title: "Wired-to-Wi-Fi", unit: "wired-to-AP path", function: "same-vlan-mixed-peers"}
 	crossAP := peerGap{kind: "cross-ap-wifi", property: "cross-ap", title: "Cross-AP Wi-Fi", unit: "cross-AP path", function: "cross-ap-wifi-peers"}
 	sameAP := peerGap{kind: "same-ap-wifi", property: "same-ap", title: "Same-AP Wi-Fi", ssids: make(map[string]bool)}
-	gaps := []*peerGap{&crossAP, &mixed, &sameAP, &wiredGap}
+	crossSSID := peerGap{kind: "same-ap-cross-ssid", property: "cross-ssid", title: "Cross-SSID", ssids: make(map[string]bool)}
+	gaps := []*peerGap{&crossAP, &crossSSID, &mixed, &sameAP, &wiredGap}
 	for _, g := range gaps {
 		g.clients = make(map[string]bool)
 		g.ports = make(map[checks.SwitchPortRef]string)
@@ -899,14 +907,35 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 	}
 
 	// Step 1: Evaluate same-AP Wi-Fi client device isolation on enabled SSIDs.
-	hasWiFi := false
+	var wlans []unifi.WLANConfig
+	unisolatedByAP := make(map[string]map[string]bool)
 	for _, wlan := range snap.WLANs {
-		if !wlan.Enabled || !strings.EqualFold(wlan.NetworkName, n.Name) {
+		if !wlan.Enabled {
 			continue
 		}
-		hasWiFi = true
+		if wlan.PPSKNetworksUnknown {
+			coverage["PPSK VLAN assignments"] = true
+			record(IsolationCell{PathKind: "peer-attachment", Effective: "unknown", Verdict: IsolationUnknown,
+				MissingInput: fmt.Sprintf("PPSK VLAN assignments for %s are unavailable. A private key may grant access to %s.", wlan.Name, n.Name)})
+		}
+		if !wlan.ServesNetwork(n.ID, n.Name) {
+			continue
+		}
+		wlans = append(wlans, wlan)
 		c := o.sameAP(wlan)
-		c.EnforcerMACs = dedupeSortedStrings(apMACs[wlan.Name])
+		for _, mac := range dedupeSortedStrings(apMACs[wlan.Name]) {
+			ap := o.devicesByMAC[mac]
+			if ap != nil && !wlan.MayBroadcastOn(*ap, snap.WLANs) {
+				continue
+			}
+			c.EnforcerMACs = append(c.EnforcerMACs, mac)
+			if wlan.Name != "" {
+				if unisolatedByAP[mac] == nil {
+					unisolatedByAP[mac] = make(map[string]bool)
+				}
+				unisolatedByAP[mac][wlan.Name] = unisolatedByAP[mac][wlan.Name] || !wlan.L2Isolation
+			}
+		}
 		record(c)
 		if c.Verdict == IsolationViolation {
 			sameAP.ssids[firstNonEmptyStr(wlan.Name, wlan.ID, "unnamed SSID")] = true
@@ -915,7 +944,47 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 			coverage["current WLAN isolation settings"] = true
 		}
 	}
-	if unresolvedMedium || (wifiClients && (!hasWiFi || len(aps) == 0)) {
+	// One unisolated SSID can bridge to every other observed SSID on the AP.
+	// Use it as the witness even when two isolated names sort ahead of it.
+	for _, mac := range slices.Sorted(maps.Keys(unisolatedByAP)) {
+		ssids := unisolatedByAP[mac]
+		names := slices.Sorted(maps.Keys(ssids))
+		if len(names) < 2 {
+			continue
+		}
+		src, dst := names[0], names[1]
+		for _, name := range names[1:] {
+			if ssids[name] {
+				dst = name
+				break
+			}
+		}
+		peers := peerEndpoints{src: unifi.Client{APMAC: mac, ESSID: src}, dst: unifi.Client{APMAC: mac, ESSID: dst}}
+		c := o.peerPath(n, peers, "", 0, "both")
+		record(c)
+		if c.Verdict == IsolationViolation {
+			crossSSID.permitted++
+			for _, name := range names {
+				crossSSID.ssids[name] = true
+			}
+		} else if c.Verdict == IsolationUnknown {
+			coverage["cross-SSID AP isolation enforcement"] = true
+		}
+	}
+	// Include observed associations even if a radio or group feed is stale.
+	var aps []peerAttachment
+	for _, dev := range snap.Devices {
+		if !strings.EqualFold(dev.Type, "uap") && len(dev.BroadcastSSIDs) == 0 && !observedAP[config.CanonicalMAC(dev.MAC)] {
+			continue
+		}
+		ap := peerAttachment{label: firstNonEmptyStr(dev.Name, dev.MAC), ref: portRef(dev.UplinkMAC, dev.UplinkPort)}
+		if observedAP[config.CanonicalMAC(dev.MAC)] || slices.ContainsFunc(wlans, func(w unifi.WLANConfig) bool {
+			return w.MayBroadcastOn(dev, snap.WLANs)
+		}) || wifiClients && len(wlans) == 0 && dev.BroadcastSSIDs == nil && len(dev.BroadcastWLANIDs) == 0 {
+			aps = append(aps, ap)
+		}
+	}
+	if unresolvedMedium || (wifiClients && (len(wlans) == 0 || len(aps) == 0)) {
 		coverage["peer attachments"] = true
 		record(IsolationCell{
 			PathKind:     "peer-attachment",
@@ -1123,7 +1192,7 @@ evalPairs:
 				break evalPairs
 			}
 		}
-		if wifiClients {
+		if wifiClients || len(wlans) > 0 {
 			for _, b := range aps {
 				if !checkPair(a, b, &mixed, false) {
 					break evalPairs
@@ -1131,7 +1200,7 @@ evalPairs:
 			}
 		}
 	}
-	if hasWiFi && !limitReached {
+	if (len(wlans) > 0 || wifiClients) && !limitReached {
 	evalAPs:
 		for i, a := range aps {
 			for _, b := range aps[i+1:] {

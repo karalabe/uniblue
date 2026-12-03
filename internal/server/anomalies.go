@@ -7,6 +7,7 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -607,8 +608,11 @@ func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 func wlansOnlySignature(wlans []unifi.WLANConfig) string {
 	parts := make([]string, 0, len(wlans))
 	for _, w := range wlans {
-		parts = append(parts, fmt.Sprintf("wlan:%s|%v|%s|%s|%v|%s|%v|%v|%s",
-			w.Name, w.Enabled, w.Security, w.WPAMode, w.WPA3Support, w.PMFMode, w.L2Isolation, w.IsGuest, w.NetworkName))
+		// AP group membership comes from an optional feed. Losing that feed
+		// should not turn an unchanged WLAN configuration into a drift alert.
+		w.BroadcastAPMACs = nil
+		record, _ := json.Marshal(w)
+		parts = append(parts, string(record))
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ";")

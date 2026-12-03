@@ -1122,7 +1122,9 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 				dev.UplinkPort = ld.Uplink.UplinkRemotePort
 			}
 			dev.Ports = convertSwitchPorts(ld, netByID, portConfByID, defaultNetName)
-			dev.BSSIDs = extractDeviceBSSIDs(ld)
+			applyDeviceVAPs(&dev, ld)
+		} else if ldr.err != nil && isOptionalEndpointUnsupported(ldr.err) {
+			c.applyIntegrationDeviceDetail(ctx, siteBase, &dev, devMACByID)
 		}
 		devices = append(devices, dev)
 	}
@@ -1154,6 +1156,10 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	}
 	if lcr.err != nil {
 		missingFeeds = append(missingFeeds, fmt.Sprintf("client-enrichment (%s)", shortFetchErr(lcr.err)))
+	}
+	wlans := convertWLANs(telem.wlans, netByID, telem.apGroups)
+	if telem.wlansErr != nil && isOptionalEndpointUnsupported(telem.wlansErr) {
+		wlans, telem.wlansOK = c.integrationWLANs(ctx, siteBase, netByID, networks, devMACByID)
 	}
 	if !telem.wlansOK {
 		missingFeeds = append(missingFeeds, "wlan-config (unavailable)")
@@ -1195,7 +1201,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 		FirewallPolicies:  policies,
 		SwitchACLs:        switchACLs,
 		SwitchACLCoverage: switchACLCov,
-		WLANs:             convertWLANs(telem.wlans, netByID),
+		WLANs:             wlans,
 		RogueAPs:          convertRogueAPs(telem.rogueAPs),
 		SecuritySettings:  telem.settings,
 		Health:            telem.health,
@@ -1217,6 +1223,116 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	}
 	applyGlobalSwitchACLs(snap, telem.globalSwitch, netIDs, devMACByID)
 	return snap, nil
+}
+
+// integrationWLANs requires broadcast details for client isolation. A partial
+// list cannot serve as a baseline for security findings or drift detection.
+func (c *Controller) integrationWLANs(ctx context.Context, siteBase string, netByID map[string]Network, networks []Network, devMACByID aliases) ([]WLANConfig, bool) {
+	path := siteBase + "/wifi/broadcasts"
+	rows, err := fetchAllPages[integrationBroadcast](ctx, c, path)
+	if err != nil {
+		return nil, false
+	}
+	var wlans []WLANConfig
+	native, _ := nativeLAN(networks)
+	networkID := func(ref wifiNetworkRef) string {
+		if ref.Type == "NATIVE" {
+			return native.ID
+		}
+		return ref.NetworkID
+	}
+	for _, row := range rows {
+		b := row
+		// Confirm the detail belongs to this broadcast and supplies its isolation setting.
+		b.ID, b.ClientIsolationEnabled = "", nil
+		if row.ID == "" || c.getJSON(ctx, path+"/"+url.PathEscape(row.ID), &b) != nil || b.ID != row.ID ||
+			b.Name == "" || b.Enabled == nil || b.ClientIsolationEnabled == nil || b.SecurityConfiguration.Type == "" {
+			return nil, false
+		}
+		sec := b.SecurityConfiguration
+		w := WLANConfig{ID: b.ID, Name: b.Name, Enabled: *b.Enabled, L2Isolation: *b.ClientIsolationEnabled,
+			IsGuest: b.HotspotConfiguration != nil, Security: strings.ToLower(sec.Type), PMFMode: strings.ToLower(sec.PMFMode)}
+		securityType := strings.ToUpper(sec.Type)
+		generation := strings.TrimSuffix(strings.TrimSuffix(securityType, "_PERSONAL"), "_ENTERPRISE")
+		legacyWPA := strings.Contains(securityType, "WPA1") || generation == "WPA" || strings.HasPrefix(generation, "WPA_")
+		tkip := strings.Contains(securityType, "TKIP") || strings.EqualFold(sec.Encryption, "TKIP")
+		switch {
+		case securityType == "OPEN":
+			switch sec.Encryption {
+			case "ENHANCED_OPEN":
+				w.OWE = true
+			case "ENHANCED_OPEN_WITH_TRANSITION":
+				w.Security, w.OWE = "owe_transition", true
+			}
+		case securityType == "WEP":
+			w.Security = "wep"
+		case legacyWPA || tkip || generation == "WPA2" || generation == "WPA2_WPA3" || generation == "WPA3":
+			w.Security = "wpapsk"
+			if strings.Contains(securityType, "ENTERPRISE") {
+				w.Security = "wpaeap"
+			}
+			w.WPAMode = "wpa2"
+			w.WPA3Support = strings.Contains(securityType, "WPA3")
+			w.WPA3Transition = strings.HasPrefix(securityType, "WPA2_WPA3_")
+			switch {
+			case legacyWPA:
+				w.WPAMode = "wpa1"
+			case w.WPA3Support && !w.WPA3Transition:
+				w.WPAMode = "wpa3"
+			}
+			if tkip {
+				w.WPAEnc = "tkip"
+			}
+			w.WPA3Enhanced192 = sec.SecurityMode == "HIGH_SECURITY_192_BIT"
+		}
+		w.NetworkID = networkID(b.Network)
+		if n, ok := netByID[w.NetworkID]; ok {
+			w.NetworkID, w.NetworkName = n.ID, n.Name
+		}
+		var ids []string
+		if len(sec.PresharedKeys) > 0 {
+			for _, key := range sec.PresharedKeys {
+				ids = append(ids, networkID(key.Network))
+			}
+		} else {
+			for _, ref := range sec.PPSKNetworks {
+				ids = append(ids, networkID(ref))
+			}
+		}
+		w.PPSKEnabled = sec.PresharedKeysEnabled || sec.PresharedKeys != nil || sec.PPSKNetworks != nil
+		w.setPPSKNetworks(ids, netByID)
+		if filter := b.BroadcastingDeviceFilter; filter.Type == "DEVICES" {
+			if macs, ok := devMACByID.resolveIDs(filter.DeviceIDs); ok {
+				w.BroadcastAPMACs = sortedNonempty(macs)
+			}
+		}
+		wlans = append(wlans, w)
+	}
+	slices.SortFunc(wlans, func(a, b WLANConfig) int { return strings.Compare(a.Name, b.Name) })
+	return wlans, true
+}
+
+// applyIntegrationDeviceDetail recovers physical topology without inferring
+// switch security policy from link status or connector capabilities.
+func (c *Controller) applyIntegrationDeviceDetail(ctx context.Context, siteBase string, dev *Device, devMACByID aliases) {
+	var detail integrationDeviceDetail
+	if dev.ID == "" || c.getJSON(ctx, siteBase+"/devices/"+url.PathEscape(dev.ID), &detail) != nil || detail.ID != "" && detail.ID != dev.ID {
+		return
+	}
+	dev.UplinkMAC = devMACByID[detail.Uplink.DeviceID]
+	for _, p := range detail.Interfaces.Ports {
+		if p.Idx <= 0 {
+			continue
+		}
+		up := p.State == "UP"
+		port := SwitchPort{PortIdx: p.Idx, Name: fmt.Sprintf("Port %d", p.Idx), Media: p.Connector,
+			Up: up, Enabled: p.State != "DISABLED", MaxSpeedMbps: p.MaxSpeedMbps,
+			TaggedVLANUnknown: true, PortSecurityUnknown: true, IsolationUnknown: true}
+		if up {
+			port.Speed = p.SpeedMbps
+		}
+		dev.Ports = append(dev.Ports, port)
+	}
 }
 
 // fetchLegacySnapshot queries the classic /api/s/<site>/... endpoints (proxied
@@ -1393,8 +1509,8 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			Version:    rd.Version,
 			Upgradable: rd.Upgradable,
 			Ports:      convertSwitchPorts(rd, netByID, portConfByID, defaultNetName),
-			BSSIDs:     extractDeviceBSSIDs(rd),
 		}
+		applyDeviceVAPs(&dev, rd)
 		applySwitchCaps(&dev, rd.SwitchCaps)
 		if rd.Uplink != nil {
 			dev.UplinkMAC = strings.ToLower(strings.TrimSpace(rd.Uplink.UplinkMAC))
@@ -1428,7 +1544,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 		Devices:        devices,
 		Networks:       networks,
 
-		WLANs:            convertWLANs(telem.wlans, netByID),
+		WLANs:            convertWLANs(telem.wlans, netByID, telem.apGroups),
 		RogueAPs:         convertRogueAPs(telem.rogueAPs),
 		SecuritySettings: telem.settings,
 		Health:           telem.health,
@@ -1576,27 +1692,31 @@ func clientByteCounters(isWired bool, tx, rx, wiredTx, wiredRx int64) (int64, in
 	return wiredTx, wiredRx
 }
 
-// extractDeviceBSSIDs returns sorted, deduplicated lowercase radio BSSIDs from
-// a legacy stat/device record's vap_table.
-func extractDeviceBSSIDs(rd rawDevice) []string {
-	if len(rd.VAPTable) == 0 {
-		return nil
+// applyDeviceVAPs keeps all owned radio addresses for rogue AP matching, but
+// only active client-facing VAPs describe where a station can associate.
+func applyDeviceVAPs(dev *Device, rd rawDevice) {
+	if rd.VAPTable != nil && len(rd.VAPTable) == 0 {
+		dev.BroadcastSSIDs = []string{}
 	}
-	seen := make(map[string]struct{}, len(rd.VAPTable))
-	out := make([]string, 0, len(rd.VAPTable))
 	for _, vap := range rd.VAPTable {
-		b := strings.ToLower(strings.TrimSpace(vap.BSSID))
-		if b == "" {
+		dev.BSSIDs = append(dev.BSSIDs, strings.ToLower(strings.TrimSpace(vap.BSSID)))
+		if vap.ESSID == nil {
 			continue
 		}
-		if _, dup := seen[b]; dup {
+		if dev.BroadcastSSIDs == nil {
+			dev.BroadcastSSIDs = []string{}
+		}
+		ssid := strings.TrimSpace(*vap.ESSID)
+		clientFacing := vap.Usage == "" || strings.EqualFold(vap.Usage, "user") || strings.EqualFold(vap.Usage, "guest")
+		if ssid == "" || !clientFacing || vap.Up != nil && !*vap.Up {
 			continue
 		}
-		seen[b] = struct{}{}
-		out = append(out, b)
+		dev.BroadcastSSIDs = append(dev.BroadcastSSIDs, ssid)
+		dev.BroadcastWLANIDs = append(dev.BroadcastWLANIDs, vap.WLANConfID)
 	}
-	sort.Strings(out)
-	return out
+	dev.BSSIDs = sortedNonempty(dev.BSSIDs)
+	dev.BroadcastSSIDs = sortedNonempty(dev.BroadcastSSIDs)
+	dev.BroadcastWLANIDs = sortedNonempty(dev.BroadcastWLANIDs)
 }
 
 // inferDeviceTypeFromModel maps a UniFi device model code to a normalized
@@ -1689,17 +1809,20 @@ func indexPortConfs(confs []rawPortConf) map[string]rawPortConf {
 	return out
 }
 
-// defaultLANName returns the site's primary untagged management/LAN network
-// name (VLAN empty or "1", corporate/default) used as the fallback native VLAN
-// when a UniFi switch port has no explicit native_networkconf_id override.
-func defaultLANName(networks []Network) string {
+// nativeLAN finds the untagged LAN represented by a native network reference.
+func nativeLAN(networks []Network) (Network, bool) {
 	for _, n := range networks {
-		if strings.EqualFold(n.Purpose, "wan") || strings.EqualFold(n.Purpose, "wan2") {
-			continue
+		if !strings.HasPrefix(strings.ToLower(n.Purpose), "wan") && (n.VLAN == "" || n.VLAN == "0" || n.VLAN == "1") {
+			return n, true
 		}
-		if n.VLAN == "" || n.VLAN == "0" || n.VLAN == "1" {
-			return n.Name
-		}
+	}
+	return Network{}, false
+}
+
+// defaultLANName supplies a display name for switch ports without an explicit native network.
+func defaultLANName(networks []Network) string {
+	if n, ok := nativeLAN(networks); ok {
+		return n.Name
 	}
 	if len(networks) > 0 {
 		return networks[0].Name
@@ -3124,6 +3247,21 @@ func isPermissionDeniedMsg(msg string) bool {
 		strings.Contains(low, "insufficient")
 }
 
+// controllerErrorMessage keeps WLAN responses out of cached errors and logs.
+// Only the failure categories needed for cookie renewal survive.
+func controllerErrorMessage(path, msg string) string {
+	if !strings.HasSuffix(path, "/rest/wlanconf") && !strings.Contains(path, "/wifi/broadcasts") {
+		return msg
+	}
+	if isPermissionDeniedMsg(msg) {
+		return "permission denied"
+	}
+	if strings.Contains(strings.ToLower(msg), "loginrequired") {
+		return "loginrequired"
+	}
+	return "WLAN request failed"
+}
+
 func checkAPIEnvelopeError(path string, body []byte) error {
 	var metaOnly struct {
 		Meta *struct {
@@ -3133,7 +3271,7 @@ func checkAPIEnvelopeError(path string, body []byte) error {
 	}
 	if err := json.Unmarshal(body, &metaOnly); err == nil && metaOnly.Meta != nil {
 		if strings.EqualFold(strings.TrimSpace(metaOnly.Meta.RC), "error") {
-			return &apiEnvelopeError{path: path, msg: strings.TrimSpace(metaOnly.Meta.Msg)}
+			return &apiEnvelopeError{path: path, msg: controllerErrorMessage(path, strings.TrimSpace(metaOnly.Meta.Msg))}
 		}
 	}
 	return nil
@@ -3284,7 +3422,7 @@ func (c *Controller) readResponse(req *http.Request, path string, attachCSRF boo
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, nil, &httpStatusError{
 			method: req.Method, path: path, status: resp.StatusCode,
-			apiMsg: extractAPIErrorMsg(body),
+			apiMsg: controllerErrorMessage(path, extractAPIErrorMsg(body)),
 		}
 	}
 	return resp, body, nil

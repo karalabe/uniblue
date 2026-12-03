@@ -432,7 +432,7 @@ type PhysicalRow struct {
 	SFPStartIdx int `json:"sfp_start_idx,omitempty"`
 	// ClientCount is the number of wireless clients currently associated with this AP.
 	ClientCount int `json:"client_count,omitempty"`
-	// SSIDs is the site-wide enabled Wi-Fi SSID list copied onto each AP row (not per-AP radio broadcast telemetry).
+	// SSIDs lists the AP's active broadcasts, or its configured WLANs when radio telemetry is unavailable.
 	SSIDs []string `json:"ssids,omitempty"`
 }
 
@@ -2687,14 +2687,6 @@ func buildPhysicalRows(
 		})
 	}
 
-	// Collect enabled SSID names for AP rows.
-	var enabledSSIDs []string
-	for _, w := range snap.WLANs {
-		if w.Enabled && w.Name != "" {
-			enabledSSIDs = append(enabledSSIDs, w.Name)
-		}
-	}
-
 	var rows []PhysicalRow
 	visited := make(map[string]bool)
 	var walk func(mac string, depth int, unknown bool)
@@ -2754,8 +2746,17 @@ func buildPhysicalRows(
 			SFPStartIdx:   sfpStart,
 			ClientCount:   apClientCount[mac],
 		}
-		if strings.EqualFold(d.Type, "uap") || strings.Contains(strings.ToLower(d.Model), "iw") || strings.Contains(strings.ToLower(d.Model), "ap") {
-			row.SSIDs = enabledSSIDs
+		if len(d.BroadcastSSIDs) > 0 || strings.EqualFold(d.Type, "uap") || strings.Contains(strings.ToLower(d.Model), "iw") || strings.Contains(strings.ToLower(d.Model), "ap") {
+			row.SSIDs = d.BroadcastSSIDs
+			if row.SSIDs == nil {
+				for _, w := range snap.WLANs {
+					if w.Enabled && w.Name != "" && w.MayBroadcastOn(d, snap.WLANs) {
+						row.SSIDs = append(row.SSIDs, w.Name)
+					}
+				}
+				slices.Sort(row.SSIDs)
+				row.SSIDs = slices.Compact(row.SSIDs)
+			}
 		}
 		rows = append(rows, row)
 		for _, ch := range children[mac] {

@@ -50,7 +50,16 @@ func TestFetchSnapshotUniFiOS(t *testing.T) {
 	mux.HandleFunc("/proxy/network/api/s/default/stat/device", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"mac":"11:22:33:44:55:66","ip":"192.168.1.1","name":"UDM-Pro","model":"UDMPRO","type":"udm","version":"4.0.6","upgradable":true,
 			"port_table":[{"port_idx":1,"trusted_port_status":"trusted"}],
-			"port_overrides":[{"port_idx":1,"trusted_port_mac":"00:00:5E:00:53:AB"}]}]}`))
+			"port_overrides":[{"port_idx":1,"trusted_port_mac":"00:00:5E:00:53:AB"}]},
+			{"mac":"02:00:00:00:00:ab","type":"uap","vap_table":[{"essid":"Shared","wlanconf_id":"w"}]}]}`))
+	})
+	mux.HandleFunc("/proxy/network/api/s/default/rest/wlanconf", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"data":[{"_id":"w","name":"Shared","enabled":true,"security":"wpapsk",
+			"private_preshared_keys_enabled":true,"private_preshared_keys":[{"networkconf_id":"net-iot","password":{"discard":true}}],
+			"ap_group_ids":["g"],"ap_group_mode":"groups"}]}`)
+	})
+	mux.HandleFunc("/proxy/network/v2/api/site/default/apgroups", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[{"_id":"g","device_macs":["02:00:00:00:00:AB"]}]`)
 	})
 	mux.HandleFunc("/proxy/network/api/s/default/rest/networkconf", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"_id":"net-iot","name":"IoT","purpose":"corporate","vlan":20,"ip_subnet":"192.168.20.1/24"}]}`))
@@ -81,11 +90,16 @@ func TestFetchSnapshotUniFiOS(t *testing.T) {
 	if snap.ControllerType != controllerUniFiOS {
 		t.Fatalf("controller type = %q, want %q", snap.ControllerType, controllerUniFiOS)
 	}
-	if len(snap.Devices) != 1 || len(snap.Devices[0].Ports) != 1 {
+	if len(snap.Devices) != 2 || len(snap.Devices[0].Ports) != 1 {
 		t.Fatalf("expected one switch port, got %+v", snap.Devices)
 	}
 	if p := snap.Devices[0].Ports[0]; p.TrustedPortMAC != "00:00:5e:00:53:ab" || p.TrustedPortStatus != "trusted" || !p.DeviceLocked() {
 		t.Fatalf("missing UniFi device lock in session snapshot: %+v", p)
+	}
+	if !snap.Visibility.WLANsAvailable || len(snap.WLANs) != 1 || !snap.WLANs[0].ServesNetwork("net-iot", "IoT") ||
+		!slices.Equal(snap.WLANs[0].BroadcastAPMACs, []string{snap.Devices[1].MAC}) ||
+		!slices.Equal(snap.Devices[1].BroadcastSSIDs, []string{"Shared"}) || !slices.Equal(snap.Devices[1].BroadcastWLANIDs, []string{"w"}) {
+		t.Fatal("cookie session lost WLAN membership or AP scope")
 	}
 	if len(snap.Clients) != 1 {
 		t.Fatalf("clients = %d, want 1", len(snap.Clients))
@@ -2406,5 +2420,395 @@ func TestRemovedOverridesDuringProfileOutage(t *testing.T) {
 			t.Fatalf("preference %q: restored %+v, fresh %+v", pref, got, want)
 		}
 		old = got
+	}
+}
+
+// TestWirelessSnapshot checks both controller paths against the same VLAN and AP
+// inventory. The credential fields contain non-string sentinels so accidentally
+// decoding them as passwords also fails the test.
+func TestWirelessSnapshot(t *testing.T) {
+	const base = integrationV1Prefix + "/sites/site"
+	const mac = "02:00:00:00:00:ab"
+	for _, tc := range []struct {
+		name                    string
+		legacy, groups, partial bool
+	}{
+		{name: "legacy enrichment", legacy: true, groups: true},
+		{name: "optional groups unsupported", legacy: true},
+		{name: "integration detail"},
+		{name: "incomplete integration detail", partial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := func(w http.ResponseWriter, rows ...string) {
+				fmt.Fprintf(w, `{"offset":0,"count":%d,"totalCount":%d,"data":[%s]}`, len(rows), len(rows), strings.Join(rows, ","))
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case integrationV1Prefix + "/sites":
+					page(w, `{"id":"site","internalReference":"default"}`)
+				case base + "/networks":
+					page(w, `{"id":"n1","name":"Office","vlanId":1}`, `{"id":"n2","name":"Sensors","vlanId":20}`)
+				case base + "/devices":
+					page(w, `{"id":"ap","macAddress":"02:00:00:00:00:AB","model":"U7"}`, `{"id":"sw","macAddress":"02:00:00:00:00:01","model":"USW"}`)
+				case "/proxy/network/api/s/default/rest/networkconf":
+					io.WriteString(w, `{"data":[{"_id":"old1","external_id":"n1","name":"Office"},{"_id":"old2","external_id":"n2","name":"Sensors"}]}`)
+				case "/proxy/network/v2/api/site/default/apgroups":
+					if tc.groups {
+						io.WriteString(w, `[{"_id":"g","device_macs":["02-00-00-00-00-AB","02:00:00:00:00:ab"]}]`)
+					} else {
+						http.NotFound(w, r)
+					}
+				case "/proxy/network/api/s/default/stat/device":
+					if !tc.legacy {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					io.WriteString(w, `{"data":[{"mac":"02:00:00:00:00:AB","vap_table":[
+						{"essid":"Shared","wlanconf_id":"w","bssid":"02:00:00:00:01:AA","is_guest":true},
+						{"essid":"Guests","wlanconf_id":"g","up":true,"usage":"GuEsT"},{"essid":"Shared","wlanconf_id":"w","usage":"USER","up":true},{"essid":"Down","up":false},
+						{"essid":"Backhaul","usage":"downlink"},{"essid":"Mesh","usage":"mesh"},
+						{"essid":"Mesh","usage":"uplink","bssid":"02:00:00:00:01:BB"},{"essid":"","wlanconf_id":"hidden"}]}]}`)
+				case "/proxy/network/api/s/default/rest/wlanconf":
+					if !tc.legacy {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					io.WriteString(w, `{"data":[{"_id":"w","name":"Shared","enabled":true,"networkconf_id":"old1",
+						"security":"wpapsk","wpa_mode":"wpa2","wpa_enc":"CCMP","wpa3_support":true,"wpa3_transition":true,
+						"private_preshared_keys_enabled":true,"x_passphrase":{"discard":true},
+						"private_preshared_keys":[{"networkconf_id":"old2","password":{"discard":true}},{"networkconf_id":"old2"}],
+						"ap_group_ids":["g"],"ap_group_mode":"groups","l2_isolation":true}]}`)
+				case base + "/wifi/broadcasts":
+					if tc.legacy {
+						t.Error("unnecessary broadcast fallback")
+					}
+					page(w, `{"id":"w","name":"Shared","enabled":true,"network":{"type":"NATIVE"},
+						"securityConfiguration":{"type":"WPA2_PERSONAL","presharedKeyNetworkIds":[{"type":"SPECIFIC","networkId":"n2"}]}}`,
+						`{"id":"z","name":"Visitors","enabled":true}`)
+				case base + "/wifi/broadcasts/w":
+					io.WriteString(w, `{"id":"w","clientIsolationEnabled":true,"securityConfiguration":{"type":"WPA2_PERSONAL","pmfMode":"OPTIONAL","passphrase":{"discard":true}},
+						"broadcastingDeviceFilter":{"type":"DEVICES","deviceIds":["ap"]}}`)
+				case base + "/wifi/broadcasts/z":
+					if tc.partial {
+						http.NotFound(w, r)
+						return
+					}
+					io.WriteString(w, `{"id":"z","clientIsolationEnabled":false,"network":{"type":"SPECIFIC","networkId":"n2"},
+						"securityConfiguration":{"type":"OPEN","encryption":"ENHANCED_OPEN_WITH_TRANSITION"},"hotspotConfiguration":{"type":"CAPTIVE_PORTAL"}}`)
+				case base + "/devices/ap":
+					if tc.legacy {
+						t.Error("unnecessary device detail fallback")
+					}
+					io.WriteString(w, `{"id":"ap","uplink":{"deviceId":"sw"}}`)
+				case base + "/devices/sw":
+					io.WriteString(w, `{"id":"sw","interfaces":{"ports":[{"idx":1,"state":"UP","connector":"RJ45","speedMbps":1000,"maxSpeedMbps":2500},{"idx":2,"state":"DOWN","speedMbps":1000}]}}`)
+				default:
+					if strings.HasPrefix(r.URL.Path, base+"/") {
+						page(w)
+					} else {
+						http.NotFound(w, r)
+					}
+				}
+			}))
+			defer srv.Close()
+			ctrl, err := New(config.UniFiConfig{URL: srv.URL, Site: "default", APIKey: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := ctrl.FetchSnapshot(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			missing := strings.Join(s.Visibility.MissingFeeds, "|")
+			if s.Visibility.WLANsAvailable == tc.partial || strings.Contains(missing, "wlan-config") != tc.partial || strings.Contains(missing, "apgroups") {
+				t.Fatalf("unexpected visibility: %+v", s.Visibility)
+			}
+			if tc.partial {
+				if s.WLANs != nil {
+					t.Fatalf("incomplete broadcast inventory: %+v", s.WLANs)
+				}
+				return
+			}
+			if len(s.WLANs) == 0 || len(s.Devices) != 2 {
+				t.Fatal("wireless inventory missing")
+			}
+			w := s.WLANs[0]
+			if w.NetworkID != "n1" || !w.Enabled || !w.L2Isolation || !w.PPSKEnabled || !slices.Equal(w.PPSKNetworkIDs, []string{"n2"}) ||
+				!slices.Equal(w.AllNetworkNames(), []string{"Office", "Sensors"}) || !w.ServesNetwork("n2", "") || !w.ServesNetwork("", "sensors") || w.ServesNetwork("n3", "Sensors") {
+				t.Fatalf("incorrect WLAN assignments: %+v", w)
+			}
+			if tc.legacy {
+				if w.WPAEnc != "ccmp" || w.EffectiveSecurityClass() != "wpa2-wpa3-psk" || w.APGroupMode != "groups" || !slices.Equal(w.APGroupIDs, []string{"g"}) ||
+					!slices.Equal(s.Devices[0].BroadcastSSIDs, []string{"Guests", "Shared"}) || !slices.Equal(s.Devices[0].BroadcastWLANIDs, []string{"g", "w"}) ||
+					!slices.Equal(s.Devices[0].BSSIDs, []string{"02:00:00:00:01:aa", "02:00:00:00:01:bb"}) {
+					t.Fatal("legacy WLAN or radio metadata lost")
+				}
+			} else {
+				if w.PMFMode != "optional" || w.EffectiveSecurityClass() != "wpa2-psk" || s.Devices[0].UplinkMAC != "02:00:00:00:00:01" || len(s.Devices[1].Ports) != 2 {
+					t.Fatal("integration detail metadata lost")
+				}
+				for i, p := range s.Devices[1].Ports {
+					if !p.TaggedVLANUnknown || !p.PortSecurityUnknown || !p.IsolationUnknown || !p.Enabled || p.Up != (i == 0) || p.PortIdx != i+1 {
+						t.Errorf("incorrect fallback port: %+v", p)
+					}
+				}
+				ports := s.Devices[1].Ports
+				if ports[0].Speed != 1000 || ports[0].MaxSpeedMbps != 2500 || ports[0].Media != "RJ45" || ports[1].Speed != 0 {
+					t.Fatalf("incorrect link speeds: %+v", ports)
+				}
+				if len(s.WLANs) != 2 || w.IsGuest || !s.WLANs[1].IsGuest || !s.WLANs[1].OWE || s.WLANs[1].Security != "owe_transition" {
+					t.Fatal("OWE guest detail missing")
+				}
+			}
+			if tc.groups || !tc.legacy {
+				if !slices.Equal(w.BroadcastAPMACs, []string{mac}) {
+					t.Errorf("broadcast members = %v", w.BroadcastAPMACs)
+				}
+			} else if w.BroadcastAPMACs != nil {
+				t.Error("missing AP groups must leave the scope unknown")
+			}
+			safe, err := json.Marshal(s)
+			if err != nil || bytes.Contains(safe, []byte("discard")) || bytes.Contains(safe, []byte("passphrase")) || bytes.Contains(safe, []byte("private_preshared_keys")) {
+				t.Fatal("snapshot must serialize only wireless metadata")
+			}
+		})
+	}
+}
+
+// TestWirelessSecurityModes checks legacy wire flags, including controllers
+// that signal Enhanced Open without changing the open security value.
+func TestWirelessSecurityModes(t *testing.T) {
+	for _, tc := range []struct{ wire, class string }{
+		{`{"security":"open"}`, "open"},
+		{`{"security":"open","owe":true}`, "owe"},
+		{`{"security":"owe"}`, "owe"},
+		{`{"security":"owe_transition"}`, "owe"},
+		{`{"wpa_mode":"owe"}`, "owe"},
+		{`{"security":"wep"}`, "wep"},
+		{`{"security":"wpapsk","wpa_mode":"wpa1"}`, "wpa1"},
+		{`{"security":"wpaeap","wpa_mode":"auto"}`, "wpa1"},
+		{`{"security":"wpapsk","wpa_enc":"auto"}`, "wpa2-tkip"},
+		{`{"wpa_enc":"tkip"}`, "wpa2-tkip"},
+		{`{"security":"wpapsk","wpa_enc":"TKIP"}`, "wpa2-tkip"},
+		{`{"security":"wpapsk","wpa_mode":"wpa2","wpa_enc":"ccmp"}`, "wpa2-psk"},
+		{`{"security":"wpapsk","wpa_mode":"wpa3","wpa_enc":"auto"}`, "wpa3-psk"},
+		{`{"security":"wpaeap","wpa3_enhanced_192":true,"wpa_enc":"tkip"}`, "wpa3-eap"},
+		{`{"security":"wpapsk","wpa3_support":true,"wpa3_transition":true,"wpa_enc":"auto"}`, "wpa2-tkip"},
+		{`{"security":"wpapsk","wpa_mode":"auto","wpa3_support":true}`, "wpa1"},
+		{`{"security":"wpapsk","wpa3_support":true,"wpa3_transition":true}`, "wpa2-wpa3-psk"},
+		{`{"security":"wpaeap"}`, "wpa2-eap"},
+		{`{"security":"wpaeap","wpa3_support":true,"wpa3_transition":true}`, "wpa2-wpa3-eap"},
+		{`{"security":"wpaeap","wpa3_enhanced_192":true}`, "wpa3-eap"},
+		{`{}`, "unknown"},
+	} {
+		var raw rawWLAN
+		if err := json.Unmarshal([]byte(tc.wire), &raw); err != nil {
+			t.Fatal(err)
+		}
+		w := convertWLANs([]rawWLAN{raw}, nil, nil)[0]
+		if got := w.EffectiveSecurityClass(); got != tc.class || w.OWE != (tc.class == "owe") {
+			t.Errorf("%s: class %s, owe %t", tc.wire, got, w.OWE)
+		}
+	}
+}
+
+// TestWLANBroadcastScope verifies that an empty assignment stays distinct from
+// unavailable telemetry, including after a saved snapshot is read back.
+func TestWLANBroadcastScope(t *testing.T) {
+	group := rawAPGroup{ID: "g", Name: "All APs", DeviceMACs: []string{"02-00-00-00-00-AB"}}
+	for _, members := range [][]string{{}, group.DeviceMACs} {
+		stale := group
+		stale.DeviceMACs = members
+		for _, wlan := range []rawWLAN{{APGroupMode: "All", APGroupIDs: []string{"g"}}, {}} {
+			if macs := broadcastAPMACs(wlan, []rawAPGroup{stale}); macs != nil {
+				t.Errorf("all APs restricted to %v", macs)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		ids    []string
+		groups []rawAPGroup
+	}{
+		{[]string{"g", "missing"}, []rawAPGroup{group}},
+		{[]string{"g"}, []rawAPGroup{{ID: "g", DeviceMACs: []string{"invalid"}}}},
+		{[]string{"g"}, nil},
+	} {
+		if got := broadcastAPMACs(rawWLAN{APGroupIDs: tc.ids}, tc.groups); got != nil {
+			t.Errorf("incomplete scope must remain unknown: %v", got)
+		}
+	}
+	var raw rawDevice
+	if err := json.Unmarshal([]byte(`{"vap_table":[{"essid":"Shared","up":false}]}`), &raw); err != nil {
+		t.Fatal(err)
+	}
+	var d Device
+	applyDeviceVAPs(&d, raw)
+	group.DeviceMACs = []string{}
+	s := Snapshot{Devices: []Device{d}, WLANs: []WLANConfig{{Name: "Shared", BroadcastAPMACs: broadcastAPMACs(rawWLAN{APGroupIDs: []string{"g"}}, []rawAPGroup{group})}}}
+	wire, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Snapshot
+	if err := json.Unmarshal(wire, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Devices[0].BroadcastSSIDs == nil || saved.WLANs[0].BroadcastAPMACs == nil ||
+		saved.WLANs[0].MayBroadcastOn(Device{}, nil) || (WLANConfig{Name: "Shared"}).MayBroadcastOn(saved.Devices[0], nil) {
+		t.Fatal("known empty scope expanded after snapshot round trip")
+	}
+	sameName := []WLANConfig{{ID: "a", Name: "Shared"}, {ID: "b", Name: "Shared"}}
+	d = Device{BroadcastWLANIDs: []string{"a"}, BroadcastSSIDs: []string{"Shared"}}
+	if !sameName[0].MayBroadcastOn(d, sameName) || sameName[1].MayBroadcastOn(d, sameName) {
+		t.Fatal("the AP's WLAN ID must distinguish reused SSID names")
+	}
+	d.BroadcastWLANIDs = []string{"legacy-id"}
+	if !sameName[0].MayBroadcastOn(d, sameName) {
+		t.Fatal("unresolved radio ID should allow a name match")
+	}
+	var old rawDevice
+	if err := json.Unmarshal([]byte(`{"vap_table":[{"bssid":"02:00:00:00:01:aa"}]}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	var oldAP Device
+	applyDeviceVAPs(&oldAP, old)
+	if !sameName[0].MayBroadcastOn(oldAP, sameName) || len(oldAP.BSSIDs) != 1 {
+		t.Fatal("BSSID-only telemetry suppressed a possible WLAN")
+	}
+	w := WLANConfig{NetworkID: "a", NetworkName: "Office", PPSKNetworkIDs: []string{"b"}, PPSKNetworkNames: []string{"Other"}}
+	if w.ServesNetwork("b", "Other") || w.ServesNetwork("b", "Office") || !slices.Equal(w.AllNetworkNames(), []string{"Office"}) {
+		t.Fatal("disabled private keys or a conflicting primary ID granted an assignment")
+	}
+}
+
+// TestWLANErrorPrivacy verifies that echoed controller text cannot enter denial
+// caches or diagnostics while the transport can still recognize expired logins.
+func TestWLANErrorPrivacy(t *testing.T) {
+	for _, path := range []string{"/api/s/default/rest/wlanconf", "/integration/v1/sites/s/wifi/broadcasts/id"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"message":"permission denied: discard-this-field"}`)
+		}))
+		ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = ctrl.getJSON(t.Context(), path, &rawWLAN{})
+		srv.Close()
+		if err == nil || strings.Contains(err.Error(), "discard-this-field") {
+			t.Fatal("unsafe WLAN error")
+		}
+		err = checkAPIEnvelopeError(path, []byte(`{"meta":{"rc":"error","msg":"LoginRequired discard-this-field"}}`))
+		if !isSessionExpiredError(err) || strings.Contains(err.Error(), "discard-this-field") {
+			t.Fatal("unsafe WLAN session error")
+		}
+	}
+}
+
+// TestIntegrationWirelessModes verifies the documented broadcast discriminators
+// and per-key detail assignments when the list response omits those assignments.
+func TestIntegrationWirelessModes(t *testing.T) {
+	for _, tc := range []struct {
+		security, encryption, class string
+	}{
+		{"WEP", "", "wep"}, {"WPA1_PERSONAL", "", "wpa1"}, {"WPA1_WPA2_ENTERPRISE", "", "wpa1"},
+		{"WPA2_TKIP", "", "wpa2-tkip"}, {"WPA2_ENTERPRISE", "TKIP", "wpa2-tkip"},
+		{"OPEN", "", "open"}, {"OPEN", "ENHANCED_OPEN", "owe"},
+		{"OPEN", "ENHANCED_OPEN_WITH_TRANSITION", "owe"},
+		{"WPA2_PERSONAL", "", "wpa2-psk"}, {"WPA2_WPA3_PERSONAL", "", "wpa2-wpa3-psk"}, {"WPA3_PERSONAL", "", "wpa3-psk"},
+		{"WPA2_ENTERPRISE", "", "wpa2-eap"}, {"WPA2_WPA3_ENTERPRISE", "", "wpa2-wpa3-eap"}, {"WPA3_ENTERPRISE", "", "wpa3-eap"},
+	} {
+		t.Run(tc.security+tc.encryption, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/wifi/broadcasts", func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"w"}]}`)
+			})
+			mux.HandleFunc("/wifi/broadcasts/w", func(w http.ResponseWriter, r *http.Request) {
+				extra := ""
+				if tc.security == "WPA2_PERSONAL" {
+					extra = `,"presharedKeys":[{"network":{"type":"NATIVE"},"passphrase":{"discard":true}},{"network":{"type":"SPECIFIC","networkId":"unknown"}}]`
+				}
+				if tc.security == "WPA3_ENTERPRISE" {
+					extra = `,"securityMode":"HIGH_SECURITY_192_BIT"`
+				}
+				fmt.Fprintf(w, `{"id":"w","name":"Shared","enabled":true,"clientIsolationEnabled":false,"securityConfiguration":{"type":%q,"encryption":%q%s}}`, tc.security, tc.encryption, extra)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := Network{ID: "native", Name: "Office", VLAN: "1"}
+			rows, ok := ctrl.integrationWLANs(t.Context(), "", map[string]Network{n.ID: n}, []Network{n}, nil)
+			if !ok || len(rows) != 1 {
+				t.Fatal("broadcast detail unavailable")
+			}
+			w := rows[0]
+			if w.EffectiveSecurityClass() != tc.class || w.WPA3Enhanced192 != (tc.security == "WPA3_ENTERPRISE") || (w.Security == "owe_transition") != (tc.encryption == "ENHANCED_OPEN_WITH_TRANSITION") {
+				t.Fatalf("incorrect mode: %+v", w)
+			}
+			if tc.security == "WPA2_PERSONAL" && (!w.PPSKEnabled || !slices.Equal(w.PPSKNetworkIDs, []string{"native", "unknown"}) || !slices.Equal(w.AllNetworkNames(), []string{"Office"})) {
+				t.Fatal("wireless key assignments missing from detail")
+			}
+		})
+	}
+}
+
+// TestHiddenPPSKAssignments keeps hidden VLANs distinct from single-passphrase access.
+func TestHiddenPPSKAssignments(t *testing.T) {
+	for _, raw := range []string{
+		`{"private_preshared_keys_enabled":true}`,
+		`{"private_preshared_keys_enabled":true,"private_preshared_keys":[]}`,
+		`{"private_preshared_keys_enabled":true,"private_preshared_keys":[{}]}`,
+	} {
+		var wlan rawWLAN
+		if err := json.Unmarshal([]byte(raw), &wlan); err != nil {
+			t.Fatal(err)
+		}
+		w := convertWLANs([]rawWLAN{wlan}, nil, nil)[0]
+		if !w.PPSKEnabled || !w.PPSKNetworksUnknown || len(w.PPSKNetworkIDs) != 0 {
+			t.Fatalf("hidden assignments: %+v", w)
+		}
+	}
+}
+
+// TestIntegrationBroadcastAssignments exercises overview and detail network references.
+func TestIntegrationBroadcastAssignments(t *testing.T) {
+	for _, tc := range []struct {
+		name, vlan, overview, detail string
+		enabled, unknown             bool
+		want                         []string
+	}{
+		{"objects and strings", "0", `,"presharedKeyNetworkIds":["a",{"type":"SPECIFIC","networkId":"b"},{"type":"NATIVE"}]`, `,"presharedKeys":[]`, true, false, []string{"a", "b", "lan"}},
+		{"hidden overview", "", `,"presharedKeyNetworkIds":[]`, "", true, true, nil},
+		{"hidden detail", "1", "", `,"presharedKeys":[]`, true, true, nil},
+		{"hidden keys", "", "", `,"presharedKeysEnabled":true`, true, true, nil},
+		{"single passphrase", "1", "", "", false, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/wifi/broadcasts", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"w","name":"Shared","enabled":true,"network":{"type":"NATIVE"},"securityConfiguration":{"type":"WPA2_PERSONAL"%s}}]}`, tc.overview)
+			})
+			mux.HandleFunc("/wifi/broadcasts/w", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"id":"w","clientIsolationEnabled":true,"securityConfiguration":{"type":"WPA2_PERSONAL"%s}}`, tc.detail)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			networks := []Network{{ID: "wan", Purpose: "wan2"}, {ID: "lan", VLAN: tc.vlan}}
+			wlans, ok := ctrl.integrationWLANs(t.Context(), "", nil, networks, nil)
+			if !ok || len(wlans) != 1 {
+				t.Fatalf("incomplete inventory: %+v", wlans)
+			}
+			w := wlans[0]
+			if w.NetworkID != "lan" || w.PPSKEnabled != tc.enabled || w.PPSKNetworksUnknown != tc.unknown || !slices.Equal(w.PPSKNetworkIDs, tc.want) {
+				t.Fatalf("incorrect assignments: %+v", w)
+			}
+		})
 	}
 }

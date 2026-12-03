@@ -169,6 +169,15 @@ func (t targets) findingIDs(f checks.Finding) []string {
 	host := clientID(f.Client)
 	port := strconv.Itoa(f.Port)
 	switch strings.ToUpper(f.CheckID) {
+	case "UB-UNIFI-WIFI-OPEN", "UB-UNIFI-WIFI-WEAK-CIPHER":
+		if id, ok := strings.CutPrefix(f.Property, "wlan:"); ok && id != "" {
+			kind := "open"
+			if strings.EqualFold(f.CheckID, "UB-UNIFI-WIFI-WEAK-CIPHER") {
+				kind = "weak-cipher"
+			}
+			return []string{"act:wifi-security:" + kind + ":" + id}
+		}
+		return nil
 	case "UB-UNIFI-PORTFWD":
 		prefix, id, _ := strings.Cut(strings.TrimSpace(f.Property), ":")
 		if !strings.EqualFold(prefix, "portfwd") || id == "" {

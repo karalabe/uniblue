@@ -2358,10 +2358,20 @@ function humanReason(r, ent) {
       why: "This socket only plugs into one regular device, so it doesn't need to carry your other networks.",
       fix: "In UniFi → Ports, change Tagged VLAN Management to 'Block All' on this port."
     },
+    "UB-UNIFI-WIFI-WEAK-CIPHER": {
+      title: r.title || "Legacy WPA1 or TKIP Wi-Fi encryption is enabled",
+      why: "This SSID accepts older encryption that weakens wireless confidentiality.",
+      fix: r.remediation || "Disable WPA1 and TKIP. Select WPA2-AES (CCMP) or WPA2/WPA3 Transition with AES."
+    },
+    "UB-UNIFI-WIFI-OPEN": {
+      title: r.title || "Open or WEP Wi-Fi network",
+      why: r.evidence || "Nearby devices can join this SSID without secure authentication.",
+      fix: r.remediation || "Enable WPA2 or WPA3 encryption on this SSID."
+    },
     "UB-UNIFI-WIFI-NO-L2-ISOLATION": {
       title: "Client Device Isolation is turned off" + (r.title?.match(/ \(.*\)$/)?.[0] || ""),
       why: "Wireless devices on this Wi-Fi network can talk directly to each other.",
-      fix: "Turn on Client Device Isolation in the UniFi settings for this Wi-Fi network."
+      fix: r.remediation || "Turn on Client Device Isolation in the UniFi settings for this Wi-Fi network."
     },
     "UB-UNIFI-SSH-PASSWORD": {
       title: "Switches & APs allow password login over SSH",
@@ -2997,7 +3007,7 @@ function checkupItems(vm) {
   for (const id of priorityIDs) {
     if (id.startsWith("act:vlan-egress:")) priorityNetworks.add(id.slice("act:vlan-egress:".length).split("->")[0]);
     if (id.startsWith("act:vlan-ingress:")) priorityNetworks.add(id.slice("act:vlan-ingress:".length));
-    if (id.startsWith("act:l2-peers:")) priorityNetworks.add(id.slice("act:l2-peers:".length).split(":wifi:")[0]);
+    if (id.startsWith("act:l2-peers:")) priorityNetworks.add(id.slice("act:l2-peers:".length).split(":wifi:")[0].replace(/:cross-ssid$/, ""));
   }
   const wanRules = new Set(wanAlerts.map(f => f.id));
   const legacy = (vm.queue || []).filter(item => {
@@ -4488,14 +4498,22 @@ function renderHWCard(vm, row) {
 function wifiSecurityBadge(w) {
   const sec = (w.security || "").toLowerCase().trim();
   const mode = (w.wpa_mode || "").toLowerCase().trim();
-  if (sec === "open" || sec === "") return { label: "Open (no password)", tone: "crit" };
+  const enc = (w.wpa_enc || "").toLowerCase().trim();
+  if (sec === "owe_transition") return { label: "OWE Transition (open fallback)", tone: "crit" };
+  if (w.owe || sec === "owe" || mode === "owe") return { label: "Enhanced Open (OWE)", tone: w.is_guest ? "ok" : "warn" };
+  if (sec === "open") return { label: "Open (no password)", tone: "crit" };
   if (sec === "wep") return { label: "Legacy (WEP)", tone: "crit" };
-  if (mode === "wpa1") return { label: "Legacy (WPA1)", tone: "warn" };
-  if (mode === "wpa3" || w.wpa3_support) {
-    return { label: mode === "wpa3" ? "Modern (WPA3)" : "Modern (WPA2/WPA3)", tone: "ok" };
+  const enterprise = sec === "wpaeap";
+  const wpa = enterprise || sec === "wpapsk";
+  const modern = wpa && (mode === "wpa3" || w.wpa3_support || (enterprise && w.wpa3_enhanced_192));
+  const wpa3Only = modern && !w.wpa3_transition;
+  if (mode === "wpa1" || mode === "auto" || (!wpa3Only && (enc === "tkip" || enc === "auto"))) {
+    return { label: "Legacy (WPA1/TKIP)", tone: "warn" };
   }
-  if (mode === "wpa2" || sec === "wpapsk" || sec === "wpaeap") {
-    return { label: sec === "wpaeap" ? "Enterprise (WPA2)" : "Standard (WPA2)", tone: "neutral" };
+  if (wpa) {
+    const protocol = wpa3Only ? "WPA3" : modern ? "WPA2/WPA3" : "WPA2";
+    const auth = enterprise ? "Enterprise" : "Personal";
+    return { label: auth + " (" + protocol + ")", tone: modern ? "ok" : "neutral" };
   }
   return { label: w.security || "Unknown", tone: "neutral" };
 }
@@ -4647,10 +4665,10 @@ function renderDevices() {
                 ${w.is_guest ? `<span class="tag blue">Guest</span>` : ""}
               </span>
             </div>
-            <div class="small" style="margin-bottom:10px">${isDisabled ? "Disabled SSID · " : ""}Connects to <strong>${esc(w.network_name || "Main")}</strong> network</div>
+            <div class="small" style="margin-bottom:10px">${isDisabled ? "Disabled SSID · " : ""}Networks: <strong>${esc([...new Set([w.network_name, ...(w.ppsk_enabled ? w.ppsk_network_names || [] : [])].filter(Boolean))].join(", ") || "Unknown")}</strong></div>
             <div class="pills">
               <span class="tag ${encTone}">${esc(badge.label)}</span>
-              <span class="tag ${!isDisabled && w.l2_isolation ? "ok" : "neutral"}">${w.l2_isolation ? "Devices isolated" : "Devices can talk"}</span>
+              <span class="tag ${!isDisabled && w.l2_isolation ? "ok" : "neutral"}">${w.l2_isolation ? "Same-SSID peers isolated on each AP" : "Devices can talk"}</span>
             </div>
           </div>`;
         }).join("")}
@@ -4924,7 +4942,7 @@ function overrideStatusText(ov) {
 }
 
 function isIndividualOverrideActionID(id) {
-  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags|port-stp|port-mac):.+/.test(id)
+  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|wifi-security|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags|port-stp|port-mac):.+/.test(id)
     || id === "act:switch-config:dot1x-fallback" || id === "act:switch-config:stp";
 }
 
