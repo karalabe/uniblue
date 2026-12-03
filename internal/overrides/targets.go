@@ -169,6 +169,8 @@ func (t targets) findingIDs(f checks.Finding) []string {
 	host := clientID(f.Client)
 	port := strconv.Itoa(f.Port)
 	switch strings.ToUpper(f.CheckID) {
+	case "UB-UNIFI-SNMP-V1V2":
+		return []string{"act:site-setting:snmp-v1v2"}
 	case "UB-UNIFI-GUEST-PREAUTH-BROAD":
 		if strings.HasPrefix(f.Property, "guest-preauth:") {
 			return []string{"act:" + f.Property}

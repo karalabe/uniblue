@@ -662,6 +662,26 @@ func (c *Controller) postJSON(ctx context.Context, fullPath string, payload any,
 	return c.queryJSON(ctx, http.MethodPost, fullPath, raw, dst)
 }
 
+// FetchActiveHoneypotIPs reads only site settings for a standalone host check.
+// A configured controller must supply settings before the check can dial the target.
+func (c *Controller) FetchActiveHoneypotIPs(ctx context.Context) ([]string, error) {
+	if c.currentControllerType() == "" {
+		if err := c.Login(ctx); err != nil {
+			return nil, err
+		}
+	}
+	prefix, site := c.sessionPrefixAndSite()
+	rows, err := getLegacyRows[map[string]any](ctx, c, prefix+"/api/s/"+url.PathEscape(site)+"/rest/setting")
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errors.New("site security settings unavailable")
+	}
+	snap := Snapshot{SecuritySettings: parseSecuritySettings(rows)}
+	return snap.ActiveHoneypotIPs(), nil
+}
+
 // parseSecuritySettings extracts strictly non-secret security posture flags from
 // /rest/setting records. Passwords and password hashes are intentionally ignored.
 func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
@@ -671,13 +691,53 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 		switch strings.ToLower(key) {
 		case "guest_access":
 			readGuestAccess(s, m)
+		case "snmp":
+			s.SNMPv1v2Enabled = mapBool(m, "enabled")
+			s.SNMPv3Enabled = mapBool(m, "enabledV3")
+			community := mapString(m, "community")
+			s.SNMPDefaultCommunity = strings.EqualFold(community, "public") || strings.EqualFold(community, "private")
+		case "connectivity":
+			s.WirelessMeshingEnabled = mapBool(m, "enabled")
+		case "element_adopt":
+			s.ElementAdoptEnabled = mapBool(m, "enabled")
+		case "magic_site_to_site_vpn":
+			s.SiteMagicEnabled = mapBool(m, "enabled")
+		case "global_network":
+			s.DefaultSecurityPosture = mapString(m, "default_security_posture")
+		case "mdns":
+			s.MDNSEnabledFor = networkScope(mapString(m, "enabled_for"))
+			s.MDNSNetworkIDs = settingIDs(m, "enabled_for_network_ids")
+		case "igmp_snooping":
+			s.IGMPSnoopingNetworkIDs = settingIDs(m, "network_ids")
+			if enabled := settingBool(m, "enabled"); enabled != nil {
+				switch {
+				case !*enabled:
+					s.IGMPSnoopingFor = "none"
+				case len(s.IGMPSnoopingNetworkIDs) > 0:
+					s.IGMPSnoopingFor = "some"
+				default:
+					s.IGMPSnoopingFor = "all"
+				}
+			}
+		case "ips_suppression":
+			s.IPSSuppressedAlerts = len(settingList(m, "alerts"))
+			s.IPSAllowlistedEntries = len(settingList(m, "whitelist"))
 		case "mgmt":
+			s.AutoUpgradeEnabled = settingBool(m, "auto_upgrade")
 			s.SSHEnabled = mapBool(m, "x_ssh_enabled")
 			s.SSHPasswordAuth, s.SSHPasswordAuthKnown = m["x_ssh_auth_password_enabled"].(bool)
 			if keys, ok := m["x_ssh_keys"].([]any); ok {
 				s.SSHKeyCount = len(keys)
 			}
 		case "usg":
+			s.ReceiveRedirects = settingBool(m, "receive_redirects")
+			s.SynCookies = settingBool(m, "syn_cookies")
+			s.BroadcastPing = settingBool(m, "broadcast_ping")
+			for _, alg := range []string{"ftp", "gre", "h323", "pptp", "sip", "tftp"} {
+				if mapBool(m, alg+"_module") {
+					s.EnabledConntrackALGs = append(s.EnabledConntrackALGs, alg)
+				}
+			}
 			s.UPnPWANInterface = mapString(m, "upnp_wan_interface")
 			s.UPnPEnabled = mapBool(m, "upnp_enabled")
 			s.UPnPNATPMPEnabled = mapBool(m, "upnp_nat_pmp_enabled")
@@ -685,7 +745,9 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 		case "ips":
 			s.IPSMode = strings.ToLower(mapString(m, "ips_mode"))
 			s.HoneypotEnabled = mapBool(m, "honeypot_enabled")
-			s.DNSFiltering = mapBool(m, "dns_filtering")
+			s.IPSEnabledNetworksPresent = settingList(m, "enabled_networks") != nil
+			s.IPSEnabledNetworkIDs = settingIDs(m, "enabled_networks")
+			s.DNSFiltering = dnsFilteringActive(m)
 			if hps, ok := m["honeypot"].([]any); ok {
 				for _, hp := range hps {
 					if hm, ok := hp.(map[string]any); ok {
@@ -703,6 +765,53 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 		}
 	}
 	return s
+}
+
+// settingBool preserves the difference between a disabled control and an omitted one.
+func settingBool(row map[string]any, key string) *bool {
+	if value, ok := row[key].(bool); ok {
+		return &value
+	}
+	return nil
+}
+
+func settingList(row map[string]any, key string) []any {
+	values, _ := row[key].([]any)
+	return values
+}
+
+// settingIDs reads network references without retaining unrelated controller data.
+func settingIDs(row map[string]any, key string) []string {
+	var ids []string
+	for _, v := range settingList(row, key) {
+		if id, ok := v.(string); ok {
+			ids = append(ids, strings.TrimSpace(id))
+		}
+	}
+	return ids
+}
+
+// dnsFilteringActive checks the per-network rules because the site toggle can
+// remain enabled even when every network selects the "none" filter.
+func dnsFilteringActive(ips map[string]any) bool {
+	for _, entry := range settingList(ips, "ad_blocking_configurations") {
+		row, _ := entry.(map[string]any)
+		// Older entries imply activation by assigning the filter to a network.
+		enabled := settingBool(row, "enabled")
+		if enabled != nil && *enabled || enabled == nil && mapString(row, "network_id") != "" {
+			return true
+		}
+	}
+	if !mapBool(ips, "dns_filtering") {
+		return false
+	}
+	filters := settingList(ips, "dns_filters")
+	return len(filters) == 0 || slices.ContainsFunc(filters, func(v any) bool {
+		row, _ := v.(map[string]any)
+		filter := mapString(row, "filter")
+		return filter != "" && !strings.EqualFold(filter, "none") ||
+			len(settingList(row, "blocked_sites")) > 0 || len(settingList(row, "blocked_tld")) > 0
+	})
 }
 
 // broadcastAPMACs resolves the entire group selection before using it to exclude APs.

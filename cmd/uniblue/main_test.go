@@ -988,9 +988,10 @@ func TestSSHProbeSummary(t *testing.T) {
 
 // TestCheckTestScanSettings loads the SSH opt-out without controller credentials.
 func TestCheckTestScanSettings(t *testing.T) {
+	t.Setenv("UNIBLUE_UNIFI_URL", "")
 	dir := t.TempDir()
 	t.Chdir(dir)
-	fp, err := checkTestFingerprinter("config.yaml", nil, time.Second)
+	fp, err := checkTestFingerprinter(t.Context(), "config.yaml", false, nil, time.Second, unifi.Client{})
 	if err != nil || fp.DisableSSHAuthProbe {
 		t.Fatal("default scan settings", err)
 	}
@@ -998,21 +999,42 @@ func TestCheckTestScanSettings(t *testing.T) {
 	if err := os.WriteFile(path, []byte("scan:\n  disable_ssh_auth_probe: true\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	fp, err = checkTestFingerprinter(path, nil, time.Second)
+	fp, err = checkTestFingerprinter(t.Context(), path, true, nil, time.Second, unifi.Client{})
 	if err != nil || !fp.DisableSSHAuthProbe {
 		t.Fatal("SSH opt-out", err)
+	}
+}
+
+// TestCheckTestImplicitController keeps standalone checks offline even when
+// both the default config and the environment point at a controller.
+func TestCheckTestImplicitController(t *testing.T) {
+	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("standalone check contacted the controller")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer ctrl.Close()
+	t.Setenv("UNIBLUE_UNIFI_URL", ctrl.URL)
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("config.yaml", []byte("unifi: {url: "+ctrl.URL+"}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := runCheckTest(t.Context(), []string{"-target", "203.0.113.1"}, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "not an allowed local/private IP") {
+		t.Fatalf("expected the local address guard to refuse the target, got %v", err)
 	}
 }
 
 // TestCheckTestProbeOptOuts loads both policy sources relative to a standalone
 // config and exercises them on a target with only an IP address.
 func TestCheckTestProbeOptOuts(t *testing.T) {
+	t.Setenv("UNIBLUE_UNIFI_URL", "")
 	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
 	dir := t.TempDir()
 	path := filepath.Join(dir, "standalone.yaml")
 	data := `state: {path: baseline.json}
+network: {exclude_ips: ["127.0.0.1"]}
 overrides:
   probe_opt_outs:
     - {host: "::ffff:127.0.0.1", transport: tcp, port: 22, mode: skip-ssh-auth}
@@ -1026,7 +1048,7 @@ overrides:
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	fp, err := checkTestFingerprinter(path, []int{port}, time.Second)
+	fp, err := checkTestFingerprinter(t.Context(), path, true, []int{port}, time.Second, unifi.Client{IP: "127.0.0.1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1054,7 +1076,7 @@ overrides:
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if fp, err = checkTestFingerprinter("config.yaml", []int{port}, time.Second); err != nil {
+	if fp, err = checkTestFingerprinter(t.Context(), "config.yaml", false, []int{port}, time.Second, unifi.Client{}); err != nil {
 		t.Fatal(err)
 	}
 	if hp := fp.FingerprintAll(t.Context(), []unifi.Client{{IP: "127.0.0.1"}})[0]; !hp.IsActiveProbeOptedOut("tcp", port) {
@@ -1063,7 +1085,7 @@ overrides:
 	if err := os.WriteFile(path, []byte(strings.ReplaceAll(data, "skip-ssh-auth", "typo")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := checkTestFingerprinter(path, nil, time.Second); err == nil {
+	if _, err := checkTestFingerprinter(t.Context(), path, true, nil, time.Second, unifi.Client{}); err == nil {
 		t.Fatal("invalid standalone probe policy was accepted")
 	}
 }
@@ -1394,5 +1416,56 @@ func TestWatchGatewayPolicyGrace(t *testing.T) {
 	w.adoptTelemetry(expired)
 	if expired.Visibility.GatewayPoliciesAvailable || len(expired.FirewallPolicies)+len(expired.Zones) != 0 {
 		t.Fatal(expired)
+	}
+}
+
+// TestCLIHoneypotExclusion checks both controller-backed inventory scans and a
+// standalone check directed at an equivalent spelling of the honeypot address.
+func TestCLIHoneypotExclusion(t *testing.T) {
+	t.Setenv("UNIBLUE_UNIFI_URL", "")
+	var accepted atomic.Int32
+	trap := httptest.NewUnstartedServer(http.NotFoundHandler())
+	trap.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	trap.Start()
+	defer trap.Close()
+	port := trap.Listener.Addr().(*net.TCPAddr).Port
+	cl := unifi.Client{IP: "127.0.0.1", IPv6: []string{"2001:0db8::1"}}
+	prev := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true, ControllerVersion: "11.0.104"},
+		SecuritySettings: &unifi.SiteSecuritySettings{HoneypotEnabled: true, HoneypotIPs: []string{"2001:db8::1"}, MDNSEnabledFor: "none", IGMPSnoopingFor: "all"}}
+	next := &unifi.Snapshot{Visibility: new(unifi.SiteVisibility), Networks: []unifi.Network{{ID: "net"}}}
+	preserveUnavailableWatchTelemetry(cloneWatchTelemetrySnapshot(prev), next)
+	if next.Visibility.ControllerVersion != "11.0.104" || next.Networks[0].MDNSReflectorEnabled == nil || *next.Networks[0].MDNSReflectorEnabled || next.Networks[0].IGMPSnooping == nil || !*next.Networks[0].IGMPSnooping {
+		t.Fatal(next)
+	}
+	fp := newSiteFingerprinter([]int{port}, config.Default().Scan, nil, next, overrides.Merged{})
+	if got := fp.FingerprintAll(t.Context(), []unifi.Client{cl}); len(got) != 0 {
+		t.Fatal(got)
+	}
+	if hp := fp.FingerprintHost(t.Context(), cl); hp.EffectiveProbeIP() != "" || !hp.ScannedAt.IsZero() {
+		t.Fatal(hp)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/proxy/network/integration/v1/sites", func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","name":"Default","internalReference":"lab"}]}`)
+	})
+	mux.HandleFunc("/proxy/network/api/s/lab/rest/setting", func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"data":[{"key":"ips","honeypot_enabled":true,"honeypot":[{"ip_address":"::ffff:127.0.0.1"}]}]}`)
+	})
+	ctrl := httptest.NewTLSServer(mux)
+	defer ctrl.Close()
+	path := filepath.Join(t.TempDir(), "site.yaml")
+	if err := os.WriteFile(path, []byte("unifi:\n  url: "+ctrl.URL+"\n  api_key: fixture\n  insecure_skip_verify: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkTestFingerprinter(t.Context(), path, true, []int{port}, time.Second, cl); err == nil || err.Error() != "Skipped (UniFi Honeypot IP)" {
+		t.Fatal(err)
+	}
+	if accepted.Load() != 0 {
+		t.Fatalf("honeypot received %d connections", accepted.Load())
 	}
 }

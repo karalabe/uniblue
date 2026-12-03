@@ -554,7 +554,7 @@ overrides:
 // TestIndividualRiskIDs covers the action shapes emitted by the remediation queue.
 func TestIndividualRiskIDs(t *testing.T) {
 	for _, id := range []string{
-		"act:wan-pf:pf-web", "act:gateway-local:r1", "act:published-tunnel:relay:files.example", "act:wifi-security:open:Staff Wi-Fi", "act:wifi-security:weak-cipher:Staff Wi-Fi",
+		"act:site-setting:snmp-v1v2", "act:wan-pf:pf-web", "act:gateway-local:r1", "act:published-tunnel:relay:files.example", "act:wifi-security:open:Staff Wi-Fi", "act:wifi-security:weak-cipher:Staff Wi-Fi",
 		"act:gateway-local:Secure Shell", "act:gateway-routed:Allow Web",
 		"act:dynamic-mapping:pcp:udp:5300:192.0.2.8:53:", "act:dynamic-mapping:upnp:tcp:8080:192.0.2.8:80:203.0.113.5",
 		"act:service:host:tcp/502", "act:proxy-route:caddy:nextcloud", "act:proxy-route:Web Proxy:Next Cloud",
@@ -569,7 +569,7 @@ func TestIndividualRiskIDs(t *testing.T) {
 		}
 	}
 	for _, id := range []string{
-		"", "act:patch:", "act:check:rule", "act:port-ext::1", "act:patch:rule:",
+		"", "act:patch:", "act:check:rule", "act:port-ext::1", "act:patch:rule:", "act:site-setting:*", "act:site-setting:other",
 		"act:wan-pf:abc*", "act:wan-pf:a\u2003b", "act:wan-pf:a\x00b", "act:wan-pf:" + strings.Repeat("x", 246),
 		"act:wifi-security:", "act:wifi-security:*", "act:wifi-security:bad\nname",
 		"act:dynamic-mapping:upnp-1", "act:dynamic-mapping:pcp:udp:5300:", "act:dynamic-mapping:pcp:udp:5300:192.0.2.8:53:*",

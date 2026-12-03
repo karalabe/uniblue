@@ -2363,6 +2363,11 @@ function humanReason(r, ent) {
       why: "This SSID accepts older encryption that weakens wireless confidentiality.",
       fix: r.remediation || "Disable WPA1 and TKIP. Select WPA2-AES (CCMP) or WPA2/WPA3 Transition with AES."
     },
+    "UB-UNIFI-SNMP-V1V2": {
+      title: r.title || "Community-based SNMP is enabled",
+      why: r.evidence || "SNMPv1 and SNMPv2c send the community string in cleartext.",
+      fix: r.remediation || "Disable SNMPv1/v2c and configure SNMPv3 with authentication and encryption for monitoring."
+    },
     "UB-UNIFI-GUEST-PREAUTH-BROAD": {
       title: r.title || "Broad guest pre-authorization allowance",
       why: r.evidence || "Guests can reach this address range before completing the portal.",
@@ -4948,7 +4953,7 @@ function overrideStatusText(ov) {
 
 function isIndividualOverrideActionID(id) {
   return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|wifi-security|guest-preauth|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags|port-stp|port-mac):.+/.test(id)
-    || id === "act:switch-config:dot1x-fallback" || id === "act:switch-config:stp";
+    || id === "act:site-setting:snmp-v1v2" || id === "act:switch-config:dot1x-fallback" || id === "act:switch-config:stp";
 }
 
 function enrichFirewallCandidate(vm, candidate) {

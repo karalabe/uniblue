@@ -2049,6 +2049,8 @@ assert.match(humanReason({ref:"UB-UNIFI-WIFI-WEAK-CIPHER"}, {}).fix, /Disable WP
 assert.ok(isIndividualOverrideActionID("act:wan-pf:dnat:office"));
 assert.ok(wanPublication({kind:"dnat"}));
 assert.ok(isIndividualOverrideActionID("act:guest-preauth:::/0"));
+assert.ok(isIndividualOverrideActionID("act:site-setting:snmp-v1v2"));
+assert.match(humanReason({ref:"UB-UNIFI-SNMP-V1V2"}, {}).fix, /SNMPv3/);
 assert.equal(humanReason({ref:"UB-UNIFI-GUEST-PREAUTH-BROAD", evidence:"Allows the default route."}, {}).why, "Allows the default route.");
 assert.ok(isIndividualOverrideActionID("act:wifi-security:open:office"));
 assert.ok(isIndividualOverrideActionID("act:wifi-security:weak-cipher:office"));

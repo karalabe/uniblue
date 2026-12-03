@@ -1512,7 +1512,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 			return v != nil && !v.GatewayPoliciesAvailable && slices.ContainsFunc(v.MissingFeeds, unifi.IsGatewayPolicyFeed)
 		}
 		changed = missingPolicyFeed(prevSnap.Visibility) != missingPolicyFeed(snap.Visibility) ||
-			policyInventoryChanged(prevSnap.Visibility, snap.Visibility) || hadNAT != hasNAT || wanScopeChanged(prevSnap, snap) || hadSettings != hasSettings || vpnTelemetryChanged(prevSnap, snap) ||
+			siteVisibilityChanged(prevSnap.Visibility, snap.Visibility) || hadNAT != hasNAT || wanScopeChanged(prevSnap, snap) || hadSettings != hasSettings || vpnTelemetryChanged(prevSnap, snap) ||
 			risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
 	}
 	e.deltaGen++
@@ -1586,10 +1586,11 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 
 	netCfg, merged := e.effectiveNetworkConfig(snap)
 	excluded := netCfg.ExcludedSet()
-	if isClientExcluded(cl, excluded) {
+	honeypots := snap.ActiveHoneypotIPs()
+	if probe.ClientExclusionReason(cl, excluded, honeypots) != "" {
 		return
 	}
-	fp := probe.NewFingerprinter(e.scanPorts, 1, e.cfg.Scan.Timeout, excluded)
+	fp := probe.NewFingerprinter(e.scanPorts, 1, e.cfg.Scan.Timeout, excluded, honeypots...)
 	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
 	if err := fp.SetSSHKeyAudit(e.cfg.Scan.SSHKeyAudit); err != nil {
 		e.logger.Warn("ssh key audit disabled due to key load error", "err", err)
@@ -1936,7 +1937,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 	totalClients := len(snap.Clients)
 
-	fp := probe.NewFingerprinter(e.scanPorts, e.cfg.Scan.Concurrency, e.cfg.Scan.Timeout, netCfg.ExcludedSet())
+	fp := probe.NewFingerprinter(e.scanPorts, e.cfg.Scan.Concurrency, e.cfg.Scan.Timeout, netCfg.ExcludedSet(), snap.ActiveHoneypotIPs()...)
 	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
 	if err := fp.SetSSHKeyAudit(e.cfg.Scan.SSHKeyAudit); err != nil {
 		e.logger.Warn("ssh key audit disabled due to key load error", "err", err)
@@ -2456,6 +2457,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	}
 
 	excludedSet := netCfg.ExcludedSet()
+	honeypots := snap.ActiveHoneypotIPs()
 	sitePrefixes := snapshotSubnets(snap)
 	clientViews := make([]ClientView, 0, len(snap.Clients))
 	for _, cl := range snap.Clients {
@@ -2465,15 +2467,16 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 			Class:       lookupClientClass(classes, cl),
 			MaxSeverity: "clean",
 		}
-		if hp, ok := profileByKey[k]; ok {
+		hp, cached := profileByKey[k]
+		if reason := clientSkipReason(cl, excludedSet, sitePrefixes, cached, honeypots...); reason != "" {
+			cv.Skipped = true
+			cv.SkipReason = reason
+		} else if cached {
 			cv.OpenPorts = hp.OpenPorts
 			if !hp.ScannedAt.IsZero() {
 				ts := hp.ScannedAt
 				cv.LastScannedAt = &ts
 			}
-		} else if reason := clientSkipReason(cl, excludedSet, sitePrefixes); reason != "" {
-			cv.Skipped = true
-			cv.SkipReason = reason
 		}
 		if fl := findingsByKey[k]; len(fl) > 0 {
 			cv.FindingCount = len(fl)
@@ -3922,116 +3925,25 @@ func snapshotSubnets(snap *unifi.Snapshot) []netip.Prefix {
 // mDNS discovery distinguishes gateway-reflected cross-VLAN announcements from
 // third-party LAN spoofing.
 func snapshotReflectorIPs(snap *unifi.Snapshot) []string {
-	if snap == nil {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var out []string
-	add := func(raw string) {
-		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err != nil {
-			return
-		}
-		norm := addr.Unmap().String()
-		if _, dup := seen[norm]; dup {
-			return
-		}
-		seen[norm] = struct{}{}
-		out = append(out, norm)
-	}
-	for _, d := range snap.Devices {
-		t := strings.ToLower(strings.TrimSpace(d.Type))
-		if t == "ugw" || t == "udm" || t == "uxg" || t == "ucg" {
-			add(d.IP)
-		}
-	}
-	for _, n := range snap.Networks {
-		p := strings.ToLower(strings.TrimSpace(n.Purpose))
-		if p == "wan" || p == "wan2" {
-			continue
-		}
-		if pfx, err := netip.ParsePrefix(strings.TrimSpace(n.Subnet)); err == nil {
-			if pfx.Addr().IsValid() && pfx.Addr() != pfx.Masked().Addr() {
-				add(pfx.Addr().String())
-			}
-		}
-	}
-	return out
+	return snap.ReflectorIPs()
 }
 
-var cgnatProbePrefix = netip.MustParsePrefix("100.64.0.0/10")
-
-func canonicalIPSet(raw map[string]struct{}) map[string]struct{} {
-	if len(raw) == 0 {
-		return nil
+// clientSkipReason explains why the scanner left a client in inventory only.
+func clientSkipReason(cl unifi.Client, excluded map[string]struct{}, allowedSubnets []netip.Prefix, cached bool, honeypots ...string) string {
+	if reason := probe.ClientExclusionReason(cl, excluded, honeypots); reason != "" {
+		return reason
 	}
-	out := make(map[string]struct{}, len(raw)*2)
-	for k := range raw {
-		trimmed := strings.TrimSpace(k)
-		if trimmed == "" {
-			continue
-		}
-		out[trimmed] = struct{}{}
-		if addr, err := netip.ParseAddr(trimmed); err == nil {
-			out[addr.Unmap().String()] = struct{}{}
-		}
+	// A missing address on this poll does not invalidate a previous scan.
+	if cached {
+		return ""
 	}
-	return out
-}
-
-func isClientExcluded(cl unifi.Client, excluded map[string]struct{}) bool {
-	if len(excluded) == 0 {
-		return false
-	}
-	canon := canonicalIPSet(excluded)
-	for _, rawIP := range cl.AllIPs() {
-		ip := strings.TrimSpace(rawIP)
-		if ip == "" {
-			continue
-		}
-		if _, skip := canon[ip]; skip {
-			return true
-		}
-		if addr, err := netip.ParseAddr(ip); err == nil {
-			if _, skip := canon[addr.Unmap().String()]; skip {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isAllowedClientProbeIP(rawIP string, allowedSubnets []netip.Prefix) bool {
-	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
-	if err != nil {
-		return false
-	}
-	addr = addr.Unmap()
-	if addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLoopback() || cgnatProbePrefix.Contains(addr) {
-		return true
-	}
-	for _, pfx := range allowedSubnets {
-		if pfx.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func clientSkipReason(cl unifi.Client, excluded map[string]struct{}, allowedSubnets []netip.Prefix) string {
-	if isClientExcluded(cl, excluded) {
-		return "Excluded via network.exclude_ips"
-	}
-	ips := cl.AllIPs()
-	if len(ips) == 0 {
+	if len(cl.AllIPs()) == 0 {
 		return "No IP address reported by UniFi"
 	}
-	for _, rawIP := range ips {
-		if isAllowedClientProbeIP(rawIP, allowedSubnets) {
-			return ""
-		}
+	if probe.SelectProbeIP(cl, allowedSubnets) == "" {
+		return "Public or out-of-subnet IP address (active probing skipped)"
 	}
-	return "Public or out-of-subnet IP address (active probing skipped)"
+	return ""
 }
 
 // updateFirewallPolicyBaseline compares successful observations from both full scans and polls.
@@ -4070,15 +3982,16 @@ func firewallPolicySignature(pols []unifi.FirewallPolicy) string {
 	return strings.Join(parts, "\n")
 }
 
-// policyInventoryChanged detects edits that change posture notes or gateway coverage.
-func policyInventoryChanged(prev, next *unifi.SiteVisibility) bool {
+// siteVisibilityChanged detects controller upgrades and changes in policy engine coverage.
+func siteVisibilityChanged(prev, next *unifi.SiteVisibility) bool {
 	if prev == nil {
 		prev = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
 	}
 	if next == nil {
 		next = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
 	}
-	return prev.ActiveTrafficRules != next.ActiveTrafficRules || prev.ActiveTrafficAllowRules != next.ActiveTrafficAllowRules ||
+	return prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
+		prev.ControllerVersion != next.ControllerVersion || prev.ActiveTrafficRules != next.ActiveTrafficRules || prev.ActiveTrafficAllowRules != next.ActiveTrafficAllowRules ||
 		prev.ActiveTrafficRoutes != next.ActiveTrafficRoutes || prev.ActiveObjectPolicies != next.ActiveObjectPolicies ||
 		prev.ActiveLegacyFirewallRules != next.ActiveLegacyFirewallRules ||
 		(prev.ActiveLegacyFirewallRules > 0 || next.ActiveLegacyFirewallRules > 0) && prev.GatewayPoliciesAvailable != next.GatewayPoliciesAvailable

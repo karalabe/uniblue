@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -125,13 +124,10 @@ func (a *anomalyTracker) Seed(snap *unifi.Snapshot, ports map[string]portLiveSta
 			a.lastVPNKeys = indexVPNConnections(snap.Health.VPNConnections)
 		}
 	}
-	if snap.SecuritySettings != nil && !snap.SecuritySettings.GlobalSwitchSettingsUnknown {
+	if settingsAvailableForDrift(snap) {
 		a.lastSettingsSig = settingsOnlySignature(snap.SecuritySettings)
 	}
-	// Likewise, avoid seeding an empty WLAN config signature after a known WLAN
-	// feed failure (populated data or absent visibility metadata is still seeded)
-	// so a startup fetch outage cannot cause a false config_drift alert later.
-	if snap.Visibility == nil || snap.Visibility.WLANsAvailable || len(snap.WLANs) > 0 {
+	if wlansAvailableForDrift(snap) {
 		a.lastWLANSig = wlansOnlySignature(snap.WLANs)
 	}
 	a.initialized = true
@@ -507,16 +503,14 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 	// only comparing each feed when it was actually retrieved cleanly so a
 	// transient fetch failure never fires false config_drift alerts.
 	driftDetected := false
-	settingsAvail := snap.SecuritySettings != nil && !snap.SecuritySettings.GlobalSwitchSettingsUnknown && (snap.Visibility == nil || snap.Visibility.SettingsAvailable)
-	if settingsAvail {
+	if settingsAvailableForDrift(snap) {
 		sig := settingsOnlySignature(snap.SecuritySettings)
 		if a.lastSettingsSig != "" && sig != a.lastSettingsSig {
 			driftDetected = true
 		}
 		a.lastSettingsSig = sig
 	}
-	wlansAvail := snap.Visibility == nil || snap.Visibility.WLANsAvailable
-	if wlansAvail {
+	if wlansAvailableForDrift(snap) {
 		sig := wlansOnlySignature(snap.WLANs)
 		if a.lastWLANSig != "" && sig != a.lastWLANSig {
 			driftDetected = true
@@ -578,27 +572,33 @@ func indexVPNConnections(list []unifi.VPNConnection) map[string]unifi.VPNConnect
 	return out
 }
 
+// settingsAvailableForDrift requires the same complete observation for both
+// seeding and comparison. A REST fallback can report a different multicast scope.
+func settingsAvailableForDrift(snap *unifi.Snapshot) bool {
+	s := snap.SecuritySettings
+	return s != nil && !s.GlobalNetworkOnly && !s.GlobalSwitchSettingsUnknown &&
+		(snap.Visibility == nil || snap.Visibility.SettingsAvailable && !snap.Visibility.SiteSettingsIncomplete)
+}
+
+// wlansAvailableForDrift skips polls where a temporary loss of network aliases
+// can change the IDs reported for SSID and private key assignments.
+func wlansAvailableForDrift(snap *unifi.Snapshot) bool {
+	v := snap.Visibility
+	return v == nil || v.WLANsAvailable && !v.NetworkEnrichmentOutage
+}
+
 // settingsOnlySignature computes a deterministic digest string over the site's
 // security-relevant controller settings for config_drift detection.
 func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 	if s == nil {
 		return ""
 	}
-	// The controller collector sorts network IDs, excluded MACs, and both
-	// sides of the directed L3 rules before publishing the settings.
-	optionalBool := func(v *bool) string {
-		if v == nil {
-			return "unknown"
-		}
-		return strconv.FormatBool(*v)
-	}
-	return fmt.Sprintf("sec:%v|%v|%d|%v|%q|%v|%v|%s|%v|%s|%v|%q|%q|%q|%s|%q|%s|%q|%t|%q|%t|%q|%q|%t",
-		s.SSHEnabled, s.SSHPasswordAuth, s.SSHKeyCount, s.UPnPSecureMode, s.UPnPWANInterface,
-		s.UPnPEnabled, s.UPnPNATPMPEnabled, s.IPSMode,
-		s.HoneypotEnabled, s.DoHState, s.TeleportEnabled,
-		s.DeviceIsolationNetworkIDs, s.SwitchACLExclusions, s.L3Isolation,
-		optionalBool(s.Dot1XEnabled), s.Dot1XFallbackNetworkID, optionalBool(s.DHCPSnooping), s.STPVersion,
-		s.GuestPortalEnabled, s.GuestPortalAuth, s.GuestPortalHasAltAuth, s.GuestPreAuthSubnets, s.GuestPreAuthDomains, s.GuestPreAuthInvalid)
+	// The collector sorts set-valued settings. Omit the resolved display name
+	// so renaming a VLAN does not report a change to the fallback assignment.
+	settings := *s
+	settings.Dot1XFallbackNetworkName = ""
+	record, _ := json.Marshal(settings)
+	return string(record)
 }
 
 // wlansOnlySignature computes a sorted, deterministic digest string over the

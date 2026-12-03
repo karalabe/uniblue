@@ -854,6 +854,8 @@ func ValidRiskActionID(id string) bool {
 		_, prefixErr := netip.ParsePrefix(target)
 		_, addrErr := netip.ParseAddr(target)
 		return prefixErr == nil || addrErr == nil
+	case "site-setting":
+		return target == "snmp-v1v2"
 	case "switch-config":
 		return target == "dot1x-fallback" || target == "stp"
 	case "wan-pf", "gateway-local", "gateway-routed", "wifi-security":

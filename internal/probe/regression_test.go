@@ -112,7 +112,6 @@ func TestFetchSSDPDescriptionsSkipsExcludedIPs(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	excluded := map[string]struct{}{"127.0.0.1": {}}
 	ssdpHits := []ssdpHit{{
 		ip:       "127.0.0.1",
 		st:       "upnp:rootdevice",
@@ -122,12 +121,20 @@ func TestFetchSSDPDescriptionsSkipsExcludedIPs(t *testing.T) {
 		"127.0.0.1": {{ip: "127.0.0.1", st: "ssdp:all", server: "Test/1.0"}},
 	}
 
-	res := fetchSSDPDescriptions(context.Background(), srv.Client(), ssdpHits, noLoc, nil, excluded)
-	if got := hits.Load(); got != 0 {
-		t.Fatalf("excluded IP received %d unicast UPnP HTTP GETs, want 0", got)
-	}
-	if len(res["127.0.0.1"]) != 0 {
-		t.Fatalf("excluded IP must not produce UPnP entries, got %+v", res["127.0.0.1"])
+	site := unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{
+		HoneypotEnabled: true, HoneypotIPs: []string{"::ffff:127.0.0.1"},
+	}}
+	for _, fp := range []*Fingerprinter{
+		NewFingerprinter(nil, 1, time.Second, map[string]struct{}{"127.0.0.1": {}}),
+		NewFingerprinter(nil, 1, time.Second, nil, site.ActiveHoneypotIPs()...),
+	} {
+		res := fetchSSDPDescriptionsWithSubnets(t.Context(), fp.httpClient, ssdpHits, noLoc, nil, fp.excludeIPs, fp.allowedSubnets, fp.skipActiveTCPForDiscovery(nil))
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("excluded IP received %d unicast UPnP HTTP GETs, want 0", got)
+		}
+		if len(res["127.0.0.1"]) != 0 {
+			t.Fatalf("excluded IP produced UPnP entries: %+v", res["127.0.0.1"])
+		}
 	}
 
 	// Non-excluded fetch against the same server succeeds.

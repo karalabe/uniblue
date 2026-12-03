@@ -229,6 +229,9 @@ type ServiceFinding struct {
 // HostProfile holds everything learned about a single LAN host during the
 // lightweight fingerprinting pass.
 type HostProfile struct {
+	// probeExcluded prevents active checks from falling back to an excluded inventory IP.
+	probeExcluded bool
+
 	// Client is the UniFi inventory record for this host.
 	Client unifi.Client `json:"client"`
 
@@ -300,6 +303,9 @@ var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 // or SelectProbeIP(Client, nil) when ProbeIP was not populated. Public internet
 // addresses are never returned unless explicitly authorized via SetAllowedSubnets.
 func (h HostProfile) EffectiveProbeIP() string {
+	if h.probeExcluded {
+		return ""
+	}
 	if ip := strings.TrimSpace(h.ProbeIP); ip != "" {
 		return ip
 	}
@@ -827,9 +833,28 @@ func (f *Fingerprinter) reportProgress(phase string, done, total int, host strin
 	}
 }
 
+// ClientExclusionReason identifies the safety policy that excludes any of a
+// client's addresses. An active honeypot takes priority over an owner exclusion.
+func ClientExclusionReason(cl unifi.Client, excluded map[string]struct{}, honeypots []string) string {
+	for _, raw := range cl.AllIPs() {
+		if slices.Contains(honeypots, canonicalIPKey(raw)) {
+			return "Skipped (UniFi Honeypot IP)"
+		}
+	}
+	if clientExcluded(cl, excluded) {
+		return "Excluded via network.exclude_ips"
+	}
+	return ""
+}
+
+// clientExcluded checks every address because later fingerprinting can use either family.
+func clientExcluded(cl unifi.Client, excluded map[string]struct{}) bool {
+	return len(excluded) != 0 && slices.ContainsFunc(cl.AllIPs(), func(ip string) bool { return isExcludedIP(ip, excluded) })
+}
+
 // NewFingerprinter creates a Fingerprinter with safe defaults for zero-valued
 // parameters.
-func NewFingerprinter(ports []int, concurrency int, timeout time.Duration, excludeIPs map[string]struct{}) *Fingerprinter {
+func NewFingerprinter(ports []int, concurrency int, timeout time.Duration, excludeIPs map[string]struct{}, honeypots ...string) *Fingerprinter {
 	if concurrency <= 0 {
 		concurrency = 8
 	}
@@ -840,6 +865,15 @@ func NewFingerprinter(ports []int, concurrency int, timeout time.Duration, exclu
 	sortedPorts := append([]int(nil), ports...)
 	sort.Ints(sortedPorts)
 
+	// Discovery also makes unicast requests, so it needs the same exclusions as the port scan.
+	if len(honeypots) > 0 {
+		combined := make(map[string]struct{}, len(excludeIPs)+len(honeypots))
+		maps.Copy(combined, excludeIPs)
+		for _, ip := range honeypots {
+			combined[ip] = struct{}{}
+		}
+		excludeIPs = combined
+	}
 	return &Fingerprinter{
 		ports:           sortedPorts,
 		auditedSSHHosts: new(SSHKeyAuditCache),
@@ -876,14 +910,7 @@ func (f *Fingerprinter) FingerprintAll(ctx context.Context, clients []unifi.Clie
 		if f.selectAllowedProbeIP(cl) == "" {
 			continue
 		}
-		excluded := false
-		for _, ip := range cl.AllIPs() {
-			if isExcludedIP(ip, f.excludeIPs) {
-				excluded = true
-				break
-			}
-		}
-		if excluded {
+		if clientExcluded(cl, f.excludeIPs) {
 			continue
 		}
 		targets = append(targets, cl)
@@ -976,6 +1003,9 @@ func (f *Fingerprinter) collectProfiles(ctx context.Context, targets []unifi.Cli
 // FingerprintHost probes a single client's curated ports sequentially (to stay
 // gentle on embedded stacks) and grabs lightweight HTTP banners for web ports.
 func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) HostProfile {
+	if clientExcluded(cl, f.excludeIPs) {
+		return HostProfile{Client: cl, probeExcluded: true}
+	}
 	targetIP := f.selectAllowedProbeIP(cl)
 	allIPs := cl.AllIPs()
 	profile := HostProfile{

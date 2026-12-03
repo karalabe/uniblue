@@ -24,6 +24,11 @@ func TestSecuritySettingsDrift(t *testing.T) {
 	for _, settings := range []unifi.SiteSecuritySettings{
 		{GuestPortalEnabled: true}, {GuestPortalAuth: "password"}, {GuestPortalHasAltAuth: true},
 		{GuestPreAuthSubnets: []string{"192.0.2.1"}}, {GuestPreAuthDomains: []string{"portal.example"}},
+		{SNMPv1v2Enabled: true}, {SNMPv3Enabled: true}, {SNMPDefaultCommunity: true}, {DNSFiltering: true},
+		{IPSEnabledNetworksPresent: true}, {IPSEnabledNetworkIDs: []string{"office"}}, {IPSSuppressedAlerts: 1}, {IPSAllowlistedEntries: 1},
+		{WirelessMeshingEnabled: true}, {ElementAdoptEnabled: true}, {ReceiveRedirects: new(false)}, {SynCookies: new(true)}, {SiteMagicEnabled: true},
+		{MDNSEnabledFor: "none"}, {MDNSNetworkIDs: []string{"lan"}}, {IGMPSnoopingFor: "some"}, {IGMPSnoopingNetworkIDs: []string{"guest"}},
+		{GuestRestrictedSubnets: []string{"192.0.2.0/24"}},
 		{Dot1XEnabled: new(true)},
 		{Dot1XEnabled: new(false)},
 		{Dot1XFallbackNetworkID: "voice"},

@@ -673,3 +673,20 @@ func TestGuestPreAuthTargets(t *testing.T) {
 		}
 	}
 }
+
+// TestSNMPFindingOverride checks that accepting the site setting applies to its finding alone.
+func TestSNMPFindingOverride(t *testing.T) {
+	f := checks.Finding{CheckID: "UB-UNIFI-SNMP-V1V2", Property: "site-setting:snmp-v1v2", BaseSeverity: checks.SeverityHigh, EffectiveSeverity: checks.SeverityHigh}
+	ssh := checks.Finding{CheckID: "UB-UNIFI-SSH-PASSWORD"}
+	id := FindingActionID(f, nil)
+	if id != "act:site-setting:snmp-v1v2" {
+		t.Fatal(id)
+	}
+	e := EvaluateRisks(EvaluateInput{Findings: []checks.Finding{f, ssh}, Merged: Merged{Risks: []RiskOverride{{ID: id, Source: SourceConfig, Disposition: DispositionAccept}}}})
+	if _, ok := e.FindingRule(f.Key()); !ok {
+		t.Fatal("missing SNMP decision")
+	}
+	if _, ok := e.FindingRule(ssh.Key()); ok {
+		t.Fatal("SNMP override also accepted SSH")
+	}
+}

@@ -227,7 +227,7 @@ func applyGlobalSwitchACLs(snap *Snapshot, gs *rawGlobalSwitch, netIDs, devMACBy
 		if snap.SecuritySettings == nil {
 			snap.SecuritySettings = new(SiteSecuritySettings)
 		}
-		gs.resolve(snap.SecuritySettings, netIDs, devMACByID)
+		gs.resolve(snap, netIDs, devMACByID)
 		for _, n := range snap.Networks {
 			if n.ID != "" && n.ID == snap.SecuritySettings.Dot1XFallbackNetworkID {
 				snap.SecuritySettings.Dot1XFallbackNetworkName = n.Name
@@ -240,13 +240,10 @@ func applyGlobalSwitchACLs(snap *Snapshot, gs *rawGlobalSwitch, netIDs, devMACBy
 
 // resolve joins controller references to site inventory before settings are
 // persisted, so later refreshes can rebuild ACLs from a normalized snapshot.
-func (gs *rawGlobalSwitch) resolve(settings *SiteSecuritySettings, netIDs, devMACByID aliases) {
+func (gs *rawGlobalSwitch) resolve(snap *Snapshot, netIDs, devMACByID aliases) {
+	settings := snap.SecuritySettings
 	networkID := func(raw string) string {
-		id := strings.TrimSpace(raw)
-		if resolved, ok := netIDs[id]; ok {
-			return resolved
-		}
-		return id
+		return netIDs.settingsNetworkID(raw, snap.Visibility)
 	}
 	resolve := func(ids []string, lookup func(string) string) []string {
 		seen := make(map[string]bool)
@@ -554,6 +551,7 @@ func (feeds sessionPolicyFeeds) apply(s *Snapshot, raw []rawNetwork, devices ali
 		s.Networks[i].ZoneID, s.Networks[i].ZoneName = id, zones[id].Name
 		if !s.Networks[i].IsLAN() {
 			s.Networks[i].UPnPLanEnabled = nil
+			s.Networks[i].IGMPSnooping = nil
 		}
 	}
 	for _, row := range pr.items {
@@ -788,17 +786,56 @@ func (feeds policyInventory) apply(vis *SiteVisibility) {
 	}
 }
 
-// PreserveUnavailablePolicySettings restores last-known guest and switch settings and
-// active policy counts before watch modes evaluate a newly collected policy table.
+// NetworkEnrichmentUnavailable reports whether legacy network aliases were
+// unavailable when joining Integration inventory to site settings and WLANs.
+func (v *SiteVisibility) NetworkEnrichmentUnavailable() bool {
+	return slices.ContainsFunc(v.MissingFeeds, func(feed string) bool {
+		return strings.HasPrefix(feed, "network-enrichment (")
+	})
+}
+
+// PreserveUnavailablePolicySettings carries controller identity, site settings and policy
+// counts through partial polls before watch modes evaluate the new inventory.
 func (s *Snapshot) PreserveUnavailablePolicySettings(prev *Snapshot) {
 	if prev == nil || s.Visibility == nil {
 		return
 	}
-	if !s.Visibility.SettingsAvailable && s.SecuritySettings == nil && prev.SecuritySettings != nil {
+	if prev.Visibility != nil {
+		if s.Visibility.ControllerVersion == "" {
+			s.Visibility.ControllerVersion = prev.Visibility.ControllerVersion
+		}
+		if s.Visibility.networkIDs != nil && s.Visibility.NetworkEnrichmentUnavailable() {
+			// A policy can still refer to a legacy ID while only Integration
+			// inventory is reachable. Keep aliases whose network still exists.
+			for alias, canonical := range prev.Visibility.networkIDs {
+				_, known := s.Visibility.networkIDs[alias]
+				if !known && canonical != "" && s.Visibility.networkIDs[canonical] == canonical {
+					s.Visibility.networkIDs[alias] = canonical
+				}
+			}
+			SyncSiteNetworkSettings(s)
+		}
+	}
+	if !s.Visibility.SettingsAvailable && (s.SecuritySettings == nil || s.globalNetwork != nil) && prev.SecuritySettings != nil {
 		settings := *prev.SecuritySettings
 		s.SecuritySettings = &settings
+		SyncSiteNetworkSettings(s)
 		SyncGlobalSwitchACLs(s)
 		SyncGuestAccessPolicies(s)
+	} else if s.globalNetworkUnavailable && s.SecuritySettings != nil && prev.SecuritySettings != nil {
+		// Prefer a current rest/setting scope. Some controllers only expose
+		// one or both selections via v2, so retain those until it responds.
+		current, old := s.SecuritySettings, prev.SecuritySettings
+		if current.MDNSEnabledFor == "" {
+			current.MDNSEnabledFor, current.MDNSNetworkIDs = old.MDNSEnabledFor, old.MDNSNetworkIDs
+		}
+		if current.IGMPSnoopingFor == "" {
+			current.IGMPSnoopingFor, current.IGMPSnoopingNetworkIDs = old.IGMPSnoopingFor, old.IGMPSnoopingNetworkIDs
+		}
+		if current.DefaultSecurityPosture == "" {
+			current.DefaultSecurityPosture = old.DefaultSecurityPosture
+		}
+		SyncSiteNetworkSettings(s)
 	}
 	s.Visibility.preservePolicyCounts(prev.Visibility)
 }

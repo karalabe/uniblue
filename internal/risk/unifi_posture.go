@@ -382,9 +382,58 @@ func AnalyzeUniFiPosture(
 		}
 	}
 
+	notes = append(notes, networkSettingsNotes(snap, gw.IsGateway(), trustedSet, isolatedSet, toLowerSet(mgmtVLANs))...)
+
 	// 3. Audit UniFi Site/Gateway Security Controls (SSH, UPnP, IDS/IPS, Honeypot, DoH, Teleport).
-	if s := snap.SecuritySettings; s != nil {
+	if s := snap.SecuritySettings; s != nil && !s.GlobalNetworkOnly {
 		gateway := unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: gw.Name}
+		if s.SNMPv1v2Enabled {
+			severity := checks.SeverityMedium
+			evidence := "Community-based SNMP sends monitoring credentials in cleartext."
+			if s.SNMPDefaultCommunity {
+				severity = checks.SeverityHigh
+				evidence += " The site uses a default community."
+			}
+			findings = append(findings, checks.Finding{
+				CheckID: "UB-UNIFI-SNMP-V1V2", Title: "Community-based SNMP is enabled",
+				Category: "unifi-config", Property: "site-setting:snmp-v1v2", Client: gateway,
+				BaseSeverity: severity, EffectiveSeverity: severity, Evidence: evidence,
+				Remediation: checks.Remediation{Summary: "Disable SNMPv1/v2c. Configure SNMPv3 with authentication and encryption for monitoring."},
+			})
+		}
+		if s.IPSSuppressedAlerts > 0 || s.IPSAllowlistedEntries > 0 {
+			notes = append(notes, PostureNote{checks.SeverityInfo, "IDS/IPS exceptions are configured",
+				fmt.Sprintf("The site has %d alert suppressions and %d allowlist entries.", s.IPSSuppressedAlerts, s.IPSAllowlistedEntries)})
+		}
+		if s.WirelessMeshingEnabled && apsWithoutMesh(snap.Devices) {
+			notes = append(notes, PostureNote{checks.SeverityInfo, "Wireless meshing is enabled",
+				"No access point currently reports a wireless uplink or another access point as its parent."})
+		}
+		if s.ElementAdoptEnabled {
+			notes = append(notes, PostureNote{checks.SeverityInfo, "Wireless auto-adoption is enabled",
+				"UniFi uses a hidden SSID for wireless auto-adoption of new devices."})
+		}
+		if gw.IsGateway() {
+			if s.ReceiveRedirects != nil && *s.ReceiveRedirects {
+				notes = append(notes, PostureNote{checks.SeverityLow, "The gateway accepts ICMP redirects",
+					"Received redirects can change the next hop the gateway uses for a destination."})
+			}
+			if s.SynCookies != nil && !*s.SynCookies {
+				notes = append(notes, PostureNote{checks.SeverityLow, "TCP SYN cookies are disabled",
+					"SYN cookies help the gateway handle large numbers of incomplete TCP connections."})
+			}
+			var legacy []string
+			for _, alg := range s.EnabledConntrackALGs {
+				switch alg {
+				case "ftp", "h323", "pptp", "sip", "tftp":
+					legacy = append(legacy, alg)
+				}
+			}
+			if len(legacy) > 0 {
+				notes = append(notes, PostureNote{checks.SeverityInfo, "Legacy connection tracking helpers are enabled",
+					"The gateway tracks related connections for " + strings.Join(legacy, ", ") + "."})
+			}
+		}
 		if s.GuestPortalEnabled && (s.GuestPortalAuth == "" || strings.EqualFold(s.GuestPortalAuth, "none")) && !s.GuestPortalHasAltAuth {
 			notes = append(notes, PostureNote{Severity: checks.SeverityLow, Title: "Guest captive portal is enabled with no authentication",
 				Detail: "Guests can complete the portal without presenting credentials."})
@@ -591,6 +640,82 @@ func AnalyzeUniFiPosture(
 	return summary, findings, notes
 }
 
+// apsWithoutMesh checks both uplink observations because some APs report only their parent.
+func apsWithoutMesh(devices []unifi.Device) bool {
+	var aps []unifi.Device
+	for _, d := range devices {
+		if strings.EqualFold(d.Type, "uap") {
+			switch strings.ToLower(d.UplinkType) {
+			case "wireless", "wlan":
+				return false
+			}
+			aps = append(aps, d)
+		}
+	}
+	for i, d := range aps {
+		for j, parent := range aps {
+			if i != j && (d.UplinkMAC != "" && strings.EqualFold(d.UplinkMAC, parent.MAC) ||
+				d.UplinkName != "" && strings.EqualFold(d.UplinkName, parent.Name)) {
+				return false
+			}
+		}
+	}
+	return len(aps) > 0
+}
+
+// networkSettingsNotes groups VLANs by their effective controls so a site with
+// many networks sees a single observation for each configuration choice.
+func networkSettingsNotes(snap *unifi.Snapshot, hasGateway bool, trusted, isolated, management map[string]struct{}) []PostureNote {
+	var uncovered, unguarded, emptyGuard, trustedMDNS, isolatedMDNS []string
+	s := snap.SecuritySettings
+	scopedIPS := hasGateway && s != nil && s.IPSEnabledNetworksPresent && (s.IPSMode == "ids" || s.IPSMode == "ips")
+	for _, n := range snap.Networks {
+		if n.Disabled || !n.IsLAN() {
+			continue
+		}
+		name := firstNonEmptyStr(n.Name, n.ID)
+		if scopedIPS && !strings.EqualFold(n.Purpose, "vlan-only") && !strings.EqualFold(n.Purpose, "third-party") &&
+			n.RouterDeviceMAC == "" && !n.RouterUnresolved && !slices.Contains(s.IPSEnabledNetworkIDs, n.ID) {
+			uncovered = append(uncovered, name)
+		}
+		isolatedLAN := n.IsolationEnabled || networkInTier(n, isolated) || strings.EqualFold(n.Purpose, "guest") || strings.EqualFold(n.ZoneName, "Hotspot")
+		if n.DHCPGuardEnabled != nil {
+			if *n.DHCPGuardEnabled && len(n.DHCPGuardServers) == 0 {
+				emptyGuard = append(emptyGuard, name)
+			} else if !*n.DHCPGuardEnabled && isolatedLAN {
+				unguarded = append(unguarded, name)
+			}
+		}
+		if n.MDNSReflectorEnabled != nil && *n.MDNSReflectorEnabled {
+			switch {
+			case isolatedLAN:
+				isolatedMDNS = append(isolatedMDNS, name)
+			case networkInTier(n, trusted) || networkInTier(n, management):
+				trustedMDNS = append(trustedMDNS, name)
+			}
+		}
+	}
+	names := func(list []string) string { return strings.Join(dedupeSortedStrings(list), ", ") }
+	var notes []PostureNote
+	if len(uncovered) > 0 {
+		notes = append(notes, PostureNote{checks.SeverityLow, "IDS/IPS coverage excludes some LANs",
+			"IDS/IPS inspection excludes " + names(uncovered) + "."})
+	}
+	if len(unguarded) > 0 {
+		notes = append(notes, PostureNote{checks.SeverityInfo, "DHCP guarding is disabled on isolated or guest LANs",
+			"DHCP offers are unrestricted by DHCP guarding on " + names(unguarded) + "."})
+	}
+	if len(emptyGuard) > 0 {
+		notes = append(notes, PostureNote{checks.SeverityLow, "DHCP guarding has no trusted servers",
+			"The trusted DHCP server list is empty on " + names(emptyGuard) + "."})
+	}
+	if len(trustedMDNS) > 0 && len(isolatedMDNS) > 0 {
+		notes = append(notes, PostureNote{checks.SeverityLow, "mDNS reflection bridges service discovery across VLANs",
+			"mDNS reflection enables service discovery between " + names(trustedMDNS) + " and " + names(isolatedMDNS) + "."})
+	}
+	return notes
+}
+
 // guestAllowanceScope identifies destinations exposed before a guest completes the portal.
 func guestAllowanceScope(subnet string, networks []unifi.Network, trusted, management map[string]struct{}) (checks.Severity, string) {
 	p, err := netip.ParsePrefix(subnet)
@@ -629,11 +754,7 @@ func guestAllowanceScope(subnet string, networks []unifi.Network, trusted, manag
 // no uplink, then the first listed device, and finally a placeholder record.
 func primaryGatewayDevice(snap *unifi.Snapshot) unifi.Device {
 	for _, d := range snap.Devices {
-		t := strings.ToLower(d.Type)
-		m := strings.ToLower(d.Model)
-		if t == "udm" || t == "ugw" || t == "uxg" ||
-			strings.Contains(m, "udm") || strings.Contains(m, "ugw") ||
-			strings.Contains(m, "uxg") || strings.Contains(m, "ucg") {
+		if d.IsGateway() {
 			return d
 		}
 	}

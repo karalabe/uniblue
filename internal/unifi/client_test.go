@@ -51,7 +51,7 @@ func TestFetchSnapshotUniFiOS(t *testing.T) {
 		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"mac":"11:22:33:44:55:66","ip":"192.168.1.1","name":"UDM-Pro","model":"UDMPRO","type":"udm","version":"4.0.6","upgradable":true,
 			"port_table":[{"port_idx":1,"trusted_port_status":"trusted"}],
 			"port_overrides":[{"port_idx":1,"trusted_port_mac":"00:00:5E:00:53:AB"}]},
-			{"mac":"02:00:00:00:00:ab","type":"uap","vap_table":[{"essid":"Shared","wlanconf_id":"w"}]}]}`))
+			{"mac":"02:00:00:00:00:ab","type":"uap","uplink":{"type":"wireless"},"vap_table":[{"essid":"Shared","wlanconf_id":"w"}]}]}`))
 	})
 	mux.HandleFunc("/proxy/network/api/s/default/rest/wlanconf", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"data":[{"_id":"w","name":"Shared","enabled":true,"security":"wpapsk",
@@ -62,7 +62,7 @@ func TestFetchSnapshotUniFiOS(t *testing.T) {
 		io.WriteString(w, `[{"_id":"g","device_macs":["02:00:00:00:00:AB"]}]`)
 	})
 	mux.HandleFunc("/proxy/network/api/s/default/rest/networkconf", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"_id":"net-iot","name":"IoT","purpose":"corporate","vlan":20,"ip_subnet":"192.168.20.1/24"}]}`))
+		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"_id":"net-iot","name":"IoT","purpose":"corporate","vlan":20,"ip_subnet":"192.168.20.1/24","dhcpguard_enabled":true,"dhcpd_ip_1":"","dhcpd_ip_2":"192.0.2.2","dhcpd_ip_3":"192.0.2.3","dhcpguard_ip_1":"192.0.2.9"}]}`))
 	})
 	mux.HandleFunc("/proxy/network/api/s/default/rest/portforward", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"_id":"pf-1","name":"HVAC-Web","enabled":true,"proto":"tcp","dst_port":8080,"fwd":"192.168.20.42","fwd_port":"80","src":"any"}]}`))
@@ -95,6 +95,12 @@ func TestFetchSnapshotUniFiOS(t *testing.T) {
 	}
 	if p := snap.Devices[0].Ports[0]; p.TrustedPortMAC != "00:00:5e:00:53:ab" || p.TrustedPortStatus != "trusted" || !p.DeviceLocked() {
 		t.Fatalf("missing UniFi device lock in session snapshot: %+v", p)
+	}
+	if got := snap.Networks[0].DHCPGuardServers; !slices.Equal(got, []string{"192.0.2.2", "192.0.2.3"}) {
+		t.Fatalf("trusted DHCP servers = %v", got)
+	}
+	if got := snap.Devices[1].UplinkType; got != "wireless" {
+		t.Fatalf("AP uplink type = %q, want wireless", got)
 	}
 	if !snap.Visibility.WLANsAvailable || len(snap.WLANs) != 1 || !snap.WLANs[0].ServesNetwork("net-iot", "IoT") ||
 		!slices.Equal(snap.WLANs[0].BroadcastAPMACs, []string{snap.Devices[1].MAC}) ||
@@ -129,7 +135,9 @@ func TestFetchSnapshotClassicFallback(t *testing.T) {
 		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[]}`))
 	})
 	mux.HandleFunc("/api/s/default/rest/networkconf", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"_id":"n1","name":"LAN","purpose":"corporate","vlan":""}]}`))
+		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[{"_id":"n1","name":"LAN","purpose":"corporate","vlan":"","dhcpguard_ip_2":"192.0.2.5","dhcpd_ip_1":"","igmp_snooping":false},
+			{"_id":"n2","purpose":"corporate"},{"_id":"n3","purpose":"wan","igmp_snooping":false},
+			{"_id":"n4","purpose":"remote-user-vpn","igmp_snooping":true}]}`))
 	})
 	mux.HandleFunc("/api/s/default/rest/portforward", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"meta":{"rc":"ok"},"data":[]}`))
@@ -153,6 +161,22 @@ func TestFetchSnapshotClassicFallback(t *testing.T) {
 	snap, err := ctrl.FetchSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("FetchSnapshot: %v", err)
+	}
+	if got := snap.Networks[0].DHCPGuardServers; !slices.Equal(got, []string{"192.0.2.5"}) {
+		t.Fatalf("alternate trusted DHCP server slots = %v", got)
+	}
+	for _, n := range snap.Networks {
+		raw, err := json.Marshal(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.ID == "n1" {
+			if !bytes.Contains(raw, []byte(`"igmp_snooping":false`)) {
+				t.Fatal("explicitly disabled LAN snooping was omitted")
+			}
+		} else if bytes.Contains(raw, []byte(`"igmp_snooping"`)) {
+			t.Fatalf("unexpected snooping state on %s", n.ID)
+		}
 	}
 	if snap.ControllerType != controllerClassic {
 		t.Fatalf("controller type = %q, want %q", snap.ControllerType, controllerClassic)
@@ -3182,5 +3206,115 @@ func TestOptionalPolicyFeedAvailability(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestSiteSecuritySettings checks the wire types and keeps credentials out of the snapshot.
+func TestSiteSecuritySettings(t *testing.T) {
+	decode := func(raw string) *SiteSecuritySettings {
+		t.Helper()
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+			t.Fatal(err)
+		}
+		return parseSecuritySettings(rows)
+	}
+	s := decode(`[{"key":"snmp","enabled":true,"enabledV3":true,"community":" PrIvAtE "},
+		{"key":"connectivity","enabled":true},{"key":"element_adopt","enabled":true},
+		{"key":"mgmt","auto_upgrade":false},{"key":"magic_site_to_site_vpn","enabled":true},
+		{"key":"usg","sip_module":true,"h323_module":true,"pptp_module":true,"ftp_module":true,"tftp_module":true,"gre_module":true,
+		 "broadcast_ping":false,"receive_redirects":true,"syn_cookies":false},
+		{"key":"ips_suppression","alerts":[{},{}],"whitelist":[{}]},
+		{"key":"ips","enabled_networks":[],"honeypot_enabled":true,
+		 "honeypot":[{"ip_address":"::ffff:192.0.2.8"},{"ip_address":"192.0.2.8"},{"ip_address":"bad"},{"ip_address":"2001:0db8::1"}]}]`)
+	if !s.SNMPv1v2Enabled || !s.SNMPv3Enabled || !s.SNMPDefaultCommunity || !s.WirelessMeshingEnabled || !s.ElementAdoptEnabled ||
+		!s.SiteMagicEnabled || s.AutoUpgradeEnabled == nil || *s.AutoUpgradeEnabled || s.BroadcastPing == nil || *s.BroadcastPing ||
+		s.ReceiveRedirects == nil || !*s.ReceiveRedirects || s.SynCookies == nil || *s.SynCookies ||
+		!slices.Equal(s.EnabledConntrackALGs, []string{"ftp", "gre", "h323", "pptp", "sip", "tftp"}) ||
+		s.IPSSuppressedAlerts != 2 || s.IPSAllowlistedEntries != 1 || !s.IPSEnabledNetworksPresent || len(s.IPSEnabledNetworkIDs) != 0 {
+		t.Fatal(s)
+	}
+	snap := Snapshot{SecuritySettings: s}
+	if !slices.Equal(snap.ActiveHoneypotIPs(), []string{"192.0.2.8", "2001:db8::1"}) {
+		t.Fatal(snap.ActiveHoneypotIPs())
+	}
+	s.HoneypotEnabled = false
+	if len(snap.ActiveHoneypotIPs()) != 0 {
+		t.Fatal("disabled honeypot still excludes clients")
+	}
+	if decode(`[{"key":"ips","enabled_networks":null}]`).IPSEnabledNetworksPresent {
+		t.Fatal("null IPS scope was treated as an empty selection")
+	}
+	for community, want := range map[string]bool{" PUBLIC ": true, "Private": true, "unique-test-credential": false} {
+		s := decode(fmt.Sprintf(`[{"key":"snmp","community":%q}]`, community))
+		raw, err := json.Marshal(s)
+		if err != nil || bytes.Contains(raw, []byte(community)) || s.SNMPDefaultCommunity != want || s.IPSEnabledNetworksPresent ||
+			s.ReceiveRedirects != nil || s.SynCookies != nil || s.BroadcastPing != nil || s.AutoUpgradeEnabled != nil {
+			t.Fatal("unexpected secret projection or missing telemetry")
+		}
+	}
+	for _, tc := range []struct {
+		fields string
+		want   bool
+	}{
+		{`"dns_filtering":true`, true}, {`"dns_filtering":true,"dns_filters":[]`, true},
+		{`"dns_filtering":true,"dns_filters":[{"filter":"none","network_id":"office"},{"filter":""}]`, false},
+		{`"dns_filtering":true,"dns_filters":[{"filter":"none"},{"filter":"family"}]`, true},
+		{`"dns_filtering":false,"dns_filters":[{"filter":"family"}]`, false},
+		{`"dns_filtering":true,"dns_filters":[{"filter":"none","blocked_sites":["example.invalid"]}]`, true},
+		{`"dns_filtering":true,"dns_filters":[{"blocked_tld":["invalid"]}]`, true},
+		{`"dns_filtering":false,"ad_blocking_configurations":[null,{},{"network_id":" "},{"enabled":false,"network_id":"lan"}]`, false},
+		{`"ad_blocking_configurations":[{"network_id":"lan"}]`, true},
+		{`"ad_blocking_configurations":[{"enabled":false},{"enabled":true}]`, true},
+	} {
+		if got := decode(`[{"key":"ips",` + tc.fields + `}]`).DNSFiltering; got != tc.want {
+			t.Errorf("%s: filtering %t", tc.fields, got)
+		}
+	}
+}
+
+// TestSyncSiteNetworkSettings checks REST scopes, repeated resolution and an
+// independently refreshed v2 setting while the rest/setting feed is unavailable.
+func TestSyncSiteNetworkSettings(t *testing.T) {
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(`[{"key":"mdns","enabled_for":"some","enabled_for_network_ids":["old","net","old"]},
+		{"key":"global_network","default_security_posture":"BLOCK_ALL"},
+		{"key":"igmp_snooping","enabled":true,"network_ids":["old"]},{"key":"ips","enabled_networks":["other","old","net"]}]`), &rows); err != nil {
+		t.Fatal(err)
+	}
+	prev := &Snapshot{Visibility: &SiteVisibility{networkIDs: aliases{"old": "net", "net": "net", "other": "other"}, SettingsAvailable: true, ControllerVersion: "v1"},
+		Networks: []Network{{ID: "net"}, {ID: "other"}, {ID: "wan", Purpose: "wan"}, {ID: "vpn", Purpose: "remote-user-vpn"}}, SecuritySettings: parseSecuritySettings(rows)}
+	for range 2 {
+		SyncSiteNetworkSettings(prev)
+		g := prev.SecuritySettings
+		if g.DefaultSecurityPosture != "BLOCK_ALL" || prev.Visibility.SiteSettingsIncomplete || g.MDNSEnabledFor != "some" || g.IGMPSnoopingFor != "some" || !slices.Equal(g.IPSEnabledNetworkIDs, []string{"net", "other"}) ||
+			!slices.Equal(g.MDNSNetworkIDs, []string{"net"}) || !slices.Equal(g.IGMPSnoopingNetworkIDs, []string{"net"}) ||
+			!*prev.Networks[0].MDNSReflectorEnabled || prev.Networks[0].IGMPSnooping == nil || !*prev.Networks[0].IGMPSnooping || *prev.Networks[1].MDNSReflectorEnabled ||
+			prev.Networks[2].MDNSReflectorEnabled != nil || prev.Networks[1].IGMPSnooping == nil || *prev.Networks[1].IGMPSnooping || prev.Networks[2].IGMPSnooping != nil || prev.Networks[3].IGMPSnooping != nil {
+			t.Fatal(g, prev.Networks)
+		}
+	}
+	next := &Snapshot{Visibility: new(SiteVisibility), Networks: []Network{{ID: "net"}, {ID: "new"}}, globalNetwork: &globalNetworkConfig{IGMP: "all"}}
+	SyncSiteNetworkSettings(next)
+	next.PreserveUnavailablePolicySettings(prev)
+	if next.Visibility.ControllerVersion != "v1" || !*next.Networks[0].MDNSReflectorEnabled || *next.Networks[1].MDNSReflectorEnabled ||
+		next.Networks[1].IGMPSnooping == nil || !*next.Networks[1].IGMPSnooping || prev.SecuritySettings.IGMPSnoopingFor != "some" || !slices.Equal(next.SecuritySettings.IPSEnabledNetworkIDs, []string{"net", "other"}) {
+		t.Fatal(next)
+	}
+	// The v2 feed and legacy network aliases may both be unavailable while
+	// rest/setting still reports a fresh selection using the legacy IDs.
+	partial := &Snapshot{globalNetworkUnavailable: true, Visibility: &SiteVisibility{SettingsAvailable: true, networkIDs: aliases{"net": "net"}, MissingFeeds: []string{"network-enrichment (HTTP 503)"}},
+		Networks: []Network{{ID: "net"}}, SecuritySettings: &SiteSecuritySettings{IPSEnabledNetworkIDs: []string{"old"}, IGMPSnoopingFor: "none"}}
+	partial.PreserveUnavailablePolicySettings(prev)
+	if !slices.Equal(partial.SecuritySettings.IPSEnabledNetworkIDs, []string{"net"}) || !*partial.Networks[0].MDNSReflectorEnabled || partial.Networks[0].IGMPSnooping == nil || *partial.Networks[0].IGMPSnooping {
+		t.Fatal(partial.SecuritySettings, partial.Networks)
+	}
+	for _, status := range []int{404, 405, 501, 401, 403, 503} {
+		if err := optionalSiteError(&httpStatusError{status: status}); (err != nil) != (status == 503) {
+			t.Errorf("status %d: unexpected optional site error %v", status, err)
+		}
+	}
+	if err := optionalSiteError(&apiEnvelopeError{msg: "api.err.NoPermission"}); err != nil {
+		t.Errorf("unexpected optional site error for restricted role: %v", err)
 	}
 }

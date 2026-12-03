@@ -485,3 +485,81 @@ func TestGuestAllowancesRequireActiveGuestAccess(t *testing.T) {
 		}
 	}
 }
+
+// TestSiteNetworkPosture checks that a named VLAN appears only in observations
+// supported by its active configuration and owner-assigned tier.
+func TestSiteNetworkPosture(t *testing.T) {
+	s := &unifi.Snapshot{
+		Networks: []unifi.Network{
+			{ID: "mgmt", Name: "Office", VLAN: "10", MDNSReflectorEnabled: new(true), DHCPGuardEnabled: new(true), DHCPGuardServers: []string{"192.0.2.1"}},
+			{ID: "iot", Name: "Cameras", Purpose: "guest", MDNSReflectorEnabled: new(true), DHCPGuardEnabled: new(false)},
+			{ID: "lab", Name: "Lab", DHCPGuardEnabled: new(true)},
+			{ID: "wan", Name: "Internet", Purpose: "wan", DHCPGuardEnabled: new(true)},
+			{ID: "vlan", Name: "Bridged", Purpose: "vlan-only"},
+			{ID: "sw", Name: "Switch", RouterDeviceMAC: "02:00:00:00:00:01"},
+			{ID: "unknown", Name: "Unresolved switch", RouterUnresolved: true},
+			{ID: "old", Name: "Retired", Disabled: true, Purpose: "guest", DHCPGuardEnabled: new(false)},
+		},
+		Devices: []unifi.Device{{Type: "uap", UplinkType: "wire"}, {Type: "udm"}},
+		SecuritySettings: &unifi.SiteSecuritySettings{SNMPv1v2Enabled: true, IPSMode: "ids", IPSEnabledNetworksPresent: true,
+			IPSEnabledNetworkIDs: []string{"mgmt", "lab"}, IPSSuppressedAlerts: 2, IPSAllowlistedEntries: 3, WirelessMeshingEnabled: true,
+			ElementAdoptEnabled: true, EnabledConntrackALGs: []string{"ftp", "gre", "sip", "tftp"}, SynCookies: new(false), ReceiveRedirects: new(true), HoneypotEnabled: true},
+	}
+	_, findings, notes := AnalyzeUniFiPosture(s, nil, nil, "10")
+	if len(findings) != 1 || findings[0].CheckID != "UB-UNIFI-SNMP-V1V2" || findings[0].Property != "site-setting:snmp-v1v2" ||
+		findings[0].BaseSeverity != checks.SeverityMedium || findings[0].EffectiveSeverity != checks.SeverityMedium {
+		t.Fatal(findings)
+	}
+	for _, want := range []struct {
+		title, detail string
+		severity      checks.Severity
+	}{
+		{"coverage excludes", "inspection excludes Cameras.", checks.SeverityLow},
+		{"IDS/IPS exceptions", "2 alert suppressions and 3 allowlist entries", checks.SeverityInfo},
+		{"Wireless meshing", "No access point", checks.SeverityInfo},
+		{"auto-adoption", "hidden SSID", checks.SeverityInfo},
+		{"ICMP redirects", "next hop", checks.SeverityLow}, {"SYN cookies", "TCP", checks.SeverityLow},
+		{"connection tracking helpers", "ftp, sip, tftp.", checks.SeverityInfo},
+		{"DHCP guarding is disabled", "Cameras.", checks.SeverityInfo}, {"no trusted servers", "Lab.", checks.SeverityLow},
+		{"mDNS reflection", "between Office and Cameras", checks.SeverityLow},
+	} {
+		if !slices.ContainsFunc(notes, func(n PostureNote) bool {
+			return n.Severity == want.severity && strings.Contains(n.Title, want.title) && strings.Contains(n.Detail, want.detail) &&
+				!strings.Contains(n.Detail, "Internet") && !strings.Contains(n.Detail, "Retired")
+		}) {
+			t.Errorf("missing %+v in %+v", want, notes)
+		}
+	}
+	s.SecuritySettings.SNMPDefaultCommunity = true
+	_, findings, _ = AnalyzeUniFiPosture(s, nil, nil)
+	if len(findings) != 1 || findings[0].EffectiveSeverity != checks.SeverityHigh || !strings.Contains(findings[0].Evidence, "default") {
+		t.Fatal(findings)
+	}
+	s.Devices = []unifi.Device{{Type: "usw"}, {Type: "uap"}}
+	_, _, notes = AnalyzeUniFiPosture(s, nil, nil)
+	for _, n := range notes {
+		if strings.Contains(n.Title, "ICMP redirects") || strings.Contains(n.Title, "SYN cookies") ||
+			strings.Contains(n.Title, "connection tracking helpers") || strings.Contains(n.Title, "coverage excludes") {
+			t.Fatalf("switch/AP-only site reported gateway posture: %+v", n)
+		}
+	}
+	s.Devices = []unifi.Device{{Model: "UDM-Pro"}}
+	s.SecuritySettings = &unifi.SiteSecuritySettings{SNMPv3Enabled: true, IPSMode: "ips", HoneypotEnabled: true, EnabledConntrackALGs: []string{"gre"}}
+	s.Networks[0].MDNSReflectorEnabled = nil
+	s.Networks[1].DHCPGuardEnabled, s.Networks[2].DHCPGuardEnabled = nil, nil
+	_, findings, notes = AnalyzeUniFiPosture(s, nil, nil, "10")
+	if len(findings)+len(notes) != 0 {
+		t.Fatal(findings, notes)
+	}
+	s.SecuritySettings.IPSEnabledNetworksPresent = true
+	_, _, notes = AnalyzeUniFiPosture(s, nil, nil)
+	if len(notes) != 1 || !strings.Contains(notes[0].Detail, "Cameras, Lab, Office") {
+		t.Fatal("explicit empty IPS selection", notes)
+	}
+	for _, devices := range [][]unifi.Device{nil, {{Type: "usw"}}, {{Type: "uap", UplinkType: "wireless"}},
+		{{Type: "uap", MAC: "ap-a"}, {Type: "uap", UplinkMAC: "ap-a"}}} {
+		if apsWithoutMesh(devices) {
+			t.Errorf("unexpected unused mesh observation: %+v", devices)
+		}
+	}
+}

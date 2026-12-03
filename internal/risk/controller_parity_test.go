@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -27,21 +28,22 @@ func TestControllerPolicyParity(t *testing.T) {
 	for _, router := range []string{"gateway", "switch"} {
 		t.Run(router, func(t *testing.T) {
 			legacy := map[string]string{
+				"stat/sysinfo": `[{"version":"11.0.104"}]`,
 				"stat/sta": `[
 					{"mac":"02:00:00:00:01:01","ip":"198.51.100.11","network_id":"oid-lan","is_wired":true,"sw_mac":"` + mac + `","sw_port":1},
 					{"mac":"02:00:00:00:01:02","ip":"198.51.100.12","network_id":"oid-lan","is_wired":true,"sw_mac":"` + mac + `","sw_port":2}]`,
 				"rest/firewallrule": `[{"enabled":true,"action":"drop"},{"enabled":true,"predefined":true},{"enabled":true,"origin_type":"SYSTEM_DEFINED"},{"enabled":false}]`,
 				"rest/portforward":  "[]", "rest/firewallgroup": "[]",
 				"stat/device":      `[{"_id":"oid-sw","external_id":"dev-sw","device_id":"device-local","mac":"` + mac + `","type":"usw","name":"Switch","port_table":[{"port_idx":1,"forward":"all"},{"port_idx":2,"forward":"all"}],"switch_caps":{"max_global_acls":8,"max_custom_ip_acls":8,"max_l3_intf":4}}]`,
-				"rest/setting":     `[{"key":"guest_access","allowed_subnet_12":"198.51.100.8","portal_enabled":true,"auth":"none"},{"key":"global_switch","acl_device_isolation":["oid-iot","oid-lan"],"acl_l3_isolation":[{"source_network":"oid-iot","destination_networks":["oid-lan"]}]}]`,
-				"rest/networkconf": `[{"_id":"oid-iot","external_id":"net-iot","name":"IoT","purpose":"corporate","ip_subnet":"192.0.2.1/24","network_isolation_enabled":true,"gateway_type":"` + router + `","gateway_device":"device-local","firewall_zone_id":"oid-z1"},{"_id":"oid-lan","external_id":"net-lan","name":"LAN","purpose":"corporate","ip_subnet":"198.51.100.1/24","firewall_zone_id":"oid-z2"}]`,
+				"rest/setting":     `[{"key":"mdns","enabled_for":"none"},{"key":"ips","ips_mode":"ids","enabled_networks":["oid-lan","net-lan"]},{"key":"guest_access","allowed_subnet_12":"198.51.100.8","portal_enabled":true,"auth":"none"},{"key":"global_switch","acl_device_isolation":["oid-iot","oid-lan"],"acl_l3_isolation":[{"source_network":"oid-iot","destination_networks":["oid-lan"]}]}]`,
+				"rest/networkconf": `[{"_id":"oid-iot","external_id":"net-iot","name":"Cameras","purpose":"corporate","ip_subnet":"192.0.2.1/24","igmp_snooping":false,"dhcpguard_enabled":true,"dhcpd_ip_1":"192.0.2.3","dhcpd_ip_2":"","dhcpd_ip_3":"192.0.2.4","dhcpd_dns_enabled":false,"dhcpd_dns_1":"192.0.2.99","network_isolation_enabled":true,"gateway_type":"` + router + `","gateway_device":"device-local","firewall_zone_id":"oid-z1"},{"_id":"oid-lan","external_id":"net-lan","name":"LAN","purpose":"corporate","ip_subnet":"198.51.100.1/24","dhcpd_dns_1":"198.51.100.2","firewall_zone_id":"oid-z2"}]`,
 			}
 			v1 := map[string]string{
 				"clients": `[
 					{"macAddress":"02:00:00:00:01:01","ipAddress":"198.51.100.11","type":"WIRED"},
 					{"macAddress":"02:00:00:00:01:02","ipAddress":"198.51.100.12","type":"WIRED"}]`,
 				"devices":                `[{"id":"dev-sw","macAddress":"` + mac + `","model":"USW","name":"Switch"}]`,
-				"networks":               `[{"id":"net-iot","name":"IoT","zoneId":"z1","management":"GATEWAY"},{"id":"net-lan","name":"LAN","zoneId":"z2","management":"GATEWAY"}]`,
+				"networks":               `[{"id":"net-iot","name":"Cameras","zoneId":"z1","management":"GATEWAY"},{"id":"net-lan","name":"LAN","zoneId":"z2","management":"GATEWAY"}]`,
 				"traffic-matching-lists": "[]",
 				"firewall/zones":         `[{"id":"z1","name":"IoT","networkIds":["net-iot"]},{"id":"z2","name":"Internal","networkIds":["net-lan"]},{"id":"z3","name":"Hotspot"}]`,
 				"firewall/policies": `[{"id":"policy","ipsecFilter":"NONE","name":"Transit","index":0,"action":{"type":"ALLOW"},"enabled":true,"ipProtocolScope":{"ipVersion":"IPV4"},"source":{"zoneId":"z1"},"destination":{"zoneId":"z2"}},
@@ -52,8 +54,9 @@ func TestControllerPolicyParity(t *testing.T) {
 				v1["networks"] = strings.Replace(v1["networks"], `"management":"GATEWAY"`, `"management":"SWITCH","deviceId":"dev-sw"`, 1)
 			}
 			v2 := map[string]string{
-				"trafficrules":  `[{"enabled":true,"action":"ALLOW"},{"enabled":true},{"enabled":true,"action":"BLOCK"},{"enabled":true,"predefined":true},{"enabled":false}]`,
-				"trafficroutes": `[{"enabled":false},{"enabled":true}]`, "object-oriented-network-configs": `[{"enabled":true,"action":{"type":"policy"},"origin":{"type":"object"}}]`,
+				"global/config/network": `{"mdns_enabled_for":"some","mdns_enabled_for_network_ids":["oid-iot"],"igmp_snooping_for":"some","igmp_snooping_for_network_ids":["net-iot","oid-iot"],"default_security_posture":"ALLOW_ALL"}`,
+				"trafficrules":          `[{"enabled":true,"action":"ALLOW"},{"enabled":true},{"enabled":true,"action":"BLOCK"},{"enabled":true,"predefined":true},{"enabled":false}]`,
+				"trafficroutes":         `[{"enabled":false},{"enabled":true}]`, "object-oriented-network-configs": `[{"enabled":true,"action":{"type":"policy"},"origin":{"type":"object"}}]`,
 				"firewall/zone": `[{"_id":"oid-z1","external_id":"z1","name":"IoT","network_ids":["oid-iot"]},{"_id":"oid-z2","external_id":"z2","name":"Internal","network_ids":["oid-lan"]},{"_id":"oid-z3","name":"Hotspot"}]`,
 				"firewall-policies": `[{"_id":"oid-policy","name":"Transit","enabled":true,"index":0,"predefined":false,"action":"ALLOW","ip_version":"IPV4","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z1","regions":[],"apps":null,"matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}},
 					{"_id":"oid-guest","name":"Pre-Authorization Allowances","enabled":true,"index":1,"predefined":true,"action":"ALLOW","ip_version":"ALL","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z3","matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}}]`,
@@ -79,7 +82,7 @@ func TestControllerPolicyParity(t *testing.T) {
 					return
 				}
 				if path == v1root+"/site/networks/net-iot" {
-					fmt.Fprint(w, `{"id":"net-iot","mdnsForwardingEnabled":true,"dhcpGuarding":{"trustedDhcpServerIpAddresses":["192.0.2.1"]},"ipv4Configuration":{"hostIpAddress":"192.0.2.1","prefixLength":24,"dhcpConfiguration":{"dnsServerIpAddressesOverride":["192.0.2.2"]}}}`)
+					fmt.Fprint(w, `{"id":"net-iot","mdnsForwardingEnabled":true,"dhcpGuarding":{"trustedDhcpServerIpAddresses":["","192.0.2.1",""]},"ipv4Configuration":{"hostIpAddress":"192.0.2.1","prefixLength":24,"dhcpConfiguration":{"dnsServerIpAddressesOverride":["192.0.2.2"]}}}`)
 					return
 				}
 				if data, ok := v1[strings.TrimPrefix(path, v1root+"/site/")]; ok {
@@ -132,16 +135,34 @@ func TestControllerPolicyParity(t *testing.T) {
 						t.Fatalf("%s guest access to %s: %+v", mode, ip, dec)
 					}
 				}
+				iot, lan := s.Networks[0], s.Networks[1]
+				g := s.SecuritySettings
+				if s.Visibility.ControllerVersion != "11.0.104" || g.DefaultSecurityPosture != "ALLOW_ALL" ||
+					!g.IPSEnabledNetworksPresent || !slices.Equal(g.IPSEnabledNetworkIDs, []string{lan.ID}) ||
+					!slices.Equal(g.MDNSNetworkIDs, []string{iot.ID}) || !slices.Equal(g.IGMPSnoopingNetworkIDs, []string{iot.ID}) ||
+					iot.IGMPSnooping == nil || !*iot.IGMPSnooping || lan.IGMPSnooping == nil || *lan.IGMPSnooping ||
+					iot.MDNSReflectorEnabled == nil || !*iot.MDNSReflectorEnabled || lan.MDNSReflectorEnabled == nil || *lan.MDNSReflectorEnabled ||
+					!slices.Equal(lan.DNSServers, []string{"198.51.100.2"}) {
+					t.Fatalf("%s site config: settings %+v, networks %+v", mode, g, s.Networks)
+				}
+				if mode == "session" && (!slices.Equal(iot.DHCPGuardServers, []string{"192.0.2.3", "192.0.2.4"}) || len(iot.DNSServers) != 0) {
+					t.Fatal("legacy DHCP configuration", iot)
+				}
 				if mode == "key" {
 					n := s.Networks[0]
-					if n.MDNSReflectorEnabled == nil || !*n.MDNSReflectorEnabled || n.DHCPGuardEnabled == nil || !*n.DHCPGuardEnabled || len(n.DNSServers) != 1 || n.DNSServers[0] != "192.0.2.2" {
+					if n.MDNSReflectorEnabled == nil || !*n.MDNSReflectorEnabled || n.DHCPGuardEnabled == nil || !*n.DHCPGuardEnabled || !slices.Equal(n.DHCPGuardServers, []string{"192.0.2.1"}) || len(n.DNSServers) != 1 || n.DNSServers[0] != "192.0.2.2" {
 						t.Fatal("network detail was not retained")
 					}
 				}
-				report := Evaluate(s, nil, config.NetworkConfig{TrustedVLANs: []string{"LAN"}, IsolatedVLANs: []string{"IoT"}})
+				report := Evaluate(s, nil, config.NetworkConfig{TrustedVLANs: []string{"LAN"}, IsolatedVLANs: []string{"Cameras"}})
+				if slices.ContainsFunc(report.PostureNotes, func(n PostureNote) bool {
+					return strings.Contains(n.Title, "no trusted servers") && strings.Contains(n.Detail, "Cameras")
+				}) {
+					t.Fatalf("%s reported an empty DHCP guard allowlist for Cameras", mode)
+				}
 				foundTransit, foundPeers := false, false
 				for _, cell := range report.Isolation.Cells {
-					if cell.SourceNetwork == "IoT" && cell.DestNetwork == "LAN" && cell.IPFamily == "ipv4" && cell.DestFunction == "trusted-lan-transit" {
+					if cell.SourceNetwork == "Cameras" && cell.DestNetwork == "LAN" && cell.IPFamily == "ipv4" && cell.DestFunction == "trusted-lan-transit" {
 						want := "Transit"
 						if router == "switch" {
 							want = "Transit ACL"
@@ -165,7 +186,6 @@ func TestControllerPolicyParity(t *testing.T) {
 				// direction is blocked. The MAC peer block covers both families.
 				s.SwitchACLs[0].Enabled = false
 				o := NewOracle(s, config.NetworkConfig{})
-				iot, lan := s.Networks[0], s.Networks[1]
 				for _, fam := range []string{"ipv4", "ipv6"} {
 					q := pathQuery{srcNetID: iot.ID, dstNetID: iot.ID, ipFamily: fam}
 					if dec := o.evaluateSwitchACLs(mac, q); dec.ruleName != "Device Isolation (ACL)" || dec.action != "deny" {

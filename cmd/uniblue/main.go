@@ -268,7 +268,16 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return nil
 	}
 	prev.CompareSSHHostKeys(profiles)
-	findings := checks.NewRunner(activeChecks, cfg.Scan.Concurrency).RunAll(ctx, profiles)
+	// Owner-supplied bridge inventories can add infrastructure profiles after
+	// fingerprinting. Apply the same exclusions before running active checks.
+	checkProfiles := profiles
+	if !*noProbe && len(children) > 0 {
+		excluded, honeypots := netCfg.ExcludedSet(), snap.ActiveHoneypotIPs()
+		checkProfiles = slices.DeleteFunc(slices.Clone(profiles), func(hp probe.HostProfile) bool {
+			return probe.ClientExclusionReason(hp.Client, excluded, honeypots) != ""
+		})
+	}
+	findings := checks.NewRunner(activeChecks, cfg.Scan.Concurrency).RunAll(ctx, checkProfiles)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -992,7 +1001,7 @@ func runCheckValidate(args []string, stdout, stderr io.Writer) error {
 func runCheckTest(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("check test", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath := fs.String("config", "config.yaml", "path to optional scan settings")
+	cfgPath := fs.String("config", "config.yaml", "path to scan settings (an explicit controller config also supplies active honeypot IPs)")
 	target := fs.String("target", "", "target LAN IP address to test")
 	hostname := fs.String("hostname", "", "optional target hostname for hostname-gated checks")
 	mac := fs.String("mac", "", "optional target MAC address for MAC/OUI-gated checks")
@@ -1047,7 +1056,7 @@ func runCheckTest(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 
 	targetCl := buildCheckTestClient(*target, *hostname, *mac, *ouiVendor)
-	fp, err := checkTestFingerprinter(*cfgPath, ports, *timeout)
+	fp, err := checkTestFingerprinter(ctx, *cfgPath, flagPassed(fs, "config"), ports, *timeout, targetCl)
 	if err != nil {
 		return err
 	}
@@ -1088,9 +1097,8 @@ func runCheckTest(ctx context.Context, args []string, stdout, stderr io.Writer) 
 }
 
 // checkTestFingerprinter applies standalone scan settings and per-port probe
-// opt-outs from cfgPath and its companion overrides sidecar without requiring
-// controller credentials or issuing LAN-wide discovery requests.
-func checkTestFingerprinter(cfgPath string, ports []int, timeout time.Duration) (*probe.Fingerprinter, error) {
+// opt-outs. An explicit controller config also supplies active honeypot addresses.
+func checkTestFingerprinter(ctx context.Context, cfgPath string, configExplicit bool, ports []int, timeout time.Duration, target unifi.Client) (*probe.Fingerprinter, error) {
 	cfg := config.Default()
 	raw, err := os.ReadFile(cfgPath)
 	if err == nil {
@@ -1106,14 +1114,33 @@ func checkTestFingerprinter(cfgPath string, ports []int, timeout time.Duration) 
 		if !filepath.IsAbs(cfg.State.Path) {
 			cfg.State.Path = filepath.Join(filepath.Dir(cfgPath), cfg.State.Path)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) || cfgPath != "config.yaml" {
+	} else if !errors.Is(err, os.ErrNotExist) || configExplicit {
 		return nil, err
+	}
+	var honeypots []string
+	if configExplicit && cfg.UniFi.URL != "" {
+		cfg, err = config.Load(cfgPath)
+		if err != nil {
+			return nil, err
+		}
+		controller, err := unifi.New(cfg.UniFi)
+		if err != nil {
+			return nil, err
+		}
+		honeypots, err = controller.FetchActiveHoneypotIPs(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read UniFi honeypot exclusions: %w", err)
+		}
 	}
 	_, merged, err := loadEffectiveNetworkConfig(cfg, nil)
 	if err != nil {
 		return nil, err
 	}
-	fp := probe.NewFingerprinter(ports, 1, timeout, nil)
+	// An explicitly targeted lab host may be excluded from routine inventory scans.
+	if reason := probe.ClientExclusionReason(target, nil, honeypots); reason != "" {
+		return nil, errors.New(reason)
+	}
+	fp := probe.NewFingerprinter(ports, 1, timeout, nil, honeypots...)
 	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
 	fp.DisableSSHAuthProbe = cfg.Scan.DisableSSHAuthProbe
 	fp.SetCachedDiscovery(&probe.LANDiscovery{})
@@ -1373,58 +1400,17 @@ func siteSubnets(snap *unifi.Snapshot) []netip.Prefix {
 	return out
 }
 
-// siteGatewayReflectorIPs collects UniFi gateway LAN interface IPs so passive
-// mDNS discovery distinguishes legitimate gateway-reflected cross-VLAN services
-// from third-party LAN spoofing.
-func siteGatewayReflectorIPs(snap *unifi.Snapshot) []string {
-	if snap == nil {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var out []string
-	add := func(raw string) {
-		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err != nil {
-			return
-		}
-		norm := addr.Unmap().String()
-		if _, dup := seen[norm]; dup {
-			return
-		}
-		seen[norm] = struct{}{}
-		out = append(out, norm)
-	}
-	for _, d := range snap.Devices {
-		t := strings.ToLower(strings.TrimSpace(d.Type))
-		if t == "ugw" || t == "udm" || t == "uxg" || t == "ucg" {
-			add(d.IP)
-		}
-	}
-	for _, n := range snap.Networks {
-		p := strings.ToLower(strings.TrimSpace(n.Purpose))
-		if p == "wan" || p == "wan2" {
-			continue
-		}
-		if pfx, err := netip.ParsePrefix(strings.TrimSpace(n.Subnet)); err == nil {
-			if pfx.Addr().IsValid() && pfx.Addr() != pfx.Masked().Addr() {
-				add(pfx.Addr().String())
-			}
-		}
-	}
-	return out
-}
-
 // newSiteFingerprinter constructs a Fingerprinter pre-populated with site
 // IPv4/IPv6 subnets, gateway mDNS reflector IPs, and merged per-port probe opt-outs.
 func newSiteFingerprinter(ports []int, scan config.ScanConfig, excluded map[string]struct{}, snap *unifi.Snapshot, merged overrides.Merged) *probe.Fingerprinter {
-	fp := probe.NewFingerprinter(ports, scan.Concurrency, scan.Timeout, excluded)
+	fp := probe.NewFingerprinter(ports, scan.Concurrency, scan.Timeout, excluded, snap.ActiveHoneypotIPs()...)
 	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
 	fp.DisableSSHAuthProbe = scan.DisableSSHAuthProbe
 	if snap != nil {
 		fp.SetInfrastructure(snap.Devices)
 	}
 	fp.SetAllowedSubnets(siteSubnets(snap))
-	fp.SetTrustedReflectors(siteGatewayReflectorIPs(snap))
+	fp.SetTrustedReflectors(snap.ReflectorIPs())
 	return fp
 }
 
@@ -2605,6 +2591,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			}
 			profileByMAC[k] = hp
 		}
+		excluded, honeypots := netCfg.ExcludedSet(), snap.ActiveHoneypotIPs()
 		clientViews := make([]server.ClientView, 0, len(snap.Clients))
 		for _, cl := range snap.Clients {
 			k := strings.ToLower(cl.MAC)
@@ -2620,7 +2607,9 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 				Class:       classes[clsKey],
 				MaxSeverity: "clean",
 			}
-			if hp, ok := profileByMAC[k]; ok {
+			if reason := probe.ClientExclusionReason(cl, excluded, honeypots); reason != "" {
+				cv.Skipped, cv.SkipReason = true, reason
+			} else if hp, ok := profileByMAC[k]; ok {
 				cv.OpenPorts = hp.OpenPorts
 				if !hp.ScannedAt.IsZero() {
 					ts := hp.ScannedAt

@@ -772,8 +772,8 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	legacyDevicesCh := make(chan legacyDevicesRes, 1)
 	telemetryCh := make(chan siteTelemetry, 1)
 
-	apiPrefix, site := c.sessionPrefixAndSite()
-	site = url.PathEscape(site)
+	apiPrefix, rawSite := c.sessionPrefixAndSite()
+	site := url.PathEscape(rawSite)
 	natCh := asyncFeed(func() ([]rawNATRule, error) { return fetchNATRules(ctx, c, apiPrefix+"/v2/api/site/"+site+"/nat") })
 	legacyBase := apiPrefix + "/api/s/" + site + "/"
 	legacyNetworks := asyncFeed(func() ([]rawNetwork, error) { return getLegacyRows[rawNetwork](ctx, c, legacyBase+"rest/networkconf") })
@@ -888,6 +888,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 
 	// Start optional inventory after the core requests have had the controller connections.
 	engines := c.startPolicyInventory(ctx)
+	applySiteConfig := c.startSiteConfig(ctx, apiPrefix, rawSite)
 
 	// Build firewall zone lookup maps (zoneID -> name and networkID -> zone)
 	// so every network and firewall policy carries resolved human-readable zone names.
@@ -949,14 +950,15 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			ZoneName:              zoneName,
 			RouterDeviceMAC:       strings.ToLower(strings.TrimSpace(firstNonEmpty(rn.RouterDeviceMAC, rn.GatewayDevice))),
 			DHCPGuardEnabled:      rn.DHCPGuardEnabled,
+			DHCPGuardServers:      rn.guardServers,
 			MDNSReflectorEnabled:  rn.MDNSEnabled,
-			IGMPSnooping:          rn.IGMPSnooping,
 			DNSServers:            extractIntegrationDNS(rn),
 			DHCPStart:             extractIntegrationDHCPStart(rn),
 			DHCPEnd:               extractIntegrationDHCPEnd(rn),
 		}
 		if n.IsLAN() {
 			n.UPnPLanEnabled = rn.upnpLanEnabled
+			n.IGMPSnooping = rn.IGMPSnooping
 		}
 		if rn.DeviceID != "" || strings.EqualFold(rn.Management, "SWITCH") || rn.RouterDeviceMAC != "" {
 			n.RouterDeviceMAC = firstNonEmpty(devMACByID[rn.DeviceID], devMACByID[rn.RouterDeviceMAC], canonicalMAC(n.RouterDeviceMAC))
@@ -1136,6 +1138,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 				dev.UplinkMAC = strings.ToLower(strings.TrimSpace(ld.Uplink.UplinkMAC))
 				dev.UplinkName = strings.TrimSpace(ld.Uplink.UplinkDeviceName)
 				dev.UplinkPort = ld.Uplink.UplinkRemotePort
+				dev.UplinkType = ld.Uplink.Type
 			}
 			dev.Ports = convertSwitchPorts(ld, netByID, portConfByID, defaultNetName)
 			applyDeviceVAPs(&dev, ld)
@@ -1230,6 +1233,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			SwitchACLsAvailable:      ar.err == nil,
 			WLANsAvailable:           telem.wlansOK,
 			SettingsAvailable:        telem.settingsOK,
+			NetworkEnrichmentOutage:  optionalSiteError(ln.err) != nil,
 			VPNAvailable:             telem.vpnOK,
 			HealthAvailable:          telem.healthOK,
 			PortForwardsAvailable:    fr.err == nil,
@@ -1243,6 +1247,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	snap.applyWANInterfaces(ldr.items, legacyNets, wans.items)
 	snap.applyNAT(<-natCh, groups, netIDs, legacyNets, ln.err, gr.err)
 	applyGlobalSwitchACLs(snap, telem.globalSwitch, netIDs, devMACByID)
+	applySiteConfig(snap, netIDs)
 	engines.apply(snap.Visibility)
 	return snap, nil
 }
@@ -1342,6 +1347,7 @@ func (c *Controller) applyIntegrationDeviceDetail(ctx context.Context, siteBase 
 		return
 	}
 	dev.UplinkMAC = devMACByID[detail.Uplink.DeviceID]
+	dev.UplinkType = detail.Uplink.Type
 	for _, p := range detail.Interfaces.Ports {
 		if p.Idx <= 0 {
 			continue
@@ -1383,8 +1389,8 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 	forwardsCh := make(chan forwardsRes, 1)
 	telemetryCh := make(chan siteTelemetry, 1)
 
-	apiPrefix, site := c.sessionPrefixAndSite()
-	site = url.PathEscape(site)
+	apiPrefix, rawSite := c.sessionPrefixAndSite()
+	site := url.PathEscape(rawSite)
 	natCh := asyncFeed(func() ([]rawNATRule, error) { return fetchNATRules(ctx, c, apiPrefix+"/v2/api/site/"+site+"/nat") })
 	feeds := startSessionPolicies(ctx, c, apiPrefix+"/v2/api/site/"+site+"/", apiPrefix+"/api/s/"+site+"/")
 
@@ -1424,6 +1430,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 
 	// Start optional inventory after the core requests have had the controller connections.
 	engines := c.startPolicyInventory(ctx)
+	applySiteConfig := c.startSiteConfig(ctx, apiPrefix, rawSite)
 
 	// Build lookup maps from networkconf so each active client carries both its
 	// friendly VLAN name and numeric VLAN tag even when stat/sta omits one.
@@ -1431,13 +1438,6 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 	netByID := make(map[string]Network, len(nr.items))
 	devIDs := deviceAliases(nil, dr.items)
 	for _, rn := range nr.items {
-		var dnsServers []string
-		if s := strings.TrimSpace(rn.DHCPDDNS1); s != "" {
-			dnsServers = append(dnsServers, s)
-		}
-		if s := strings.TrimSpace(rn.DHCPDDNS2); s != "" {
-			dnsServers = append(dnsServers, s)
-		}
 		routerMAC := ""
 		if strings.EqualFold(strings.TrimSpace(rn.GatewayType), "switch") && rn.GatewayDevice != "" {
 			routerMAC = firstNonEmpty(devIDs[rn.GatewayDevice], canonicalMAC(rn.GatewayDevice))
@@ -1462,11 +1462,14 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			RouterDeviceMAC:       routerMAC,
 			RouterUnresolved:      strings.EqualFold(rn.GatewayType, "switch") && routerMAC == "",
 			DHCPGuardEnabled:      rn.DHCPGuardEnabled,
+			DHCPGuardServers:      rn.trustedDHCPServers(),
 			MDNSReflectorEnabled:  rn.MDNSEnabled,
-			IGMPSnooping:          rn.IGMPSnooping,
-			DNSServers:            dnsServers,
+			DNSServers:            rn.dnsServers(),
 			DHCPStart:             dhcpStart,
 			DHCPEnd:               dhcpEnd,
+		}
+		if n.IsLAN() {
+			n.IGMPSnooping = rn.IGMPSnooping
 		}
 		networks = append(networks, n)
 	}
@@ -1544,6 +1547,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			dev.UplinkMAC = strings.ToLower(strings.TrimSpace(rd.Uplink.UplinkMAC))
 			dev.UplinkName = strings.TrimSpace(rd.Uplink.UplinkDeviceName)
 			dev.UplinkPort = rd.Uplink.UplinkRemotePort
+			dev.UplinkType = rd.Uplink.Type
 		}
 		devices = append(devices, dev)
 	}
@@ -1598,6 +1602,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 	snap.applyWANInterfaces(dr.items, nr.items, nil)
 	snap.applyNAT(<-natCh, groups, netIDs, nr.items, nr.err, groupsErr)
 	snap.PortForwards = convertPortForwards(fr.items, groups)
+	applySiteConfig(snap, netIDs)
 	engines.apply(snap.Visibility)
 	return snap, nil
 }
@@ -2360,6 +2365,22 @@ func extractIntegrationDomainName(rn integrationNetwork) string {
 		return strings.TrimSpace(rn.IPv4Configuration.DHCPConfiguration.DomainName)
 	}
 	return ""
+}
+
+// dnsServers omits saved resolver addresses when DHCP uses automatic DNS.
+func (rn rawNetwork) dnsServers() []string {
+	if rn.DHCPDDNSEnabled != nil && !*rn.DHCPDDNSEnabled {
+		return nil
+	}
+	return dedupeIPs([]string{rn.DHCPDDNS1, rn.DHCPDDNS2})
+}
+
+// trustedDHCPServers removes unused slots before reporting the guard allowlist.
+func (rn rawNetwork) trustedDHCPServers() []string {
+	if ips := dedupeIPs([]string{rn.DHCPDIP1, rn.DHCPDIP2, rn.DHCPDIP3}); len(ips) > 0 {
+		return sortedNonempty(ips)
+	}
+	return sortedNonempty(dedupeIPs([]string{rn.DHCPGuardIP1, rn.DHCPGuardIP2, rn.DHCPGuardIP3}))
 }
 
 func extractIntegrationDNS(rn integrationNetwork) []string {
@@ -3154,12 +3175,14 @@ func (c *Controller) enrichIntegrationNetworks(ctx context.Context, siteBase str
 				if detail.Management != "" {
 					n.Management = detail.Management
 				}
+				if detail.IGMPSnooping != nil {
+					n.IGMPSnooping = detail.IGMPSnooping
+				}
 				if detail.MDNSForwardingEnabled != nil {
 					n.MDNSEnabled = detail.MDNSForwardingEnabled
 				}
 				if detail.DHCPGuarding != nil {
-					on := true
-					n.DHCPGuardEnabled = &on
+					n.DHCPGuarding = detail.DHCPGuarding
 				}
 			}
 		}()
@@ -3178,6 +3201,10 @@ func (c *Controller) enrichIntegrationNetworks(ctx context.Context, siteBase str
 		}
 	}
 	for i := range items {
+		if g := items[i].DHCPGuarding; g != nil {
+			items[i].DHCPGuardEnabled = new(true)
+			items[i].guardServers = sortedNonempty(dedupeIPs(g.Trusted))
+		}
 		items[i].collectedIPv6 = append(items[i].collectedIPv6, items[i].ipv6Prefixes()...)
 		id, ok := refs[items[i].ID]
 		if !ok {
@@ -3237,6 +3264,9 @@ func (c *Controller) enrichIntegrationNetworks(ctx context.Context, siteBase str
 			items[i].DHCPStart = ""
 			items[i].DHCPEnd = ""
 		}
+		if items[i].DHCPGuarding == nil {
+			items[i].guardServers = rn.trustedDHCPServers()
+		}
 		if items[i].DHCPGuardEnabled == nil && rn.DHCPGuardEnabled != nil {
 			items[i].DHCPGuardEnabled = rn.DHCPGuardEnabled
 		}
@@ -3247,12 +3277,7 @@ func (c *Controller) enrichIntegrationNetworks(ctx context.Context, siteBase str
 			items[i].IGMPSnooping = rn.IGMPSnooping
 		}
 		if len(extractIntegrationDNS(items[i])) == 0 {
-			if s := strings.TrimSpace(rn.DHCPDDNS1); s != "" {
-				items[i].DNSServers = append(items[i].DNSServers, s)
-			}
-			if s := strings.TrimSpace(rn.DHCPDDNS2); s != "" {
-				items[i].DNSServers = append(items[i].DNSServers, s)
-			}
+			items[i].DNSServers = rn.dnsServers()
 		}
 	}
 	return <-errs
@@ -3336,10 +3361,10 @@ func isPermissionDeniedMsg(msg string) bool {
 		strings.Contains(low, "insufficient")
 }
 
-// controllerErrorMessage keeps WLAN responses out of cached errors and logs.
+// controllerErrorMessage keeps credential-bearing responses out of cached errors and logs.
 // Only the failure categories needed for cookie renewal survive.
 func controllerErrorMessage(path, msg string) string {
-	if !strings.HasSuffix(path, "/rest/wlanconf") && !strings.Contains(path, "/wifi/broadcasts") {
+	if !strings.HasSuffix(path, "/rest/setting") && !strings.HasSuffix(path, "/rest/wlanconf") && !strings.Contains(path, "/wifi/broadcasts") {
 		return msg
 	}
 	if isPermissionDeniedMsg(msg) {
@@ -3347,6 +3372,9 @@ func controllerErrorMessage(path, msg string) string {
 	}
 	if strings.Contains(strings.ToLower(msg), "loginrequired") {
 		return "loginrequired"
+	}
+	if strings.HasSuffix(path, "/rest/setting") {
+		return "settings request failed"
 	}
 	return "WLAN request failed"
 }

@@ -22,6 +22,11 @@ import (
 
 // Snapshot is a point-in-time inventory collected from a single UniFi site.
 type Snapshot struct {
+	// globalNetwork holds the independent v2 observation during a rest/setting outage.
+	globalNetwork *globalNetworkConfig
+	// globalNetworkUnavailable allows a previous v2 configuration to survive a transient outage.
+	globalNetworkUnavailable bool
+
 	// CollectedAt records when the snapshot was fetched from the controller.
 	CollectedAt time.Time `json:"collected_at"`
 
@@ -149,6 +154,8 @@ type SwitchACLCoverage struct {
 
 // SiteVisibility tracks per-site telemetry completeness across controller feeds.
 type SiteVisibility struct {
+	// networkIDs preserves site-local aliases when legacy enrichment is temporarily unavailable.
+	networkIDs aliases
 	// deniedPolicyFeeds records optional tables whose last known counts should survive a role restriction.
 	deniedPolicyFeeds []string
 	// ActiveTrafficRules counts enabled user Traffic Rules.
@@ -180,6 +187,13 @@ type SiteVisibility struct {
 
 	// SettingsAvailable reports whether site security settings (/rest/setting) were retrieved.
 	SettingsAvailable bool `json:"settings_available" yaml:"settings_available"`
+
+	// NetworkEnrichmentOutage reports a transient failure to retrieve legacy network aliases.
+	NetworkEnrichmentOutage bool `json:"-" yaml:"-"`
+
+	// SiteSettingsIncomplete reports a transient failure to fetch global network settings
+	// or to resolve a settings reference using legacy network aliases.
+	SiteSettingsIncomplete bool `json:"site_settings_incomplete,omitempty" yaml:"site_settings_incomplete,omitempty"`
 
 	// HealthAvailable reports whether the controller supplied site health telemetry.
 	HealthAvailable bool `json:"health_available" yaml:"health_available"`
@@ -572,6 +586,9 @@ type Device struct {
 	// UplinkMAC is the parent UniFi device MAC discovered via LLDP, if any.
 	UplinkMAC string `json:"uplink_mac,omitempty"`
 
+	// UplinkType records the controller's wired or wireless uplink medium.
+	UplinkType string `json:"uplink_type,omitempty"`
+
 	// UplinkName is the parent UniFi device display name, if reported.
 	UplinkName string `json:"uplink_name,omitempty"`
 
@@ -590,6 +607,19 @@ type Device struct {
 	BroadcastSSIDs []string `json:"broadcast_ssids,omitzero"`
 	// BroadcastWLANIDs identifies the WLAN configurations behind those SSIDs.
 	BroadcastWLANIDs []string `json:"broadcast_wlan_ids,omitempty"`
+}
+
+// IsGateway reports whether the controller identifies this device as a UniFi router.
+func (d Device) IsGateway() bool {
+	switch strings.ToLower(strings.TrimSpace(d.Type)) {
+	case "udm", "ugw", "uxg", "ucg":
+		return true
+	}
+	switch inferDeviceTypeFromModel(d.Model) {
+	case "udm", "ugw", "uxg":
+		return true
+	}
+	return false
 }
 
 // SwitchPort describes one physical Ethernet or SFP port on a UniFi switch,
@@ -1061,6 +1091,49 @@ type L3IsolationRule struct {
 // SiteSecuritySettings summarizes non-secret controller, gateway and switch
 // security settings collected from /rest/setting.
 type SiteSecuritySettings struct {
+	// GlobalNetworkOnly indicates that only v2 network settings were available on this poll.
+	GlobalNetworkOnly bool `json:"global_network_only,omitempty"`
+	// SNMPv1v2Enabled reports whether community-based SNMP is enabled.
+	SNMPv1v2Enabled bool `json:"snmp_v1v2_enabled,omitempty"`
+	// SNMPv3Enabled reports whether SNMPv3 is enabled.
+	SNMPv3Enabled bool `json:"snmp_v3_enabled,omitempty"`
+	// SNMPDefaultCommunity reports whether the configured community is a factory default.
+	SNMPDefaultCommunity bool `json:"snmp_default_community,omitempty"`
+	// IPSEnabledNetworksPresent distinguishes an empty IDS/IPS scope from an unreported one.
+	IPSEnabledNetworksPresent bool `json:"ips_enabled_networks_present,omitempty"`
+	// IPSEnabledNetworkIDs lists networks selected for IDS/IPS inspection.
+	IPSEnabledNetworkIDs []string `json:"ips_enabled_network_ids,omitempty"`
+	// IPSSuppressedAlerts counts configured IDS/IPS alert suppressions.
+	IPSSuppressedAlerts int `json:"ips_suppressed_alerts,omitempty"`
+	// IPSAllowlistedEntries counts entries on the IDS/IPS allowlist.
+	IPSAllowlistedEntries int `json:"ips_allowlisted_entries,omitempty"`
+	// WirelessMeshingEnabled reports whether APs can use wireless uplinks.
+	WirelessMeshingEnabled bool `json:"wireless_meshing_enabled,omitempty"`
+	// ElementAdoptEnabled reports whether the hidden auto-adoption SSID is enabled.
+	ElementAdoptEnabled bool `json:"element_adopt_enabled,omitempty"`
+	// EnabledConntrackALGs lists the gateway's enabled connection tracking helpers.
+	EnabledConntrackALGs []string `json:"enabled_conntrack_algs,omitempty"`
+	// ReceiveRedirects reports whether the gateway accepts ICMP redirects.
+	ReceiveRedirects *bool `json:"receive_redirects,omitempty"`
+	// SynCookies reports whether the gateway uses TCP SYN cookies.
+	SynCookies *bool `json:"syn_cookies,omitempty"`
+	// BroadcastPing reports whether the gateway responds to broadcast pings.
+	BroadcastPing *bool `json:"broadcast_ping,omitempty"`
+	// SiteMagicEnabled reports whether Site Magic VPN is enabled.
+	SiteMagicEnabled bool `json:"site_magic_enabled,omitempty"`
+	// AutoUpgradeEnabled reports whether automatic device upgrades are enabled.
+	AutoUpgradeEnabled *bool `json:"auto_upgrade_enabled,omitempty"`
+	// MDNSEnabledFor records the site mDNS scope (none, all, or some).
+	MDNSEnabledFor string `json:"mdns_enabled_for,omitempty"`
+	// MDNSNetworkIDs lists networks selected for mDNS reflection.
+	MDNSNetworkIDs []string `json:"mdns_network_ids,omitempty"`
+	// IGMPSnoopingFor records the site IGMP snooping scope (none, all, or some).
+	IGMPSnoopingFor string `json:"igmp_snooping_for,omitempty"`
+	// IGMPSnoopingNetworkIDs lists networks selected for IGMP snooping.
+	IGMPSnoopingNetworkIDs []string `json:"igmp_snooping_network_ids,omitempty"`
+	// DefaultSecurityPosture records the controller's default network security posture.
+	DefaultSecurityPosture string `json:"default_security_posture,omitempty"`
+
 	// GuestAccessPresent records receipt of the guest_access settings section.
 	GuestAccessPresent bool `json:"guest_access_present,omitempty"`
 	// GuestPortalEnabled reports whether the captive portal is enabled.
@@ -1334,6 +1407,9 @@ type Network struct {
 
 	// DHCPGuardEnabled reports whether switch DHCP snooping/guard is enabled.
 	DHCPGuardEnabled *bool `json:"dhcp_guard_enabled,omitempty"`
+
+	// DHCPGuardServers lists the trusted DHCP servers configured for this VLAN.
+	DHCPGuardServers []string `json:"dhcp_guard_servers,omitempty"`
 
 	// MDNSReflectorEnabled reports whether mDNS reflection/proxy is active on this VLAN.
 	MDNSReflectorEnabled *bool `json:"mdns_reflector_enabled,omitempty"`
@@ -1903,6 +1979,8 @@ type rawDevice struct {
 	Version    string `json:"version"`
 	Upgradable bool   `json:"upgradable"`
 	Uplink     *struct {
+		// Type identifies the reported uplink medium.
+		Type             string `json:"type"`
 		UplinkMAC        string `json:"uplink_mac"`
 		UplinkDeviceName string `json:"uplink_device_name"`
 		UplinkRemotePort int    `json:"uplink_remote_port"`
@@ -2152,11 +2230,25 @@ type rawNetwork struct {
 	DHCPDEnabled            *bool      `json:"dhcpd_enabled"`
 	DHCPDStart              string     `json:"dhcpd_start"`
 	DHCPDStop               string     `json:"dhcpd_stop"`
-	DHCPGuardEnabled        *bool      `json:"dhcpguard_enabled"`
-	MDNSEnabled             *bool      `json:"mdns_enabled"`
-	IGMPSnooping            *bool      `json:"igmp_snooping"`
-	DHCPDDNS1               string     `json:"dhcpd_dns_1"`
-	DHCPDDNS2               string     `json:"dhcpd_dns_2"`
+	// DHCPDIP1 is the first trusted DHCP server on a legacy network.
+	DHCPDIP1 string `json:"dhcpd_ip_1"`
+	// DHCPDIP2 is the second trusted DHCP server.
+	DHCPDIP2 string `json:"dhcpd_ip_2"`
+	// DHCPDIP3 is the third trusted DHCP server.
+	DHCPDIP3 string `json:"dhcpd_ip_3"`
+	// DHCPGuardIP1 is the alternate name for the first trusted server slot.
+	DHCPGuardIP1 string `json:"dhcpguard_ip_1"`
+	// DHCPGuardIP2 is the second trusted DHCP server.
+	DHCPGuardIP2 string `json:"dhcpguard_ip_2"`
+	// DHCPGuardIP3 is the third trusted DHCP server.
+	DHCPGuardIP3 string `json:"dhcpguard_ip_3"`
+	// DHCPDDNSEnabled distinguishes active DNS overrides from retained form values.
+	DHCPDDNSEnabled  *bool  `json:"dhcpd_dns_enabled"`
+	DHCPGuardEnabled *bool  `json:"dhcpguard_enabled"`
+	MDNSEnabled      *bool  `json:"mdns_enabled"`
+	IGMPSnooping     *bool  `json:"igmp_snooping"`
+	DHCPDDNS1        string `json:"dhcpd_dns_1"`
+	DHCPDDNS2        string `json:"dhcpd_dns_2"`
 }
 
 // rawPortForward maps the wire fields returned by /api/s/<site>/rest/portforward.
@@ -2298,6 +2390,8 @@ type integrationDeviceDetail struct {
 	ID string `json:"id"`
 	// Uplink identifies the parent through the Integration inventory.
 	Uplink struct {
+		// Type identifies the reported uplink medium.
+		Type string `json:"type"`
 		// DeviceID refers to the upstream adopted device.
 		DeviceID string `json:"deviceId"`
 	} `json:"uplink"`
@@ -2331,6 +2425,8 @@ type integrationNetwork struct {
 	DeviceID string `json:"deviceId"`
 	// MDNSForwardingEnabled reports mDNS reflection on Network 11.
 	MDNSForwardingEnabled *bool `json:"mdnsForwardingEnabled"`
+	// guardServers holds the trusted servers from the best available inventory.
+	guardServers []string
 	// DHCPGuarding is present when DHCP guarding is configured.
 	DHCPGuarding *struct {
 		Trusted []string `json:"trustedDhcpServerIpAddresses"`

@@ -1160,25 +1160,25 @@ func TestClientSkipReasonAndIPv6ClassLookup(t *testing.T) {
 		"::ffff:192.168.1.10":       {},
 	}
 
-	if r := clientSkipReason(unifi.Client{IPv6: []string{"2001:db8::50"}}, excluded, siteSubnets); !strings.Contains(r, "Excluded") {
+	if r := clientSkipReason(unifi.Client{IPv6: []string{"2001:db8::50"}}, excluded, siteSubnets, false); !strings.Contains(r, "Excluded") {
 		t.Fatalf("expected non-canonical IPv6 exclude_ips match, got %q", r)
 	}
-	if r := clientSkipReason(unifi.Client{IP: "192.168.1.10"}, excluded, siteSubnets); !strings.Contains(r, "Excluded") {
+	if r := clientSkipReason(unifi.Client{IP: "192.168.1.10"}, excluded, siteSubnets, false); !strings.Contains(r, "Excluded") {
 		t.Fatalf("expected IPv4-mapped exclude_ips match, got %q", r)
 	}
-	if r := clientSkipReason(unifi.Client{IP: "203.0.113.10"}, nil, siteSubnets); r == "" {
+	if r := clientSkipReason(unifi.Client{IP: "203.0.113.10"}, nil, siteSubnets, false); r == "" {
 		t.Fatal("expected public IPv4 outside site subnets to be skipped")
 	}
-	if r := clientSkipReason(unifi.Client{IPv6: []string{"2001:db8:99::50"}}, nil, siteSubnets); r == "" {
+	if r := clientSkipReason(unifi.Client{IPv6: []string{"2001:db8:99::50"}}, nil, siteSubnets, false); r == "" {
 		t.Fatal("expected GUA IPv6 outside site subnets to be skipped")
 	}
-	if r := clientSkipReason(unifi.Client{IPv6: []string{"2001:db8:1::50"}}, nil, siteSubnets); r != "" {
+	if r := clientSkipReason(unifi.Client{IPv6: []string{"2001:db8:1::50"}}, nil, siteSubnets, false); r != "" {
 		t.Fatalf("expected GUA IPv6 inside site ipv6_subnet to be probeable, got skip=%q", r)
 	}
-	if r := clientSkipReason(unifi.Client{IPv6: []string{"2001:db8:99::50", "fd12:3456::25"}}, nil, siteSubnets); r != "" {
+	if r := clientSkipReason(unifi.Client{IPv6: []string{"2001:db8:99::50", "fd12:3456::25"}}, nil, siteSubnets, false); r != "" {
 		t.Fatalf("expected IPv6-only host with out-of-subnet GUA and allowed ULA to be probeable, got skip=%q", r)
 	}
-	if r := clientSkipReason(unifi.Client{IP: "192.168.1.25"}, nil, siteSubnets); r != "" {
+	if r := clientSkipReason(unifi.Client{IP: "192.168.1.25"}, nil, siteSubnets, false); r != "" {
 		t.Fatalf("expected RFC1918 host to be probeable, got skip=%q", r)
 	}
 
@@ -3516,6 +3516,135 @@ func TestGatewayPolicyOutage(t *testing.T) {
 	}
 }
 
+// TestSettingsDriftAfterStartupOutage checks baseline seeding, outage recovery and edits
+// across the settings and Wi-Fi feeds available to a controller role.
+func TestSettingsDriftAfterStartupOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		globalStatus int
+		legacyStatus int
+		ipsNetwork   string
+	}{
+		{"global network outage", http.StatusServiceUnavailable, 0, "old"},
+		{"network enrichment outage", 0, http.StatusServiceUnavailable, "old"},
+		{"global network unsupported", http.StatusNotFound, 0, "old"},
+		{"deleted IPS network", 0, 0, "deleted"},
+		{"integration Wi-Fi", 0, http.StatusForbidden, "old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var outage, edited atomic.Bool
+			var deliveries atomic.Int32
+			transient := tc.globalStatus == http.StatusServiceUnavailable || tc.legacyStatus == http.StatusServiceUnavailable
+			integrationWiFi := tc.legacyStatus == http.StatusForbidden
+			outage.Store(transient)
+			ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch path := r.URL.EscapedPath(); {
+				case path == "/hook":
+					deliveries.Add(1)
+				case path == "/proxy/network/integration/v1/sites":
+					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","name":"Default","internalReference":"lab/a"}]}`)
+				case strings.HasSuffix(path, "/site/networks"):
+					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"lan","name":"Office"}]}`)
+				case strings.HasSuffix(path, "/networks/lan"):
+					io.WriteString(w, `{"id":"lan"}`)
+				case strings.HasSuffix(path, "/rest/networkconf"):
+					if tc.legacyStatus != 0 && (!transient || outage.Load()) {
+						w.WriteHeader(tc.legacyStatus)
+						return
+					}
+					io.WriteString(w, `{"data":[{"_id":"old","external_id":"lan","name":"Office"}]}`)
+				case strings.HasSuffix(path, "/rest/setting"):
+					fmt.Fprintf(w, `{"data":[{"key":"ips","enabled_networks":[%q]},{"key":"igmp_snooping","enabled":true},
+						{"key":"global_network","default_security_posture":"ALLOW_ALL"},{"key":"mgmt","auto_upgrade":%t}]}`, tc.ipsNetwork, !integrationWiFi && edited.Load())
+				case strings.HasSuffix(path, "/rest/wlanconf"):
+					if integrationWiFi {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					io.WriteString(w, `{"data":[{"_id":"w","name":"Office Wi-Fi","networkconf_id":"old"}]}`)
+				case strings.HasSuffix(path, "/wifi/broadcasts"):
+					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"w","name":"Office Wi-Fi","enabled":true}]}`)
+				case strings.HasSuffix(path, "/wifi/broadcasts/w"):
+					fmt.Fprintf(w, `{"id":"w","clientIsolationEnabled":%t,"securityConfiguration":{"type":"WPA2_PERSONAL"}}`, edited.Load())
+				case path == "/proxy/network/api/s/lab%2Fa/stat/sysinfo":
+					io.WriteString(w, `{"data":[{"version":"11.0.104"}]}`)
+				case path == "/proxy/network/v2/api/site/lab%2Fa/global/config/network":
+					if tc.globalStatus != 0 && (!transient || outage.Load()) {
+						w.WriteHeader(tc.globalStatus)
+						return
+					}
+					io.WriteString(w, `{"igmp_snooping_for":"some","igmp_snooping_for_network_ids":["lan"]}`)
+				case strings.HasPrefix(path, "/proxy/network/v2/"):
+					io.WriteString(w, `[]`)
+				default:
+					io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+				}
+			}))
+			defer ctrl.Close()
+			cfg := config.Default()
+			cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+			cfg.Notify.WebhookURL = ctrl.URL + "/hook"
+			e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetch := func() *unifi.Snapshot {
+				t.Helper()
+				s, err := e.ctrl.FetchSnapshot(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if s.Visibility.SiteSettingsIncomplete != outage.Load() || !s.Visibility.SettingsAvailable ||
+					s.Visibility.ControllerVersion != "11.0.104" || s.SecuritySettings.DefaultSecurityPosture != "ALLOW_ALL" {
+					t.Fatalf("outage=%t: visibility %+v, settings %+v", outage.Load(), s.Visibility, s.SecuritySettings)
+				}
+				if tc.ipsNetwork == "deleted" && !slices.Equal(s.SecuritySettings.IPSEnabledNetworkIDs, []string{"deleted"}) {
+					t.Fatalf("stale IPS network ID lost: %v", s.SecuritySettings.IPSEnabledNetworkIDs)
+				}
+				return s
+			}
+			first := fetch()
+			now := time.Now().UTC()
+			e.adoptSnapshotLocked(first, now)
+			e.anomalies.Seed(first, nil, now)
+			if (e.anomalies.lastSettingsSig == "") != transient {
+				t.Fatalf("unexpected settings baseline at startup: %q", e.anomalies.lastSettingsSig)
+			}
+			if integrationWiFi && e.anomalies.lastWLANSig == "" {
+				t.Fatal("Integration Wi-Fi baseline missing at startup")
+			}
+			e.recomputeAndPublish(t.Context(), true, nil)
+			var baseline string
+			for i, failed := range []bool{false, true, false} {
+				outage.Store(transient && failed)
+				e.applySnapshotDelta(t.Context(), fetch(), now.Add(time.Duration(i+1)*time.Minute))
+				if i == 0 {
+					baseline = e.anomalies.lastSettingsSig
+				}
+				if baseline == "" || e.anomalies.lastSettingsSig != baseline || slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool {
+					return ev.Type == "config_drift"
+				}) {
+					t.Fatalf("poll %d changed the baseline or emitted false drift", i)
+				}
+			}
+			e.webhookMu.Lock()
+			queued := e.webhookSeq != 0 || len(e.coalescedEvents) != 0
+			e.webhookMu.Unlock()
+			if queued || deliveries.Load() != 0 {
+				t.Fatal("unchanged settings triggered a webhook")
+			}
+			// Change only the Integration broadcast when the legacy WLAN feed is restricted.
+			e.notifier = nil
+			edited.Store(true)
+			e.applySnapshotDelta(t.Context(), fetch(), now.Add(4*time.Minute))
+			if !slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool { return ev.Type == "config_drift" }) {
+				t.Fatal("configuration edit did not produce drift")
+			}
+		})
+	}
+}
+
 // TestFirewallDriftSignature checks which edits should notify independently of port forwards and guest settings.
 func TestFirewallDriftSignature(t *testing.T) {
 	base := unifi.FirewallPolicy{Name: "User rule", Enabled: true, Origin: "USER_DEFINED",
@@ -3541,5 +3670,117 @@ func TestFirewallDriftSignature(t *testing.T) {
 		if ev := e.updateFirewallPolicyBaseline(s); ev != nil {
 			t.Fatal(ev)
 		}
+	}
+}
+
+// TestEngineHoneypotExclusion counts accepted TCP connections so even a bare
+// port-open check would expose an accidental probe during a full or live scan.
+func TestEngineHoneypotExclusion(t *testing.T) {
+	var accepted atomic.Int32
+	trap := httptest.NewUnstartedServer(http.NotFoundHandler())
+	trap.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	trap.Start()
+	defer trap.Close()
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "127.0.0.1"}
+	var outage atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/proxy/network/api/s/default/stat/sta", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"data":[{"mac":%q,"ip":%q}]}`, cl.MAC, cl.IP)
+	})
+	mux.HandleFunc("/proxy/network/api/s/default/rest/setting", func(w http.ResponseWriter, _ *http.Request) {
+		if outage.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		io.WriteString(w, `{"data":[{"key":"ips","honeypot_enabled":true,"honeypot":[{"ip_address":"::ffff:127.0.0.1"}]}]}`)
+	})
+	mux.HandleFunc("/proxy/network/api/s/default/stat/sysinfo", func(w http.ResponseWriter, _ *http.Request) {
+		if outage.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		io.WriteString(w, `{"data":[{"version":"11.0.104"}]}`)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"data":[]}`) })
+	ctrl := httptest.NewServer(mux)
+	defer ctrl.Close()
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = ctrl.URL, "fixture", "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, []int{trap.Listener.Addr().(*net.TCPAddr).Port}, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, failed := range []bool{false, true} {
+		outage.Store(failed)
+		if err := e.runFullScan(t.Context(), "reconcile"); err != nil {
+			t.Fatal(err)
+		}
+		e.scanSingleHost(t.Context(), hostScanTask{client: cl})
+		clients := e.Snapshot().Clients
+		if len(clients) != 1 || !clients[0].Skipped || clients[0].SkipReason != "Skipped (UniFi Honeypot IP)" || len(e.profilesByMAC) != 0 ||
+			accepted.Load() != 0 || e.snap.Visibility.ControllerVersion != "11.0.104" {
+			t.Fatalf("outage=%t: clients %+v, accepted %d, version %q", failed, clients, accepted.Load(), e.snap.Visibility.ControllerVersion)
+		}
+	}
+}
+
+// TestCachedClientScanVisibility follows the same client across a missing IP
+// and two active exclusions while its last successful scan remains cached.
+func TestCachedClientScanVisibility(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cfg.Network.ExcludeIPs = []string{"192.0.2.2"}
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanned := time.Now().UTC().Add(-time.Hour)
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "192.0.2.1"}
+	e.profilesByMAC[clientKey(cl)] = probe.HostProfile{Client: cl, ScannedAt: scanned, OpenPorts: []int{443}}
+	for _, tc := range []struct{ ip, reason string }{
+		{"", ""}, {"192.0.2.2", "Excluded via network.exclude_ips"}, {"192.0.2.3", "Skipped (UniFi Honeypot IP)"},
+	} {
+		cl.IP = tc.ip
+		e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}, SecuritySettings: &unifi.SiteSecuritySettings{
+			HoneypotEnabled: true, HoneypotIPs: []string{"192.0.2.3"},
+		}}
+		e.recomputeAndPublish(t.Context(), false, nil)
+		got := e.Snapshot().Clients[0]
+		if got.SkipReason != tc.reason || got.Skipped != (tc.reason != "") {
+			t.Fatalf("IP %q: skip reason %q, skipped %t", tc.ip, got.SkipReason, got.Skipped)
+		}
+		if tc.reason == "" {
+			if got.LastScannedAt == nil || !got.LastScannedAt.Equal(scanned) || !slices.Equal(got.OpenPorts, []int{443}) {
+				t.Fatalf("missing IP hid cached scan: %+v", got)
+			}
+		} else if got.LastScannedAt != nil || len(got.OpenPorts) != 0 {
+			t.Fatalf("excluded IP %q published a cached scan: %+v", tc.ip, got)
+		}
+	}
+}
+
+// TestSnapshotReflectorIPs distinguishes a disabled LAN from an older controller
+// that supplies no per-network setting, including the gateway's management IP.
+func TestSnapshotReflectorIPs(t *testing.T) {
+	s := &unifi.Snapshot{Devices: []unifi.Device{{Type: "udm", IP: "192.0.2.1"}}, Networks: []unifi.Network{
+		{Subnet: "192.0.2.1/24", MDNSReflectorEnabled: new(false)}, {Subnet: "198.51.100.1/24"},
+		{Subnet: "203.0.113.1/24", Purpose: "wan", MDNSReflectorEnabled: new(true)},
+	}}
+	if got := snapshotReflectorIPs(s); !slices.Equal(got, []string{"198.51.100.1"}) {
+		t.Fatal(got)
+	}
+	s.Devices[0].IP = "192.0.2.2"
+	if got := snapshotReflectorIPs(s); !slices.Equal(got, []string{"192.0.2.2", "198.51.100.1"}) {
+		t.Fatal(got)
+	}
+	s.Networks[1].MDNSReflectorEnabled = new(false)
+	if got := snapshotReflectorIPs(s); len(got) != 0 {
+		t.Fatal(got)
 	}
 }
