@@ -320,7 +320,7 @@ func collectObservations(in EvaluateInput, t targets) observations {
 	}
 	for id, e := range o {
 		e.ExposureScope = wider(e.ExposureScope, cmp.Or(e.edgeScope, e.actionScope, e.fallbackScope, "lan"))
-		if strings.HasPrefix(id, "act:port-ext:") || strings.HasPrefix(id, "act:port-tags:") {
+		if strings.HasPrefix(id, "act:port-ext:") || strings.HasPrefix(id, "act:port-tags:") || strings.HasPrefix(id, "act:port-mac:") || strings.HasPrefix(id, "act:port-stp:") {
 			e.ExposureScope = wider(e.ExposureScope, "physical")
 		}
 		if l, ok := serviceListener(id); ok {

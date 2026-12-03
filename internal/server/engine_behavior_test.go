@@ -884,6 +884,71 @@ func TestWebhookFailureDoesNotSpamFindingNewOrBlockRecompute(t *testing.T) {
 	}
 }
 
+// TestDot1XSettingsOutage keeps fallback findings visible through a failed poll
+// and restores authentication lock credit when the settings feed recovers.
+func TestDot1XSettingsOutage(t *testing.T) {
+	const sw = "00:00:5e:00:53:01"
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cfg.Network.TrustedVLANs = []string{"Office"}
+	cfg.Network.PhysicalPorts = []config.PhysicalPortRule{
+		{Device: sw, Port: 1, Zone: "external"},
+		{Device: sw, Port: 2, Zone: "external_uplink"},
+	}
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, available := range []bool{true, false, true} {
+		snap := &unifi.Snapshot{
+			Networks:   []unifi.Network{{ID: "office", Name: "Office"}},
+			Visibility: &unifi.SiteVisibility{SettingsAvailable: available, PortProfilesAvailable: true},
+			Devices: []unifi.Device{{Type: "usw", MAC: sw, Name: "Switch", Ports: []unifi.SwitchPort{
+				{PortIdx: 1, Up: true, Enabled: true, Forward: "native", Dot1XCtrl: "auto"},
+				{PortIdx: 2, Up: true, Enabled: true, Forward: "native", Dot1XCtrl: "auto"},
+				{PortIdx: 3, Up: true, Enabled: true, Forward: "native", Dot1XCtrl: "mac_based"},
+				{PortIdx: 4, Up: true, Enabled: true, Forward: "native", Dot1XCtrl: "auto", PortSecurityEnabled: true},
+				{PortIdx: 5, Up: true, Enabled: true, Forward: "native", Dot1XCtrl: "auto", TrustedPortMAC: "00:00:5e:00:53:02"},
+			}}},
+		}
+		if available {
+			snap.SecuritySettings = &unifi.SiteSecuritySettings{Dot1XEnabled: new(true), Dot1XFallbackNetworkID: "office"}
+		}
+		if i == 0 {
+			e.snap, e.lastPorts = snap, snapshotPortStates(snap, cfg.Network)
+			e.recomputeAndPublish(t.Context(), true, nil)
+		} else {
+			e.applySnapshotDelta(t.Context(), snap, time.Now())
+		}
+		state := e.Snapshot()
+		if !slices.ContainsFunc(state.Report.Findings, func(f checks.Finding) bool {
+			return f.CheckID == "UB-UNIFI-SWITCH-DOT1X-FALLBACK"
+		}) {
+			t.Fatalf("poll %d lost the site fallback finding", i)
+		}
+		for port, id := range []string{"UB-UNIFI-PORT-EXT-UNRESTRICTED", "UB-UNIFI-PORT-EXT-UPLINK"} {
+			ent := state.View.Entities[portEntityID(sw, port+1)]
+			if ent == nil || !slices.ContainsFunc(ent.Reasons, func(r Reason) bool {
+				return r.Ref == id && strings.Contains(r.Observed, `fallback VLAN "Office"`)
+			}) {
+				t.Fatalf("poll %d missing observed fallback for %s", i, id)
+			}
+		}
+		for _, p := range state.Report.SwitchPorts[0].Ports {
+			independentLock := p.PortIdx == 4 || p.PortIdx == 5
+			if p.PortSecurity != (independentLock || p.PortIdx == 3 && available) || p.PortSecurityUnknown != (!independentLock && !available) {
+				t.Fatalf("poll %d: unexpected lock credit on port %d: locked=%t unknown=%t", i, p.PortIdx, p.PortSecurity, p.PortSecurityUnknown)
+			}
+		}
+		for _, ev := range state.Events {
+			if ev.Type == "finding_new" || ev.Type == "port_config_changed" {
+				t.Fatalf("poll %d generated a spurious alert: %+v", i, ev)
+			}
+		}
+	}
+}
+
 // TestPreserveUnavailableTelemetryAndFullScanGhostEviction verifies that
 // transient settings/WLAN/port-profile fetch errors preserve last-known values
 // (preventing false port_config_changed or dropped posture findings) and that
@@ -891,13 +956,13 @@ func TestWebhookFailureDoesNotSpamFindingNewOrBlockRecompute(t *testing.T) {
 func TestPreserveUnavailableTelemetryAndFullScanGhostEviction(t *testing.T) {
 	prevSnap := &unifi.Snapshot{
 		Site:             "default",
-		SecuritySettings: &unifi.SiteSecuritySettings{SSHEnabled: true, SSHPasswordAuth: true, UPnPEnabled: true, DeviceIsolationNetworkIDs: []string{"iot"}},
+		SecuritySettings: &unifi.SiteSecuritySettings{SSHEnabled: true, SSHPasswordAuth: true, UPnPEnabled: true, Dot1XEnabled: new(true), DeviceIsolationNetworkIDs: []string{"iot"}},
 		WLANs:            []unifi.WLANConfig{{ID: "w1", Name: "Home", Enabled: true, Security: "wpapsk"}},
 		Devices: []unifi.Device{
 			{
 				MAC: "aa:00:00:00:00:02", Name: "Switch", Type: "usw", SupportsGlobalACLs: new(true),
 				Ports: []unifi.SwitchPort{
-					{PortIdx: 1, Enabled: true, Up: true, NativeNetworkName: "IoT", TaggedVLANMgmt: "block_all", PortConfID: "prof-iot", ProfileManaged: true, PortSecurityEnabled: true},
+					{PortIdx: 1, Enabled: true, Up: true, NativeNetworkName: "IoT", TaggedVLANMgmt: "block_all", PortConfID: "prof-iot", ProfileManaged: true, ProfileAuto: true, PortSecurityEnabled: true},
 				},
 			},
 		},
@@ -913,7 +978,7 @@ func TestPreserveUnavailableTelemetryAndFullScanGhostEviction(t *testing.T) {
 			{
 				MAC: "aa:00:00:00:00:02", Name: "Switch", Type: "usw", SupportsGlobalACLs: new(true),
 				Ports: []unifi.SwitchPort{
-					{PortIdx: 1, Enabled: true, Up: true, NativeNetworkName: "", TaggedVLANMgmt: "auto", PortConfID: "prof-iot", ProfileManaged: true, PortSecurityEnabled: true},
+					{PortIdx: 1, Enabled: true, Up: true, NativeNetworkName: "", TaggedVLANMgmt: "auto", PortConfID: "prof-iot", ProfileManaged: true, ProfileAuto: true, PortSecurityEnabled: true},
 				},
 			},
 		},
@@ -921,7 +986,7 @@ func TestPreserveUnavailableTelemetryAndFullScanGhostEviction(t *testing.T) {
 	}
 
 	preserveUnavailableTelemetry(prevSnap, failSnap)
-	if failSnap.SecuritySettings == nil || !failSnap.SecuritySettings.UPnPEnabled {
+	if failSnap.SecuritySettings == nil || !failSnap.SecuritySettings.UPnPEnabled || !failSnap.SecuritySettings.PortAuthenticationEnabled() {
 		t.Fatalf("expected last-known SecuritySettings preserved, got %+v", failSnap.SecuritySettings)
 	}
 	if len(failSnap.SwitchACLs) != 1 || !unifi.IsGlobalSwitchACL(failSnap.SwitchACLs[0]) ||
@@ -2967,7 +3032,7 @@ func TestDeviceLockPolls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := unifi.SwitchPort{PortIdx: 1, Name: "Camera", NativeNetworkName: "Cameras", TaggedVLANMgmt: "block_all", Enabled: true, Up: true, ProfileManaged: true}
+	p := unifi.SwitchPort{PortIdx: 1, Name: "Camera", NativeNetworkName: "Cameras", TaggedVLANMgmt: "block_all", Enabled: true, Up: true, ProfileManaged: true, PortConfID: "camera"}
 	snapshot := func(profilesOK bool) *unifi.Snapshot {
 		return &unifi.Snapshot{Devices: []unifi.Device{{Type: "usw", MAC: sw, Name: "Switch", Ports: []unifi.SwitchPort{p}}},
 			Visibility: &unifi.SiteVisibility{PortProfilesAvailable: profilesOK}}
@@ -3014,7 +3079,8 @@ func TestDeviceLockPolls(t *testing.T) {
 	if pe := poll(false, ""); pe.TrustedPortStatus != "" || pe.State == VerdictExposed {
 		t.Fatalf("stale mismatch during profile outage: %+v", pe)
 	}
-	p.TrustedPortMAC = ""
+	// The binding was removed while the newly assigned profile is unavailable.
+	p.TrustedPortMAC, p.PortConfID = "", "replacement"
 	p.PortSecurityUnknown = true
 	if pe := poll(false, "unifi("+first+")->unknown"); pe.TrustedPortMAC != "" || pe.PortSecurity {
 		t.Fatalf("removed lock survived profile outage: %+v", pe)
@@ -3034,4 +3100,37 @@ func TestDeviceLockPolls(t *testing.T) {
 	poll(true, "")
 	p.TrustedPortMAC, p.TrustedPortStatus = "", ""
 	poll(true, "unifi("+second+", untrusted)->off")
+}
+
+// TestAggregateLinkEvents keeps member transitions informational on outdoor
+// access ports while retaining the higher severity of a physical feeder.
+func TestAggregateLinkEvents(t *testing.T) {
+	const sw = "00:00:5e:00:53:01"
+	e := NewDemoEngineForTest(t)
+	e.cfg.Network.PhysicalPorts = []config.PhysicalPortRule{
+		{Device: sw, Port: 1, Zone: "external"}, {Device: sw, Port: 2, Zone: "external_uplink"},
+	}
+	snapshot := func(up bool) *unifi.Snapshot {
+		return &unifi.Snapshot{Devices: []unifi.Device{{MAC: sw, Name: "Switch", Type: "usw",
+			Ports: []unifi.SwitchPort{{PortIdx: 1, Enabled: true, IsLAGMember: true, Up: up}, {PortIdx: 2, Enabled: true, IsLAGMember: true, Up: up}}}}}
+	}
+	e.snap = snapshot(false)
+	e.lastPorts = snapshotPortStates(e.snap, e.cfg.Network)
+	for _, up := range []bool{true, false} {
+		start := e.eventSeq.Load()
+		e.applySnapshotDelta(t.Context(), snapshot(up), time.Now())
+		events := map[string]string{}
+		for _, ev := range e.Snapshot().Events {
+			if ev.ID > start && (ev.Type == "port_link_up" || ev.Type == "port_link_down") {
+				events[ev.SubjectID] = ev.Severity
+			}
+		}
+		feeder := "high"
+		if up {
+			feeder = "critical"
+		}
+		if events[portEntityID(sw, 1)] != "info" || events[portEntityID(sw, 2)] != feeder {
+			t.Fatalf("link up=%t: %v", up, events)
+		}
+	}
 }

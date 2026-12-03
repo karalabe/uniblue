@@ -225,6 +225,12 @@ func applyGlobalSwitchACLs(snap *Snapshot, gs *rawGlobalSwitch, netIDs, devMACBy
 			snap.SecuritySettings = new(SiteSecuritySettings)
 		}
 		gs.resolve(snap.SecuritySettings, netIDs, devMACByID)
+		for _, n := range snap.Networks {
+			if n.ID != "" && n.ID == snap.SecuritySettings.Dot1XFallbackNetworkID {
+				snap.SecuritySettings.Dot1XFallbackNetworkName = n.Name
+				break
+			}
+		}
 	}
 	SyncGlobalSwitchACLs(snap)
 }
@@ -248,6 +254,11 @@ func (gs *rawGlobalSwitch) resolve(settings *SiteSecuritySettings, netIDs, devMA
 		}
 		return slices.Sorted(maps.Keys(seen))
 	}
+	settings.Dot1XEnabled = gs.Dot1XEnabled
+	settings.Dot1XFallbackNetworkID = networkID(gs.Dot1XFallbackNetworkID)
+	settings.Dot1XFallbackNetworkName = ""
+	settings.DHCPSnooping = gs.DHCPSnooping
+	settings.STPVersion = strings.ToLower(strings.TrimSpace(gs.STPVersion))
 	settings.DeviceIsolationNetworkIDs = resolve(gs.DeviceIsolation, networkID)
 	settings.SwitchACLExclusions = resolve(gs.SwitchExclusions, func(raw string) string {
 		id := strings.TrimSpace(raw)

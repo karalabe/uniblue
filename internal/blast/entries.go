@@ -315,6 +315,12 @@ func outdoorPortSubject(p risk.SwitchPortView) string {
 	return ""
 }
 
+// outdoorSocket includes each accessible jack and every feeder crossing the perimeter.
+func outdoorSocket(p risk.SwitchPortView) bool {
+	return (p.Zone == "external_uplink" || p.Zone == "external" && !p.IsLAGMember) &&
+		p.State != "disabled" && (p.Enabled || p.State != "")
+}
+
 // outdoor models untagged and tagged VLAN access on outdoor sockets separately
 // so removing trunk tags never earns credit for blocking native-VLAN traffic.
 func (b *builder) outdoor() {
@@ -327,7 +333,7 @@ func (b *builder) outdoor() {
 	}
 	for _, sw := range b.SwitchPorts {
 		outdoor := slices.DeleteFunc(slices.Clone(sw.Ports), func(p risk.SwitchPortView) bool {
-			return (p.Zone != "external" && p.Zone != "external_uplink") || p.State == "disabled" || (!p.Enabled && p.State == "")
+			return !outdoorSocket(p)
 		})
 		bundle := 0
 		if len(outdoor) > 1 {
@@ -341,11 +347,36 @@ func (b *builder) outdoor() {
 			if subject := outdoorPortSubject(p); subject != "" {
 				title += " (" + subject + ")"
 			}
+			if sp.IsMirror() || strings.EqualFold(p.OpMode, "mirror") {
+				// A SPAN destination exposes copies of frames without granting routed access.
+				source := "the monitored ports"
+				if idx := cmp.Or(sp.MirrorPortIdx, p.MirrorPortIdx); idx > 0 {
+					source = fmt.Sprintf("port #%d", idx)
+				}
+				reason := "This outdoor mirror destination exposes a passive copy of traffic from " + source + ". Disable mirroring or secure the monitor and cable."
+				secure := b.action("act:port-ext:"+key, "Secure outdoor monitor "+title, reason, LaneReduceExposure, 3)
+				if bundle != 0 {
+					b.addBundleMember(bundle, secure)
+				}
+				b.link(root(Physical), fact{consequence, canonicalMAC(sw.MAC), fmt.Sprintf("mirrored traffic on port #%d", p.PortIdx)}, trivial, secure, bundle)
+				continue
+			}
+			site := b.Snapshot.SecuritySettings
+			portAuth := site.PortAuthenticationEnabled() && sp.Uses8021X()
+			var fallback unifi.Network
+			if portAuth && site.Dot1XFallbackNetworkID != "" {
+				fallback = b.network(site.Dot1XFallbackNetworkID, site.Dot1XFallbackNetworkName)
+			}
 			reason := "Anyone who can unplug or tap this outdoor cable can reach the networks assigned to this port."
 			if !p.PortSecurityUnknown && p.TrustedPortMAC != "" {
 				reason += " UniFi Device Lock restricts casual swaps to " + p.TrustedPortMAC + ", but the outdoor cable still reaches these networks if the outdoor device is compromised or the lock is bypassed."
+			} else if p.Dot1XSiteEnabled && sp.Dot1XLocked() {
+				reason += " Per-device 802.1X restricts new connections, but a compromised authenticated device retains its assigned network access."
 			} else if !p.PortSecurityUnknown && (p.PortSecurity || len(p.PortSecurityMACs) > 0) {
 				reason += " MAC pinning is only a speed bump because the connected device's MAC address can be copied."
+			}
+			if fallback.Name != "" {
+				reason += fmt.Sprintf(" Unauthenticated devices are assigned to the 802.1X fallback network %q.", fallback.Name)
 			}
 			targets := make([]string, 0, 1+len(p.Peers))
 			targets = append(targets, canonicalMAC(sw.MAC))
@@ -359,6 +390,12 @@ func (b *builder) outdoor() {
 				b.addBundleMember(bundle, secure)
 			}
 			native := b.network(sp.NativeNetworkID, cmp.Or(p.NativeVLAN, sp.NativeNetworkName))
+			voice := b.network(sp.VoiceNetworkID, cmp.Or(sp.VoiceNetworkName, p.VoiceVLAN))
+			missingVoice := voice.Name == "" && (sp.VoiceNetworkID != "" || sp.VoiceNetworkName != "" || p.VoiceVLAN != "")
+			if portAuth && site.Dot1XFallbackNetworkID != "" && fallback.Name == "" {
+				b.unknownPhysical = true
+				b.verify(root(Physical), "dot1x-fallback", key, "Verify the 802.1X fallback network for "+title, "The configured fallback network is missing from the site inventory.", targets...)
+			}
 			if native.Name == "" || sp.IsolationUnknown {
 				b.unknownPhysical = true
 				b.verify(root(Physical), "port-profile", key, "Check the switch port profile for "+title, "The controller did not report which networks are assigned to this socket.", targets...)
@@ -369,7 +406,7 @@ func (b *builder) outdoor() {
 			unresolved := func(id string) bool { return b.network(id, "").Name == "" }
 			missingMembers := slices.ContainsFunc(sp.TaggedNetworkIDs, unresolved) || slices.ContainsFunc(sp.ExcludedNetworkIDs, unresolved)
 			customUnknown := sp.TaggedVLANUnknown || p.TaggedPolicy == "unknown" || missingMembers || (p.TaggedPolicy == "custom" && sp.TaggedNetworkIDs == nil && sp.ExcludedNetworkIDs == nil)
-			if customUnknown {
+			if customUnknown || missingVoice {
 				b.unknownPhysical = true
 				b.verify(root(Physical), "tagged-vlans", key, "Check allowed VLANs on "+title, "The controller did not report the complete set of tagged VLANs on this port.", targets...)
 			}
@@ -385,20 +422,24 @@ func (b *builder) outdoor() {
 				if sp.IsolationUnknown {
 					level = unknown
 				}
-				if !isNative {
-					if p.TaggedPolicy != "all" && p.TaggedPolicy != "custom" && p.TaggedPolicy != "unknown" {
+				// Authentication fallback grants an untagged path even if this VLAN is
+				// also in the tagged list. Removing tags cannot close that path.
+				isFallback := fallback.Name != "" && networkKey(n) == networkKey(fallback)
+				if !isNative && !isFallback {
+					isVoice := voice.Name != "" && networkKey(n) == networkKey(voice)
+					if !isVoice && p.TaggedPolicy != "all" && p.TaggedPolicy != "custom" && p.TaggedPolicy != "unknown" {
 						continue
 					}
-					if p.TaggedPolicy == "custom" && (slices.Contains(sp.ExcludedNetworkIDs, n.ID) || (!missingMembers && sp.TaggedNetworkIDs != nil && !slices.Contains(sp.TaggedNetworkIDs, n.ID))) {
+					if !isVoice && p.TaggedPolicy == "custom" && (slices.Contains(sp.ExcludedNetworkIDs, n.ID) || (!missingMembers && sp.TaggedNetworkIDs != nil && !slices.Contains(sp.TaggedNetworkIDs, n.ID))) {
 						continue
 					}
-					if customUnknown {
+					if customUnknown && !isVoice {
 						level = unknown
 					}
 					// Attach tag removal only to non-native tagged VLANs so stripping trunk
 					// tags earns credit for extra VLANs without claiming the native VLAN is closed.
 					if tagAction == 0 {
-						tagAction = b.action("act:port-tags:"+key, "Remove unused tagged VLANs from "+title, "Extra tagged VLANs on this outdoor port can be reached from outside. Keep only the VLAN this device needs.", LaneReduceExposure, 1)
+						tagAction = b.action("act:port-tags:"+key, "Remove unused tagged VLANs from "+title, "Extra tagged VLANs on this outdoor port can be reached from outside. Review the voice VLAN and tagged membership and keep only the VLANs this device needs.", LaneReduceExposure, 1)
 					}
 					tag = tagAction
 				}

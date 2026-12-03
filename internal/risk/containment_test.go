@@ -826,6 +826,14 @@ func TestSwitchIsolationNotes(t *testing.T) {
 	if len(notes) != 2 || !strings.Contains(notes[0].Detail, "enabled for Cameras,") || strings.Contains(notes[0].Detail, "Guest") {
 		t.Errorf("a Guest violation suppressed another VLAN's limitation: %+v", notes)
 	}
+	// Phones can still join the isolated VLAN when the general tagged policy blocks all VLANs.
+	s.Devices[1].Ports = []unifi.SwitchPort{{PortIdx: 13, Enabled: true, NativeNetworkID: "c", VoiceNetworkID: "a", TaggedVLANMgmt: "block_all"}}
+	voiceNotes := NewOracle(s, config.NetworkConfig{}).switchIsolationNotes(nil)
+	if !slices.ContainsFunc(voiceNotes, func(n PostureNote) bool {
+		return strings.Contains(n.Detail, "enabled for Guest,") && strings.Contains(n.Detail, "enabled port #13.")
+	}) {
+		t.Errorf("missing voice VLAN isolation note: %+v", voiceNotes)
+	}
 	s.SecuritySettings.DeviceIsolationNetworkIDs = nil
 	if notes := NewOracle(s, config.NetworkConfig{}).switchIsolationNotes(nil); len(notes) != 0 {
 		t.Fatal(notes)

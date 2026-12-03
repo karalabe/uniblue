@@ -1660,3 +1660,83 @@ healthy.port_security = false; healthy.mac_table_count = 0; healthy.peer_ids = [
 assert.match(body(healthy), /Off \(MAC count unavailable\)/);
 `)
 }
+
+// TestDashboardSwitchPortControls renders the port drawer from evaluated switch
+// records, including a LAG member whose switch omits the primary port index.
+func TestDashboardSwitchPortControls(t *testing.T) {
+	sw := unifi.Device{Name: "Switch", MAC: "00:00:5e:00:53:01", Type: "usw",
+		Ports: []unifi.SwitchPort{
+			{PortIdx: 1, Enabled: true, Up: true, Dot1XCtrl: "auto", Dot1XStatus: "authorized", VoiceNetworkName: "Phones <HQ>", STPPortMode: new(false)},
+			{PortIdx: 2, Enabled: true, OpMode: "mirror", MirrorPortIdx: 7},
+			{PortIdx: 3, Enabled: true, IsLAGMember: true, AggregatedBy: 8},
+			{PortIdx: 4, Enabled: true, IsLAGMember: true},
+			{PortIdx: 5, Enabled: true, Dot1XCtrl: "mac_based", PortSecurityEnabled: true},
+			{PortIdx: 6, Enabled: true, Dot1XCtrl: "multi_host"},
+			{PortIdx: 7, Enabled: true, Dot1XCtrl: "auto", TrustedPortMAC: "00:00:5e:00:53:02"},
+		}}
+	s := &unifi.Snapshot{Devices: []unifi.Device{sw}, SecuritySettings: &unifi.SiteSecuritySettings{Dot1XEnabled: new(true)}}
+	cfg := config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{{Device: sw.MAC, Port: 1, Zone: "external"}}}
+	render := func() string {
+		t.Helper()
+		ports, fs, _ := risk.AnalyzeSwitchPorts(s, cfg, map[string]struct{}{"phones <hq>": {}}, nil)
+		vm := BuildPresentationModel(s, risk.Report{SwitchPorts: ports, Findings: fs}, cfg, nil, nil, nil, nil, nil)
+		data, err := json.Marshal(vm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	on := render()
+	s.SecuritySettings.Dot1XEnabled = new(false)
+	off := render()
+	s.SecuritySettings.Dot1XEnabled = nil
+	unknown := render()
+	runDashboardScript(t, "state = {view: "+on+"};"+`
+function portBody(n) {
+  const port = Object.values(state.view.entities).find(e => e.kind === "port" && e.port_idx === n);
+  drawerStack = [port.id];
+  renderDrawer();
+  return document.getElementById("drawer-body").innerHTML;
+}
+function reason(n, ref) {
+  return Object.values(state.view.entities).find(e => e.kind === "port" && e.port_idx === n).reasons.find(r => r.ref === "UB-UNIFI-" + ref);
+}
+assert.match(reason(2, "PORT-MIRROR").observed, /traffic from port #7/);
+assert.match(reason(1, "PORT-VOICE-VLAN").observed, /Voice VLAN "Phones <HQ>"/);
+assert.match(reason(1, "PORT-STP-DISABLED").observed, /Spanning Tree .* disabled on port/);
+const socket = "00:00:5e:00:53:01:2";
+for (const [ref, title, action] of [
+  ["PORT-MIRROR", /copy of other traffic/, reason(2, "PORT-MIRROR").action_id],
+  ["PORT-VOICE-VLAN", /trusted voice network/, reason(1, "PORT-VOICE-VLAN").action_id],
+  ["PORT-STP-DISABLED", /Loop protection is off on this socket/, reason(1, "PORT-STP-DISABLED").action_id],
+  ["PORT-MAC-MISMATCH", /MAC restriction/, "act:port-mac:" + socket],
+  ["SWITCH-STP-DISABLED", /site's switches/, "act:switch-config:stp"],
+  ["SWITCH-DOT1X-FALLBACK", /fail authentication/, "act:switch-config:dot1x-fallback"],
+]) {
+  const human = humanReason({ref: "UB-UNIFI-" + ref}, {});
+  assert.match(human.title, title);
+  assert.ok(human.why && human.fix);
+  assert.match(drawerRiskFooter({overrides: {writable: true}}, {action_id: action}, ""), /Override\.\.\./);
+}
+const auth = portBody(1);
+assert.match(auth, /802\.1X \(auto\)/);
+assert.match(auth, /802\.1X Status<\/div><div class="v">authorized/);
+assert.match(auth, /Voice VLAN<\/div><div class="v">Phones &lt;HQ&gt;/);
+assert.match(auth, /STP State<\/div><div class="v mono">Disabled on port/);
+assert.doesNotMatch(auth, />Port Mode</);
+const mirror = portBody(2);
+assert.match(mirror, /Port Mode<\/div><div class="v">Mirror \(from port #7\)/);
+assert.doesNotMatch(mirror, />Voice VLAN</);
+assert.match(portBody(3), /Link Aggregation \(primary port #8\)/);
+assert.match(portBody(4), /Link Aggregation<\/div>/);
+assert.match(portBody(5), /MAC Restriction · 802\.1X \(mac-based\)/);
+assert.match(portBody(7), /UniFi Device Lock \(00:00:5e:00:53:02\) · 802\.1X \(auto\)/);
+assert.match(portBody(6), /802\.1X \(multi-host - weak\)/);
+`+"state = {view: "+off+"};"+`
+assert.match(portBody(1), /802\.1X \(auto\) - disabled at site/);
+`+"state = {view: "+unknown+"};"+`
+assert.match(portBody(1), /802\.1X \(auto\) - site setting unknown/);
+assert.match(portBody(5), /MAC Restriction · 802\.1X \(mac-based\) - site setting unknown/);
+assert.match(state.view.wall_gates[0].inline_fact, /Verify device lock/);
+`)
+}

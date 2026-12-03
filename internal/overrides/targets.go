@@ -192,9 +192,17 @@ func (t targets) findingIDs(f checks.Finding) []string {
 			return []string{"act:gateway-routed:" + id}
 		}
 		return nil
-	case "UB-UNIFI-PORT-VLAN-HOP":
+	case "UB-UNIFI-PORT-VLAN-HOP", "UB-UNIFI-PORT-VOICE-VLAN":
 		return []string{"act:port-tags:" + host + ":" + port, "act:port-ext:" + host + ":" + port}
-	case "UB-UNIFI-PORT-EXT-UNRESTRICTED", "UB-UNIFI-PORT-EXT-UPLINK", "UB-UNIFI-PORT-EXT-MULTI-MAC", "UB-UNIFI-PORT-EXT-UNUSED-OPEN":
+	case "UB-UNIFI-PORT-STP-DISABLED":
+		return []string{"act:port-stp:" + host + ":" + port}
+	case "UB-UNIFI-PORT-MAC-MISMATCH":
+		return []string{"act:port-mac:" + host + ":" + port}
+	case "UB-UNIFI-SWITCH-DOT1X-FALLBACK":
+		return []string{"act:switch-config:dot1x-fallback"}
+	case "UB-UNIFI-SWITCH-STP-DISABLED":
+		return []string{"act:switch-config:stp"}
+	case "UB-UNIFI-PORT-MIRROR", "UB-UNIFI-PORT-EXT-UNRESTRICTED", "UB-UNIFI-PORT-EXT-UPLINK", "UB-UNIFI-PORT-EXT-MULTI-MAC", "UB-UNIFI-PORT-EXT-UNUSED-OPEN":
 		return []string{"act:port-ext:" + host + ":" + port}
 	}
 	if host == "" || f.Port <= 0 || strings.HasPrefix(strings.ToUpper(f.CheckID), "UB-UNIFI-") {

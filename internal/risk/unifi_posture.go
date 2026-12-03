@@ -294,6 +294,30 @@ func AnalyzeUniFiPosture(
 
 	// 3. Audit UniFi Site/Gateway Security Controls (SSH, UPnP, IDS/IPS, Honeypot, DoH, Teleport).
 	if s := snap.SecuritySettings; s != nil {
+		gateway := unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: gw.Name}
+		if s.PortAuthenticationEnabled() && s.Dot1XFallbackNetworkID != "" {
+			n := configuredNetwork(snap, s.Dot1XFallbackNetworkID, s.Dot1XFallbackNetworkName)
+			if networkInTier(n, trustedSet) {
+				findings = append(findings, checks.Finding{
+					CheckID: "UB-UNIFI-SWITCH-DOT1X-FALLBACK", Title: "802.1X Fallback VLAN Points to Trusted Network",
+					Category: "unifi-config", BaseSeverity: checks.SeverityHigh, EffectiveSeverity: checks.SeverityHigh, Client: gateway,
+					Evidence:    fmt.Sprintf("The 802.1X fallback network %q is trusted.", firstNonEmptyStr(n.Name, n.ID)),
+					Remediation: checks.Remediation{Summary: "Assign an isolated fallback VLAN for clients that cannot authenticate."},
+				})
+			}
+		}
+		if strings.EqualFold(s.STPVersion, "disabled") {
+			findings = append(findings, checks.Finding{
+				CheckID: "UB-UNIFI-SWITCH-STP-DISABLED", Title: "Global Switch Spanning Tree (STP) Disabled",
+				Category: "unifi-config", BaseSeverity: checks.SeverityMedium, EffectiveSeverity: checks.SeverityMedium, Client: gateway,
+				Evidence:    "Global Switch Settings disable spanning tree, leaving redundant Layer 2 paths vulnerable to loops.",
+				Remediation: checks.Remediation{Summary: "Enable RSTP or STP in Global Switch Settings."},
+			})
+		}
+		if s.DHCPSnooping != nil && !*s.DHCPSnooping {
+			notes = append(notes, PostureNote{Severity: checks.SeverityInfo, Title: "Global switch DHCP Snooping is disabled",
+				Detail: "Review DHCP snooping and trusted DHCP server ports on managed switches."})
+		}
 		if s.SSHEnabled && s.SSHPasswordAuthKnown && s.SSHPasswordAuth {
 			sev := checks.SeverityHigh
 			detail := "password authentication enabled"

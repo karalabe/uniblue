@@ -266,11 +266,33 @@ type Entity struct {
 	PoEPower string `json:"poe_power,omitempty"`
 	// NativeVLAN is the untagged native network name assigned to this port.
 	NativeVLAN string `json:"native_vlan,omitempty"`
+	// VoiceVLAN identifies the separate tagged VLAN advertised to phones.
+	VoiceVLAN string `json:"voice_vlan,omitempty"`
+	// Dot1XCtrl identifies the configured port authentication mode.
+	Dot1XCtrl string `json:"dot1x_ctrl,omitempty"`
+	// Dot1XStatus is the live authentication state.
+	Dot1XStatus string `json:"dot1x_status,omitempty"`
+	// Dot1XSiteEnabled reports that the controller confirmed site-wide authentication.
+	Dot1XSiteEnabled bool `json:"dot1x_site_enabled,omitempty"`
+	// Dot1XFallbackVLAN identifies the network assigned if authentication fails.
+	Dot1XFallbackVLAN string `json:"dot1x_fallback_vlan,omitempty"`
+	// MACRestriction reports an independent MAC allowlist on this port.
+	MACRestriction bool `json:"mac_restriction,omitempty"`
+	// Dot1XSiteDisabled reports that site settings disable the configured port mode.
+	Dot1XSiteDisabled bool `json:"dot1x_site_disabled,omitempty"`
+	// OpMode identifies the effective switch, monitor or aggregate role.
+	OpMode string `json:"op_mode,omitempty"`
+	// MirrorPortIdx identifies the source copied to this mirror port.
+	MirrorPortIdx int `json:"mirror_port_idx,omitempty"`
+	// AggregatedBy is the primary port of a secondary aggregate link.
+	AggregatedBy int `json:"aggregated_by,omitempty"`
+	// STPDisabled reports an explicit per-port spanning tree disable.
+	STPDisabled bool `json:"stp_disabled,omitempty"`
 	// TaggedPolicy summarizes tagged VLAN handling (e.g., "block_all", "all", "custom").
 	TaggedPolicy string `json:"tagged_policy,omitempty"`
 	// PortSecurityUnknown is true when the controller did not report MAC restriction state for this port.
 	PortSecurityUnknown bool `json:"port_security_unknown,omitempty"`
-	// PortSecurity reports whether manual MAC restriction or UniFi Device Lock is configured.
+	// PortSecurity reports whether MAC restriction, Device Lock or per-device 802.1X is effective.
 	PortSecurity bool `json:"port_security,omitempty"`
 	// TrustedPortMAC identifies the device bound to this port by UniFi Device Lock.
 	TrustedPortMAC string `json:"trusted_port_mac,omitempty"`
@@ -1536,6 +1558,17 @@ func BuildPresentationModel(
 				PoEEnabled:           p.PoEEnabled,
 				PoEPower:             p.PoEPower,
 				NativeVLAN:           p.NativeVLAN,
+				VoiceVLAN:            p.VoiceVLAN,
+				Dot1XCtrl:            p.Dot1XCtrl,
+				Dot1XStatus:          p.Dot1XStatus,
+				Dot1XSiteDisabled:    p.Dot1XSiteDisabled,
+				Dot1XSiteEnabled:     p.Dot1XSiteEnabled,
+				Dot1XFallbackVLAN:    p.Dot1XFallbackVLAN,
+				MACRestriction:       p.MACRestriction,
+				OpMode:               p.OpMode,
+				MirrorPortIdx:        p.MirrorPortIdx,
+				AggregatedBy:         p.AggregatedBy,
+				STPDisabled:          p.STPDisabled,
 				TaggedPolicy:         p.TaggedPolicy,
 				PortSecurity:         p.PortSecurity,
 				PortSecurityUnknown:  p.PortSecurityUnknown,
@@ -1549,7 +1582,7 @@ func BuildPresentationModel(
 			}
 
 			// Add a subtle Review reason for indoor active access ports carrying all tagged VLANs.
-			if p.Zone == "internal" && p.State == "active" && p.TaggedPolicy == "all" && len(p.Peers) > 0 {
+			if p.Zone == "internal" && !p.IsLAGMember && p.OpMode != "mirror" && p.State == "active" && p.TaggedPolicy == "all" && len(p.Peers) > 0 {
 				ent.Reasons = append(ent.Reasons, Reason{
 					ID:          "port-trunk:" + pid,
 					State:       VerdictReview,
@@ -1569,7 +1602,7 @@ func BuildPresentationModel(
 			pm.Entities[pid] = ent
 
 			// Record wall gates for indoor ports whose cable exits the secured building.
-			if !sw.ExternalDevice && (p.Zone == "external_uplink" || p.Zone == "external") {
+			if !sw.ExternalDevice && (p.Zone == "external_uplink" || p.Zone == "external" && !p.IsLAGMember) {
 				targetID := ""
 				targetName := firstStr(p.Label, p.Name)
 				if len(p.Peers) > 0 {
@@ -1585,8 +1618,12 @@ func BuildPresentationModel(
 				inlineFact := fmt.Sprintf("%s · %s", p.NativeVLAN, p.TaggedPolicy)
 				if p.TrustedPortMAC != "" {
 					inlineFact += " · UniFi device lock"
+				} else if p.Dot1XSiteEnabled && (p.Dot1XCtrl == "auto" || p.Dot1XCtrl == "mac_based") {
+					inlineFact += " · 802.1X"
 				} else if p.PortSecurity && !p.PortSecurityUnknown {
 					inlineFact += " · MAC lock"
+				} else if p.PortSecurityUnknown {
+					inlineFact += " · Verify device lock"
 				}
 				pm.WallGates = append(pm.WallGates, WallGate{
 					PortID:     pid,
@@ -1715,6 +1752,9 @@ func BuildPresentationModel(
 						if (sp.Zone != "external" && sp.Zone != "unused") || sp.State != "inactive_enabled" {
 							continue
 						}
+						if sp.Zone == "external" && (sp.IsLAGMember || sp.OpMode == "mirror") {
+							continue
+						}
 						pe := pm.Entities[portEntityID(swMAC, sp.PortIdx)]
 						if pe == nil {
 							continue
@@ -1773,21 +1813,36 @@ func BuildPresentationModel(
 					expected = "UniFi Device Lock reports trusted"
 				case "UB-UNIFI-PORT-STP-BLOCKED":
 					expected = "STP Forwarding (no L2 loop)"
+				case "UB-UNIFI-PORT-STP-DISABLED":
+					expected = "Spanning tree enabled"
+				case "UB-UNIFI-PORT-MIRROR":
+					expected = "Mirrored traffic restricted to a secured monitor"
+				case "UB-UNIFI-PORT-VOICE-VLAN":
+					expected = "Isolated voice VLAN or no voice VLAN"
+				case "UB-UNIFI-PORT-MAC-MISMATCH":
+					expected = "Connected client matches the configured MAC restriction"
 				}
 				attached := false
 				if pe, ok := pm.Entities[pid]; ok {
 					lockKind := "MAC-lock"
 					if pe.TrustedPortMAC != "" {
 						lockKind = "Device-lock"
+					} else if pe.Dot1XSiteEnabled && (pe.Dot1XCtrl == "auto" || pe.Dot1XCtrl == "mac_based") {
+						lockKind = "802.1X"
+					}
+					observed := fmt.Sprintf("VLAN=%s, Tagged=%s, %s=%s", pe.NativeVLAN, pe.TaggedPolicy, lockKind,
+						deviceLockLabel(pe.TrustedPortMAC, pe.TrustedPortStatus, pe.PortSecurity, pe.PortSecurityUnknown))
+					switch f.CheckID {
+					case "UB-UNIFI-PORT-MIRROR", "UB-UNIFI-PORT-VOICE-VLAN", "UB-UNIFI-PORT-STP-DISABLED", "UB-UNIFI-PORT-MAC-MISMATCH":
+						observed = f.Evidence
+					case "UB-UNIFI-PORT-EXT-UNRESTRICTED", "UB-UNIFI-PORT-EXT-UPLINK":
+						if pe.Dot1XFallbackVLAN != "" {
+							observed = f.Evidence
+						}
 					}
 					pe.Reasons = append(pe.Reasons, reasonFor(Reason{
-						ID:       fid,
-						State:    VerdictExposed,
-						Kind:     "policy",
-						Title:    f.Title,
-						Expected: expected,
-						Observed: fmt.Sprintf("VLAN=%s, Tagged=%s, %s=%s", pe.NativeVLAN, pe.TaggedPolicy, lockKind,
-							deviceLockLabel(pe.TrustedPortMAC, pe.TrustedPortStatus, pe.PortSecurity, pe.PortSecurityUnknown)),
+						ID: fid, State: VerdictExposed, Kind: "policy", Title: f.Title,
+						Expected: expected, Observed: observed,
 						Source: "unifi-port",
 						Port:   portIdx,
 					}))

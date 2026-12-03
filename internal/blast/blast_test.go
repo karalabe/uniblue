@@ -2749,3 +2749,122 @@ func TestDispositionTraversal(t *testing.T) {
 		t.Fatalf("unexpected projected simulation: %+v", s)
 	}
 }
+
+// TestOutdoorVoiceAndMonitorPorts keeps a phone VLAN reachable independently
+// of trunk policy and distinguishes copied frames from a routed network path.
+func TestOutdoorVoiceAndMonitorPorts(t *testing.T) {
+	const sw = "00:00:5e:00:53:01"
+	s := &unifi.Snapshot{
+		Networks:         []unifi.Network{network("guest"), network("voice"), network("office")},
+		Clients:          []unifi.Client{client("desk", "192.0.2.20", "office")},
+		FirewallPolicies: []unifi.FirewallPolicy{allow("voice", "office")},
+		Devices:          []unifi.Device{{MAC: sw, Name: "Garden", Type: "usw", Ports: []unifi.SwitchPort{{PortIdx: 2, Enabled: true, Up: true, NativeNetworkID: "guest", NativeNetworkName: "guest", Forward: "native"}}}},
+	}
+	port := &s.Devices[0].Ports[0]
+	run := func() Report {
+		ports, _, _ := risk.AnalyzeSwitchPorts(s, config.NetworkConfig{}, nil, nil)
+		return Evaluate(Input{Snapshot: s, SwitchPorts: ports})
+	}
+	if x := exposure(t, run(), Physical, "desk", "network access"); x.State != "contained" {
+		t.Fatal(x)
+	}
+	// The custom allowlist alone cannot reach the office. Its only allowed tag is guest.
+	port.TaggedVLANMgmt, port.TaggedNetworkIDs = "custom", []string{"guest"}
+	if x := exposure(t, run(), Physical, "desk", "network access"); x.State != "contained" {
+		t.Fatal(x)
+	}
+	port.VoiceNetworkID = "voice"
+	for _, mode := range []string{"block_all", "custom"} {
+		port.TaggedVLANMgmt = mode
+		r := run()
+		if x := exposure(t, r, Physical, "desk", "network access"); x.State != "no-known-path" {
+			t.Fatal(mode, x)
+		}
+		action(t, r, "act:port-tags:"+sw+":2")
+		child := unifi.Device{UplinkMAC: sw, UplinkPort: 2}
+		nets, unknown := uplinkNetworks(s, child)
+		if unknown || !slices.ContainsFunc(nets, func(n unifi.Network) bool { return n.ID == "voice" }) {
+			t.Fatal(mode, nets, unknown)
+		}
+	}
+	port.TaggedVLANMgmt, port.VoiceNetworkID = "block_all", "missing"
+	if _, unknown := uplinkNetworks(s, unifi.Device{UplinkMAC: sw, UplinkPort: 2}); !unknown {
+		t.Fatal("unresolved voice VLAN was treated as known")
+	}
+	action(t, run(), "act:verify:tagged-vlans:"+sw+":2")
+	port.OpMode, port.MirrorPortIdx = "mirror", 7
+	r := run()
+	if x := exposure(t, r, Physical, sw, "mirrored traffic on port #2"); x.State != "exposed" {
+		t.Fatal(x)
+	}
+	if a := action(t, r, "act:port-ext:"+sw+":2"); !strings.Contains(a.Reason, "passive copy of traffic from port #7") {
+		t.Fatal(a)
+	}
+	if slices.ContainsFunc(r.Exposures, func(x Exposure) bool { return x.Entry == Physical && x.Asset == "desk" && x.State != "contained" }) {
+		t.Fatal("mirror granted network access", r.Exposures)
+	}
+	port.Enabled = false
+	if slices.ContainsFunc(run().Actions, func(a Action) bool { return a.ID == "act:port-ext:"+sw+":2" }) {
+		t.Fatal("disabled mirror exposed a monitor")
+	}
+}
+
+// TestOutdoorFallbackAndLAG exercises network reachability through a fallback
+// assignment separately from removable tags, the primary link and its members.
+func TestOutdoorFallbackAndLAG(t *testing.T) {
+	const sw = "00:00:5e:00:53:01"
+	deny := allow("guest", "office")
+	deny.Action = "BLOCK"
+	s := &unifi.Snapshot{
+		FirewallPolicies: []unifi.FirewallPolicy{deny, allow("fallback", "office")},
+		Networks:         []unifi.Network{network("guest"), network("fallback"), network("office")},
+		Clients:          []unifi.Client{client("desk", "192.0.2.20", "office")},
+		SecuritySettings: &unifi.SiteSecuritySettings{Dot1XFallbackNetworkID: "fallback"},
+		Devices: []unifi.Device{{MAC: sw, Name: "Garden", Ports: []unifi.SwitchPort{{PortIdx: 2, Enabled: true, Up: true,
+			OpMode: "aggregate", NativeNetworkID: "guest", Dot1XCtrl: "auto", Forward: "native"}}}},
+	}
+	port := &s.Devices[0].Ports[0]
+	run := func(zone string) Report {
+		cfg := config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{{Device: sw, Port: 2, Zone: zone}}}
+		ports, _, _ := risk.AnalyzeSwitchPorts(s, cfg, nil, nil)
+		return Evaluate(Input{Snapshot: s, SwitchPorts: ports})
+	}
+	for _, enabled := range []*bool{nil, new(false), new(true)} {
+		s.SecuritySettings.Dot1XEnabled = enabled
+		r := run("external")
+		x := exposure(t, r, Physical, "desk", "network access")
+		active := enabled != nil && *enabled
+		a := action(t, r, "act:port-ext:"+sw+":2")
+		want := "contained"
+		if active {
+			want = "no-known-path"
+		}
+		if x.State != want || strings.Contains(a.Reason, "fallback network") != active ||
+			slices.ContainsFunc(r.Actions, func(a Action) bool { return a.ID == "act:port-tags:"+sw+":2" }) {
+			t.Fatal(active, x, a)
+		}
+	}
+	s.Visibility = &unifi.SiteVisibility{SettingsAvailable: false}
+	a := action(t, run("external"), "act:port-ext:"+sw+":2")
+	if strings.Contains(a.Reason, "Per-device") || !strings.Contains(a.Reason, "fallback network") {
+		t.Fatalf("outage changed fallback exposure or credited stale authentication: %s", a.Reason)
+	}
+	s.Visibility = nil
+	port.Dot1XCtrl = "multi_host"
+	r := run("external")
+	if x := exposure(t, r, Physical, "desk", "network access"); x.State != "no-known-path" || strings.Contains(action(t, r, "act:port-ext:"+sw+":2").Reason, "Per-device") {
+		t.Fatal("multi-host fallback", x)
+	}
+	port.IsLAGMember = true
+	r = run("external")
+	if slices.ContainsFunc(r.Actions, func(a Action) bool { return a.ID == "act:port-ext:"+sw+":2" }) {
+		t.Fatal("secondary member created an outdoor socket")
+	}
+	r = run("external_uplink")
+	action(t, r, "act:port-ext:"+sw+":2")
+	if x := exposure(t, r, Physical, "desk", "network access"); x.State != "no-known-path" {
+		t.Fatal("missing feeder fallback path", x)
+	}
+	s.SecuritySettings.Dot1XFallbackNetworkID = "missing"
+	action(t, run("external_uplink"), "act:verify:dot1x-fallback:"+sw+":2")
+}

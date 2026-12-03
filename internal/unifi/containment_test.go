@@ -232,7 +232,7 @@ func TestSwitchPortMembership(t *testing.T) {
 	ports := convertSwitchPorts(d, map[string]Network{"legacy": {ID: "canonical"}}, map[string]rawPortConf{"profile": profile}, "LAN")
 	for i, want := range []string{"unknown", "all", "custom", "unknown", "unknown", "custom", "custom"} {
 		p := ports[i]
-		if p.TaggedPolicy() != want || p.TaggedVLANUnknown != (want == "unknown") || p.PortSecurityUnknown != (i == 4) {
+		if p.TaggedPolicy() != want || p.TaggedVLANUnknown != (want == "unknown") || p.PortSecurityUnknown {
 			t.Fatalf("port %d: %+v", i+1, p)
 		}
 	}

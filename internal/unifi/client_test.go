@@ -1780,6 +1780,7 @@ func TestGlobalSwitchSnapshots(t *testing.T) {
 	serve(legacy+"rest/networkconf", `{"data":[{"_id":"old1","external_id":"net1","name":"Guest"},{"_id":"old2","external_id":"net2","name":"IoT"}]}`)
 	serve(site+"networks", `{"offset":0,"count":2,"totalCount":2,"data":[{"id":"net1","name":"Guest"},{"id":"net2","name":"IoT"}]}`)
 	serve(legacy+"rest/setting", `{"data":[{"key":"mgmt","x_ssh_enabled":true},{"key":"global_switch",
+		"dot1x_portctrl_enabled":true,"dot1x_fallback_networkconf_id":"old1","dhcp_snoop":false,"stp_version":"rstp",
 		"switch_exclusions":["excluded"," 02-00-00-00-00-A6 ","invalid"],
 		"acl_device_isolation":["old2"," old1 ","net1",""," stale "],
 		"acl_l3_isolation":[{"source_network":"old2","destination_networks":["old1"]},{"source_network":"net1","destination_networks":["old2"]},
@@ -1787,10 +1788,14 @@ func TestGlobalSwitchSnapshots(t *testing.T) {
 			{"source_network":"empty","destination_networks":[]}]}]}`)
 	serve(site+"acl-rules", `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"custom","name":"Custom","index":600000000,"enabled":true,"type":"MAC","action":"ALLOW"}]}`)
 	serve("/proxy/network/v2/api/site/default/acl-rules", `[{"_id":"custom","name":"Custom","acl_index":600000000,"enabled":true,"type":"MAC","action":"ALLOW","traffic_source":{"type":"ANY"},"traffic_destination":{"type":"ANY"}}]`)
-	var malformed atomic.Bool
+	var malformed, badAdvisory atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if malformed.Load() && r.URL.Path == legacy+"rest/setting" {
-			io.WriteString(w, `{"data":[{"key":"global_switch","switch_exclusions":42}]}`)
+			io.WriteString(w, `{"data":[{"key":"global_switch","switch_exclusions":42,"dot1x_portctrl_enabled":true}]}`)
+			return
+		}
+		if badAdvisory.Load() && r.URL.Path == legacy+"rest/setting" {
+			io.WriteString(w, `{"data":[{"key":"global_switch","acl_device_isolation":["old1"],"switch_exclusions":["excluded"],"dot1x_portctrl_enabled":"true","dot1x_fallback_networkconf_id":42,"dhcp_snoop":[],"stp_version":false}]}`)
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -1826,6 +1831,10 @@ func TestGlobalSwitchSnapshots(t *testing.T) {
 			wantNets := []string{one, two, "stale"}
 			wantL3 := []L3IsolationRule{{one, []string{two, "stale"}}, {two, []string{one}}}
 			settings := s.SecuritySettings
+			if settings == nil || !settings.PortAuthenticationEnabled() || settings.Dot1XFallbackNetworkID != one || settings.Dot1XFallbackNetworkName != "Guest" ||
+				settings.DHCPSnooping == nil || *settings.DHCPSnooping || settings.STPVersion != "rstp" {
+				t.Fatalf("switch port authentication and loop settings: %+v", settings)
+			}
 			if settings == nil || !settings.SSHEnabled || !slices.Equal(settings.DeviceIsolationNetworkIDs, wantNets) ||
 				!slices.Equal(settings.SwitchACLExclusions, []string{"02:00:00:00:00:a3", "02:00:00:00:00:a6"}) || !reflect.DeepEqual(settings.L3Isolation, wantL3) {
 				t.Fatalf("global settings: %+v", settings)
@@ -1852,13 +1861,25 @@ func TestGlobalSwitchSnapshots(t *testing.T) {
 					}
 				}
 			}
+			badAdvisory.Store(true)
+			s, err = c.FetchSnapshot(t.Context())
+			badAdvisory.Store(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.SecuritySettings == nil || s.SecuritySettings.Dot1XEnabled != nil || s.SecuritySettings.Dot1XFallbackNetworkID != "" ||
+				s.SecuritySettings.DHCPSnooping != nil || s.SecuritySettings.STPVersion != "" ||
+				s.SwitchACLCoverage.Status != "complete" || len(s.SwitchACLs) != 2 || !slices.Equal(s.SwitchACLs[1].NetworkIDs, []string{one}) ||
+				slices.Contains(s.SwitchACLs[1].DeviceMACs, "02:00:00:00:00:a3") {
+				t.Fatalf("malformed advisory affected isolation: %+v, %+v", s.SecuritySettings, s.SwitchACLs)
+			}
 			malformed.Store(true)
 			defer malformed.Store(false)
 			s, err = c.FetchSnapshot(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if s.SwitchACLCoverage.Status != "partial" || !strings.Contains(s.SwitchACLCoverage.Reason, "global_switch") ||
+			if s.SecuritySettings.Dot1XEnabled != nil || s.SwitchACLCoverage.Status != "partial" || !strings.Contains(s.SwitchACLCoverage.Reason, "global_switch") ||
 				!slices.Contains(s.Visibility.MissingFeeds, malformedGlobalSwitchFeed) || len(s.SwitchACLs) != 1 || s.SwitchACLs[0].ID != "custom" {
 				t.Fatalf("malformed settings: coverage %+v, missing %v, rules %+v", s.SwitchACLCoverage, s.Visibility.MissingFeeds, s.SwitchACLs)
 			}
@@ -2181,7 +2202,7 @@ func TestSwitchPortDeviceLock(t *testing.T) {
 		manual, unknown bool
 	}{
 		{mac, "trusted", false, false},
-		{mac, "untrusted", false, false},
+		{mac, "untrusted", false, true},
 		{"", "", false, true},
 		{"", "", false, true},
 		{"", "", true, false},
@@ -2208,5 +2229,182 @@ func TestSwitchPortInvalidDeviceLock(t *testing.T) {
 		if port.DeviceLocked() || port.TrustedPortMAC != "" || port.TrustedPortStatus != "" {
 			t.Errorf("accepted device lock for %s: %+v", mac, port)
 		}
+	}
+}
+
+// TestSwitchPortSettingsPrecedence exercises the shared wire fields in live
+// records, manual overrides and profiles, including explicit false settings.
+func TestSwitchPortSettingsPrecedence(t *testing.T) {
+	var table, override rawPort
+	var profile rawPortConf
+	for _, wire := range []struct {
+		body string
+		dst  any
+	}{
+		{`{"port_idx":1,"enable":true,"portconf_id":"p","dot1x_status":"authorized","dot1x_ctrl":"mac_based","voice_networkconf_id":"live","stp_port_mode":true,"mirror_port_idx":2,"aggregate_num_ports":2}`, &table},
+		{`{"port_idx":1,"enable":false,"dot1x_ctrl":"auto","voice_networkconf_id":"override","stp_port_mode":false,"mirror_port_idx":3,"aggregate_num_ports":3}`, &override},
+		{`{"_id":"p","dot1x_ctrl":"multi_host","voice_networkconf_id":"profile","stp_port_mode":true,"mirror_port_idx":4,"aggregate_num_ports":4}`, &profile},
+	} {
+		if err := json.Unmarshal([]byte(wire.body), wire.dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	networks := map[string]Network{"live": {ID: "v2", Name: "Phones"}, "override": {ID: "v3", Name: "VoIP"}, "profile": {ID: "v4", Name: "Voice"}}
+	type settings struct {
+		mode, voiceID, voiceName string
+		stp                      *bool
+		source, count            int
+	}
+	live := settings{"mac_based", "v2", "Phones", new(true), 2, 2}
+	manual := settings{"auto", "v3", "VoIP", new(false), 3, 3}
+	inherited := settings{"multi_host", "v4", "Voice", new(true), 4, 4}
+	for _, tc := range []struct {
+		name, pref string
+		base, ov   rawPort
+		profile    rawPortConf
+		want       settings
+		enabled    bool
+	}{
+		{"table only", "manual", table, rawPort{}, profile, live, true},
+		{"manual override", "manual", table, override, profile, manual, false},
+		{"implicit override", "", table, override, profile, manual, false},
+		{"explicit profile", "auto", table, override, profile, inherited, false},
+		{"implicit profile defaults", "", rawPort{PortIdx: 1, PortConfID: "p", Dot1XStatus: "authorized"}, rawPort{}, profile, inherited, true},
+		{"profile clears stale values", "auto", table, override, rawPortConf{}, settings{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.base.SettingPreference = tc.pref
+			device := rawDevice{PortTable: []rawPort{tc.base}, PortOverrides: []rawPort{tc.ov}}
+			p := convertSwitchPorts(device, networks, map[string]rawPortConf{"p": tc.profile}, "")[0]
+			got := settings{p.Dot1XCtrl, p.VoiceNetworkID, p.VoiceNetworkName, p.STPPortMode, p.MirrorPortIdx, p.AggregateNumPorts}
+			if !reflect.DeepEqual(got, tc.want) || p.Enabled != tc.enabled || p.Dot1XStatus != "authorized" || p.IsAggregated() != (tc.want.count > 1) {
+				t.Fatalf("effective port: %+v", p)
+			}
+		})
+	}
+}
+
+// TestSwitchPortWANAndLAG verifies physical WAN identity even on a down link
+// and accepts both forms of aggregated_by within the same inventory response.
+func TestSwitchPortWANAndLAG(t *testing.T) {
+	var d rawDevice
+	if err := json.Unmarshal([]byte(`{
+		"wan1":{"port_idx":2,"name":"Fiber","ip":"192.0.2.1","ifname":"eth1","up":true},
+		"wan2":{"port_idx":3,"name":"Backup","ifname":"eth2","up":false},
+		"port_table":[{"port_idx":1,"network_name":" wAn1 ","aggregated_by":false},
+			{"port_idx":2,"network_name":"Fiber"},{"port_idx":3,"network_name":"Backup"},
+			{"port_idx":4,"native_networkconf_id":"net1"},{"port_idx":5,"native_networkconf_id":"net2"},
+			{"port_idx":6,"op_mode":"aggregate"},{"port_idx":7,"aggregated_by":6},{"port_idx":8,"aggregated_by":true},
+			{"port_idx":9,"op_mode":"Mirror","enable":false},{"port_idx":10,"aggregated_by":0},{"port_idx":11,"op_mode":"switch","aggregate_num_ports":3},
+			{"port_idx":12,"aggregated_by":"6"},{"port_idx":13,"aggregated_by":"13"}],
+		"port_overrides":[{"port_idx":9,"enable":true}]}`), &d); err != nil {
+		t.Fatal(err)
+	}
+	if d.WAN1.PortIdx != 2 || d.WAN2.PortIdx != 3 {
+		t.Fatalf("WAN descriptors: %+v %+v", d.WAN1, d.WAN2)
+	}
+	ports := convertSwitchPorts(d, map[string]Network{"net1": {Name: "Primary ISP", Purpose: "wan"}, "net2": {Name: "Standby ISP", Purpose: "wan2"}}, nil, "LAN")
+	for i, p := range ports {
+		if p.IsWAN != (i < 5) || p.IsAggregated() != (i >= 5 && i <= 7 || i == 11) || p.IsLAGMember != (i == 6 || i == 7 || i == 11) || p.IsMirror() != (i == 8) || !p.Enabled {
+			t.Errorf("unexpected port roles: %+v", p)
+		}
+		wantPrimary := 0
+		if i == 6 || i == 11 {
+			wantPrimary = 6
+		}
+		if p.AggregatedBy != wantPrimary {
+			t.Errorf("port #%d primary = %d", p.PortIdx, p.AggregatedBy)
+		}
+	}
+	d.PortTable[1].NativeNetworkConfID = "office"
+	d.PortTable[2].NetworkName = " LaN2 "
+	ports = convertSwitchPorts(d, map[string]Network{"office": {ID: "office", Name: "Office", Purpose: "corporate"}}, nil, "LAN")
+	if ports[1].IsWAN || ports[2].IsWAN || ports[1].NativeNetworkName != "Office" || ports[2].NativeNetworkName != "LAN" {
+		t.Fatalf("reassigned WAN ports: %+v", ports[1:3])
+	}
+}
+
+// TestPortOverridesDuringProfileOutage preserves an explicit unlock and
+// administrative disable even when the previous profile still allowed the port.
+func TestPortOverridesDuringProfileOutage(t *testing.T) {
+	d := rawDevice{PortTable: []rawPort{{PortIdx: 1, PortConfID: "profile", SettingPreference: "auto"}},
+		PortOverrides: []rawPort{{PortIdx: 1, Enable: new(true), TrustedPortMAC: new("00:00:5e:00:53:01")}}}
+	old := convertSwitchPorts(d, nil, map[string]rawPortConf{"profile": {Dot1XCtrl: "mac_based"}}, "")[0]
+	d.PortOverrides[0] = rawPort{PortIdx: 1, Enable: new(false), TrustedPortMAC: new("")}
+	next := convertSwitchPorts(d, nil, nil, "")[0]
+	next.RestorePortProfile(old)
+	if next.Enabled || next.TrustedPortMAC != "" || next.TrustedPortStatus != "" || next.Dot1XCtrl != "mac_based" {
+		t.Fatalf("profile restoration lost a direct override: %+v", next)
+	}
+}
+
+// TestPortProfileRoles keeps direct monitor and aggregate roles through profile
+// refreshes and refuses stale authentication settings when the profile is absent.
+func TestPortProfileRoles(t *testing.T) {
+	profiles := map[string]rawPortConf{"p": {OpMode: "switch", Dot1XCtrl: "mac_based", VoiceNetworkConfID: "old", PoEMode: "auto", STPPortMode: new(true), Isolation: new(true), PortSecurityEnabled: new(true)}}
+	for _, mode := range []string{"mirror", "aggregate"} {
+		d := rawDevice{PortTable: []rawPort{{PortIdx: 1, PortConfID: "p", SettingPreference: "auto", OpMode: mode, MirrorPortIdx: 7, AggregateNumPorts: 2, Dot1XCtrl: "auto", TrustedPortMAC: new("00:00:5e:00:53:01")}}}
+		old := convertSwitchPorts(d, nil, profiles, "")[0]
+		if old.OpMode != mode || old.MirrorPortIdx != 7 || old.AggregateNumPorts != 2 || !old.ProfileAuto || old.Dot1XCtrl != "mac_based" {
+			t.Fatal(old)
+		}
+		// A normalized snapshot can report a role change without the raw profile records.
+		current := SwitchPort{PortIdx: 1, PortConfID: "p", ProfileManaged: true, ProfileAuto: true, OpMode: "switch"}
+		current.RestorePortProfile(old)
+		if current.OpMode != "switch" || current.MirrorPortIdx != 0 || current.AggregateNumPorts != 0 {
+			t.Fatalf("restored stale %s role on a switch port: %+v", mode, current)
+		}
+		d.PortTable[0].TrustedPortMAC = nil
+		missing := convertSwitchPorts(d, nil, nil, "")[0]
+		missing.RestorePortProfile(missing)
+		if missing.Dot1XCtrl != "" || !missing.PortSecurityUnknown || missing.DeviceLocked() {
+			t.Fatalf("credited an unavailable profile: %+v", missing)
+		}
+		d.PortTable[0] = rawPort{PortIdx: 1, PortConfID: "p", OpMode: "mirror", Dot1XCtrl: "force_authorized",
+			VoiceNetworkConfID: "new", MirrorPortIdx: 4, STPPortMode: new(false), PortSecurityEnabled: new(false), Isolation: new(false)}
+		next := convertSwitchPorts(d, nil, nil, "")[0]
+		next.RestorePortProfile(old)
+		if next.ProfileAuto || next.OpMode != "mirror" || next.MirrorPortIdx != 4 || next.Dot1XCtrl != "force_authorized" ||
+			next.PoEMode != "auto" || next.VoiceNetworkID != "new" || next.VoiceNetworkName != "" || *next.STPPortMode || next.PortSecurityEnabled ||
+			next.Isolation || next.TrustedPortMAC != "" || next.TrustedPortStatus != "" {
+			t.Fatalf("overwrote a direct change during profile outage: %+v", next)
+		}
+	}
+}
+
+// TestGlobalSwitchAdvisoryPresence preserves explicit false and valid siblings
+// when another optional setting is malformed or absent.
+func TestGlobalSwitchAdvisoryPresence(t *testing.T) {
+	for _, enabled := range []any{nil, false, true, "true"} {
+		row := map[string]any{"key": "global_switch", "stp_version": "rstp", "dhcp_snoop": true, "dot1x_fallback_networkconf_id": 3}
+		if enabled != nil {
+			row["dot1x_portctrl_enabled"] = enabled
+		}
+		gs, err := readGlobalSwitch([]map[string]any{row})
+		on, known := enabled.(bool)
+		if err != nil || (gs.Dot1XEnabled != nil) != known || known && *gs.Dot1XEnabled != on ||
+			gs.DHCPSnooping == nil || !*gs.DHCPSnooping || gs.STPVersion != "rstp" || gs.Dot1XFallbackNetworkID != "" {
+			t.Fatalf("enablement %v: %+v, %v", enabled, gs, err)
+		}
+	}
+}
+
+// TestRemovedOverridesDuringProfileOutage compares successive cached refreshes
+// with a fresh profile after the switch stops reporting direct restrictions.
+func TestRemovedOverridesDuringProfileOutage(t *testing.T) {
+	profiles := map[string]rawPortConf{"p": {Forward: "native", OpMode: "switch", PoEMode: "auto"}}
+	d := rawDevice{PortTable: []rawPort{{PortIdx: 1, PortConfID: "p", Dot1XCtrl: "mac_based", OpMode: "mirror",
+		MirrorPortIdx: 7, VoiceNetworkConfID: "phones", PortSecurityEnabled: new(true), Isolation: new(true)}}}
+	old := convertSwitchPorts(d, nil, profiles, "LAN")[0]
+	for _, pref := range []string{"", "auto"} {
+		d.PortTable[0] = rawPort{PortIdx: 1, PortConfID: "p", SettingPreference: pref, OpMode: "aggregate", AggregateNumPorts: 2}
+		want := convertSwitchPorts(d, nil, profiles, "LAN")[0]
+		got := convertSwitchPorts(d, nil, nil, "LAN")[0]
+		got.RestorePortProfile(old)
+		got.RestorePortProfile(old)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("preference %q: restored %+v, fresh %+v", pref, got, want)
+		}
+		old = got
 	}
 }

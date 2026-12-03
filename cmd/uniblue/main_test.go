@@ -1158,7 +1158,7 @@ func TestWatchSessionRiskOverrides(t *testing.T) {
 // TestWatchGlobalSwitchACLRefresh applies carried settings to the current
 // switch inventory after a settings outage, even as the custom table changes.
 func TestWatchGlobalSwitchACLRefresh(t *testing.T) {
-	prev := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{"office"}}}
+	prev := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{Dot1XEnabled: new(true), DeviceIsolationNetworkIDs: []string{"office"}}}
 	next := &unifi.Snapshot{
 		Visibility:        &unifi.SiteVisibility{SwitchACLsAvailable: true},
 		Devices:           []unifi.Device{{MAC: "02:00:00:00:00:a1", SupportsGlobalACLs: new(true)}},
@@ -1169,14 +1169,17 @@ func TestWatchGlobalSwitchACLRefresh(t *testing.T) {
 		!unifi.IsGlobalSwitchACL(next.SwitchACLs[1]) || next.SwitchACLs[1].Index != 21 {
 		t.Fatalf("missing built-in after watch refresh: %+v", next.SwitchACLs)
 	}
+	if !next.SecuritySettings.PortAuthenticationEnabled() {
+		t.Fatal("watch lost last-known site 802.1X enablement")
+	}
 }
 
 // TestWatchDeviceLock checks that a profile outage cannot restore a removed binding.
 func TestWatchDeviceLock(t *testing.T) {
 	prev := &unifi.Snapshot{Devices: []unifi.Device{{MAC: "00:00:5e:00:53:01", Ports: []unifi.SwitchPort{{
-		PortIdx: 1, ProfileManaged: true, TrustedPortMAC: "00:00:5e:00:53:ab", TrustedPortStatus: "untrusted",
+		PortIdx: 1, ProfileManaged: true, PortConfID: "profile", TrustedPortMAC: "00:00:5e:00:53:ab", TrustedPortStatus: "untrusted",
 	}}}}}
-	next := &unifi.Snapshot{Devices: []unifi.Device{{MAC: prev.Devices[0].MAC, Ports: []unifi.SwitchPort{{PortIdx: 1, ProfileManaged: true}}}}, Visibility: &unifi.SiteVisibility{}}
+	next := &unifi.Snapshot{Devices: []unifi.Device{{MAC: prev.Devices[0].MAC, Ports: []unifi.SwitchPort{{PortIdx: 1, ProfileManaged: true, PortConfID: "profile"}}}}, Visibility: &unifi.SiteVisibility{}}
 	changed := preserveUnavailableWatchTelemetry(prev, next)
 	if port := next.Devices[0].Ports[0]; changed || port.DeviceLocked() || port.TrustedPortStatus != "" {
 		t.Fatalf("watch restored device-lock telemetry during a profile outage: %+v", port)
@@ -1192,6 +1195,8 @@ func TestPortsDeviceLockColumn(t *testing.T) {
 		{PortIdx: 3, PortSecurityUnknown: true},
 		{PortIdx: 4, PortSecurity: true},
 		{PortIdx: 5},
+		{PortIdx: 6, PortSecurity: true, Dot1XCtrl: "mac_based", Dot1XSiteEnabled: true},
+		{PortIdx: 7, Dot1XCtrl: "auto", PortSecurityUnknown: true},
 	}
 	var out bytes.Buffer
 	printSwitchPorts(&out, "test", []risk.SwitchDeviceView{{Ports: ports}}, nil)
@@ -1205,7 +1210,7 @@ func TestPortsDeviceLockColumn(t *testing.T) {
 			locks = append(locks, fields[3])
 		}
 	}
-	if !slices.Equal(locks, []string{"UNIFI", "UNIFI!", "unknown", "MAC", "off"}) {
+	if !slices.Equal(locks, []string{"UNIFI", "UNIFI!", "unknown", "MAC", "off", "802.1X", "unknown"}) {
 		t.Fatal(out.String())
 	}
 }

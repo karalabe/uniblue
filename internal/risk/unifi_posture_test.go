@@ -282,3 +282,30 @@ func TestEvilTwinClonedAndNearClonedBSSIDsDetected(t *testing.T) {
 		t.Fatal("expected near-clone not in authoritative known VAP list never to be suppressed")
 	}
 }
+
+// TestGlobalSwitchPortPosture separates explicit disables from omitted switch settings.
+func TestGlobalSwitchPortPosture(t *testing.T) {
+	for _, tc := range []struct {
+		settings            unifi.SiteSecuritySettings
+		fallback, stp, dhcp bool
+	}{
+		{unifi.SiteSecuritySettings{Dot1XEnabled: new(true), Dot1XFallbackNetworkID: "v", STPVersion: "DISABLED", DHCPSnooping: new(false)}, true, true, true},
+		{unifi.SiteSecuritySettings{Dot1XFallbackNetworkID: "v", STPVersion: "rstp", DHCPSnooping: new(true)}, false, false, false},
+		{unifi.SiteSecuritySettings{Dot1XEnabled: new(true), Dot1XFallbackNetworkID: "guest", STPVersion: "stp"}, false, false, false},
+		{unifi.SiteSecuritySettings{Dot1XEnabled: new(true)}, false, false, false},
+	} {
+		s := &unifi.Snapshot{Networks: []unifi.Network{{ID: "v", Name: "Office"}}, SecuritySettings: &tc.settings}
+		_, fs, ns := AnalyzeUniFiPosture(s, map[string]struct{}{"office": {}}, nil)
+		if slices.ContainsFunc(fs, func(f checks.Finding) bool {
+			return f.CheckID == "UB-UNIFI-SWITCH-DOT1X-FALLBACK" && f.EffectiveSeverity == checks.SeverityHigh && strings.Contains(f.Evidence, "Office")
+		}) != tc.fallback ||
+			slices.ContainsFunc(fs, func(f checks.Finding) bool {
+				return f.CheckID == "UB-UNIFI-SWITCH-STP-DISABLED" && f.EffectiveSeverity == checks.SeverityMedium
+			}) != tc.stp ||
+			slices.ContainsFunc(ns, func(n PostureNote) bool {
+				return n.Title == "Global switch DHCP Snooping is disabled" && n.Severity == checks.SeverityInfo
+			}) != tc.dhcp {
+			t.Errorf("settings %+v: findings %+v, notes %+v", tc.settings, fs, ns)
+		}
+	}
+}

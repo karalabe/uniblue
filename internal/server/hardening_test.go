@@ -324,6 +324,7 @@ func TestPreserveUnavailableTelemetryProfileManagedVsManualPort(t *testing.T) {
 					NativeNetworkName:   "Cameras",
 					PortConfID:          "prof-ext-cam",
 					ProfileManaged:      true,
+					ProfileAuto:         true,
 					PortSecurityEnabled: true,
 					PortSecurityMACs:    []string{"aa:bb:cc:dd:ee:01"},
 				},
@@ -353,6 +354,7 @@ func TestPreserveUnavailableTelemetryProfileManagedVsManualPort(t *testing.T) {
 					NativeNetworkName:   "Default",
 					PortConfID:          "prof-ext-cam",
 					ProfileManaged:      true,
+					ProfileAuto:         true,
 					PortSecurityEnabled: false,
 				},
 				{
@@ -553,6 +555,50 @@ func TestTemporaryFeedDenialDoesNotEmitPolicyChanged(t *testing.T) {
 	for _, ev := range e.events {
 		if ev.Type == "policy_changed" {
 			t.Fatalf("unexpected policy_changed event across temporary feed outage: %+v", ev)
+		}
+	}
+}
+
+// TestProfileOutagePortControls checks restoration without sharing VLAN and MAC
+// lists across snapshots or replacing runtime link and authentication telemetry.
+func TestProfileOutagePortControls(t *testing.T) {
+	snapshot := func(p unifi.SwitchPort, available bool) *unifi.Snapshot {
+		return &unifi.Snapshot{Visibility: &unifi.SiteVisibility{PortProfilesAvailable: available}, Devices: []unifi.Device{{MAC: "00:00:5e:00:53:01", Ports: []unifi.SwitchPort{p}}}}
+	}
+	old := unifi.SwitchPort{PortIdx: 1, PortConfID: "profile", ProfileManaged: true, Isolation: true, IsolationUnknown: true,
+		TaggedVLANUnknown: true, TaggedNetworkIDs: []string{"inside"}, ExcludedNetworkIDs: []string{"outside"},
+		PortSecurityUnknown: true, PortSecurityMACs: []string{"00:00:5e:00:53:05"}, TrustedPortMAC: "00:00:5e:00:53:02", TrustedPortStatus: "trusted",
+		Dot1XCtrl: "mac_based", Dot1XStatus: "unauthorized", VoiceNetworkID: "v", VoiceNetworkName: "Phones",
+		STPPortMode: new(false), MirrorPortIdx: 5, AggregateNumPorts: 2}
+	prev := snapshot(old, true)
+	p := unifi.SwitchPort{PortIdx: 1, PortConfID: "profile", ProfileManaged: true, ProfileAuto: true, Up: true, Speed: 1000, Dot1XStatus: "authorized", IsLAGMember: true, AggregatedBy: 8}
+	next := snapshot(p, false)
+	preserveUnavailableTelemetry(prev, next)
+	got := next.Devices[0].Ports[0]
+	if !got.Isolation || !got.IsolationUnknown || !got.TaggedVLANUnknown || !got.PortSecurityUnknown || got.TrustedPortMAC != "" || got.TrustedPortStatus != "" ||
+		got.Dot1XCtrl != old.Dot1XCtrl || got.VoiceNetworkID != old.VoiceNetworkID || got.VoiceNetworkName != old.VoiceNetworkName ||
+		got.STPPortMode == nil || *got.STPPortMode || got.MirrorPortIdx != 5 || got.AggregateNumPorts != 2 ||
+		!got.Up || got.Speed != 1000 || got.Dot1XStatus != "authorized" || !got.IsLAGMember || got.AggregatedBy != 8 {
+		t.Fatalf("restored port: %+v", got)
+	}
+	for i, pair := range [][2][]string{{got.TaggedNetworkIDs, old.TaggedNetworkIDs}, {got.ExcludedNetworkIDs, old.ExcludedNetworkIDs}, {got.PortSecurityMACs, old.PortSecurityMACs}} {
+		if len(pair[0]) != 1 || pair[0][0] != pair[1][0] {
+			t.Fatalf("list %d not restored: %v", i, pair)
+		}
+		pair[0][0] = "changed"
+		if pair[1][0] == "changed" {
+			t.Fatalf("list %d shared between snapshots", i)
+		}
+	}
+	for _, tc := range []struct {
+		profile   string
+		available bool
+	}{{"different", false}, {"profile", true}} {
+		p.PortConfID = tc.profile
+		n := snapshot(p, tc.available)
+		preserveUnavailableTelemetry(prev, n)
+		if n.Devices[0].Ports[0].VoiceNetworkID != "" {
+			t.Error("restored stale profile", tc)
 		}
 	}
 }

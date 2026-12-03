@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"syscall"
@@ -819,43 +820,9 @@ func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) bool 
 				p := &nextSnap.Devices[di].Ports[pi]
 				if old, ok := prevPorts[fmt.Sprintf("%s|%d", dmac, p.PortIdx)]; ok {
 					if p.ProfileManaged {
-						if p.Enabled != old.Enabled {
-							p.Enabled = old.Enabled
-							changed = true
-						}
-						if p.OpMode != old.OpMode {
-							p.OpMode = old.OpMode
-							changed = true
-						}
-						if p.Forward != old.Forward {
-							p.Forward = old.Forward
-							changed = true
-						}
-						if p.TaggedVLANMgmt != old.TaggedVLANMgmt {
-							p.TaggedVLANMgmt = old.TaggedVLANMgmt
-							changed = true
-						}
-						if p.NativeNetworkName != old.NativeNetworkName || p.NativeNetworkID != old.NativeNetworkID {
-							p.NativeNetworkName = old.NativeNetworkName
-							p.NativeNetworkID = old.NativeNetworkID
-							changed = true
-						}
-						if p.PoEMode != old.PoEMode {
-							p.PoEMode = old.PoEMode
-							changed = true
-						}
-						if p.PortSecurityEnabled != old.PortSecurityEnabled {
-							p.PortSecurityEnabled = old.PortSecurityEnabled
-							changed = true
-						}
-						if len(p.PortSecurityMACs) == 0 && len(old.PortSecurityMACs) > 0 {
-							p.PortSecurityMACs = append([]string(nil), old.PortSecurityMACs...)
-							changed = true
-						}
-
-						if p.PortConfID == "" && old.PortConfID != "" {
-							p.PortConfID = old.PortConfID
-						}
+						before := *p
+						p.RestorePortProfile(old)
+						changed = changed || !reflect.DeepEqual(before, *p)
 						continue
 					}
 					if p.OpMode == "" && old.OpMode != "" {
@@ -2959,6 +2926,8 @@ func printSwitchPorts(w io.Writer, site string, switches []risk.SwitchDeviceView
 				if p.TrustedPortStatus != "" && p.TrustedPortStatus != "trusted" {
 					deviceLock = "UNIFI!"
 				}
+			case p.Dot1XSiteEnabled && p.PortSecurity && !p.MACRestriction && (p.Dot1XCtrl == "auto" || p.Dot1XCtrl == "mac_based"):
+				deviceLock = "802.1X"
 			case p.PortSecurityUnknown:
 				deviceLock = "unknown"
 			case p.PortSecurity:

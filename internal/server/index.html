@@ -2296,6 +2296,36 @@ function humanReason(r, ent) {
       why: "Devices on this network can query device details and initiate Cast sessions over port 8008.",
       fix: r.remediation || "Place streaming media devices on an isolated Smart Home / Media network."
     },
+    "UB-UNIFI-PORT-MIRROR": {
+      title: "This socket receives a copy of other traffic",
+      why: "A device plugged into this monitor port can listen to traffic from the mirrored connection.",
+      fix: r.remediation || "Disable port mirroring or secure the monitoring device and its cable."
+    },
+    "UB-UNIFI-PORT-VOICE-VLAN": {
+      title: "This socket also carries a trusted voice network",
+      why: "The voice VLAN gives a connected device another path into a trusted network, even when the ordinary tagged VLAN list is restricted.",
+      fix: r.remediation || "Remove the voice VLAN from this port or assign an isolated voice network."
+    },
+    "UB-UNIFI-PORT-STP-DISABLED": {
+      title: "Loop protection is off on this socket",
+      why: "An extra cable connecting two switches can create a loop and interrupt service when spanning tree is off.",
+      fix: r.remediation || "Enable spanning tree on this port in UniFi Port Manager."
+    },
+    "UB-UNIFI-SWITCH-DOT1X-FALLBACK": {
+      title: "Devices that fail authentication can join a trusted network",
+      why: "The switch assigns unauthenticated devices to the site's fallback VLAN, which has access to trusted devices.",
+      fix: r.remediation || "Choose an isolated fallback VLAN in Global Switch Settings."
+    },
+    "UB-UNIFI-SWITCH-STP-DISABLED": {
+      title: "Loop protection is off across the site's switches",
+      why: "Redundant switch connections can circulate traffic until the network stops responding.",
+      fix: r.remediation || "Enable RSTP or STP in Global Switch Settings."
+    },
+    "UB-UNIFI-PORT-MAC-MISMATCH": {
+      title: "The connected device differs from the port's MAC restriction",
+      why: "The device observed on this cable has a different hardware address from the one configured for the port.",
+      fix: r.remediation || "Verify the device on the cable and its allowed address in UniFi Port Manager."
+    },
     "UB-UNIFI-PORT-EXT-UPLINK": {
       title: "Outdoor equipment can reach home networks",
       why: ent?.port_security
@@ -4894,7 +4924,8 @@ function overrideStatusText(ov) {
 }
 
 function isIndividualOverrideActionID(id) {
-  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags):.+/.test(id);
+  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags|port-stp|port-mac):.+/.test(id)
+    || id === "act:switch-config:dot1x-fallback" || id === "act:switch-config:stp";
 }
 
 function enrichFirewallCandidate(vm, candidate) {
@@ -5965,18 +5996,38 @@ function renderDrawer() {
     <div class="tech-body">
       <div class="kv-grid">`;
   if (ent.kind === "port") {
-    const deviceLock = ent.trusted_port_mac
-      ? `UniFi Device Lock (${ent.trusted_port_mac}${ent.trusted_port_status ? " · " + ent.trusted_port_status : ""})`
-      : ent.port_security_unknown ? "Unknown" : ent.port_security ? "MAC Restriction" : "Off";
+    const locks = [];
+    if (ent.trusted_port_mac) {
+      locks.push(`UniFi Device Lock (${ent.trusted_port_mac}${ent.trusted_port_status ? " · " + ent.trusted_port_status : ""})`);
+    }
+    if (ent.mac_restriction || (!ent.dot1x_ctrl && !ent.trusted_port_mac && ent.port_security && !ent.port_security_unknown)) {
+      locks.push("MAC Restriction");
+    }
+    const authMode = {auto: "auto", mac_based: "mac-based", multi_host: "multi-host - weak"}[ent.dot1x_ctrl];
+    if (authMode) {
+      const status = ent.dot1x_site_disabled ? " - disabled at site" : ent.dot1x_site_enabled ? "" : " - site setting unknown";
+      locks.push(`802.1X (${authMode})` + status);
+    }
+    const deviceLock = locks.join(" · ") || (ent.port_security_unknown ? "Unknown" : "Off");
+    let portMode = "";
+    if (ent.op_mode === "mirror") {
+      portMode = ent.mirror_port_idx > 0 ? `Mirror (from port #${ent.mirror_port_idx})` : "Mirror";
+    } else if (ent.op_mode === "aggregate" || ent.aggregated_by) {
+      portMode = "Link Aggregation" + (ent.aggregated_by ? ` (primary port #${ent.aggregated_by})` : "");
+    }
     const macCountLabel = !ent.mac_table_count && ent.peer_ids?.length ? "MAC count unavailable"
       : (ent.mac_table_count || 0) + (ent.mac_table_count === 1 ? " MAC" : " MACs");
     b += `<div class="kv"><div class="k">Link State</div><div class="v">${esc(ent.port_state)} ${fmtSpeed(ent.speed)}</div></div>
       <div class="kv"><div class="k">Native VLAN</div><div class="v">${esc(ent.native_vlan || "-")}</div></div>
+      ${ent.voice_vlan ? `<div class="kv"><div class="k">Voice VLAN</div><div class="v">${esc(ent.voice_vlan)}</div></div>` : ""}
+      ${portMode ? `<div class="kv"><div class="k">Port Mode</div><div class="v">${esc(portMode)}</div></div>` : ""}
       <div class="kv"><div class="k">Tagged VLANs</div><div class="v mono">${esc(ent.tagged_policy || "-")}</div></div>
       <div class="kv"><div class="k">Device Lock</div><div class="v">${esc(deviceLock)} (${macCountLabel})</div></div>
+      ${ent.dot1x_fallback_vlan ? `<div class="kv"><div class="k">802.1X Fallback VLAN</div><div class="v">${esc(ent.dot1x_fallback_vlan)}</div></div>` : ""}
+      ${ent.dot1x_status ? `<div class="kv"><div class="k">802.1X Status</div><div class="v">${esc(ent.dot1x_status)}</div></div>` : ""}
       <div class="kv"><div class="k">Port Isolation</div><div class="v">${ent.port_isolation_unknown ? "Unknown" : (ent.port_isolation ? "Enabled" : "Off")}</div></div>
       <div class="kv"><div class="k">PoE Power</div><div class="v mono">${ent.poe_enabled ? "⚡ " + esc(ent.poe_power || "ON") + "W" : "Off"}</div></div>
-      <div class="kv"><div class="k">STP State</div><div class="v mono">${esc(ent.stp_state || "-")}</div></div>`;
+      <div class="kv"><div class="k">STP State</div><div class="v mono">${ent.stp_disabled ? "Disabled on port" : esc(ent.stp_state || "-")}</div></div>`;
   } else {
     b += `<div class="kv"><div class="k">IP Address</div><div class="v mono">${esc(ent.ip || "-")}</div></div>
       <div class="kv"><div class="k">MAC Address</div><div class="v mono">${esc(ent.mac || "-")}</div></div>

@@ -9,6 +9,7 @@ package server
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -587,11 +588,18 @@ func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 	}
 	// The controller collector sorts network IDs, excluded MACs, and both
 	// sides of the directed L3 rules before publishing the settings.
-	return fmt.Sprintf("sec:%v|%v|%d|%v|%v|%s|%v|%s|%v|%q|%q|%q",
+	optionalBool := func(v *bool) string {
+		if v == nil {
+			return "unknown"
+		}
+		return strconv.FormatBool(*v)
+	}
+	return fmt.Sprintf("sec:%v|%v|%d|%v|%v|%s|%v|%s|%v|%q|%q|%q|%s|%q|%s|%q",
 		s.SSHEnabled, s.SSHPasswordAuth, s.SSHKeyCount,
 		s.UPnPEnabled, s.UPnPNATPMPEnabled, s.IPSMode,
 		s.HoneypotEnabled, s.DoHState, s.TeleportEnabled,
-		s.DeviceIsolationNetworkIDs, s.SwitchACLExclusions, s.L3Isolation)
+		s.DeviceIsolationNetworkIDs, s.SwitchACLExclusions, s.L3Isolation,
+		optionalBool(s.Dot1XEnabled), s.Dot1XFallbackNetworkID, optionalBool(s.DHCPSnooping), s.STPVersion)
 }
 
 // wlansOnlySignature computes a sorted, deterministic digest string over the

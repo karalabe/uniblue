@@ -707,7 +707,7 @@ func (b *builder) simNodes() []SimNode {
 	for _, sw := range b.SwitchPorts {
 		ports := map[int]bool{}
 		for _, p := range sw.Ports {
-			ports[p.PortIdx] = (p.Zone == "external" || p.Zone == "external_uplink") && p.State != "disabled"
+			ports[p.PortIdx] = outdoorSocket(p)
 		}
 		outdoor[canonicalMAC(sw.MAC)] = ports
 	}

@@ -297,6 +297,14 @@ const malformedGlobalSwitchFeed = "global-switch-settings (could not decode glob
 
 // rawGlobalSwitch retains the controller references until site inventory is available.
 type rawGlobalSwitch struct {
+	// Dot1XEnabled controls whether per-port authentication modes take effect.
+	Dot1XEnabled *bool `json:"-"`
+	// Dot1XFallbackNetworkID references the fallback VLAN in the controller inventory.
+	Dot1XFallbackNetworkID string `json:"-"`
+	// DHCPSnooping is absent when the controller omits the switch setting.
+	DHCPSnooping *bool `json:"-"`
+	// STPVersion selects the site-wide spanning tree protocol.
+	STPVersion string `json:"-"`
 	// SwitchExclusions identifies devices exempt from global switch settings.
 	SwitchExclusions []string `json:"switch_exclusions"`
 	// DeviceIsolation lists legacy network IDs with peer isolation enabled.
@@ -310,8 +318,8 @@ type rawGlobalSwitch struct {
 	} `json:"acl_l3_isolation"`
 }
 
-// readGlobalSwitch decodes the whole setting together so an unreadable
-// exclusion list cannot accidentally extend isolation to an excluded switch.
+// readGlobalSwitch decodes the ACL fields together because an unreadable exclusion
+// can change the scope of every ACL. Each advisory setting is optional and independent.
 func readGlobalSwitch(rows []map[string]any) (*rawGlobalSwitch, error) {
 	for _, row := range rows {
 		if row["key"] == "global_switch" {
@@ -323,6 +331,14 @@ func readGlobalSwitch(rows []map[string]any) (*rawGlobalSwitch, error) {
 			if err := json.Unmarshal(raw, &gs); err != nil {
 				return nil, err
 			}
+			if enabled, ok := row["dot1x_portctrl_enabled"].(bool); ok {
+				gs.Dot1XEnabled = &enabled
+			}
+			gs.Dot1XFallbackNetworkID, _ = row["dot1x_fallback_networkconf_id"].(string)
+			if snoop, ok := row["dhcp_snoop"].(bool); ok {
+				gs.DHCPSnooping = &snoop
+			}
+			gs.STPVersion, _ = row["stp_version"].(string)
 			return &gs, nil
 		}
 	}

@@ -850,6 +850,8 @@ func ValidRiskActionID(id string) bool {
 		return false
 	}
 	switch kind {
+	case "switch-config":
+		return target == "dot1x-fallback" || target == "stp"
 	case "wan-pf", "gateway-local", "gateway-routed":
 		// Controller rules may be identified by ID or display name.
 		return target[len(target)-1] != ':' && !strings.Contains(target, "*")
@@ -870,7 +872,7 @@ func ValidRiskActionID(id string) bool {
 			}
 		}
 		return route != ""
-	case "check", "check-service", "service", "wan-service", "patch", "patch-product", "port-ext", "port-tags":
+	case "check", "check-service", "service", "wan-service", "patch", "patch-product", "port-ext", "port-tags", "port-stp", "port-mac":
 		// Compound targets can contain colons in MACs and IPv6 addresses.
 		return target[len(target)-1] != ':' && strings.Contains(target, ":") && !strings.Contains(target, " ") && !strings.Contains(target, "*")
 	}

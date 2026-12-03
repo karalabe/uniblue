@@ -371,6 +371,8 @@ type portLiveState struct {
 	NativeVLAN   string
 	TaggedPolicy string
 	PortSecurity bool
+	// IsLAGMember identifies secondary links that do not serve independent access jacks.
+	IsLAGMember bool
 	// PortSecurityUnknown suppresses change alerts until both scans have a confirmed setting.
 	PortSecurityUnknown bool
 	// TrustedPortMAC identifies the configured binding so a replacement is visible between polls.
@@ -1398,7 +1400,8 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 			if !existed {
 				continue
 			}
-			isSensitive := curr.Zone == "external" || curr.Zone == "external_uplink" || curr.Zone == "unused"
+			outdoor := curr.Zone == "external_uplink" || (curr.Zone == "external" && !curr.IsLAGMember)
+			isSensitive := outdoor || curr.Zone == "unused"
 			pid := portEntityID(curr.DeviceMAC, curr.PortIdx)
 			if !prev.Up && curr.Up {
 				changed = true
@@ -1446,7 +1449,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 			} else if prev.Up && !curr.Up {
 				changed = true
 				sev := "info"
-				if curr.Zone == "external" || curr.Zone == "external_uplink" {
+				if outdoor {
 					sev = "high"
 				}
 				pendingEvents = append(pendingEvents, LiveEvent{
@@ -1521,7 +1524,10 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	// A busy firewall can push an older intrusion out of the controller's log window.
 	logs := snap.SiteLogs()
 	if !changed && prevSnap != nil {
-		changed = vpnTelemetryChanged(prevSnap, snap) ||
+		// A settings outage or recovery changes which 802.1X locks the report can confirm.
+		hadSettings := prevSnap.Visibility == nil || prevSnap.Visibility.SettingsAvailable
+		hasSettings := snap.Visibility == nil || snap.Visibility.SettingsAvailable
+		changed = hadSettings != hasSettings || vpnTelemetryChanged(prevSnap, snap) ||
 			risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
 	}
 	e.deltaGen++
@@ -3600,20 +3606,7 @@ func preserveUnavailableTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 				p := &nextSnap.Devices[di].Ports[pi]
 				if old, ok := prevPorts[portKey(dmac, p.PortIdx)]; ok {
 					if p.ProfileManaged {
-						p.Enabled = old.Enabled
-						p.OpMode = old.OpMode
-						p.Forward = old.Forward
-						p.TaggedVLANMgmt = old.TaggedVLANMgmt
-						p.NativeNetworkName = old.NativeNetworkName
-						p.NativeNetworkID = old.NativeNetworkID
-						p.PoEMode = old.PoEMode
-						p.PortSecurityEnabled = old.PortSecurityEnabled
-						if len(p.PortSecurityMACs) == 0 && len(old.PortSecurityMACs) > 0 {
-							p.PortSecurityMACs = append([]string(nil), old.PortSecurityMACs...)
-						}
-						if p.PortConfID == "" && old.PortConfID != "" {
-							p.PortConfID = old.PortConfID
-						}
+						p.RestorePortProfile(old)
 						continue
 					}
 					if p.OpMode == "" && old.OpMode != "" {
@@ -4033,6 +4026,7 @@ func snapshotPortStates(snap *unifi.Snapshot, netCfg config.NetworkConfig) map[s
 				PortIdx:             p.PortIdx,
 				PortName:            p.Name,
 				Zone:                p.Zone,
+				IsLAGMember:         p.IsLAGMember,
 				Up:                  p.Up,
 				Enabled:             p.Enabled,
 				NativeVLAN:          p.NativeVLAN,

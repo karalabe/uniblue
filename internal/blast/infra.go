@@ -157,6 +157,7 @@ func uplinkNetworks(s *unifi.Snapshot, child unifi.Device) ([]unifi.Network, boo
 			unknown := mode == "unknown" || unknownExclusions || mode == "custom" && slices.ContainsFunc(p.TaggedNetworkIDs, missing)
 			var nets []unifi.Network
 			nativeKnown := false
+			voiceKnown := p.VoiceNetworkID == "" && p.VoiceNetworkName == ""
 			for _, n := range s.Networks {
 				if wanNetwork(n) {
 					continue
@@ -164,12 +165,14 @@ func uplinkNetworks(s *unifi.Snapshot, child unifi.Device) ([]unifi.Network, boo
 				native := p.NativeNetworkID != "" && n.ID == p.NativeNetworkID ||
 					p.NativeNetworkID == "" && n.Name != "" && strings.EqualFold(n.Name, p.NativeNetworkName)
 				nativeKnown = nativeKnown || native
+				voice := n.MatchesIdentity(p.VoiceNetworkID, p.VoiceNetworkName)
+				voiceKnown = voiceKnown || voice
 				custom := mode == "custom" && !unknownExclusions && (p.TaggedNetworkIDs == nil || slices.Contains(p.TaggedNetworkIDs, n.ID)) && !slices.Contains(p.ExcludedNetworkIDs, n.ID)
-				if native || mode == "all" || custom {
+				if native || voice || mode == "all" || custom {
 					nets = append(nets, n)
 				}
 			}
-			return nets, unknown || !nativeKnown
+			return nets, unknown || !nativeKnown || !voiceKnown
 		}
 	}
 	return nil, true

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/karalabe/uniblue/internal/blast"
@@ -592,5 +593,39 @@ func TestFindingAndSocketActionIDs(t *testing.T) {
 	eval.ApplyToBlast(&report)
 	if len(report.Actions) != 0 || len(report.SuppressedActions) != 1 || report.SuppressedActions[0].OverrideID != id {
 		t.Fatal("socket action remained in queue")
+	}
+}
+
+// TestSwitchFindingActions verifies that accepting a switch control from the
+// drawer suppresses the matching finding and any corresponding Blast remedy.
+func TestSwitchFindingActions(t *testing.T) {
+	const socket = "00:00:5e:00:53:01:2"
+	for _, tc := range []struct{ check, action string }{
+		{"PORT-MIRROR", "act:port-ext:" + socket}, {"PORT-VOICE-VLAN", "act:port-tags:" + socket},
+		{"PORT-STP-DISABLED", "act:port-stp:" + socket}, {"PORT-MAC-MISMATCH", "act:port-mac:" + socket},
+		{"SWITCH-DOT1X-FALLBACK", "act:switch-config:dot1x-fallback"}, {"SWITCH-STP-DISABLED", "act:switch-config:stp"},
+	} {
+		f := checks.Finding{CheckID: "UB-UNIFI-" + tc.check, Client: unifi.Client{MAC: "00:00:5e:00:53:01"}}
+		if strings.HasPrefix(tc.check, "PORT-") {
+			f.Port = 2
+		}
+		id := FindingActionID(f, nil)
+		if id != tc.action {
+			t.Fatalf("%s action = %q, want %q", tc.check, id, tc.action)
+		}
+		in := EvaluateInput{Merged: Merge(nil, File{Risks: []RiskOverride{{ID: id}}}, Aliases{}), Findings: []checks.Finding{f}}
+		if tc.check == "PORT-MIRROR" || tc.check == "PORT-VOICE-VLAN" {
+			in.Blast.Actions = []blast.Action{{ID: tc.action}}
+		}
+		ev := EvaluateRisks(in)
+		if !ev.IsFindingSuppressed(nil, f) {
+			t.Fatalf("%s remained actionable", tc.check)
+		}
+		if len(in.Blast.Actions) != 0 {
+			ev.ApplyToBlast(&in.Blast)
+			if len(in.Blast.Actions) != 0 || len(in.Blast.SuppressedActions) != 1 {
+				t.Fatalf("%s remained in Blast", tc.action)
+			}
+		}
 	}
 }

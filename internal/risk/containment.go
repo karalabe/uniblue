@@ -494,7 +494,7 @@ func (o *Oracle) switchIsolationNotes(active map[switchNetwork]bool) []PostureNo
 				// Exclusion-only trunks carry every VLAN outside their exclusion list.
 				custom := mode == "custom" && !slices.Contains(p.ExcludedNetworkIDs, id) &&
 					(p.TaggedNetworkIDs == nil || slices.Contains(p.TaggedNetworkIDs, id))
-				if n.MatchesIdentity(p.NativeNetworkID, p.NativeNetworkName) || mode == "all" || custom {
+				if n.MatchesIdentity(p.NativeNetworkID, p.NativeNetworkName) || n.MatchesIdentity(p.VoiceNetworkID, p.VoiceNetworkName) || mode == "all" || custom {
 					networks[n.Name] = true
 					ports[p.PortIdx] = true
 				}

@@ -571,6 +571,12 @@ type Device struct {
 // gateway, or In-Wall AP, combining live link telemetry with configured VLAN,
 // PoE, isolation, and MAC port-security settings.
 type SwitchPort struct {
+	// A reported enable flag remains authoritative during a profile feed outage.
+	enableOverride *bool
+	// profiles retains the read-only controller definitions shared by this snapshot.
+	profiles map[string]rawPortConf
+	// An unresolved port can apply a cached profile to its current device settings.
+	unresolved *unresolvedSwitchPort
 	// PortIdx is the 1-based physical port number.
 	PortIdx int `json:"port_idx"`
 
@@ -597,6 +603,25 @@ type SwitchPort struct {
 
 	// OpMode is the UniFi port operation mode ("switch", "off", "mirror", "aggregate").
 	OpMode string `json:"op_mode,omitempty"`
+
+	// Dot1XCtrl is the configured port authentication mode.
+	Dot1XCtrl string `json:"dot1x_ctrl,omitempty"`
+	// Dot1XStatus is the live authentication state reported by the switch.
+	Dot1XStatus string `json:"dot1x_status,omitempty"`
+	// VoiceNetworkID identifies the tagged voice network advertised to phones.
+	VoiceNetworkID string `json:"voice_network_id,omitempty"`
+	// VoiceNetworkName is the resolved voice network name.
+	VoiceNetworkName string `json:"voice_network_name,omitempty"`
+	// STPPortMode reports whether STP is enabled when the controller supplies a setting.
+	STPPortMode *bool `json:"stp_port_mode,omitempty"`
+	// MirrorPortIdx identifies the source copied to this mirror destination.
+	MirrorPortIdx int `json:"mirror_port_idx,omitempty"`
+	// AggregateNumPorts counts the links configured on the primary aggregate port.
+	AggregateNumPorts int `json:"aggregate_num_ports,omitempty"`
+	// AggregatedBy identifies the primary port when the switch supplies its number.
+	AggregatedBy int `json:"aggregated_by,omitempty"`
+	// IsLAGMember identifies a secondary link even when its primary port number is unknown.
+	IsLAGMember bool `json:"is_lag_member,omitempty"`
 
 	// Forward is the UniFi VLAN forwarding mode ("all", "native", "customize", "disabled").
 	Forward string `json:"forward,omitempty"`
@@ -626,6 +651,9 @@ type SwitchPort struct {
 	// or port-security settings are governed by its referenced port profile rather
 	// than manual per-port overrides.
 	ProfileManaged bool `json:"profile_managed,omitempty"`
+
+	// ProfileAuto reports that the assigned profile takes precedence over port settings.
+	ProfileAuto bool `json:"profile_auto,omitempty"`
 
 	// PoEEnabled reports whether PoE power is currently being delivered on this port.
 	PoEEnabled bool `json:"poe_enabled,omitempty"`
@@ -684,7 +712,90 @@ type SwitchPort struct {
 	TXDropped int64 `json:"tx_dropped,omitempty"`
 }
 
-// DeviceLocked reports whether manual MAC restriction or UniFi Device Lock is configured.
+// RestorePortProfile restores effective settings when the port profile feed is
+// unavailable. Link telemetry and directly reported device bindings stay live.
+func (p *SwitchPort) RestorePortProfile(old SwitchPort) {
+	if !p.ProfileManaged || !old.ProfileManaged || p.PortConfID != old.PortConfID || p.profiles != nil || old.unresolved != nil {
+		return
+	}
+	if current := p.unresolved; current != nil {
+		if pc, ok := old.profiles[p.PortConfID]; ok {
+			// Replay the profile with this refresh's port table and network aliases.
+			// The previous port's effective settings may have included direct overrides.
+			*p = resolveSwitchPort(current.port, pc, true, current.wanPortIdx, current.networks, current.defaultNetwork)
+			p.profiles = old.profiles
+		}
+		return
+	}
+	// Normalized snapshots without controller records can only fill from the
+	// previous effective settings. Direct bindings always belong to this refresh.
+	auto := p.ProfileAuto
+	// A port returned to switching no longer has its former monitor source or aggregate width.
+	staleRole := p.OpMode == "switch" && (old.OpMode == "mirror" || old.OpMode == "aggregate")
+	if !staleRole {
+		profileRole := auto && profileGovernsRole(p.OpMode, old.OpMode)
+		p.OpMode = portProfileSetting(p.OpMode, old.OpMode, profileRole && old.OpMode != "")
+		p.MirrorPortIdx = portProfileSetting(p.MirrorPortIdx, old.MirrorPortIdx, profileRole)
+		p.AggregateNumPorts = portProfileSetting(p.AggregateNumPorts, old.AggregateNumPorts, profileRole)
+	}
+	p.Forward = portProfileSetting(p.Forward, old.Forward, auto)
+	if auto {
+		p.Enabled = old.Enabled
+	}
+	if p.enableOverride != nil {
+		p.Enabled = *p.enableOverride
+	}
+	p.Enabled = p.Enabled && p.OpMode != "off" && p.Forward != "disabled"
+	if auto || p.TaggedVLANMgmt == "" || p.TaggedVLANMgmt == "unknown" {
+		p.TaggedVLANMgmt, p.TaggedVLANUnknown = old.TaggedVLANMgmt, old.TaggedVLANUnknown
+	} else {
+		// A direct policy takes precedence once the missing profile can supply its VLAN list.
+		p.TaggedVLANUnknown = false
+	}
+	if auto || (p.TaggedNetworkIDs == nil && p.ExcludedNetworkIDs == nil) {
+		p.TaggedNetworkIDs = slices.Clone(old.TaggedNetworkIDs)
+		p.ExcludedNetworkIDs = slices.Clone(old.ExcludedNetworkIDs)
+	}
+	if (auto && old.NativeNetworkID != "") || (p.NativeNetworkID == "" && p.NativeNetworkName == "") {
+		p.NativeNetworkID, p.NativeNetworkName = old.NativeNetworkID, old.NativeNetworkName
+	}
+	if auto || (p.VoiceNetworkID == "" && p.VoiceNetworkName == "") {
+		p.VoiceNetworkID, p.VoiceNetworkName = old.VoiceNetworkID, old.VoiceNetworkName
+	}
+	p.PoEMode = portProfileSetting(p.PoEMode, old.PoEMode, auto && old.PoEMode != "")
+	p.Dot1XCtrl = portProfileSetting(p.Dot1XCtrl, old.Dot1XCtrl, auto)
+	p.STPPortMode = portProfileSetting(p.STPPortMode, old.STPPortMode, auto)
+	if auto || p.IsolationUnknown {
+		p.Isolation, p.IsolationUnknown = old.Isolation, old.IsolationUnknown
+	}
+	if auto || p.PortSecurityUnknown {
+		p.PortSecurityEnabled, p.PortSecurityUnknown = old.PortSecurityEnabled, old.PortSecurityUnknown
+	}
+	if auto || p.PortSecurityMACs == nil {
+		p.PortSecurityMACs = slices.Clone(old.PortSecurityMACs)
+	}
+}
+
+// IsMirror reports whether the port receives a copy of traffic from another port.
+func (p SwitchPort) IsMirror() bool { return strings.EqualFold(p.OpMode, "mirror") }
+
+// IsAggregated reports whether the port belongs to a link aggregation group.
+func (p SwitchPort) IsAggregated() bool {
+	return strings.EqualFold(p.OpMode, "aggregate") || p.IsLAGMember || (p.OpMode == "" && p.AggregateNumPorts > 1)
+}
+
+// Dot1XLocked reports whether the port's configured mode authenticates each device.
+func (p SwitchPort) Dot1XLocked() bool {
+	return strings.EqualFold(p.Dot1XCtrl, "auto") || strings.EqualFold(p.Dot1XCtrl, "mac_based")
+}
+
+// Uses8021X reports whether a port authenticates a device before assigning a network.
+// Multi-host mode can admit additional peers after the first device authenticates.
+func (p SwitchPort) Uses8021X() bool {
+	return p.Dot1XLocked() || strings.EqualFold(p.Dot1XCtrl, "multi_host")
+}
+
+// DeviceLocked reports whether a MAC restriction or UniFi Device Lock binds the port.
 func (p SwitchPort) DeviceLocked() bool {
 	return p.PortSecurityEnabled || p.TrustedPortMAC != ""
 }
@@ -809,6 +920,16 @@ type L3IsolationRule struct {
 // SiteSecuritySettings summarizes non-secret controller, gateway and switch
 // security settings collected from /rest/setting.
 type SiteSecuritySettings struct {
+	// Dot1XEnabled reports whether the site enforces port authentication. Nil means the setting was unavailable.
+	Dot1XEnabled *bool `json:"dot1x_enabled,omitempty"`
+	// Dot1XFallbackNetworkID identifies the VLAN assigned on authentication fallback.
+	Dot1XFallbackNetworkID string `json:"dot1x_fallback_network_id,omitempty"`
+	// Dot1XFallbackNetworkName is the resolved fallback network name.
+	Dot1XFallbackNetworkName string `json:"dot1x_fallback_network_name,omitempty"`
+	// DHCPSnooping reports the site setting when the controller supplies it.
+	DHCPSnooping *bool `json:"dhcp_snooping,omitempty"`
+	// STPVersion is the configured spanning tree mode, such as rstp or disabled.
+	STPVersion string `json:"stp_version,omitempty"`
 	// GlobalSwitchSettingsUnknown marks an unreadable global_switch row so a
 	// supplement or a later settings outage cannot turn it into verified coverage.
 	GlobalSwitchSettingsUnknown bool `json:"global_switch_settings_unknown,omitempty"`
@@ -857,6 +978,11 @@ type SiteSecuritySettings struct {
 
 	// TeleportEnabled reports whether UniFi Teleport remote-access VPN is enabled.
 	TeleportEnabled bool `json:"teleport_enabled"`
+}
+
+// PortAuthenticationEnabled reports whether the controller confirmed site-wide 802.1X.
+func (s *SiteSecuritySettings) PortAuthenticationEnabled() bool {
+	return s != nil && s.Dot1XEnabled != nil && *s.Dot1XEnabled
 }
 
 // HasDeviceIsolation reports whether the built-in peer ACL is enabled for a network.
@@ -1557,6 +1683,10 @@ type rawClient struct {
 
 // rawDevice maps the wire fields returned by /api/s/<site>/stat/device.
 type rawDevice struct {
+	// WAN1 identifies the first internet port independently of its display name.
+	WAN1 *rawWANPort `json:"wan1"`
+	// WAN2 identifies the second internet port independently of its display name.
+	WAN2 *rawWANPort `json:"wan2"`
 	// SwitchCaps is absent when the controller omits hardware capacity information.
 	SwitchCaps *rawSwitchCaps `json:"switch_caps"`
 	// ID is the local inventory identifier.
@@ -1584,6 +1714,12 @@ type rawDevice struct {
 	} `json:"vap_table"`
 	// NetworkTable reports the prefixes currently installed on gateway interfaces.
 	NetworkTable []rawNetworkTableEntry `json:"network_table"`
+}
+
+// rawWANPort describes a gateway's physical WAN interface.
+type rawWANPort struct {
+	// PortIdx is the physical port number.
+	PortIdx int `json:"port_idx"`
 }
 
 // rawSwitchCaps records the switch hardware limits advertised by the controller.
@@ -1664,8 +1800,43 @@ func (f *flexSTPCount) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// flexAggregatedBy preserves membership on firmware that omits the primary port index.
+type flexAggregatedBy struct {
+	portIdx int
+	member  bool
+}
+
+// UnmarshalJSON accepts either a membership flag or a positive primary port index.
+func (a *flexAggregatedBy) UnmarshalJSON(data []byte) error {
+	*a = flexAggregatedBy{}
+	if string(data) == "true" {
+		a.member = true
+	} else {
+		var idx flexInt
+		_ = idx.UnmarshalJSON(data)
+		if idx > 0 {
+			a.portIdx, a.member = int(idx), true
+		}
+	}
+	return nil
+}
+
 // rawPort maps a single port entry in UniFi's port_table or port_overrides array.
 type rawPort struct {
+	// Dot1XCtrl selects the port authentication mode.
+	Dot1XCtrl string `json:"dot1x_ctrl"`
+	// VoiceNetworkConfID references the tagged voice VLAN.
+	VoiceNetworkConfID string `json:"voice_networkconf_id"`
+	// STPPortMode distinguishes disabled STP from an omitted setting.
+	STPPortMode *bool `json:"stp_port_mode"`
+	// MirrorPortIdx identifies the port whose traffic is copied.
+	MirrorPortIdx int `json:"mirror_port_idx"`
+	// AggregateNumPorts counts the configured links in the aggregate.
+	AggregateNumPorts int `json:"aggregate_num_ports"`
+	// Dot1XStatus is the operational authentication state from port_table.
+	Dot1XStatus string `json:"dot1x_status"`
+	// AggregatedBy identifies a secondary link in the switch's live port table.
+	AggregatedBy flexAggregatedBy `json:"aggregated_by"`
 	// IncludedNetworkIDs is the alternate controller spelling for the inclusion list.
 	IncludedNetworkIDs []string `json:"included_networkconf_ids"`
 	// TaggedNetworkIDs holds the controller IDs included on this trunk.
@@ -1707,6 +1878,16 @@ type rawPort struct {
 
 // rawPortConf maps a UniFi switch port profile from /api/s/<site>/rest/portconf.
 type rawPortConf struct {
+	// Dot1XCtrl selects the port authentication mode.
+	Dot1XCtrl string `json:"dot1x_ctrl"`
+	// VoiceNetworkConfID references the tagged voice VLAN.
+	VoiceNetworkConfID string `json:"voice_networkconf_id"`
+	// STPPortMode distinguishes disabled STP from an omitted setting.
+	STPPortMode *bool `json:"stp_port_mode"`
+	// MirrorPortIdx identifies the port whose traffic is copied.
+	MirrorPortIdx int `json:"mirror_port_idx"`
+	// AggregateNumPorts counts the configured links in the aggregate.
+	AggregateNumPorts int `json:"aggregate_num_ports"`
 	// IncludedNetworkIDs is the alternate controller spelling for the inclusion list.
 	IncludedNetworkIDs []string `json:"included_networkconf_ids"`
 	// TaggedNetworkIDs holds the controller IDs included on this trunk.

@@ -7,8 +7,10 @@
 package risk
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -93,12 +95,38 @@ type SwitchPortView struct {
 	// NativeVLAN is the resolved native/untagged VLAN display name.
 	NativeVLAN string `json:"native_vlan,omitempty"`
 
+	// VoiceVLAN identifies the separate tagged VLAN advertised to phones.
+	VoiceVLAN string `json:"voice_vlan,omitempty"`
+	// Dot1XCtrl is the configured authentication mode.
+	Dot1XCtrl string `json:"dot1x_ctrl,omitempty"`
+	// Dot1XStatus is the live authentication state.
+	Dot1XStatus string `json:"dot1x_status,omitempty"`
+	// Dot1XSiteEnabled reports that the controller confirmed site-wide authentication.
+	Dot1XSiteEnabled bool `json:"dot1x_site_enabled,omitempty"`
+	// Dot1XFallbackVLAN names the network assigned if authentication fails.
+	Dot1XFallbackVLAN string `json:"dot1x_fallback_vlan,omitempty"`
+	// Dot1XSiteDisabled reports that site settings disable the configured port mode.
+	Dot1XSiteDisabled bool `json:"dot1x_site_disabled,omitempty"`
+	// OpMode identifies the port's effective role, including secondary aggregate links.
+	OpMode string `json:"op_mode,omitempty"`
+	// MirrorPortIdx identifies the source copied to a mirror destination.
+	MirrorPortIdx int `json:"mirror_port_idx,omitempty"`
+	// AggregatedBy identifies the primary port of a secondary aggregate link.
+	AggregatedBy int `json:"aggregated_by,omitempty"`
+	// IsLAGMember identifies secondary links even when their primary index is absent.
+	IsLAGMember bool `json:"is_lag_member,omitempty"`
+	// STPDisabled reports an explicit per-port spanning tree disable.
+	STPDisabled bool `json:"stp_disabled,omitempty"`
+
 	// TaggedPolicy is the effective tagged-VLAN forwarding policy
 	// ("all", "block_all", "custom", "disabled", or "unknown").
 	TaggedPolicy string `json:"tagged_policy"`
 
-	// PortSecurity reports whether manual MAC restriction or UniFi Device Lock is configured.
+	// PortSecurity reports whether MAC restriction, Device Lock or per-device 802.1X is effective.
 	PortSecurity bool `json:"port_security"`
+
+	// MACRestriction reports whether the port enforces a MAC allowlist independently of 802.1X.
+	MACRestriction bool `json:"mac_restriction,omitempty"`
 
 	// PortSecurityUnknown reports when the controller omitted the effective setting.
 	PortSecurityUnknown bool `json:"port_security_unknown,omitempty"`
@@ -290,6 +318,23 @@ func AnalyzeSwitchPorts(
 
 	var views []SwitchDeviceView
 	var findings []checks.Finding
+	site := snap.SecuritySettings
+	// Cached settings preserve known exposures. Lock credit requires a current observation.
+	dot1xEnabled := site.PortAuthenticationEnabled()
+	dot1xKnown := site != nil && site.Dot1XEnabled != nil && (snap.Visibility == nil || snap.Visibility.SettingsAvailable)
+	cachedOff := site != nil && site.Dot1XEnabled != nil && !*site.Dot1XEnabled
+	var fallback unifi.Network
+	var fallbackIsolated bool
+	if dot1xEnabled && site.Dot1XFallbackNetworkID != "" {
+		fallback = configuredNetwork(snap, site.Dot1XFallbackNetworkID, site.Dot1XFallbackNetworkName)
+		// Live port events also use this evaluator without precomputed VLAN tiers.
+		tier := isolatedSet
+		if tier == nil {
+			_, tier = resolveVLANTiers(snap, netCfg)
+		}
+		fallbackIsolated = networkInTier(fallback, tier)
+	}
+	fallbackName := cmp.Or(fallback.Name, fallback.ID)
 
 	for i, dev := range snap.Devices {
 		if len(dev.Ports) == 0 {
@@ -384,13 +429,20 @@ func AnalyzeSwitchPorts(
 				zoneSrc = "auto"
 			}
 
-			if zone == "external" || zone == "external_uplink" {
+			external := zone == "external" || zone == "external_uplink"
+			if external {
 				dv.ExternalPorts++
 			}
 
-			nativeIsTrusted := isNetworkInSet(sp.NativeNetworkName, trustedSet)
-			nativeIsIsolated := isNetworkInSet(sp.NativeNetworkName, isolatedSet)
+			native := configuredNetwork(snap, sp.NativeNetworkID, sp.NativeNetworkName)
+			nativeIsTrusted := networkInTier(native, trustedSet)
+			nativeIsIsolated := networkInTier(native, isolatedSet)
 			isTrunkAll := taggedPolicy == "all"
+			portAuth := dot1xEnabled && sp.Uses8021X()
+			fallbackExposed := external && portAuth && fallbackName != "" && !fallbackIsolated
+			locked := sp.DeviceLocked() || (dot1xKnown && dot1xEnabled && sp.Dot1XLocked() && !fallbackExposed)
+			authUnknown := !dot1xKnown && !cachedOff && sp.Dot1XLocked()
+			voice := configuredNetwork(snap, sp.VoiceNetworkID, sp.VoiceNetworkName)
 
 			pv := SwitchPortView{
 				PortIdx:             sp.PortIdx,
@@ -409,8 +461,19 @@ func AnalyzeSwitchPorts(
 				PoEPowerWatts:       sp.PoEPowerWatts,
 				NativeVLAN:          sp.NativeNetworkName,
 				TaggedPolicy:        taggedPolicy,
-				PortSecurity:        sp.DeviceLocked(),
-				PortSecurityUnknown: sp.PortSecurityUnknown,
+				PortSecurity:        locked,
+				PortSecurityUnknown: !locked && (sp.PortSecurityUnknown || authUnknown),
+				VoiceVLAN:           cmp.Or(voice.Name, voice.ID),
+				Dot1XCtrl:           sp.Dot1XCtrl,
+				Dot1XStatus:         sp.Dot1XStatus,
+				Dot1XSiteDisabled:   sp.Dot1XCtrl != "" && cachedOff,
+				Dot1XSiteEnabled:    sp.Dot1XCtrl != "" && dot1xKnown && dot1xEnabled,
+				MACRestriction:      sp.PortSecurityEnabled,
+				OpMode:              strings.ToLower(sp.OpMode),
+				MirrorPortIdx:       sp.MirrorPortIdx,
+				AggregatedBy:        sp.AggregatedBy,
+				IsLAGMember:         sp.IsLAGMember,
+				STPDisabled:         sp.STPPortMode != nil && !*sp.STPPortMode,
 				PortSecurityMACs:    sp.PortSecurityMACs,
 				TrustedPortMAC:      sp.TrustedPortMAC,
 				TrustedPortStatus:   sp.TrustedPortStatus,
@@ -424,10 +487,30 @@ func AnalyzeSwitchPorts(
 				Status:              "ok",
 			}
 
+			if portAuth {
+				pv.Dot1XFallbackVLAN = fallbackName
+			}
 			atRisk := false
-			switch zone {
+			accessZone := zone
+			if sp.IsAggregated() && !sp.IsMirror() {
+				pv.OpMode = "aggregate"
+			}
+			// A monitor destination or secondary aggregate link is not an independent access jack.
+			if (sp.IsLAGMember && (zone == "internal" || zone == "external")) || (sp.IsMirror() && zone != "unused") {
+				accessZone = ""
+			}
+			externalAccess := accessZone == "external" || accessZone == "external_uplink"
+			fallbackIssue := ""
+			if fallbackExposed {
+				fallbackIssue = fmt.Sprintf("Unauthenticated devices are assigned to 802.1X fallback VLAN %q, which is not identified as isolated", fallbackName)
+			}
+			unknownLockIssue := "Device lock setting unknown (verify port profile)"
+			if authUnknown {
+				unknownLockIssue = "Site 802.1X setting unknown (verify port authentication in Global Switch Settings)"
+			}
+			switch accessZone {
 			case "external_uplink":
-				if sp.Enabled && (isTrunkAll || nativeIsTrusted) {
+				if sp.Enabled && (isTrunkAll || nativeIsTrusted || fallbackExposed && sp.Up) {
 					pv.Status = "critical"
 					var problems []string
 					if isTrunkAll {
@@ -436,11 +519,17 @@ func AnalyzeSwitchPorts(
 					if nativeIsTrusted {
 						problems = append(problems, fmt.Sprintf("Native VLAN %q is Trusted/Internal", sp.NativeNetworkName))
 					}
+					if fallbackExposed {
+						problems = append(problems, fallbackIssue)
+					}
 					pv.Issues = append(pv.Issues, problems...)
 					atRisk = true
 					threat := "Unplugging the outdoor switch grants direct Ethernet access to everything forwarded on this cable. Enable MAC restriction where supported."
-					if sp.DeviceLocked() {
+					if locked {
 						threat = "Even with the device lock, a compromised outdoor switch can reach the networks forwarded on this cable."
+					}
+					if fallbackExposed {
+						threat += " Assign an isolated 802.1X fallback VLAN in Global Switch Settings."
 					}
 					findings = append(findings, checks.Finding{
 						CheckID:           "UB-UNIFI-PORT-EXT-UPLINK",
@@ -469,13 +558,13 @@ func AnalyzeSwitchPorts(
 							},
 						},
 					})
-				} else if sp.Enabled && (taggedPolicy == "unknown" || sp.PortSecurityUnknown) {
+				} else if sp.Enabled && (taggedPolicy == "unknown" || pv.PortSecurityUnknown) {
 					pv.Status = "warn"
 					if taggedPolicy == "unknown" {
 						pv.Issues = append(pv.Issues, "Tagged VLAN membership unknown (verify port profile)")
 					}
-					if sp.PortSecurityUnknown {
-						pv.Issues = append(pv.Issues, "Device lock setting unknown (verify port profile)")
+					if pv.PortSecurityUnknown {
+						pv.Issues = append(pv.Issues, unknownLockIssue)
 					}
 					atRisk = true
 				}
@@ -501,8 +590,13 @@ func AnalyzeSwitchPorts(
 					if nativeIsTrusted {
 						problems = append(problems, fmt.Sprintf("Native VLAN %q is Trusted/Internal", sp.NativeNetworkName))
 					}
-					if !sp.PortSecurityUnknown && !sp.DeviceLocked() {
+					if fallbackExposed {
+						problems = append(problems, fallbackIssue)
+					} else if !pv.PortSecurityUnknown && !locked {
 						problems = append(problems, "Device lock disabled")
+					}
+					if dot1xEnabled && strings.EqualFold(sp.Dot1XCtrl, "multi_host") {
+						problems = append(problems, "802.1X multi-host mode allows unauthenticated peers behind one authenticated device")
 					}
 					if len(problems) > 0 {
 						sev := checks.SeverityHigh
@@ -514,6 +608,10 @@ func AnalyzeSwitchPorts(
 						pv.Issues = append(pv.Issues, problems...)
 						atRisk = true
 						peerDesc := formatPeers(peers)
+						summary := "A cable extending outside the secured physical perimeter is plugged into an unrestricted port. Assign this port to an isolated VLAN, set Tagged VLAN Management to Block All, and bind the authorized device using Lock Port to UniFi Device or MAC Address Restriction (Port Security)."
+						if fallbackExposed {
+							summary += " In Global Switch Settings, remove the 802.1X fallback network or assign an isolated fallback VLAN."
+						}
 						findings = append(findings, checks.Finding{
 							CheckID:           "UB-UNIFI-PORT-EXT-UNRESTRICTED",
 							Title:             fmt.Sprintf("Unrestricted External Physical Port (%s Port %d)", dev.Name, sp.PortIdx),
@@ -530,7 +628,7 @@ func AnalyzeSwitchPorts(
 							Port:     sp.PortIdx,
 							Evidence: fmt.Sprintf("%s Port %d (peer: %s): %s", dev.Name, sp.PortIdx, peerDesc, strings.Join(problems, "; ")),
 							Remediation: checks.Remediation{
-								Summary: "A cable extending outside the secured physical perimeter is plugged into an unrestricted port. Assign this port to an isolated VLAN, set Tagged VLAN Management to Block All, and bind the authorized device using Lock Port to UniFi Device or MAC Address Restriction (Port Security).",
+								Summary: summary,
 								UniFiActions: []string{
 									"assign_isolated_native_vlan",
 									"set_tagged_vlan_mgmt_block_all",
@@ -538,13 +636,13 @@ func AnalyzeSwitchPorts(
 								},
 							},
 						})
-					} else if taggedPolicy == "unknown" || sp.PortSecurityUnknown {
+					} else if taggedPolicy == "unknown" || pv.PortSecurityUnknown {
 						pv.Status = "warn"
 						if taggedPolicy == "unknown" {
 							pv.Issues = append(pv.Issues, "Tagged VLAN membership unknown (verify port profile)")
 						}
-						if sp.PortSecurityUnknown {
-							pv.Issues = append(pv.Issues, "Device lock setting unknown (verify port profile)")
+						if pv.PortSecurityUnknown {
+							pv.Issues = append(pv.Issues, unknownLockIssue)
 						}
 						atRisk = true
 					}
@@ -600,10 +698,67 @@ func AnalyzeSwitchPorts(
 				}
 			}
 
+			// Keep distinct control failures on the same port without counting the jack twice.
+			report := func(id, title, issue, fix string, severity checks.Severity) {
+				pv.Issues = append(pv.Issues, issue)
+				if severity == checks.SeverityCritical {
+					pv.Status = "critical"
+				} else if pv.Status == "ok" {
+					pv.Status = "warn"
+				}
+				atRisk = true
+				findings = append(findings, checks.Finding{
+					CheckID: id, Title: fmt.Sprintf("%s (%s Port %d)", title, dev.Name, sp.PortIdx),
+					BaseSeverity: severity, EffectiveSeverity: severity, Category: "physical-port", Port: sp.PortIdx,
+					Client:   unifi.Client{MAC: devMAC, IP: dev.IP, Name: fmt.Sprintf("%s Port %d", dev.Name, sp.PortIdx), NetworkName: sp.NativeNetworkName},
+					Evidence: issue, Remediation: checks.Remediation{Summary: fix},
+				})
+			}
+			if sp.Enabled && sp.IsMirror() {
+				issue := "Mirror destination passively copies traffic from the monitored ports"
+				if sp.MirrorPortIdx > 0 {
+					issue = fmt.Sprintf("Mirror destination passively copies traffic from port #%d", sp.MirrorPortIdx)
+				}
+				sev := checks.SeverityMedium
+				if external {
+					sev = checks.SeverityHigh
+				}
+				report("UB-UNIFI-PORT-MIRROR", "Switch Port Mirrors Network Traffic", issue, "Disable port mirroring when monitoring is complete, or physically secure the monitor connection.", sev)
+			}
+			if sp.Enabled && taggedPolicy != "all" && (externalAccess || accessZone == "internal" && nativeIsIsolated) && networkInTier(voice, trustedSet) {
+				sev := checks.SeverityHigh
+				if externalAccess {
+					sev = checks.SeverityCritical
+				}
+				report("UB-UNIFI-PORT-VOICE-VLAN", "Port Carries a Trusted Voice VLAN", fmt.Sprintf("Voice VLAN %q carries a Trusted/Internal tagged VLAN", pv.VoiceVLAN),
+					"Remove the voice VLAN from this port or assign an isolated voice network.", sev)
+			}
+			if state == "active" && accessZone == "external" {
+				if issue := peerRestrictionMismatch(sp, peers); issue != "" {
+					report("UB-UNIFI-PORT-MAC-MISMATCH", "Connected Client Conflicts with Port MAC Restriction", issue,
+						"Verify the connected client and the expected MAC address in Port Manager.", checks.SeverityHigh)
+				}
+			}
+			customTrunk := taggedPolicy == "custom" && (sp.TaggedNetworkIDs == nil || len(sp.TaggedNetworkIDs) > 0)
+			activeTrunk := sp.Up && accessZone != "" && accessZone != "wan" && (sp.IsUplink || accessZone == "uplink" || isTrunkAll || customTrunk)
+			if sp.Enabled && pv.STPDisabled && (externalAccess || activeTrunk) {
+				const issue = "Spanning Tree (STP) disabled on port (L2 loop risk)"
+				if externalAccess {
+					report("UB-UNIFI-PORT-STP-DISABLED", "Spanning Tree Disabled on External Port", issue, "Enable spanning tree on this port.", checks.SeverityMedium)
+				} else {
+					pv.Issues = append(pv.Issues, issue)
+					if pv.Status == "ok" {
+						pv.Status = "warn"
+					}
+					atRisk = true
+					notes = append(notes, PostureNote{Severity: checks.SeverityLow, Title: fmt.Sprintf("Spanning Tree disabled on %s Port %d", dev.Name, sp.PortIdx), Detail: issue})
+				}
+			}
+
 			// Detect inline hubs / rogue mini-switches / MITM taps on external access ports
 			// (multiple MAC addresses learned behind a single exterior cable drop).
 			// Never flag ports feeding adopted downstream UniFi devices (APs/switches).
-			if zone == "external" && sp.Enabled && sp.Up && !hasUniFiDevicePeer(peers) && (sp.MACTableCount > 1 || len(peers) > 1) {
+			if accessZone == "external" && sp.Enabled && sp.Up && !hasUniFiDevicePeer(peers) && (sp.MACTableCount > 1 || len(peers) > 1) {
 				macCount := sp.MACTableCount
 				if len(peers) > macCount {
 					macCount = len(peers)
@@ -799,6 +954,44 @@ func AnalyzeSwitchPorts(
 		return views[i].Name < views[j].Name
 	})
 	return views, findings, notes
+}
+
+// configuredNetwork resolves a port or site setting against the snapshot for tier lookup.
+func configuredNetwork(snap *unifi.Snapshot, id, name string) unifi.Network {
+	if id != "" || name != "" {
+		for _, n := range snap.Networks {
+			if n.MatchesIdentity(id, name) {
+				return n
+			}
+		}
+	}
+	return unifi.Network{ID: id, Name: name}
+}
+
+// networkInTier accepts the name and VLAN-number selectors used by site policy.
+func networkInTier(n unifi.Network, tier map[string]struct{}) bool {
+	return isNetworkInSet(n.Name, tier) || isNetworkInSet(n.VLAN, tier) || isNetworkInSet(n.ID, tier)
+}
+
+// peerRestrictionMismatch compares a single observed client to an explicit binding.
+// A switch's own trust verdict takes precedence over inferring one from inventory.
+func peerRestrictionMismatch(p unifi.SwitchPort, peers []PortPeer) string {
+	if len(peers) != 1 || peers[0].Kind != "client" {
+		return ""
+	}
+	mac, ok := config.ParseCanonicalMAC(peers[0].MAC)
+	if !ok {
+		return ""
+	}
+	if p.TrustedPortMAC != "" && p.TrustedPortStatus == "" && config.CanonicalMAC(p.TrustedPortMAC) != mac {
+		return fmt.Sprintf("Observed client %s differs from UniFi Device Lock binding %s", mac, p.TrustedPortMAC)
+	}
+	if p.PortSecurityEnabled && !p.PortSecurityUnknown && len(p.PortSecurityMACs) > 0 && !slices.ContainsFunc(p.PortSecurityMACs, func(allowed string) bool {
+		return config.CanonicalMAC(allowed) == mac
+	}) {
+		return fmt.Sprintf("Observed client %s is missing from the MAC Address Restriction allowlist", mac)
+	}
+	return ""
 }
 
 func hasUniFiDevicePeer(peers []PortPeer) bool {

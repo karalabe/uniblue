@@ -8,6 +8,7 @@ package risk
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -97,6 +98,7 @@ func TestAnalyzeSwitchPortsExternalDeviceAndFeederTracing(t *testing.T) {
 					},
 					{
 						PortIdx:           5,
+						IsLAGMember:       true,
 						Name:              "Port 5",
 						Enabled:           true,
 						Up:                true,
@@ -438,5 +440,174 @@ func TestUniFiDeviceLock(t *testing.T) {
 				t.Errorf("findings = %v, want %v", ids, tc.findings)
 			}
 		})
+	}
+}
+
+// TestPortAuthentication distinguishes configured authentication from enforcement
+// and keeps an independent MAC restriction effective when the site disables 802.1X.
+func TestPortAuthentication(t *testing.T) {
+	on := &unifi.SiteSecuritySettings{Dot1XEnabled: new(true)}
+	off := &unifi.SiteSecuritySettings{Dot1XEnabled: new(false)}
+	unknown := &unifi.SiteSecuritySettings{}
+	for _, tc := range []struct {
+		mode                  string
+		site                  *unifi.SiteSecuritySettings
+		manual                bool
+		bound                 string
+		locked, unknown, weak bool
+	}{
+		{"auto", on, false, "", true, false, false}, {"mac_based", on, false, "", true, false, false},
+		{"auto", nil, false, "", false, true, false}, {"mac_based", unknown, false, "", false, true, false},
+		{"auto", unknown, true, "", true, false, false}, {"auto", nil, false, "00:00:5e:00:53:02", true, false, false},
+		{"auto", off, false, "", false, false, false}, {"mac_based", off, true, "", true, false, false},
+		{"multi_host", on, false, "", false, false, true}, {"multi_host", off, false, "", false, false, false},
+		{"force_authorized", on, false, "", false, false, false}, {"force_unauthorized", on, false, "", false, false, false}, {"", on, false, "", false, false, false},
+	} {
+		p := unifi.SwitchPort{PortIdx: 1, Enabled: true, Up: true, Forward: "native", Dot1XCtrl: tc.mode, Dot1XStatus: "authorized", PortSecurityEnabled: tc.manual, TrustedPortMAC: tc.bound}
+		if p.DeviceLocked() != (tc.manual || tc.bound != "") {
+			t.Errorf("%s: wrong standalone device lock", tc.mode)
+		}
+		s := &unifi.Snapshot{Devices: []unifi.Device{{Name: "Garden", Ports: []unifi.SwitchPort{p}}}, SecuritySettings: tc.site}
+		views, _, _ := AnalyzeSwitchPorts(s, config.NetworkConfig{}, nil, nil)
+		v := views[0].Ports[0]
+		if v.PortSecurity != tc.locked || v.PortSecurityUnknown != tc.unknown || v.Dot1XSiteDisabled != (tc.site == off) ||
+			v.Dot1XCtrl != tc.mode || v.Dot1XStatus != "authorized" ||
+			slices.Contains(v.Issues, "Device lock disabled") != (!tc.locked && !tc.unknown) ||
+			strings.Contains(strings.Join(v.Issues, " "), "verify port authentication") != tc.unknown ||
+			slices.Contains(v.Issues, "802.1X multi-host mode allows unauthenticated peers behind one authenticated device") != tc.weak {
+			t.Errorf("%s site=%+v: %+v", tc.mode, tc.site, v)
+		}
+	}
+}
+
+// TestDisabledPortAuthenticationDuringOutage keeps the outdoor port finding
+// visible while the last known site setting disables 802.1X.
+func TestDisabledPortAuthenticationDuringOutage(t *testing.T) {
+	port := unifi.SwitchPort{PortIdx: 1, Enabled: true, Up: true, Forward: "native", Dot1XCtrl: "auto"}
+	snap := &unifi.Snapshot{
+		Devices:          []unifi.Device{{Name: "Switch", Ports: []unifi.SwitchPort{port}}},
+		SecuritySettings: &unifi.SiteSecuritySettings{Dot1XEnabled: new(false)},
+		Visibility:       &unifi.SiteVisibility{},
+	}
+	cfg := config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{{Device: "Switch", Port: 1, Zone: "external"}}}
+	for _, available := range []bool{true, false, true} {
+		snap.Visibility.SettingsAvailable = available
+		views, findings, _ := AnalyzeSwitchPorts(snap, cfg, nil, nil)
+		if len(findings) != 1 || findings[0].CheckID != "UB-UNIFI-PORT-EXT-UNRESTRICTED" || !strings.Contains(findings[0].Evidence, "Device lock disabled") {
+			t.Errorf("settings available=%t: expected unrestricted port finding with disabled lock evidence, got %+v", available, findings)
+		}
+		v := views[0].Ports[0]
+		if v.PortSecurity || v.PortSecurityUnknown || !v.Dot1XSiteDisabled {
+			t.Errorf("settings available=%t: locked=%t unknown=%t site disabled=%t", available, v.PortSecurity, v.PortSecurityUnknown, v.Dot1XSiteDisabled)
+		}
+	}
+}
+
+// TestSwitchPortRoles checks role-specific findings and the absence of access
+// port noise on aggregate members, monitor ports and administratively disabled jacks.
+func TestSwitchPortRoles(t *testing.T) {
+	trusted, isolated := map[string]struct{}{"office": {}}, map[string]struct{}{"20": {}}
+	const sw = "00:00:5e:00:53:01"
+	for _, tc := range []struct {
+		name, zone string
+		p          unifi.SwitchPort
+		wantID     string
+		severity   checks.Severity
+		issue      string
+		wantNote   bool
+	}{
+		{"external voice", "external", unifi.SwitchPort{Enabled: true, Up: true, VoiceNetworkID: "v"}, "UB-UNIFI-PORT-VOICE-VLAN", checks.SeverityCritical, `Voice VLAN "Office" carries a Trusted/Internal tagged VLAN`, false},
+		{"custom voice", "external", unifi.SwitchPort{Enabled: true, Up: true, Forward: "custom", TaggedNetworkIDs: []string{"n"}, VoiceNetworkID: "v"}, "UB-UNIFI-PORT-VOICE-VLAN", checks.SeverityCritical, `Voice VLAN "Office"`, false},
+		{"isolated voice", "internal", unifi.SwitchPort{Enabled: true, Up: true, VoiceNetworkName: "Office"}, "UB-UNIFI-PORT-VOICE-VLAN", checks.SeverityHigh, `Voice VLAN "Office" carries a Trusted/Internal tagged VLAN`, false},
+		{"isolated voice network", "external", unifi.SwitchPort{Enabled: true, Up: true, VoiceNetworkName: "Phones"}, "", 0, "", false},
+		{"external mirror", "external", unifi.SwitchPort{Enabled: true, Up: true, OpMode: "mirror", MirrorPortIdx: 17}, "UB-UNIFI-PORT-MIRROR", checks.SeverityHigh, "traffic from port #17", false},
+		{"indoor mirror", "internal", unifi.SwitchPort{Enabled: true, OpMode: "mirror"}, "UB-UNIFI-PORT-MIRROR", checks.SeverityMedium, "passively copies", false},
+		{"disabled mirror", "external", unifi.SwitchPort{OpMode: "mirror", STPPortMode: new(false)}, "", 0, "", false},
+		{"down secondary", "internal", unifi.SwitchPort{Enabled: true, IsLAGMember: true, AggregatedBy: 8}, "", 0, "", false},
+		{"active secondary", "external", unifi.SwitchPort{Enabled: true, Up: true, Forward: "all", IsLAGMember: true}, "", 0, "", false},
+		{"indoor secondary with peer", "internal", unifi.SwitchPort{Enabled: true, Up: true, Forward: "all", IsLAGMember: true}, "", 0, "", false},
+		{"secondary with voice and STP", "external", unifi.SwitchPort{Enabled: true, Up: true, IsLAGMember: true, VoiceNetworkID: "v", STPPortMode: new(false)}, "", 0, "", false},
+		{"secondary trunk STP", "internal", unifi.SwitchPort{Enabled: true, Up: true, IsLAGMember: true, Forward: "all", STPPortMode: new(false)}, "", 0, "", false},
+		{"WAN trunk STP", "wan", unifi.SwitchPort{Enabled: true, Up: true, Forward: "all", STPPortMode: new(false)}, "", 0, "", false},
+		{"external STP", "external", unifi.SwitchPort{Enabled: true, Up: true, STPPortMode: new(false)}, "UB-UNIFI-PORT-STP-DISABLED", checks.SeverityMedium, "Spanning Tree (STP) disabled on port (L2 loop risk)", false},
+		{"active uplink STP", "uplink", unifi.SwitchPort{Enabled: true, Up: true, STPPortMode: new(false)}, "", 0, "Spanning Tree (STP) disabled", true},
+		{"custom trunk STP", "internal", unifi.SwitchPort{Enabled: true, Up: true, Forward: "custom", TaggedNetworkIDs: []string{"v"}, STPPortMode: new(false)}, "", 0, "Spanning Tree (STP) disabled", true},
+		{"ordinary access STP", "internal", unifi.SwitchPort{Enabled: true, Up: true, STPPortMode: new(false)}, "", 0, "", false},
+		{"STP enabled", "external", unifi.SwitchPort{Enabled: true, Up: true, STPPortMode: new(true)}, "", 0, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.p
+			p.PortIdx, p.NativeNetworkName, p.PortSecurityEnabled = 2, "Phones", true
+			if p.Forward == "" {
+				p.Forward = "native"
+			}
+			s := &unifi.Snapshot{Networks: []unifi.Network{{ID: "v", Name: "Office"}, {ID: "n", Name: "Phones", VLAN: "20"}}, Devices: []unifi.Device{{MAC: sw, Name: "Switch", Ports: []unifi.SwitchPort{p}}},
+				Clients: []unifi.Client{{MAC: "00:00:5e:00:53:02", SwitchPort: 2, SwitchMAC: sw}}}
+			cfg := config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{{Device: sw, Port: 2, Zone: tc.zone}}}
+			views, fs, ns := AnalyzeSwitchPorts(s, cfg, trusted, isolated)
+			v := views[0].Ports[0]
+			if tc.wantID == "" && len(fs) != 0 || tc.wantID != "" && (len(fs) != 1 || fs[0].CheckID != tc.wantID || fs[0].EffectiveSeverity != tc.severity || !strings.Contains(fs[0].Evidence, tc.issue)) {
+				t.Errorf("findings: %+v", fs)
+			}
+			if tc.wantNote && (len(ns) != 1 || ns[0].Severity != checks.SeverityLow) || !tc.wantNote && len(ns) != 0 {
+				t.Errorf("notes: %+v", ns)
+			}
+			if tc.issue != "" && !strings.Contains(strings.Join(v.Issues, " "), tc.issue) || tc.issue == "" && len(v.Issues) > 0 ||
+				(views[0].AtRiskPorts == 1) != (tc.issue != "") || (v.Status == "ok") != (tc.issue == "") ||
+				v.AggregatedBy != p.AggregatedBy || v.MirrorPortIdx != p.MirrorPortIdx || p.IsLAGMember && v.OpMode != "aggregate" {
+				t.Errorf("view: %+v", v)
+			}
+		})
+	}
+}
+
+// TestObservedPortRestriction checks only confirmed single-client mismatches.
+// Omitted allowlists and a switch's own trusted verdict are valid inputs.
+func TestObservedPortRestriction(t *testing.T) {
+	const sw, client, other = "00:00:5e:00:53:01", "00:00:5e:00:53:02", "00:00:5e:00:53:03"
+	for _, tc := range []struct {
+		allowed       []string
+		bound, status string
+		want          bool
+	}{
+		{[]string{other}, "", "", true}, {[]string{other, "00-00-5E-00-53-02"}, "", "", false},
+		{nil, "", "", false}, {[]string{}, "", "", false}, {nil, other, "", true}, {nil, client, "", false}, {nil, other, "trusted", false},
+	} {
+		p := unifi.SwitchPort{PortIdx: 1, Enabled: true, Up: true, Forward: "native", PortSecurityEnabled: true, PortSecurityMACs: tc.allowed, TrustedPortMAC: tc.bound, TrustedPortStatus: tc.status}
+		s := &unifi.Snapshot{Devices: []unifi.Device{{Name: "Garden", MAC: sw, Ports: []unifi.SwitchPort{p}}}, Clients: []unifi.Client{{MAC: client, SwitchMAC: sw, SwitchPort: 1}}}
+		views, fs, _ := AnalyzeSwitchPorts(s, config.NetworkConfig{}, nil, nil)
+		if (len(fs) == 1) != tc.want || tc.want && (fs[0].CheckID != "UB-UNIFI-PORT-MAC-MISMATCH" || !strings.Contains(fs[0].Evidence, client)) || (views[0].AtRiskPorts == 1) != tc.want {
+			t.Errorf("%+v: findings %+v", tc, fs)
+		}
+	}
+}
+
+// TestOutdoorAuthenticationFallback checks which fallback assignments permit
+// 802.1X lock credit and keeps an independent MAC restriction effective.
+func TestOutdoorAuthenticationFallback(t *testing.T) {
+	for _, tc := range []struct {
+		id                       string
+		macLock, locked, exposed bool
+	}{
+		{"", false, true, false}, {"guest", false, true, false},
+		{"office", false, false, true}, {"other", false, false, true},
+		{"unresolved", false, false, true}, {"office", true, true, true},
+	} {
+		s := &unifi.Snapshot{
+			SecuritySettings: &unifi.SiteSecuritySettings{Dot1XEnabled: new(true), Dot1XFallbackNetworkID: tc.id},
+			Networks:         []unifi.Network{{ID: "office", Name: "Office"}, {ID: "guest", Name: "Guest", VLAN: "20"}, {ID: "other", Name: "Lab"}},
+			Devices: []unifi.Device{{Name: "Garden", Ports: []unifi.SwitchPort{{PortIdx: 1, Up: true, Enabled: true,
+				Forward: "native", NativeNetworkName: "Guest", Dot1XCtrl: "auto", PortSecurityEnabled: tc.macLock}}}},
+		}
+		views, findings, _ := AnalyzeSwitchPorts(s, config.NetworkConfig{}, map[string]struct{}{"office": {}}, map[string]struct{}{"20": {}})
+		v := views[0].Ports[0]
+		if v.PortSecurity != tc.locked || v.PortSecurityUnknown || (len(findings) > 0) != tc.exposed {
+			t.Fatalf("%+v: %+v, %+v", tc, v, findings)
+		}
+		if tc.exposed && (findings[0].CheckID != "UB-UNIFI-PORT-EXT-UNRESTRICTED" ||
+			!strings.Contains(findings[0].Evidence, "fallback VLAN "+strconv.Quote(v.Dot1XFallbackVLAN)) ||
+			!strings.Contains(findings[0].Remediation.Summary, "isolated fallback VLAN") || slices.Contains(v.Issues, "Device lock disabled")) {
+			t.Fatalf("%+v: %+v", tc, findings)
+		}
 	}
 }

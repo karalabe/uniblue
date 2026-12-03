@@ -22,6 +22,12 @@ import (
 // a missing or malformed settings row cannot establish a new drift baseline.
 func TestGlobalSwitchSettingsDrift(t *testing.T) {
 	for _, settings := range []unifi.SiteSecuritySettings{
+		{Dot1XEnabled: new(true)},
+		{Dot1XEnabled: new(false)},
+		{Dot1XFallbackNetworkID: "voice"},
+		{DHCPSnooping: new(false)},
+		{DHCPSnooping: new(true)},
+		{STPVersion: "rstp"},
 		{DeviceIsolationNetworkIDs: []string{"office"}},
 		{SwitchACLExclusions: []string{"02:00:00:00:00:01"}},
 		{L3Isolation: []unifi.L3IsolationRule{{SourceNetworkID: "office", DestinationNetworkIDs: []string{"guest"}}}},
@@ -39,6 +45,11 @@ func TestGlobalSwitchSettingsDrift(t *testing.T) {
 				t.Errorf("settings %+v: events %+v", update.settings, events)
 			}
 		}
+	}
+	a := settingsOnlySignature(&unifi.SiteSecuritySettings{DHCPSnooping: new(false)})
+	if a != settingsOnlySignature(&unifi.SiteSecuritySettings{DHCPSnooping: new(false)}) ||
+		a == settingsOnlySignature(&unifi.SiteSecuritySettings{DHCPSnooping: new(true)}) {
+		t.Fatal("DHCP snooping drift must follow the setting value")
 	}
 }
 

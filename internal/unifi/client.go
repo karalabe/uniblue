@@ -8,6 +8,7 @@ package unifi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -1718,6 +1719,21 @@ func portNetworkIDs(ids []string, networks map[string]Network) []string {
 	return result
 }
 
+// portProfileSetting applies an automatic profile as a whole, including its
+// omitted settings. An implicit profile supplies only missing port values.
+func portProfileSetting[T comparable](port, profile T, profileWins bool) T {
+	if profileWins {
+		return profile
+	}
+	return cmp.Or(port, profile)
+}
+
+// profileGovernsRole protects the live monitor source and aggregate settings
+// when the assigned profile describes an ordinary switch port.
+func profileGovernsRole(port, profile string) bool {
+	return profile != "switch" || (port != "mirror" && port != "aggregate")
+}
+
 // convertSwitchPorts normalizes a UniFi device's port_table merged with
 // port_overrides and optional port profiles (rest/portconf) into sorted
 // SwitchPort entries with resolved native VLAN names.
@@ -1742,6 +1758,14 @@ func convertSwitchPorts(rd rawDevice, netByID map[string]Network, portConfByID m
 			rp.TaggedNetworkIDs = rp.IncludedNetworkIDs
 		}
 		if ov, ok := ovByIdx[rp.PortIdx]; ok {
+			rp.Dot1XCtrl = cmp.Or(ov.Dot1XCtrl, rp.Dot1XCtrl)
+			rp.VoiceNetworkConfID = cmp.Or(ov.VoiceNetworkConfID, rp.VoiceNetworkConfID)
+			rp.STPPortMode = cmp.Or(ov.STPPortMode, rp.STPPortMode)
+			rp.MirrorPortIdx = cmp.Or(ov.MirrorPortIdx, rp.MirrorPortIdx)
+			rp.AggregateNumPorts = cmp.Or(ov.AggregateNumPorts, rp.AggregateNumPorts)
+			if ov.Enable != nil {
+				rp.Enable = ov.Enable
+			}
 			if ov.TaggedNetworkIDs == nil {
 				ov.TaggedNetworkIDs = ov.IncludedNetworkIDs
 			}
@@ -1775,7 +1799,7 @@ func convertSwitchPorts(rd rawDevice, netByID map[string]Network, portConfByID m
 			if ov.PortSecurityEnabled != nil {
 				rp.PortSecurityEnabled = ov.PortSecurityEnabled
 			}
-			if len(ov.PortSecurityMACs) > 0 {
+			if ov.PortSecurityMACs != nil {
 				rp.PortSecurityMACs = ov.PortSecurityMACs
 			}
 			if ov.TrustedPortMAC != nil {
@@ -1786,165 +1810,214 @@ func convertSwitchPorts(rd rawDevice, netByID map[string]Network, portConfByID m
 				rp.Isolation = ov.Isolation
 			}
 		}
-		// Apply referenced switch port profile settings when setting_preference is
-		// not "manual". When setting_preference is explicitly "auto", the assigned
-		// profile takes precedence over any stale per-port fields.
-		pref := strings.ToLower(strings.TrimSpace(rp.SettingPreference))
-		profileManaged := rp.PortConfID != "" && pref != "manual"
-		pc, profileFound := portConfByID[rp.PortConfID]
-		if profileManaged {
-			if profileFound {
-				if pc.TaggedNetworkIDs == nil {
-					pc.TaggedNetworkIDs = pc.IncludedNetworkIDs
-				}
-				profileWins := pref == "auto"
-				if (profileWins || rp.OpMode == "") && pc.OpMode != "" {
-					rp.OpMode = pc.OpMode
-				}
-				if profileWins || rp.Forward == "" {
-					rp.Forward = pc.Forward
-				}
-				if pc.TaggedVLANMgmt != "" && (profileWins || rp.TaggedVLANMgmt == "") {
-					rp.TaggedVLANMgmt = pc.TaggedVLANMgmt
-				} else if profileWins {
-					// Clear any stale per-port tagged_vlan_mgmt so the profile's
-					// forward setting ("native", "customize", "disabled") governs.
-					rp.TaggedVLANMgmt = ""
-				}
-				if profileWins || (rp.TaggedNetworkIDs == nil && rp.ExcludedNetworkIDs == nil) {
-					rp.TaggedNetworkIDs, rp.ExcludedNetworkIDs = pc.TaggedNetworkIDs, pc.ExcludedNetworkIDs
-				}
-				if (profileWins || rp.NativeNetworkConfID == "") && pc.NativeNetworkConfID != "" {
-					rp.NativeNetworkConfID = pc.NativeNetworkConfID
-				}
-				if (profileWins || rp.PoEMode == "") && pc.PoEMode != "" {
-					rp.PoEMode = pc.PoEMode
-				}
-				if profileWins || rp.PortSecurityEnabled == nil {
-					rp.PortSecurityEnabled = pc.PortSecurityEnabled
-				}
-				if (profileWins || len(rp.PortSecurityMACs) == 0) && len(pc.PortSecurityMACs) > 0 {
-					rp.PortSecurityMACs = pc.PortSecurityMACs
-				}
-				if profileWins || rp.Isolation == nil {
-					rp.Isolation = pc.Isolation
-				}
-			}
-		}
-
-		enabled := true
-		if rp.Enable != nil {
-			enabled = *rp.Enable
-		}
-		opMode := strings.ToLower(strings.TrimSpace(rp.OpMode))
-		fwd := strings.ToLower(strings.TrimSpace(rp.Forward))
-		if opMode == "off" || fwd == "disabled" {
-			enabled = false
-		}
-
-		isWAN := strings.HasPrefix(strings.ToLower(strings.TrimSpace(rp.NetworkName)), "wan")
-		nativeName := ""
-		if isWAN {
-			nativeName = strings.ToUpper(strings.TrimSpace(rp.NetworkName))
-		} else if rp.NativeNetworkConfID != "" {
-			if n, ok := netByID[rp.NativeNetworkConfID]; ok {
-				nativeName = n.Name
+		pc, found := portConfByID[rp.PortConfID]
+		wanPortIdx := (rd.WAN1 != nil && rp.PortIdx == rd.WAN1.PortIdx) || (rd.WAN2 != nil && rp.PortIdx == rd.WAN2.PortIdx)
+		port := resolveSwitchPort(rp, pc, found, wanPortIdx, netByID, defaultNetName)
+		if port.ProfileManaged {
+			if found {
+				port.profiles = portConfByID
 			} else {
-				nativeName = rp.NativeNetworkConfID
-			}
-		} else if enabled {
-			nativeName = defaultNetName
-		}
-
-		tagged := strings.ToLower(strings.TrimSpace(rp.TaggedVLANMgmt))
-		if tagged == "" {
-			switch fwd {
-			case "native":
-				tagged = "block_all"
-			case "customize", "custom":
-				tagged = "custom"
-			case "disabled":
-				tagged = "disabled"
-			case "all":
-				tagged = "auto"
-			default:
-				tagged = "unknown"
+				port.unresolved = &unresolvedSwitchPort{port: rp, networks: netByID, defaultNetwork: defaultNetName, wanPortIdx: wanPortIdx}
 			}
 		}
-
-		// Treat tagged VLAN membership as unknown whenever a profile-managed
-		// port's profile is missing, the forwarding mode could not be decoded,
-		// or custom mode omits both inclusion and exclusion lists.
-		missingProfile := profileManaged && !profileFound
-		taggedUnknown := missingProfile || tagged == "unknown" || (tagged == "custom" && rp.TaggedNetworkIDs == nil && rp.ExcludedNetworkIDs == nil)
-		nativeID := rp.NativeNetworkConfID
-		if n, ok := netByID[nativeID]; ok {
-			nativeID = n.ID
-		}
-		psec := rp.PortSecurityEnabled != nil && *rp.PortSecurityEnabled
-		var trustedMAC, trustedStatus string
-		if rp.TrustedPortMAC != nil {
-			// A lock must identify one Ethernet device, so group and placeholder addresses are invalid.
-			mac, err := net.ParseMAC(strings.TrimSpace(*rp.TrustedPortMAC))
-			if err == nil && len(mac) == 6 && mac[0]&1 == 0 && [6]byte(mac) != [6]byte{} {
-				trustedMAC = mac.String()
-				trustedStatus = strings.ToLower(strings.TrimSpace(rp.TrustedPortStatus))
-			}
-		}
-		iso := rp.Isolation != nil && *rp.Isolation
-		var psecMACs []string
-		for _, m := range rp.PortSecurityMACs {
-			if norm := strings.ToLower(strings.TrimSpace(m)); norm != "" {
-				psecMACs = append(psecMACs, norm)
-			}
-		}
-
-		poeStr := strings.TrimSpace(string(rp.PoEPower))
-		poeWatts, _ := strconv.ParseFloat(poeStr, 64)
-
-		ports = append(ports, SwitchPort{
-			PortIdx:             rp.PortIdx,
-			Name:                strings.TrimSpace(rp.Name),
-			Enabled:             enabled,
-			Up:                  rp.Up,
-			Speed:               rp.Speed,
-			Media:               strings.TrimSpace(rp.Media),
-			IsUplink:            rp.IsUplink,
-			IsWAN:               isWAN,
-			OpMode:              opMode,
-			Forward:             fwd,
-			TaggedVLANMgmt:      tagged,
-			TaggedVLANUnknown:   taggedUnknown,
-			TaggedNetworkIDs:    portNetworkIDs(rp.TaggedNetworkIDs, netByID),
-			ExcludedNetworkIDs:  portNetworkIDs(rp.ExcludedNetworkIDs, netByID),
-			NativeNetworkID:     nativeID,
-			NativeNetworkName:   nativeName,
-			PortConfID:          rp.PortConfID,
-			ProfileManaged:      profileManaged,
-			PoEEnabled:          rp.PoEEnable,
-			PoEMode:             strings.ToLower(strings.TrimSpace(rp.PoEMode)),
-			PoEPower:            poeStr,
-			PoEPowerWatts:       poeWatts,
-			PortSecurityEnabled: psec,
-			PortSecurityUnknown: missingProfile && trustedMAC == "",
-			PortSecurityMACs:    psecMACs,
-			TrustedPortMAC:      trustedMAC,
-			TrustedPortStatus:   trustedStatus,
-			Isolation:           iso,
-			IsolationUnknown:    profileManaged && !profileFound,
-			MACTableCount:       rp.MACTableCount,
-			STPState:            strings.ToLower(strings.TrimSpace(rp.STPState)),
-			STPStateChanges:     int(rp.STPStateChangeCount),
-			RXErrors:            rp.RXErrors,
-			TXErrors:            rp.TXErrors,
-			RXDropped:           rp.RXDropped,
-			TXDropped:           rp.TXDropped,
-		})
+		ports = append(ports, port)
 	}
 	sort.Slice(ports, func(i, j int) bool {
 		return ports[i].PortIdx < ports[j].PortIdx
 	})
 	return ports
+}
+
+// unresolvedSwitchPort retains the inputs needed to apply a missing profile
+// without losing newer overrides or looking up VLANs in an older inventory.
+type unresolvedSwitchPort struct {
+	port           rawPort
+	networks       map[string]Network
+	defaultNetwork string
+	wanPortIdx     bool
+}
+
+// resolveSwitchPort resolves port and profile values against the same network
+// inventory so a cached profile uses the same identities as a fresh observation.
+func resolveSwitchPort(rp rawPort, pc rawPortConf, profileFound, wanPortIdx bool, netByID map[string]Network, defaultNetName string) SwitchPort {
+	// Apply referenced switch port profile settings when setting_preference is
+	// not "manual". When setting_preference is explicitly "auto", the assigned
+	// profile takes precedence over any stale per-port fields.
+	pref := strings.ToLower(strings.TrimSpace(rp.SettingPreference))
+	profileManaged := rp.PortConfID != "" && pref != "manual"
+	missingProfile := profileManaged && !profileFound
+	profileWins := pref == "auto"
+	rp.OpMode = strings.ToLower(strings.TrimSpace(rp.OpMode))
+	if missingProfile && profileWins {
+		// Automatic profiles supersede the switch's cached authentication settings.
+		rp.Dot1XCtrl, rp.PortSecurityEnabled, rp.PortSecurityMACs = "", nil, nil
+	}
+	if profileManaged && profileFound {
+		if pc.TaggedNetworkIDs == nil {
+			pc.TaggedNetworkIDs = pc.IncludedNetworkIDs
+		}
+		rp.Dot1XCtrl = portProfileSetting(rp.Dot1XCtrl, pc.Dot1XCtrl, profileWins)
+		rp.VoiceNetworkConfID = portProfileSetting(rp.VoiceNetworkConfID, pc.VoiceNetworkConfID, profileWins)
+		rp.STPPortMode = portProfileSetting(rp.STPPortMode, pc.STPPortMode, profileWins)
+		profileMode := strings.ToLower(strings.TrimSpace(pc.OpMode))
+		profileRole := profileWins && profileGovernsRole(rp.OpMode, profileMode)
+		rp.MirrorPortIdx = portProfileSetting(rp.MirrorPortIdx, pc.MirrorPortIdx, profileRole)
+		rp.AggregateNumPorts = portProfileSetting(rp.AggregateNumPorts, pc.AggregateNumPorts, profileRole)
+		rp.OpMode = portProfileSetting(rp.OpMode, profileMode, profileRole && profileMode != "")
+		if profileWins || rp.Forward == "" {
+			rp.Forward = pc.Forward
+		}
+		if pc.TaggedVLANMgmt != "" && (profileWins || rp.TaggedVLANMgmt == "") {
+			rp.TaggedVLANMgmt = pc.TaggedVLANMgmt
+		} else if profileWins {
+			// Clear any stale per-port tagged_vlan_mgmt so the profile's
+			// forward setting ("native", "customize", "disabled") governs.
+			rp.TaggedVLANMgmt = ""
+		}
+		if profileWins || (rp.TaggedNetworkIDs == nil && rp.ExcludedNetworkIDs == nil) {
+			rp.TaggedNetworkIDs, rp.ExcludedNetworkIDs = pc.TaggedNetworkIDs, pc.ExcludedNetworkIDs
+		}
+		if (profileWins || rp.NativeNetworkConfID == "") && pc.NativeNetworkConfID != "" {
+			rp.NativeNetworkConfID = pc.NativeNetworkConfID
+		}
+		if (profileWins || rp.PoEMode == "") && pc.PoEMode != "" {
+			rp.PoEMode = pc.PoEMode
+		}
+		rp.PortSecurityEnabled = portProfileSetting(rp.PortSecurityEnabled, pc.PortSecurityEnabled, profileWins)
+		if profileWins || rp.PortSecurityMACs == nil {
+			rp.PortSecurityMACs = pc.PortSecurityMACs
+		}
+		rp.Isolation = portProfileSetting(rp.Isolation, pc.Isolation, profileWins)
+	}
+
+	enabled := true
+	if rp.Enable != nil {
+		enabled = *rp.Enable
+	}
+	opMode := rp.OpMode
+	fwd := strings.ToLower(strings.TrimSpace(rp.Forward))
+	if opMode == "off" || fwd == "disabled" {
+		enabled = false
+	}
+
+	native, nativeFound := netByID[rp.NativeNetworkConfID]
+	label := strings.TrimSpace(rp.NetworkName)
+	netLabel := strings.ToLower(label)
+	wanLabel := strings.HasPrefix(netLabel, "wan")
+	isWAN := wanLabel || strings.EqualFold(native.Purpose, "wan") || strings.EqualFold(native.Purpose, "wan2") ||
+		(wanPortIdx && !nativeFound && !strings.HasPrefix(netLabel, "lan"))
+	nativeName := ""
+	if wanLabel {
+		nativeName = strings.ToUpper(label)
+	} else if isWAN {
+		nativeName = firstNonEmpty(native.Name, label)
+	} else if rp.NativeNetworkConfID != "" {
+		if n, ok := netByID[rp.NativeNetworkConfID]; ok {
+			nativeName = n.Name
+		} else {
+			nativeName = rp.NativeNetworkConfID
+		}
+	} else if enabled && !missingProfile {
+		nativeName = defaultNetName
+	}
+
+	tagged := strings.ToLower(strings.TrimSpace(rp.TaggedVLANMgmt))
+	if tagged == "" {
+		switch fwd {
+		case "native":
+			tagged = "block_all"
+		case "customize", "custom":
+			tagged = "custom"
+		case "disabled":
+			tagged = "disabled"
+		case "all":
+			tagged = "auto"
+		default:
+			tagged = "unknown"
+		}
+	}
+
+	// Treat tagged VLAN membership as unknown whenever a profile-managed
+	// port's profile is missing, the forwarding mode could not be decoded,
+	// or custom mode omits both inclusion and exclusion lists.
+	taggedUnknown := missingProfile || tagged == "unknown" || (tagged == "custom" && rp.TaggedNetworkIDs == nil && rp.ExcludedNetworkIDs == nil)
+	nativeID := rp.NativeNetworkConfID
+	if n, ok := netByID[nativeID]; ok {
+		nativeID = n.ID
+	}
+	voice := netByID[rp.VoiceNetworkConfID]
+	psec := rp.PortSecurityEnabled != nil && *rp.PortSecurityEnabled
+	var trustedMAC, trustedStatus string
+	if rp.TrustedPortMAC != nil {
+		// A lock must identify one Ethernet device, so group and placeholder addresses are invalid.
+		mac, err := net.ParseMAC(strings.TrimSpace(*rp.TrustedPortMAC))
+		if err == nil && len(mac) == 6 && mac[0]&1 == 0 && [6]byte(mac) != [6]byte{} {
+			trustedMAC = mac.String()
+			trustedStatus = strings.ToLower(strings.TrimSpace(rp.TrustedPortStatus))
+		}
+	}
+	iso := rp.Isolation != nil && *rp.Isolation
+	psecMACs := slices.Clone(rp.PortSecurityMACs)
+	for i, mac := range psecMACs {
+		psecMACs[i] = strings.ToLower(strings.TrimSpace(mac))
+	}
+	psecMACs = slices.DeleteFunc(psecMACs, func(mac string) bool { return mac == "" })
+
+	poeStr := strings.TrimSpace(string(rp.PoEPower))
+	poeWatts, _ := strconv.ParseFloat(poeStr, 64)
+
+	if rp.AggregatedBy.portIdx == rp.PortIdx {
+		rp.AggregatedBy = flexAggregatedBy{}
+	}
+	return SwitchPort{
+		enableOverride:      rp.Enable,
+		PortIdx:             rp.PortIdx,
+		Name:                strings.TrimSpace(rp.Name),
+		Enabled:             enabled,
+		Up:                  rp.Up,
+		Speed:               rp.Speed,
+		Media:               strings.TrimSpace(rp.Media),
+		IsUplink:            rp.IsUplink,
+		IsWAN:               isWAN,
+		OpMode:              opMode,
+		Dot1XCtrl:           strings.ToLower(strings.TrimSpace(rp.Dot1XCtrl)),
+		Dot1XStatus:         strings.ToLower(strings.TrimSpace(rp.Dot1XStatus)),
+		VoiceNetworkID:      firstNonEmpty(voice.ID, rp.VoiceNetworkConfID),
+		VoiceNetworkName:    voice.Name,
+		STPPortMode:         rp.STPPortMode,
+		MirrorPortIdx:       rp.MirrorPortIdx,
+		AggregateNumPorts:   rp.AggregateNumPorts,
+		AggregatedBy:        rp.AggregatedBy.portIdx,
+		IsLAGMember:         rp.AggregatedBy.member,
+		Forward:             fwd,
+		TaggedVLANMgmt:      tagged,
+		TaggedVLANUnknown:   taggedUnknown,
+		TaggedNetworkIDs:    portNetworkIDs(rp.TaggedNetworkIDs, netByID),
+		ExcludedNetworkIDs:  portNetworkIDs(rp.ExcludedNetworkIDs, netByID),
+		NativeNetworkID:     nativeID,
+		NativeNetworkName:   nativeName,
+		PortConfID:          rp.PortConfID,
+		ProfileManaged:      profileManaged,
+		ProfileAuto:         profileManaged && profileWins,
+		PoEEnabled:          rp.PoEEnable,
+		PoEMode:             strings.ToLower(strings.TrimSpace(rp.PoEMode)),
+		PoEPower:            poeStr,
+		PoEPowerWatts:       poeWatts,
+		PortSecurityEnabled: psec,
+		PortSecurityUnknown: missingProfile && rp.PortSecurityEnabled == nil,
+		PortSecurityMACs:    psecMACs,
+		TrustedPortMAC:      trustedMAC,
+		TrustedPortStatus:   trustedStatus,
+		Isolation:           iso,
+		IsolationUnknown:    missingProfile && (profileWins || rp.Isolation == nil),
+		MACTableCount:       rp.MACTableCount,
+		STPState:            strings.ToLower(strings.TrimSpace(rp.STPState)),
+		STPStateChanges:     int(rp.STPStateChangeCount),
+		RXErrors:            rp.RXErrors,
+		TXErrors:            rp.TXErrors,
+		RXDropped:           rp.RXDropped,
+		TXDropped:           rp.TXDropped,
+	}
 }
 
 // convertPortForwards normalizes wire port-forward rules into domain PortForward values.
