@@ -966,6 +966,9 @@ func TestPolicyDecodingWideRangesBoundsNegationAndSiteRef(t *testing.T) {
 		{"US8P60", "usw"},
 		{"U7-Pro-Max", "uap"},
 		{"UCK-G2-Plus", "uck"},
+		{"Cloud Key", "uck"},
+		{"UNVR-Pro", "nvr"},
+		{"ENVR", "nvr"},
 	} {
 		if got := inferDeviceTypeFromModel(tc.model); got != tc.want {
 			t.Fatalf("inferDeviceTypeFromModel(%q) = %q, want %q", tc.model, got, tc.want)
@@ -3316,5 +3319,164 @@ func TestSyncSiteNetworkSettings(t *testing.T) {
 	}
 	if err := optionalSiteError(&apiEnvelopeError{msg: "api.err.NoPermission"}); err != nil {
 		t.Errorf("unexpected optional site error for restricted role: %v", err)
+	}
+}
+
+// TestGatewayFamilies covers both controller type codes and model-only inventory.
+func TestGatewayFamilies(t *testing.T) {
+	for _, family := range []string{"UDM", "UDR", "UDR7", "UDW", "UCG", "UXG", "UX", "UX7", "UGW", "USG", "EFG", "gateway", "router"} {
+		console := !slices.Contains([]string{"UXG", "USG", "UGW", "gateway", "router"}, family)
+		for _, d := range []Device{{Type: family}, {Type: "other", Model: family}} {
+			if !d.IsGateway() || d.InfraRole() != "Gateway" || d.HostsNetworkController() != console {
+				t.Errorf("gateway identification: %+v", d)
+			}
+		}
+	}
+	for _, model := range []string{"UX", "UX7"} {
+		for _, kind := range []string{"", "udm", "uap", "usw", "uck", "nvr"} {
+			d := Device{Type: kind, Model: model}
+			role := map[string]string{"": "Gateway", "udm": "Gateway", "uap": "AP", "usw": "Switch", "uck": "Controller", "nvr": "NVR"}[kind]
+			if d.InfraRole() != role || d.IsGateway() != (role == "Gateway") || d.HostsNetworkController() != (role == "Gateway" || role == "Controller") {
+				t.Errorf("type %q, model %q: role %s, gateway %t, controller %t", kind, model, d.InfraRole(), d.IsGateway(), d.HostsNetworkController())
+			}
+		}
+	}
+	for _, d := range []Device{{Type: "nvr"}, {Type: "uck", Model: "UNVR Pro"}, {Model: "ENVR"}} {
+		if d.IsGateway() || d.HostsNetworkController() || d.InfraRole() != "NVR" {
+			t.Errorf("recorder identification: %+v", d)
+		}
+	}
+}
+
+// TestDeviceState distinguishes an explicit disconnect from a missing state code.
+func TestDeviceState(t *testing.T) {
+	for _, tc := range []struct {
+		code               *int
+		state              string
+		offline, unadopted bool
+	}{
+		{nil, "", false, false}, {new(0), "offline", true, false}, {new(1), "online", false, false},
+		{new(2), "pending", false, true}, {new(4), "upgrading", false, false}, {new(5), "provisioning", false, false},
+		{new(6), "heartbeat_missed", false, false}, {new(7), "adopting", false, true}, {new(9), "inform_error", false, false},
+		{new(10), "adoption_failed", true, true}, {new(11), "isolated", false, false}, {new(99), "", false, false},
+	} {
+		d := Device{State: (rawDevice{State: tc.code}).deviceState()}
+		if d.State != tc.state || d.IsOffline() != tc.offline || d.IsUnadopted() != tc.unadopted {
+			t.Error(tc, d)
+		}
+	}
+	for raw, want := range map[string]string{
+		"UPDATING": "upgrading", "GETTING_READY": "provisioning", "CONNECTION_INTERRUPTED": "heartbeat_missed",
+		"PENDING_ADOPTION": "pending", "ADOPTING": "adopting",
+	} {
+		if got := normalizeDeviceState(raw); got != want {
+			t.Errorf("%s normalized to %q, want %q", raw, got, want)
+		}
+	}
+	if !(Device{State: "online", Adopted: new(false)}).IsUnadopted() || (Device{State: "offline", Adopted: new(true)}).IsUnadopted() {
+		t.Fatal("incorrect adoption state")
+	}
+}
+
+// TestStationAndVPNInventory checks both collectors against the same station,
+// including legacy IDs, an explicitly false authorization, and a legacy-only VPN.
+func TestStationAndVPNInventory(t *testing.T) {
+	mux := http.NewServeMux()
+	serve := func(path, body string) {
+		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, body) })
+	}
+	const legacy = "/proxy/network/api/s/default/"
+	const site = integrationV1Prefix + "/sites/site/"
+	serve("/api/auth/login", "{}")
+	serve(integrationV1Prefix+"/sites", `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+	serve(site+"devices", `{"count":2,"totalCount":2,"data":[{"model":"UNVR-Pro","macAddress":"02:00:00:00:00:01","state":"OFFLINE"},
+		{"model":"UX7","macAddress":"02:00:00:00:00:04"}]}`)
+	var deviceOutage atomic.Bool
+	mux.HandleFunc(legacy+"stat/device", func(w http.ResponseWriter, _ *http.Request) {
+		if deviceOutage.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, `{"data":[{"model":"UNVR-Pro","type":"uck","mac":"02:00:00:00:00:01","state":0,"adopted":true},
+			{"model":"UX7","type":"uap","mac":"02:00:00:00:00:04","adopted":true}]}`)
+	})
+	serve(legacy+"stat/sta", `{"data":[{"mac":"02:00:00:00:00:02","is_wired":false,"is_guest":true,"authorized":false,"blocked":true,
+		"virtual_network_override_enabled":true,"virtual_network_override_id":"local"},
+		{"mac":"02:00:00:00:00:03","network_id":"vpn","virtual_network_override_enabled":false,"virtual_network_override_id":"local"}]}`)
+	serve(site+"clients", `{"count":2,"totalCount":2,"data":[{"type":"TELEPORT","macAddress":"02:00:00:00:00:02"},{"type":"VPN","macAddress":"02:00:00:00:00:03"}]}`)
+	serve(site+"networks", `{"count":1,"totalCount":1,"data":[{"id":"ext","name":"Staff","vlanId":12}]}`)
+	serve(legacy+"rest/networkconf", `{"data":[{"_id":"local","external_id":"ext","name":"Staff","vlan":12,"purpose":"vlan-only"},
+		{"_id":"vpn","name":"Remote","purpose":"remote-user-vpn","vpn_type":"l2tp-server","l2tp_allow_weak_ciphers":true}]}`)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	for _, key := range []string{"", "fixture"} {
+		c, err := New(config.UniFiConfig{URL: server.URL, Site: "default", Username: "reader", Password: "fixture", APIKey: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := c.FetchSnapshot(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(s.Devices) != 2 || len(s.Clients) != 2 || len(s.Networks) != 2 {
+			t.Fatal(s.Devices, s.Clients, s.Networks)
+		}
+		if ap := s.Devices[1]; ap.InfraRole() != "AP" || ap.IsGateway() || ap.HostsNetworkController() {
+			t.Fatal("wrong role for adopted Express", ap)
+		}
+		d := s.Devices[0]
+		if d.Type != "nvr" || d.Adopted == nil || !*d.Adopted || d.State != "offline" {
+			t.Fatal(d)
+		}
+		id, kind := "local", "wireless"
+		if key != "" {
+			id, kind = "ext", "teleport"
+			deviceOutage.Store(true)
+			outage, err := c.FetchSnapshot(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !outage.Visibility.missingFeed("switch-ports") || !outage.Devices[1].IsGateway() {
+				t.Fatal("expected a model-only Express row during stat/device outage")
+			}
+			outage.PreserveUnavailableDeviceEnrichment(s, s.CollectedAt, outage.CollectedAt, 0)
+			if ap := outage.Devices[1]; ap.InfraRole() != "AP" || ap.IsGateway() {
+				t.Fatalf("Express lost its adopted role during stat/device outage: %+v", ap)
+			}
+		}
+		a, b := s.Clients[0], s.Clients[1]
+		if a.ClientType != kind || a.IsVPNClient() != (key != "") || a.Authorized == nil || *a.Authorized || !a.IsGuest || !a.Blocked || a.NetworkID != id || a.VirtualNetworkOverrideID != id || a.NetworkName != "Staff" || a.VLAN != "12" {
+			t.Fatal(a)
+		}
+		if b.VirtualNetworkOverrideID != "" || b.NetworkID != "vpn" || b.Authorized != nil || b.IsVPNClient() != (key != "") {
+			t.Fatal(b)
+		}
+		if !s.Networks[0].IsThirdPartyGateway() || !s.Networks[0].IsLAN() {
+			t.Fatal(s.Networks[0])
+		}
+		n := s.Networks[1]
+		if !n.IsVPN() || n.IsLAN() || n.VPNType != "l2tp-server" || !n.L2TPAllowWeakCiphers {
+			t.Fatal(n)
+		}
+	}
+	cl := Client{}
+	ids := aliases{"local": "ext", "ext": "ext", "current": "current"}
+	(rawClient{NetworkID: "current", VirtualNetworkOverrideEnabled: true, VirtualNetworkOverrideID: "local"}).applyClientNetwork(&cl, ids, []Network{{ID: "ext"}, {ID: "current"}})
+	if cl.NetworkID != "current" || cl.VirtualNetworkOverrideID != "ext" {
+		t.Fatal(cl)
+	}
+}
+
+// TestThirdPartyGatewayManagement recognizes legacy and Integration network assignments.
+func TestThirdPartyGatewayManagement(t *testing.T) {
+	for _, raw := range []string{"VLAN-ONLY", "Third-Party", "Third_Party", "THIRD_PARTY_GATEWAY", "Unmanaged"} {
+		if !(Network{Purpose: raw}).IsThirdPartyGateway() {
+			t.Errorf("missed third-party management %q", raw)
+		}
+	}
+	for _, raw := range []string{"", "gateway", "switch", "corporate"} {
+		if (Network{Purpose: raw}).IsThirdPartyGateway() {
+			t.Errorf("unexpected third-party management %q", raw)
+		}
 	}
 }

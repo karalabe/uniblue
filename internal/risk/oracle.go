@@ -68,6 +68,7 @@ func NewOracle(snap *unifi.Snapshot, netCfg config.NetworkConfig) *Oracle {
 			o.netByID[n.ID] = n
 		}
 	}
+	observedAP := snap.AssociatedAPs()
 	for _, cl := range snap.Clients {
 		if mac := strings.ToLower(strings.TrimSpace(cl.MAC)); mac != "" {
 			o.clientsByMAC[mac] = cl
@@ -96,9 +97,10 @@ func NewOracle(snap *unifi.Snapshot, netCfg config.NetworkConfig) *Oracle {
 		if ref.SwitchMAC != "" && ref.PortIdx > 0 {
 			o.infrastructure[ref] = true
 		}
-		if strings.EqualFold(d.Type, "uap") || len(d.BroadcastSSIDs) > 0 {
+		mac := config.CanonicalMAC(d.MAC)
+		if !d.IsUnadopted() && (observedAP[mac] || d.InfraRole() == "AP" || len(d.BroadcastSSIDs) > 0) {
 			ap := peerAttachment{label: firstNonEmptyStr(d.Name, d.MAC), ref: ref}
-			o.aps[strings.ToLower(strings.TrimSpace(d.MAC))] = ap
+			o.aps[mac] = ap
 		}
 	}
 	return o
@@ -239,6 +241,9 @@ func (o *Oracle) InternetEgress(cl unifi.Client, fam string) IsolationCell {
 // permitted packet when evaluating the impact of an egress cut.
 func (o *Oracle) internetEgress(n unifi.Network, peers peerEndpoints, fam string, ap *config.ApprovedPath) IsolationCell {
 	external := unifi.Network{Name: "Internet", ZoneName: "External", Subnet: "0.0.0.0/0", IPv6Subnet: "2000::/3"}
+	if n.IsThirdPartyGateway() {
+		return o.routedCell(n, external, pathQuery{srcZone: n.ZoneName, dstZone: "External", ipFamily: fam}, "", "internet-egress", "deny")
+	}
 	if n.InternetAccessEnabled != nil && !*n.InternetAccessEnabled && !o.compromised[config.CanonicalMAC(o.gwMAC)] {
 		return o.endpointPath(n, external, n.ZoneName, "External", peers, "", 0, fam, nil)
 	}
@@ -348,8 +353,7 @@ func (o *Oracle) DeviceClient(d unifi.Device) unifi.Client {
 	cl := unifi.Client{ID: d.ID, MAC: d.MAC, IP: d.IP, Name: d.Name, IsWired: true, SwitchMAC: d.UplinkMAC, SwitchPort: d.UplinkPort}
 	n := o.NetworkForAddress(d.IP)
 	cl.NetworkID, cl.NetworkName = n.ID, n.Name
-	switch strings.ToLower(d.Type) {
-	case "udm", "udr", "udw", "ucg", "uxg", "ugw", "usg", "efg", "gateway", "router":
+	if d.IsGateway() {
 		cl.NetworkID, cl.NetworkName = GatewayNetworkID, "Gateway"
 		// LAN interfaces can accept administration independently of the management IP.
 		for _, ip := range allGatewayIPsForFamily(o.snap, "", "ipv6", unifi.Network{}, nil) {
@@ -704,7 +708,7 @@ func (o *Oracle) firewallIngress(net unifi.Network, dst unifi.Client, proto stri
 	if dst, nonRoutable = routableClient(dst, fam); nonRoutable {
 		return nil
 	}
-	if !o.compromised[config.CanonicalMAC(o.gwMAC)] && o.gwPoliciesAvailable && net.ZoneName != "" && !slices.ContainsFunc(o.sortedPolicies, func(p unifi.FirewallPolicy) bool {
+	if !net.IsThirdPartyGateway() && !o.compromised[config.CanonicalMAC(o.gwMAC)] && o.gwPoliciesAvailable && net.ZoneName != "" && !slices.ContainsFunc(o.sortedPolicies, func(p unifi.FirewallPolicy) bool {
 		return p.Enabled && (p.Source.ZoneName == "" || strings.EqualFold(p.Source.ZoneName, "External")) &&
 			(p.Destination.ZoneName == "" || strings.EqualFold(p.Destination.ZoneName, net.ZoneName))
 	}) {
@@ -849,6 +853,10 @@ func (o *Oracle) reach(src Position, dst unifi.Client, proto string, port int, f
 	}
 	if !same {
 		srcZone := firstNonEmptyStr(src.Zone, srcNet.ZoneName)
+		if srcNet.IsThirdPartyGateway() || dstNet.IsThirdPartyGateway() {
+			q := pathQuery{srcZone: srcZone, dstZone: dstNet.ZoneName, srcIP: a.IP, dstIP: dst.IP, proto: proto, port: port, ipFamily: fam}
+			return o.routedCell(srcNet, dstNet, q, dst.DisplayName(), "transit", "deny")
+		}
 		if strings.EqualFold(srcZone, "External") || isWANNetwork(srcNet) {
 			srcZone = firstNonEmptyStr(srcZone, "External")
 			srcNet.ZoneName = srcZone
@@ -1076,7 +1084,7 @@ func (o *Oracle) servicePaths(srcNet, dstNet unifi.Network, srcZone, dstZone str
 func (o *Oracle) attachment(cl unifi.Client) peerAttachment {
 	ref := portRef(cl.SwitchMAC, cl.SwitchPort)
 	if !cl.IsWired {
-		ref = o.aps[strings.ToLower(strings.TrimSpace(cl.APMAC))].ref
+		ref = o.aps[config.CanonicalMAC(cl.APMAC)].ref
 	}
 	return peerAttachment{label: cl.DisplayName(), ref: ref, client: cl}
 }
@@ -1103,6 +1111,12 @@ func (o *Oracle) peerWLAN(n unifi.Network, ap *unifi.Device, ssid string) *unifi
 // through switch port isolation and switch ACL evaluation.
 func (o *Oracle) peerPath(n unifi.Network, peers peerEndpoints, proto string, port int, fam string) IsolationCell {
 	a, b := peers.src, peers.dst
+	for _, cl := range []unifi.Client{a, b} {
+		mac := config.CanonicalMAC(cl.APMAC)
+		if ap := o.devicesByMAC[mac]; !cl.IsWired && ap != nil && ap.IsUnadopted() {
+			return IsolationCell{PathKind: "peer-attachment", Verdict: IsolationUnknown, Effective: "unknown", MissingInput: "The reported AP is not adopted."}
+		}
+	}
 	if (!a.IsWired && a.APMAC == "") || (!b.IsWired && b.APMAC == "") {
 		return IsolationCell{PathKind: "peer-attachment", Transport: "all", Verdict: IsolationUnknown, Effective: "unknown",
 			MissingInput: "Controller did not resolve all peer attachments on " + n.Name}
@@ -1464,6 +1478,11 @@ func (o *Oracle) routedCell(srcNet, dstNet unifi.Network, q pathQuery, destHost,
 		IPFamily:      q.ipFamily,
 		PathKind:      "gateway-routed",
 		Expected:      expected,
+	}
+	if srcNet.IsThirdPartyGateway() || dstNet.IsThirdPartyGateway() {
+		cell.PathKind = "third-party-routed"
+		applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: "UniFi Zone-Based Firewall does not route Third-Party Gateway (vlan-only) networks."})
+		return cell
 	}
 	// An unspecified address represents an entire family in baseline probes.
 	// Concrete non-routable peers can only communicate on the local link.

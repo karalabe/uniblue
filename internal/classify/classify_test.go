@@ -345,6 +345,8 @@ func TestInferDeviceAsset(t *testing.T) {
 		dev  unifi.Device
 		tier AssetTier
 	}{
+		{unifi.Device{Model: "EFG"}, TierCrown},
+		{unifi.Device{Type: "UX7"}, TierCrown},
 		{unifi.Device{Type: "udm"}, TierCrown},
 		{unifi.Device{Type: "UCG"}, TierCrown},
 		{unifi.Device{Type: "uxg"}, TierCrown},
@@ -500,5 +502,15 @@ func TestSharedControllerID(t *testing.T) {
 	assets, warnings = ResolveAssets(snap, nil, override)
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "matches multiple") || assets[snap.Devices[0].MAC].Override || assets[snap.Clients[1].MAC].Override {
 		t.Fatalf("ambiguous ID override: assets %+v, warnings %v", assets, warnings)
+	}
+}
+
+// TestProtectRecorderAsset identifies the privacy and data impact of losing recordings.
+func TestProtectRecorderAsset(t *testing.T) {
+	for _, d := range []unifi.Device{{Model: "ENVR", Type: "uck"}, {Type: "nvr"}} {
+		p := InferDeviceAsset(d)
+		if p.Tier != TierHigh || !slices.Equal(p.Consequences, []Consequence{ConsequencePrivacy, ConsequenceData}) {
+			t.Fatal(p)
+		}
 	}
 }

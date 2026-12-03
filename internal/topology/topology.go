@@ -92,6 +92,9 @@ type InfraNode struct {
 	// Uplink describes the parent device and port (e.g., "USW 24 PoE (port 12)").
 	Uplink string `json:"uplink,omitempty"`
 
+	// Role names the function of the device in the site inventory.
+	Role string `json:"role,omitempty"`
+
 	// IsGateway marks the primary router/gateway device.
 	IsGateway bool `json:"is_gateway,omitempty"`
 }
@@ -189,7 +192,8 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 			Model:     d.Model,
 			IP:        d.IP,
 			Version:   d.Version,
-			IsGateway: isGatewayDevice(d),
+			Role:      d.InfraRole(),
+			IsGateway: d.IsGateway(),
 		}
 		if d.UplinkName != "" {
 			if d.UplinkPort > 0 {
@@ -207,8 +211,8 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 	}
 	sort.Slice(m.Infra, func(i, j int) bool {
 		// Group switches ahead of APs, then alphabetically by name.
-		swI := strings.Contains(strings.ToLower(m.Infra[i].Model), "usw") || strings.Contains(strings.ToLower(m.Infra[i].Model), "switch")
-		swJ := strings.Contains(strings.ToLower(m.Infra[j].Model), "usw") || strings.Contains(strings.ToLower(m.Infra[j].Model), "switch")
+		swI := m.Infra[i].Role == "Switch"
+		swJ := m.Infra[j].Role == "Switch"
 		if swI != swJ {
 			return swI
 		}
@@ -244,10 +248,7 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 	hasIsolatedVLAN := false
 	hasDMZVLAN := false
 	for _, n := range snap.Networks {
-		pLower := strings.ToLower(strings.TrimSpace(n.Purpose))
-		zLower := strings.ToLower(strings.TrimSpace(n.ZoneName))
-		if pLower == "wan" || pLower == "remote-user-vpn" ||
-			zLower == "external" || zLower == "vpn" || zLower == "gateway" {
+		if !n.IsLAN() {
 			continue
 		}
 
@@ -550,17 +551,14 @@ func isNetworkIsolated(n unifi.Network, isoZones map[string]bool, explicitTruste
 		isoZones[strings.ToLower(strings.TrimSpace(n.ZoneName))]
 }
 
-// isGatewayDevice reports whether a UniFi infrastructure device is a gateway/router.
-func isGatewayDevice(d unifi.Device) bool {
-	m := strings.ToLower(d.Model)
-	return strings.Contains(m, "udm") || strings.Contains(m, "ucg") ||
-		strings.Contains(m, "uxg") || strings.Contains(m, "usg") ||
-		strings.Contains(m, "efg") || strings.EqualFold(d.Type, "udm") ||
-		strings.EqualFold(d.Type, "ugw")
-}
-
 // formatClientLink creates a compact physical/wireless attachment label.
 func formatClientLink(cl unifi.Client, devNameByMAC map[string]string) string {
+	if cl.IsVPNClient() {
+		if cl.ClientType == "teleport" {
+			return "Teleport"
+		}
+		return "VPN"
+	}
 	if cl.IsWired {
 		if cl.SwitchPort > 0 {
 			if sw := devNameByMAC[cl.SwitchMAC]; sw != "" {

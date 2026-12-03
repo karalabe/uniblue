@@ -1871,8 +1871,7 @@ func vlanTiers(snap *unifi.Snapshot, netCfg config.NetworkConfig, isoZones map[s
 		// Skip non-LAN entries (WAN uplinks and remote-user VPN pools).
 		purposeLower := strings.ToLower(strings.TrimSpace(n.Purpose))
 		zoneLower := strings.ToLower(strings.TrimSpace(n.ZoneName))
-		if purposeLower == "wan" || purposeLower == "remote-user-vpn" ||
-			zoneLower == "external" || zoneLower == "vpn" || zoneLower == "gateway" {
+		if !n.IsLAN() {
 			continue
 		}
 
@@ -1925,13 +1924,12 @@ func IsolatedZones(snap *unifi.Snapshot) map[string]bool {
 	return isolatedZoneSet(snap)
 }
 
-// zoneLANNetworks returns all non-WAN, non-remote-VPN networks assigned to
-// zone, or a zone-only placeholder when the snapshot lists no networks in zone.
+// zoneLANNetworks returns LANs assigned to a zone, or a zone-only placeholder
+// when no LAN is listed.
 func zoneLANNetworks(snap *unifi.Snapshot, zone string) []unifi.Network {
 	var nets []unifi.Network
 	for _, n := range snap.Networks {
-		switch strings.ToLower(strings.TrimSpace(n.Purpose)) {
-		case "wan", "wan2", "remote-user-vpn":
+		if !n.IsLAN() {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(n.ZoneName), zone) {

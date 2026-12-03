@@ -395,10 +395,7 @@ func AnalyzePosture(snap *unifi.Snapshot, findings []checks.Finding, netCfg conf
 	var isolatedNets []unifi.Network
 	var emptyIsolatedNets []unifi.Network
 	for _, n := range snap.Networks {
-		purposeLower := strings.ToLower(strings.TrimSpace(n.Purpose))
-		zoneLower := strings.ToLower(strings.TrimSpace(n.ZoneName))
-		if purposeLower == "wan" || purposeLower == "remote-user-vpn" ||
-			zoneLower == "external" || zoneLower == "vpn" || zoneLower == "gateway" {
+		if !n.IsLAN() {
 			continue
 		}
 		lower := strings.ToLower(strings.TrimSpace(n.Name))
@@ -701,11 +698,7 @@ func auditFirewallPolicies(snap *unifi.Snapshot, trustedSet map[string]struct{},
 // gateway from snap.Devices so firewall policy findings display cleanly.
 func findGatewayIdentity(snap *unifi.Snapshot) (name, mac, ip string) {
 	for _, d := range snap.Devices {
-		modelLower := strings.ToLower(d.Model)
-		if strings.Contains(modelLower, "udm") || strings.Contains(modelLower, "ucg") ||
-			strings.Contains(modelLower, "uxg") || strings.Contains(modelLower, "usg") ||
-			strings.Contains(modelLower, "efg") || strings.EqualFold(d.Type, "ugw") ||
-			strings.EqualFold(d.Type, "udm") || strings.EqualFold(d.Type, "ucg") || strings.EqualFold(d.Type, "uxg") {
+		if d.IsGateway() && !d.IsUnadopted() {
 			n := d.Name
 			if n == "" {
 				n = d.Model

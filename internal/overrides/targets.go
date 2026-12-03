@@ -169,6 +169,11 @@ func (t targets) findingIDs(f checks.Finding) []string {
 	host := clientID(f.Client)
 	port := strconv.Itoa(f.Port)
 	switch strings.ToUpper(f.CheckID) {
+	case "UB-UNIFI-VPN-WEAK-L2TP":
+		if id, ok := strings.CutPrefix(f.Property, "vpn:"); ok && id != "" {
+			return []string{"act:vpn-security:" + id}
+		}
+		return nil
 	case "UB-UNIFI-SNMP-V1V2":
 		return []string{"act:site-setting:snmp-v1v2"}
 	case "UB-UNIFI-GUEST-PREAUTH-BROAD":

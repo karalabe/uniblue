@@ -891,6 +891,29 @@ func mapUniFiDeviceProducts(dev unifi.Device) []string {
 	model := strings.ToLower(strings.TrimSpace(dev.Model))
 	compact := strings.NewReplacer("-", "", "_", "", " ", "").Replace(model)
 
+	// NVD tracks recorder firmware by hardware variant. A generic NVR type
+	// alone cannot identify which release applies.
+	if dev.InfraRole() == "NVR" {
+		recorder := strings.NewReplacer("unifinetworkvideorecorder", "unvr", "enterprisenetworkvideorecorder", "envr", "networkvideorecorder", "unvr").Replace(compact)
+		switch recorder {
+		case "unvr":
+			return []string{"unifi_network_video_recorder_firmware"}
+		case "unvrpro":
+			return []string{"unifi_network_video_recorder_pro_firmware"}
+		case "unvrinstant":
+			return []string{"unifi_network_video_recorder_instant_firmware"}
+		case "unvrg2":
+			return []string{"unifi_network_video_recorder_g2_firmware"}
+		case "unvrg2pro":
+			return []string{"unifi_network_video_recorder_g2_pro_firmware"}
+		case "envr":
+			return []string{"enterprise_network_video_recorder_firmware"}
+		case "envrcore":
+			return []string{"enterprise_network_video_recorder_core_firmware"}
+		}
+		return nil
+	}
+
 	// 1. Discriminate on unambiguous controller-reported dev.Type values first
 	// so APs, switches, UXG gateways, and Cloud Keys are never misclassified by
 	// model suffixes like "Pro Max". Do NOT short-circuit "ugw" or "udm" here:

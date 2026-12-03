@@ -1355,6 +1355,112 @@ func TestExecuteCycleNATGrace(t *testing.T) {
 	cycle(&watchSession{cfg: cfg}, http.StatusForbidden, false)
 }
 
+// TestWatchNetworkAndACLGrace follows a legacy-only VPN and a custom ACL
+// through missed reads, recovery, cache expiry and confirmed deletion.
+func TestWatchNetworkAndACLGrace(t *testing.T) {
+	var outage, removed atomic.Bool
+	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if outage.Load() && (strings.HasSuffix(path, "/rest/networkconf") || strings.HasSuffix(path, "/acl-rules")) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		switch {
+		case strings.HasSuffix(path, "/sites"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+		case strings.HasSuffix(path, "/networks"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"lan","name":"Office","management":"THIRD_PARTY_GATEWAY"}]}`)
+		case strings.HasSuffix(path, "/networks/lan"):
+			io.WriteString(w, `{"id":"lan"}`)
+		case !removed.Load() && strings.HasSuffix(path, "/rest/networkconf"):
+			io.WriteString(w, `{"data":[{"_id":"lan","name":"Office","purpose":"vlan-only"},
+				{"_id":"vpn","name":"Branch","purpose":"remote-user-vpn","vpn_type":"l2tp-server","l2tp_allow_weak_ciphers":true}]}`)
+		case !removed.Load() && strings.HasSuffix(path, "/acl-rules"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"acl","index":1,"type":"MAC","action":"BLOCK","enabled":true}]}`)
+		default:
+			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+		}
+	}))
+	defer ctrl.Close()
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cfg.Scan.Interval = 30 * time.Minute
+	w := &watchSession{cfg: cfg}
+	cycle := func(wantVPN, wantRule, wantCoverage bool) {
+		t.Helper()
+		scan, err := executeCycle(t.Context(), cfg, nil, w, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := scan.snap
+		if len(s.Networks) == 0 || !s.Networks[0].IsThirdPartyGateway() ||
+			slices.ContainsFunc(scan.report.Findings, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-VPN-WEAK-L2TP" && f.Property == "vpn:vpn" }) != wantVPN ||
+			slices.ContainsFunc(s.SwitchACLs, func(a unifi.SwitchACL) bool { return a.ID == "acl" && a.Action == "BLOCK" }) != wantRule ||
+			s.Visibility.SwitchACLsAvailable != wantCoverage || s.SwitchACLTableAvailable() != wantCoverage {
+			t.Fatalf("networks=%+v, findings=%+v, ACLs=%+v, coverage=%+v", s.Networks, scan.report.Findings, s.SwitchACLs, s.SwitchACLCoverage)
+		}
+	}
+	outage.Store(true)
+	cycle(false, false, false)
+	outage.Store(false)
+	cycle(true, true, true)
+	clean := time.Now().Add(-40 * time.Minute)
+	w.lastNetworkOK, w.lastACLOK = clean, clean
+	outage.Store(true)
+	for range 2 {
+		cycle(true, true, true)
+		if w.lastNetworkOK != clean || w.lastACLOK != clean {
+			t.Fatal("a failed poll renewed the grace window")
+		}
+	}
+	w.lastACLOK = time.Now().Add(-45 * time.Minute)
+	cycle(true, false, false)
+	w.lastNetworkOK = time.Now().Add(-45 * time.Minute)
+	cycle(false, false, false)
+	outage.Store(false)
+	cycle(true, true, true)
+	removed.Store(true)
+	cycle(false, false, true)
+}
+
+// TestWatchEnrichmentGrace keeps inventory through the next scheduled poll
+// and drops it fifteen minutes later, even after an intervening failed poll.
+func TestWatchEnrichmentGrace(t *testing.T) {
+	cfg := config.Default()
+	cfg.Scan.Interval = 30 * time.Minute
+	w := watchSession{cfg: cfg}
+	outage := func() *unifi.Snapshot {
+		return &unifi.Snapshot{
+			Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"switch-ports (HTTP 503)", "client-enrichment (HTTP 503)"}},
+			Devices:    []unifi.Device{{ID: "sw"}},
+			Clients:    []unifi.Client{{MAC: "02-00-00-00-00-AB", ID: "integration"}},
+		}
+	}
+	clean := outage()
+	clean.Visibility.MissingFeeds = nil
+	clean.CollectedAt = time.Now().Add(-cfg.Scan.Interval - 14*time.Minute)
+	clean.Devices[0].Ports = []unifi.SwitchPort{{PortIdx: 1}}
+	clean.Clients[0] = unifi.Client{MAC: "02:00:00:00:00:ab", ID: "station", SwitchPort: 1}
+	w.adoptTelemetry(clean)
+	for range 2 {
+		s := outage()
+		w.adoptTelemetry(s)
+		if len(s.Devices[0].Ports) != 1 || s.Clients[0].ID != "station" || s.Clients[0].SwitchPort != 1 ||
+			w.lastSwitchPortsOK != clean.CollectedAt || w.lastClientEnrichOK != clean.CollectedAt {
+			t.Fatal("lost enrichment or extended grace after a failed poll", s)
+		}
+	}
+	w.lastSwitchPortsOK = time.Now().Add(-cfg.Scan.Interval - 15*time.Minute)
+	w.lastClientEnrichOK = w.lastSwitchPortsOK
+	s := outage()
+	w.adoptTelemetry(s)
+	if len(s.Devices[0].Ports) != 0 || s.Clients[0].ID != "integration" || s.Clients[0].SwitchPort != 0 ||
+		!w.lastSwitchPortsOK.IsZero() || !w.lastClientEnrichOK.IsZero() {
+		t.Fatal("expired enrichment survived its grace window", s)
+	}
+}
+
 // TestWatchGuestPolicyOutage checks the CLI's compact baseline across consecutive failures.
 func TestWatchGuestPolicyOutage(t *testing.T) {
 	w := &watchSession{cfg: config.Default()}

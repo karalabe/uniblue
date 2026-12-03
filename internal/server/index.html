@@ -2102,7 +2102,8 @@ function roleIcon(role, isBMC) {
     case "printer": return ICONS.printer;
     case "media": return ICONS.tv;
     case "iot": return ICONS.smart;
-    case "gateway": case "switch": return ICONS.server;
+    case "gateway": case "switch": case "nvr": return ICONS.server;
+    case "controller": case "device": return ICONS.cpu;
     case "ap": return ICONS.wifi;
     default: return ICONS.laptop;
   }
@@ -2120,6 +2121,8 @@ function humanRole(role, isBMC) {
     case "personal": return "Phone or Computer";
     case "network": return "Network Gear";
     case "gateway": return "Main Router";
+    case "nvr": return "Video Recorder";
+    case "controller": return "Network Controller";
     case "switch": return "Network Switch";
     case "ap": return "Wi-Fi Access Point";
     default: return "Network Device";
@@ -2362,6 +2365,11 @@ function humanReason(r, ent) {
       title: r.title || "Legacy WPA1 or TKIP Wi-Fi encryption is enabled",
       why: "This SSID accepts older encryption that weakens wireless confidentiality.",
       fix: r.remediation || "Disable WPA1 and TKIP. Select WPA2-AES (CCMP) or WPA2/WPA3 Transition with AES."
+    },
+    "UB-UNIFI-VPN-WEAK-L2TP": {
+      title: r.title || "L2TP VPN allows weak encryption",
+      why: "Clients connecting to this VPN server can negotiate weak ciphers.",
+      fix: r.remediation || "Disable weak ciphers on the VPN server and migrate clients to WireGuard."
     },
     "UB-UNIFI-SNMP-V1V2": {
       title: r.title || "Community-based SNMP is enabled",
@@ -4466,7 +4474,7 @@ function renderHWCard(vm, row) {
       ${sfpPorts.length ? `<div class="fp-sep" title="Fiber (SFP) sockets"></div><div class="fp-bank ${sfpPorts.length <= 2 ? "single" : ""}">${sfpPorts.map(renderSock).join("")}</div>` : ""}
     </div>`;
   }
-  if (!ports.length || row.type === "uap" || row.client_count || row.ssids?.length) {
+  if (device?.role === "ap" || row.type === "uap" || row.client_count || row.ssids?.length) {
     fpHTML += `<div class="fp-wrap" style="color:var(--muted);font-size:13px">${ICONS.wifi} <span>${row.client_count || 0} wireless device${row.client_count === 1 ? "" : "s"} connected${(row.ssids && row.ssids.length) ? " · Wi-Fi: " + esc(row.ssids.join(", ")) : ""}</span></div>`;
   }
 
@@ -4476,6 +4484,8 @@ function renderHWCard(vm, row) {
         <strong style="font-size:15px">${esc(row.name)}</strong>
         <span class="small">${esc(row.model)}</span>
         ${device?.location_override_source ? `<span class="tag blue" title="${esc(device.location_override_source === "config.yaml" ? "Set in config.yaml" : "UI override")}">${esc(location)}</span>` : ""}
+        ${row.state && row.state !== "online" ? `<span class="tag neutral">${esc(row.state.replaceAll("_", " "))}</span>` : ""}
+        ${row.adopted === false ? `<span class="tag neutral">Unadopted</span>` : ""}
         ${row.upgradable ? `<span class="tag warn">Update available</span>` : ""}
         ${riskPorts.length
           ? `<span class="tag ${riskPorts.some(p => p.max_severity === "critical") ? "crit" : "warn"}">${riskPorts.length} socket${riskPorts.length === 1 ? "" : "s"} to check</span>`
@@ -4486,7 +4496,7 @@ function renderHWCard(vm, row) {
       <div>
         ${row.parent_label
           ? `<span class="tag click" data-stop-entity-id="${esc(row.parent_port_id || row.parent_id)}">↳ Plugged into ${esc(row.parent_label)}</span>`
-          : `<span class="tag neutral">Main Router</span>`}
+          : `<span class="tag neutral">${esc(humanRole(device?.role))}</span>`}
       </div>
     </div>
     ${fpHTML}
@@ -4720,11 +4730,12 @@ function renderDevices() {
 
 function renderDeviceRow(vm, ent) {
   const portEnt = ent.port_id ? vm.entities[ent.port_id] : null;
+  const medium = ent.client_type === "teleport" ? "Teleport" : ent.client_type === "vpn" ? "VPN" : ent.is_wired ? "Wired cable" : "Wi-Fi";
   const connHTML = portEnt
     ? `<span class="tag click ${portEnt.state === "exposed" ? humanStateTone(portEnt) : ""}" data-stop-entity-id="${esc(portEnt.id)}">${ICONS.plug} ${esc(portEnt.label)}</span>`
     : (ent.essid
       ? `<span class="tag neutral">${ICONS.wifi} ${esc(ent.essid)}</span>`
-      : `<span class="small">${ent.is_wired ? "Wired cable" : "Wi-Fi"}</span>`);
+      : `<span class="small">${medium}</span>`);
 
   const pills = [];
   if (ent.exact_cve_count) {
@@ -4952,7 +4963,7 @@ function overrideStatusText(ov) {
 }
 
 function isIndividualOverrideActionID(id) {
-  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|wifi-security|guest-preauth|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags|port-stp|port-mac):.+/.test(id)
+  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|wifi-security|vpn-security|guest-preauth|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags|port-stp|port-mac):.+/.test(id)
     || id === "act:site-setting:snmp-v1v2" || id === "act:switch-config:dot1x-fallback" || id === "act:switch-config:stp";
 }
 

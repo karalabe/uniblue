@@ -476,7 +476,7 @@ func TestFirewallBlockPolls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.snap = &unifi.Snapshot{}
+	e.adoptSnapshotLocked(&unifi.Snapshot{}, time.Now())
 	e.recomputeAndPublish(t.Context(), true, nil)
 	for range maxEventHistory - 1 {
 		e.emit(LiveEvent{Type: "finding_new"})
@@ -630,8 +630,7 @@ func TestEngineBaselinePreservationFirstForwardDetectionAndConcurrency(t *testin
 	eng.mu.Lock()
 	eng.snap = snap
 	eng.updateForwardBaseline(snap)
-	eng.lastPolicySig = firewallPolicySignature(nil)
-	eng.policySigInit = true
+	eng.updatePolicyBaseline(snap)
 	eng.mu.Unlock()
 
 	// Pre-baseline recompute must not wipe uniblue-state.json or send alerts.
@@ -3376,7 +3375,7 @@ func TestGuestPolicyAndInventoryPolls(t *testing.T) {
 	now := time.Now()
 	e.adoptSnapshotLocked(initial, now)
 	e.anomalies.Seed(initial, nil, now)
-	e.lastPolicySig, e.policySigInit = firewallPolicySignature(initial.FirewallPolicies), true
+	e.updatePolicyBaseline(initial)
 	e.recomputeAndPublish(t.Context(), false, nil)
 	for range 2 {
 		outage := fresh()
@@ -3454,7 +3453,7 @@ func TestGatewayPolicyOutage(t *testing.T) {
 	now := time.Now()
 	initial := fresh()
 	e.adoptSnapshotLocked(initial, now)
-	e.updateFirewallPolicyBaseline(initial)
+	e.updatePolicyBaseline(initial)
 	e.updateForwardBaseline(initial)
 	e.anomalies.Seed(initial, nil, now)
 	e.recomputeAndPublish(t.Context(), true, nil)
@@ -3663,11 +3662,11 @@ func TestFirewallDriftSignature(t *testing.T) {
 		Source: unifi.PolicyEndpoint{ZoneName: "Hotspot"}, Destination: unifi.PolicyEndpoint{AnyTarget: true}}}}
 	unifi.SyncGuestAccessPolicies(s)
 	e := &Engine{}
-	e.updateFirewallPolicyBaseline(s)
+	e.updatePolicyBaseline(s)
 	for _, values := range [][]string{nil, {"192.0.2.1"}, {"198.51.100.0/24"}} {
 		s.SecuritySettings = &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPreAuthSubnets: values}
 		unifi.SyncGuestAccessPolicies(s)
-		if ev := e.updateFirewallPolicyBaseline(s); ev != nil {
+		if ev := e.updatePolicyBaseline(s); ev != nil {
 			t.Fatal(ev)
 		}
 	}
@@ -3772,6 +3771,7 @@ func TestSnapshotReflectorIPs(t *testing.T) {
 		{Subnet: "192.0.2.1/24", MDNSReflectorEnabled: new(false)}, {Subnet: "198.51.100.1/24"},
 		{Subnet: "203.0.113.1/24", Purpose: "wan", MDNSReflectorEnabled: new(true)},
 	}}
+	s.Devices = append(s.Devices, unifi.Device{Type: "udm", IP: "192.0.2.3", Adopted: new(false)})
 	if got := snapshotReflectorIPs(s); !slices.Equal(got, []string{"198.51.100.1"}) {
 		t.Fatal(got)
 	}
@@ -3782,5 +3782,372 @@ func TestSnapshotReflectorIPs(t *testing.T) {
 	s.Networks[1].MDNSReflectorEnabled = new(false)
 	if got := snapshotReflectorIPs(s); len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+// TestWebSocketDeltaTopics covers the controller's inventory and settings notifications.
+func TestWebSocketDeltaTopics(t *testing.T) {
+	for _, topic := range []string{"sta", "event", "device", "port", "firewall", "setting", "wlan", "network", "acl", "user", "vpn", "nat"} {
+		if !shouldTriggerDeltaOnWSEvent("sync." + strings.ToUpper(topic)) {
+			t.Error(topic)
+		}
+	}
+	for _, msg := range []string{"heartbeat", "pong", "", "PING"} {
+		if shouldTriggerDeltaOnWSEvent(msg) {
+			t.Error(msg)
+		}
+	}
+}
+
+// TestConfigurationPolls follows individual feed edits and cached observations through publication.
+func TestConfigurationPolls(t *testing.T) {
+	for feed, endpoint := range map[string]string{"switch-ports": "stat/device", "client-enrichment": "stat/sta"} {
+		t.Run(feed+" outage and recovery", func(t *testing.T) { testEnrichmentPolls(t, feed, endpoint) })
+	}
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aclAction, zoneName, weak := "ALLOW", "Internal", false
+	fresh := func() *unifi.Snapshot {
+		return &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, SwitchACLsAvailable: true},
+			SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
+			SwitchACLs:        []unifi.SwitchACL{{ID: "rule", Action: aclAction, Enabled: true}},
+			Zones:             []unifi.FirewallZone{{ID: "z", Name: zoneName, NetworkIDs: []string{"office"}}},
+			Networks: []unifi.Network{{ID: "office", Name: "Office", DHCPGuardServers: []string{"192.0.2.1", "192.0.2.2"}},
+				{ID: "vpn", Name: "Remote", Purpose: "remote-user-vpn", VPNType: "l2tp-server", L2TPAllowWeakCiphers: weak}},
+		}
+	}
+	now := time.Now()
+	initial := fresh()
+	e.adoptSnapshotLocked(initial, now)
+	e.updatePolicyBaseline(initial)
+	e.anomalies.Seed(initial, nil, now)
+	e.recomputeAndPublish(t.Context(), false, nil)
+	poll := func(s *unifi.Snapshot, refresh bool, policyCount int) {
+		t.Helper()
+		before := e.Snapshot().View
+		now = now.Add(time.Minute)
+		e.applySnapshotDelta(t.Context(), s, now)
+		state := e.Snapshot()
+		var count int
+		for _, ev := range state.Events {
+			if ev.Type == "policy_changed" {
+				count++
+			}
+		}
+		if (before != state.View) != refresh || count != policyCount {
+			t.Fatalf("refreshed=%t, policy events=%d, want %t/%d", before != state.View, count, refresh, policyCount)
+		}
+	}
+	t.Run("device isolation feed outages", func(t *testing.T) {
+		cfg := *cfg
+		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+		var deliveries atomic.Int32
+		webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			deliveries.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer webhook.Close()
+		cfg.Notify.WebhookURL = webhook.URL
+		eng, err := NewEngine(&cfg, nil, nil, Options{SkipCVE: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot := func(feed string) *unifi.Snapshot {
+			s := fresh()
+			s.Devices = []unifi.Device{{Type: "usw", MAC: "02:00:00:00:00:01", SupportsGlobalACLs: new(true)}}
+			s.Visibility.SettingsAvailable = true
+			s.SecuritySettings = &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{"office"}}
+			switch feed {
+			case "switch-ports":
+				s.Devices[0].SupportsGlobalACLs = nil
+			case "network-enrichment":
+				s.Visibility.NetworkEnrichmentOutage, s.Visibility.SiteSettingsIncomplete = true, true
+				s.SecuritySettings.DeviceIsolationNetworkIDs = []string{"legacy-office"}
+			}
+			if feed != "" {
+				s.Visibility.MissingFeeds = []string{feed + " (HTTP 503)"}
+			}
+			unifi.SyncGlobalSwitchACLs(s)
+			return s
+		}
+		start := snapshot("")
+		if len(start.SwitchACLs) != 2 || !unifi.IsGlobalSwitchACL(start.SwitchACLs[1]) {
+			t.Fatal(start.SwitchACLs)
+		}
+		eng.adoptSnapshotLocked(start, now)
+		eng.updatePolicyBaseline(start)
+		eng.anomalies.Seed(start, nil, now)
+		eng.recomputeAndPublish(t.Context(), true, nil)
+		for i, feed := range []string{"switch-ports", "", "network-enrichment", ""} {
+			next := snapshot(feed)
+			eng.applySnapshotDelta(t.Context(), next, now.Add(time.Duration(i+1)*time.Minute))
+			if feed == "switch-ports" && !slices.ContainsFunc(next.SwitchACLs, unifi.IsGlobalSwitchACL) {
+				t.Fatal("restored switch capabilities did not restore the device isolation rule")
+			}
+			if slices.ContainsFunc(eng.Snapshot().Events, func(ev LiveEvent) bool { return ev.Type == "policy_changed" }) {
+				t.Fatalf("feed %q generated a policy alert", feed)
+			}
+		}
+		eng.webhookMu.Lock()
+		defer eng.webhookMu.Unlock()
+		if deliveries.Load() != 0 || eng.webhookSeq != 0 || len(eng.coalescedEvents) != 0 {
+			t.Fatal("device isolation feed outages generated a webhook")
+		}
+	})
+	detailOutage := fresh()
+	detailOutage.Visibility.MissingFeeds = []string{"network-details (HTTP 503)"}
+	detailOutage.Networks[0].IsolationEnabled = true
+	poll(detailOutage, false, 0)
+	poll(fresh(), false, 0)
+	churn := fresh()
+	churn.Networks[0].ActiveLeases = 12
+	slices.Reverse(churn.Networks[0].DHCPGuardServers)
+	slices.Reverse(churn.Networks)
+	poll(churn, false, 0)
+	aclAction = "BLOCK"
+	poll(fresh(), true, 1)
+	zoneName = "Office zone"
+	poll(fresh(), true, 2)
+	weak = true
+	poll(fresh(), true, 2)
+	hasWeak := func() bool {
+		return slices.ContainsFunc(e.Snapshot().Report.Findings, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-VPN-WEAK-L2TP" })
+	}
+	if !hasWeak() {
+		t.Fatal("server edit was not audited")
+	}
+	for _, status := range []string{"unknown", "unavailable"} {
+		outage := fresh()
+		outage.SwitchACLs, outage.Zones, outage.Networks = nil, nil, nil
+		outage.SwitchACLCoverage.Status = status
+		outage.Visibility.SwitchACLsAvailable, outage.Visibility.GatewayPoliciesAvailable = false, false
+		outage.Visibility.NetworkEnrichmentOutage = true
+		outage.Visibility.MissingFeeds = []string{"firewall-zones (HTTP 503)", "network-enrichment (HTTP 503)", "switch-acls (HTTP 503)"}
+		poll(outage, false, 2)
+		if len(outage.SwitchACLs) != 1 || outage.SwitchACLs[0].Action != "BLOCK" || !outage.Visibility.SwitchACLsAvailable ||
+			len(outage.Zones) != 1 || outage.Zones[0].Name != zoneName || len(outage.Networks) != 2 {
+			t.Fatal("cached configuration lost")
+		}
+		e.recomputeAndPublish(t.Context(), false, nil)
+		if !hasWeak() {
+			t.Fatal("unrelated recompute lost VPN finding")
+		}
+	}
+	poll(fresh(), false, 2)
+	// After the ACL grace period, publish unknown coverage once and retain the
+	// last successful signature so an edit made during the outage is visible.
+	now = now.Add(15 * time.Minute)
+	missing := func() *unifi.Snapshot {
+		s := fresh()
+		s.SwitchACLs = nil
+		s.Visibility.SwitchACLsAvailable = false
+		s.SwitchACLCoverage.Status = "unavailable"
+		return s
+	}
+	poll(missing(), true, 2)
+	poll(missing(), false, 2)
+	aclAction = "ALLOW"
+	poll(fresh(), true, 3)
+	weak = false
+	poll(fresh(), true, 3)
+	if hasWeak() {
+		t.Fatal("resolved VPN finding still published")
+	}
+	combined := fresh()
+	combined.FirewallPolicies = []unifi.FirewallPolicy{{ID: "new"}}
+	combined.Zones, combined.SwitchACLs = nil, nil
+	poll(combined, true, 4)
+	if !slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool {
+		return ev.Type == "policy_changed" && ev.Summary == "UniFi firewall policies, firewall zones, and switch ACLs changed"
+	}) {
+		t.Fatal(e.Snapshot().Events)
+	}
+}
+
+// testEnrichmentPolls follows an unchanged site through a failed legacy fetch
+// and its recovery, with real port and peer findings in the webhook baseline.
+func testEnrichmentPolls(t *testing.T, feed, endpoint string) {
+	const sites = "/proxy/network/integration/v1/sites"
+	const legacy = "/proxy/network/api/s/default/"
+	const sw = "02:00:00:00:00:01"
+	rows := map[string]string{
+		sites: `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`,
+		sites + "/site/devices": `{"count":2,"totalCount":2,"data":[{"model":"USW","macAddress":"02:00:00:00:00:01"},
+			{"model":"U6-Pro","macAddress":"02:00:00:00:00:02"}]}`,
+		sites + "/site/clients": `{"count":3,"totalCount":3,"data":[{"id":"v1-a","name":"Front door","type":"WIRELESS","macAddress":"02:00:00:00:00:11"},
+			{"id":"v1-b","type":"WIRELESS","macAddress":"02:00:00:00:00:12"},{"id":"v1-c","type":"WIRED","macAddress":"02:00:00:00:00:13"}]}`,
+		sites + "/site/networks":        `{"count":1,"totalCount":1,"data":[{"id":"office","name":"Office","isolationEnabled":true}]}`,
+		sites + "/site/networks/office": `{"id":"office","isolationEnabled":true}`,
+		legacy + "rest/networkconf":     `{"data":[{"_id":"office","name":"Office","network_isolation_enabled":true}]}`,
+		legacy + "rest/wlanconf":        `{"data":[{"name":"Staff","enabled":true,"networkconf_id":"office","security":"wpapsk"}]}`,
+		legacy + "stat/device": `{"data":[{"mac":"02:00:00:00:00:01","type":"usw","port_table":[
+			{"port_idx":1,"up":true,"enable":true,"port_security_enabled":true,"mac_table_count":2}]},
+			{"mac":"02:00:00:00:00:02","type":"uap","vap_table":[{"essid":"Staff","bssid":"02:00:00:00:01:02"}]}]}`,
+		legacy + "stat/sta": `{"data":[{"mac":"02:00:00:00:00:11","user_id":"a","essid":"Staff","ap_mac":"02:00:00:00:00:02","network_id":"office",
+			"hostname":"station-a","oui":"Example","is_guest":true,"authorized":false,"blocked":true,"virtual_network_override_enabled":true,
+			"virtual_network_override_id":"office","ipv6_addresses":["2001:db8::11"],"first_seen":10,"last_seen":20,"tx_bytes":123,"rx_bytes":456},
+			{"mac":"02:00:00:00:00:12","user_id":"b","essid":"Staff","ap_mac":"02:00:00:00:00:02","network_id":"office"},
+			{"mac":"02:00:00:00:00:13","user_id":"c","sw_mac":"02:00:00:00:00:01","sw_port":1,"network_id":"office"}]}`,
+	}
+	var outage atomic.Bool
+	var deliveries atomic.Int32
+	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/hook":
+			deliveries.Add(1)
+		case outage.Load() && r.URL.Path == legacy+endpoint:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case rows[r.URL.Path] != "":
+			io.WriteString(w, rows[r.URL.Path])
+		case strings.HasPrefix(r.URL.Path, "/proxy/network/v2/"):
+			io.WriteString(w, `[]`)
+		default:
+			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+		}
+	}))
+	defer ctrl.Close()
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.State.Path, cfg.Notify.WebhookURL = filepath.Join(t.TempDir(), "state.json"), ctrl.URL+"/hook"
+	cfg.Network.PhysicalPorts = []config.PhysicalPortRule{{Device: sw, Port: 1, Zone: "external"}}
+	eng, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(failed bool) *unifi.Snapshot {
+		t.Helper()
+		outage.Store(failed)
+		s, err := eng.ctrl.FetchSnapshot(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(s.Visibility.MissingFeeds, feed+" (HTTP 503)") != failed {
+			t.Fatalf("outage=%t: missing feeds %v", failed, s.Visibility.MissingFeeds)
+		}
+		return s
+	}
+	first := fetch(true)
+	start := fetch(false)
+	eng.adoptSnapshotLocked(first, first.CollectedAt)
+	if !eng.adoptSnapshotLocked(start, start.CollectedAt) {
+		t.Fatal("first successful enrichment after a startup outage did not request a fresh report")
+	}
+	eng.lastPorts = snapshotPortStates(start, cfg.Network)
+	eng.anomalies.Seed(start, eng.lastPorts, start.CollectedAt)
+	eng.recomputeAndPublish(t.Context(), true, nil)
+	baseline := eng.Snapshot()
+	if !slices.ContainsFunc(baseline.Report.Findings, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-PORT-EXT-MULTI-MAC" }) ||
+		!slices.ContainsFunc(baseline.Report.Findings, func(f checks.Finding) bool { return f.Property == "isolation-same-ap-office" }) {
+		t.Fatalf("expected outdoor port and Wi-Fi peer findings, got %+v", baseline.Report.Findings)
+	}
+	if feed == "client-enrichment" {
+		sleeping := fetch(true)
+		station := start.Clients[0]
+		sleeping.Clients = slices.DeleteFunc(sleeping.Clients, func(cl unifi.Client) bool { return cl.MAC == station.MAC })
+		eng.applySnapshotDelta(t.Context(), sleeping, sleeping.CollectedAt)
+		if _, held := eng.missingClients[clientKey(station)]; !held || eng.Snapshot().View != baseline.View {
+			t.Fatal("sleeping station should enter leave grace without refreshing the view")
+		}
+	}
+	for _, failed := range []bool{true, false} {
+		next := fetch(failed)
+		eng.applySnapshotDelta(t.Context(), next, next.CollectedAt)
+		if eng.Snapshot().View != baseline.View {
+			t.Fatalf("outage=%t refreshed the published view", failed)
+		}
+		wantClients := slices.Clone(start.Clients)
+		if failed && feed == "client-enrichment" {
+			for i := range wantClients {
+				wantClients[i].TxBytes, wantClients[i].RxBytes = 0, 0
+			}
+		}
+		if len(next.Devices[0].Ports) != 1 || !slices.Contains(next.Devices[1].BSSIDs, "02:00:00:00:01:02") || !reflect.DeepEqual(next.Clients, wantClients) {
+			t.Fatalf("outage=%t lost ports or client enrichment: %+v, %+v", failed, next.Devices, next.Clients)
+		}
+	}
+	eng.webhookMu.Lock()
+	if deliveries.Load() != 0 || eng.webhookSeq != 0 || len(eng.coalescedEvents) != 0 {
+		t.Error("outage or recovery generated a webhook")
+	}
+	eng.webhookMu.Unlock()
+	if feed == "switch-ports" {
+		lastOK := eng.lastSwitchPortsOK
+		for _, minute := range []int{14, 15, 16} {
+			before := eng.Snapshot().View
+			next := fetch(true)
+			next.CollectedAt = lastOK.Add(time.Duration(minute) * time.Minute)
+			eng.applySnapshotDelta(t.Context(), next, next.CollectedAt)
+			if refreshed := eng.Snapshot().View != before; refreshed != (minute == 15) || (len(next.Devices[0].Ports) > 0) != (minute < 15) {
+				t.Fatalf("minute %d: refreshed=%t, ports=%v", minute, refreshed, next.Devices[0].Ports)
+			}
+		}
+	}
+}
+
+// TestDeviceInventoryChanged covers the inventory edits that refresh device posture.
+func TestDeviceInventoryChanged(t *testing.T) {
+	dev := unifi.Device{ID: "ap", Type: "uap", Model: "UX", State: "online", Adopted: new(true)}
+	prev := []unifi.Device{dev, {MAC: "switch", Type: "usw"}}
+	for _, edit := range []func(*unifi.Device){
+		func(d *unifi.Device) { d.ID = "other" },
+		func(d *unifi.Device) { d.State = "offline" },
+		func(d *unifi.Device) { d.Type = "udm" },
+		func(d *unifi.Device) { d.Model = "UX7" },
+		func(d *unifi.Device) { d.Adopted = new(false) },
+		func(d *unifi.Device) { d.Adopted = nil },
+	} {
+		next := slices.Clone(prev)
+		edit(&next[0])
+		if !deviceInventoryChanged(prev, next) {
+			t.Errorf("missed inventory edit: %+v", next[0])
+		}
+	}
+	reordered := []unifi.Device{prev[1], dev}
+	reordered[1].Adopted = new(true)
+	if deviceInventoryChanged(prev, reordered) || !deviceInventoryChanged(prev, prev[:1]) || !deviceInventoryChanged(prev[:1], prev) {
+		t.Fatal("incorrect inventory membership comparison")
+	}
+}
+
+// TestRoamPublication refreshes peer isolation only on networks with a peer verdict.
+func TestRoamPublication(t *testing.T) {
+	for _, isolated := range []bool{false, true} {
+		cfg := config.Default()
+		cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "fixture"
+		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+		e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh := func(ap string) *unifi.Snapshot {
+			return &unifi.Snapshot{
+				Devices:  []unifi.Device{{Type: "uap", MAC: "02:00:00:00:00:02", Name: "AP", State: "online", Adopted: new(true)}},
+				Networks: []unifi.Network{{Name: "Office", ID: "office", IsolationEnabled: isolated}},
+				WLANs:    []unifi.WLANConfig{{Name: "Staff", NetworkID: "office", Enabled: true}},
+				Clients:  []unifi.Client{{MAC: "02:00:00:00:00:01", NetworkID: "office", NetworkName: "Office", IP: "192.0.2.3", ESSID: "Staff", APMAC: ap}},
+			}
+		}
+		now := time.Now()
+		s := fresh("02:00:00:00:00:02")
+		e.adoptSnapshotLocked(s, now)
+		e.recomputeAndPublish(t.Context(), true, nil)
+		before := e.Snapshot().View
+		tasks := e.applySnapshotDelta(t.Context(), fresh("02:00:00:00:00:03"), now.Add(time.Minute))
+		if len(tasks) != 0 || (e.Snapshot().View != before) != isolated {
+			t.Errorf("isolated=%t: refreshed=%t, tasks=%+v", isolated, e.Snapshot().View != before, tasks)
+		}
+		offline := fresh("02:00:00:00:00:03")
+		offline.Devices[0].State = "offline"
+		e.applySnapshotDelta(t.Context(), offline, now.Add(2*time.Minute))
+		if !slices.ContainsFunc(e.Snapshot().Report.PostureNotes, func(n risk.PostureNote) bool {
+			return n.Severity == checks.SeverityInfo && n.Title == "UniFi device is offline"
+		}) {
+			t.Fatal("device state change did not publish offline posture")
+		}
 	}
 }

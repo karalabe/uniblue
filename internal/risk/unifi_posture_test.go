@@ -563,3 +563,40 @@ func TestSiteNetworkPosture(t *testing.T) {
 		}
 	}
 }
+
+// TestVPNPosture scopes weak encryption to individual enabled L2TP servers.
+func TestVPNPosture(t *testing.T) {
+	s := &unifi.Snapshot{Networks: []unifi.Network{
+		{ID: "first", Name: "Old", VPNType: "L2TP-SERVER", L2TPAllowWeakCiphers: true},
+		{Name: " Second Office ", VPNType: "l2tp-server", L2TPAllowWeakCiphers: true},
+		{Name: "Branch", VPNType: "l2tp-server"},
+		{Name: "Disabled", VPNType: "l2tp-server", Disabled: true, L2TPAllowWeakCiphers: true},
+		{Name: "Modern", VPNType: "wireguard-server", L2TPAllowWeakCiphers: true},
+	}, Devices: []unifi.Device{
+		{Model: "U7-Pro", State: "offline", Adopted: new(true), Name: "Office"},
+		{Type: "usw", State: "adoption_failed", Adopted: new(false), Name: "Annex"},
+		{Type: "uap", Name: "Old inventory"}, {Type: "uap", State: "pending", Name: "New AP"},
+	}}
+	_, fs, notes := AnalyzeUniFiPosture(s, nil, nil)
+	var properties, devices, legacy []string
+	for _, f := range fs {
+		if f.CheckID == "UB-UNIFI-VPN-WEAK-L2TP" {
+			if f.EffectiveSeverity != checks.SeverityHigh || f.BaseSeverity != checks.SeverityHigh {
+				t.Fatal(f)
+			}
+			properties = append(properties, f.Property)
+		}
+	}
+	for _, n := range notes {
+		if strings.Contains(n.Detail, "WireGuard") && n.Severity == checks.SeverityLow {
+			legacy = append(legacy, n.Detail)
+		}
+		if strings.Contains(n.Detail, "device inventory") && n.Severity == checks.SeverityInfo {
+			devices = append(devices, n.Detail)
+		}
+	}
+	if !slices.Equal(properties, []string{"vpn:first", "vpn:second office"}) || len(legacy) != 1 || !strings.Contains(legacy[0], "Branch") ||
+		len(devices) != 2 || !strings.Contains(devices[0], "Office") || !strings.Contains(devices[1], "Annex") {
+		t.Fatal(fs, notes)
+	}
+}

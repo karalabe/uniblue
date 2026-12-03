@@ -491,46 +491,52 @@ type Engine struct {
 	cveSyncFn func(ctx context.Context, cache *cve.Cache) (*cve.CacheStats, error)
 
 	// mu protects the live state maps and the published StateSnapshot.
-	mu                sync.RWMutex
-	snap              *unifi.Snapshot
-	lastCompleteVPN   *unifi.SystemHealth
-	lastCompleteVPNAt time.Time
-	lastNATOK         time.Time
-	lastPolicyOK      time.Time
-	deltaGen          uint64
-	profilesByMAC     map[string]probe.HostProfile
-	findingsByMAC     map[string][]checks.Finding
-	ipv4ByMAC         map[string]*clientIPv4History
-	missingClients    map[string]missingClient
-	lastPorts         map[string]portLiveState
-	anomalies         *anomalyTracker
-	lastClasses       map[string]classify.Result
-	lastPolicySig     string
-	lastForwards      map[string][]unifi.PortForward
-	policySigInit     bool
-	baselineComplete  bool
-	lastScanError     string
-	lastDiscovery     *probe.LANDiscovery
-	lastDiscoveryAt   time.Time
-	prevRiskState     *risk.State
-	lastScan          *scanEvidence
-	lastRawBlast      blast.Report
-	lastRawFindings   []checks.Finding
-	lastReport        risk.Report
-	lastBlastProfiles []probe.HostProfile
-	lastCVEMatches    []cve.Match
-	lastMerged        overrides.Merged
-	lastRiskEval      *overrides.RiskEvaluation
-	auditedSSHHosts   *probe.SSHKeyAuditCache
-	events            []LiveEvent
-	current           StateSnapshot
-	scanProgress      *ScanProgress
-	lastProgressEmit  time.Time
-	activeScans       atomic.Int32
-	fullRescanCh      chan string
-	hostScanCh        chan hostScanTask
-	subMu             sync.Mutex
-	subscribers       map[chan LiveEvent]struct{}
+	mu                 sync.RWMutex
+	snap               *unifi.Snapshot
+	lastCompleteVPN    *unifi.SystemHealth
+	lastCompleteVPNAt  time.Time
+	lastNATOK          time.Time
+	lastPolicyOK       time.Time
+	lastACLOK          time.Time
+	lastNetworkOK      time.Time
+	lastSwitchPortsOK  time.Time
+	lastClientEnrichOK time.Time
+	deltaGen           uint64
+	profilesByMAC      map[string]probe.HostProfile
+	findingsByMAC      map[string][]checks.Finding
+	ipv4ByMAC          map[string]*clientIPv4History
+	missingClients     map[string]missingClient
+	lastPorts          map[string]portLiveState
+	anomalies          *anomalyTracker
+	lastClasses        map[string]classify.Result
+	policyBaseline     signatureBaseline
+	zoneBaseline       signatureBaseline
+	aclBaseline        signatureBaseline
+	networkBaseline    signatureBaseline
+	lastForwards       map[string][]unifi.PortForward
+	baselineComplete   bool
+	lastScanError      string
+	lastDiscovery      *probe.LANDiscovery
+	lastDiscoveryAt    time.Time
+	prevRiskState      *risk.State
+	lastScan           *scanEvidence
+	lastRawBlast       blast.Report
+	lastRawFindings    []checks.Finding
+	lastReport         risk.Report
+	lastBlastProfiles  []probe.HostProfile
+	lastCVEMatches     []cve.Match
+	lastMerged         overrides.Merged
+	lastRiskEval       *overrides.RiskEvaluation
+	auditedSSHHosts    *probe.SSHKeyAuditCache
+	events             []LiveEvent
+	current            StateSnapshot
+	scanProgress       *ScanProgress
+	lastProgressEmit   time.Time
+	activeScans        atomic.Int32
+	fullRescanCh       chan string
+	hostScanCh         chan hostScanTask
+	subMu              sync.Mutex
+	subscribers        map[chan LiveEvent]struct{}
 }
 
 // NewEngine initializes all UniBlue components (UniFi client, checks, IEEE OUI
@@ -660,7 +666,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
 	e.adoptSnapshotLocked(snap, time.Now())
 	e.updateForwardBaseline(snap)
-	e.updateFirewallPolicyBaseline(snap)
+	e.updatePolicyBaseline(snap)
 	e.lastPorts = initPorts
 	e.anomalies.Seed(snap, e.lastPorts, time.Now().UTC())
 	e.mu.Unlock()
@@ -1121,6 +1127,18 @@ func (e *Engine) pollAndReconcileLoop(ctx context.Context) {
 	}
 }
 
+// shouldTriggerDeltaOnWSEvent selects inventory and configuration notifications
+// that can change the live report between scheduled polls.
+func shouldTriggerDeltaOnWSEvent(msg string) bool {
+	msg = strings.ToLower(msg)
+	for _, topic := range []string{"sta", "event", "device", "port", "firewall", "setting", "wlan", "network", "acl", "user", "vpn", "nat"} {
+		if strings.Contains(msg, topic) {
+			return true
+		}
+	}
+	return false
+}
+
 // websocketLoop maintains a reconnecting UniFi WebSocket subscription for
 // cookie-authenticated controllers, triggering immediate delta checks on events.
 func (e *Engine) websocketLoop(ctx context.Context) {
@@ -1131,12 +1149,7 @@ func (e *Engine) websocketLoop(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case ev := <-evCh:
-				// Any client sync, connection event, or firewall/setting event
-				// triggers an immediate lightweight topology diff.
-				msg := strings.ToLower(ev.Message)
-				if strings.Contains(msg, "sta") || strings.Contains(msg, "event") ||
-					strings.Contains(msg, "device") || strings.Contains(msg, "port") ||
-					strings.Contains(msg, "firewall") {
+				if shouldTriggerDeltaOnWSEvent(ev.Message) {
 					e.pollDelta(ctx)
 				}
 			}
@@ -1220,8 +1233,6 @@ func (e *Engine) pollDelta(ctx context.Context) {
 // (even while UniFi still caches them), publishing the refreshed StateSnapshot
 // before broadcasting SSE events, and returning any hosts queued for rescanning.
 func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, now time.Time) []hostScanTask {
-	netCfg, _ := e.effectiveNetworkConfig(snap)
-
 	var toScan []hostScanTask
 	queuedScan := make(map[string]struct{})
 	queueScan := func(cl unifi.Client, retryOnEmpty bool) {
@@ -1243,7 +1254,8 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	prevSnap := e.snap
 	// An 802.1X fallback VLAN's tier depends on its gateway policy. Resolve port
 	// locks and live client attachments from the same observation as the report.
-	e.adoptSnapshotLocked(snap, now)
+	changed = e.adoptSnapshotLocked(snap, now)
+	netCfg, _ := e.effectiveNetworkConfig(snap)
 	currPorts := snapshotPortStates(snap, netCfg)
 	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 	prevClients := make(map[string]unifi.Client)
@@ -1294,6 +1306,11 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 				queueScan(cl, true)
 			}
 			pendingEvents = append(pendingEvents, *ev)
+		}
+		if existed && (prev.ClientType != cl.ClientType ||
+			(prev.APMAC != cl.APMAC || prev.ESSID != cl.ESSID) && peerContainmentApplies(e.current.Report.Isolation, cl) || prev.IsGuest != cl.IsGuest || prev.Blocked != cl.Blocked ||
+			prev.VirtualNetworkOverrideID != cl.VirtualNetworkOverrideID || !equalBool(prev.Authorized, cl.Authorized)) {
+			changed = true
 		}
 		delete(e.missingClients, k)
 	}
@@ -1365,7 +1382,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 			}
 		}
 	}
-	if event := e.updateFirewallPolicyBaseline(snap); event != nil {
+	if event := e.updatePolicyBaseline(snap); event != nil {
 		changed = true
 		pendingEvents = append(pendingEvents, *event)
 	}
@@ -1511,7 +1528,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		missingPolicyFeed := func(v *unifi.SiteVisibility) bool {
 			return v != nil && !v.GatewayPoliciesAvailable && slices.ContainsFunc(v.MissingFeeds, unifi.IsGatewayPolicyFeed)
 		}
-		changed = missingPolicyFeed(prevSnap.Visibility) != missingPolicyFeed(snap.Visibility) ||
+		changed = deviceInventoryChanged(prevSnap.Devices, snap.Devices) || missingPolicyFeed(prevSnap.Visibility) != missingPolicyFeed(snap.Visibility) ||
 			siteVisibilityChanged(prevSnap.Visibility, snap.Visibility) || hadNAT != hasNAT || wanScopeChanged(prevSnap, snap) || hadSettings != hasSettings || vpnTelemetryChanged(prevSnap, snap) ||
 			risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
 	}
@@ -1913,6 +1930,8 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	e.mu.RLock()
 	startGen := e.deltaGen
 	prevSnapHint := e.snap
+	missingClients := e.missingClientHistoryLocked()
+	lastSwitchPortsOK, lastClientEnrichOK := e.lastSwitchPortsOK, e.lastClientEnrichOK
 	var prevSSHKeys map[string]string
 	if e.prevRiskState != nil {
 		prevSSHKeys = e.prevRiskState.SSHHostKeys
@@ -1931,6 +1950,10 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	if prevSnapHint != nil && snap.Visibility != nil && !snap.Visibility.NATRulesAvailable {
 		snap.NATRules = slices.Clone(prevSnapHint.NATRules)
 	}
+	// Plan probes and filter disconnected stations using the same attachments
+	// that the report will see if this observation is still current.
+	snap.PreserveUnavailableDeviceEnrichment(prevSnapHint, lastSwitchPortsOK, observedAt, 0)
+	snap.PreserveUnavailableClientEnrichment(prevSnapHint, lastClientEnrichOK, observedAt, 0, missingClients...)
 	preserveUnavailableTelemetry(prevSnapHint, snap)
 	netCfg, merged := e.effectiveNetworkConfig(snap)
 	currPorts := snapshotPortStates(snap, netCfg)
@@ -2075,13 +2098,13 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	if adopted {
 		// No live delta arrived while the full scan ran; preserve any telemetry
 		// feeds that transiently failed and adopt the full snapshot cleanly.
-		missingPolicies := snap.Visibility != nil && !snap.Visibility.GatewayPoliciesAvailable
-		e.adoptSnapshotLocked(snap, time.Now())
-		if missingPolicies && snap.Visibility.GatewayPoliciesAvailable {
+		incompletePolicy := !snap.SwitchACLTableAvailable() || !snap.NetworkConfigAvailable() || snap.Visibility != nil && !snap.Visibility.GatewayPoliciesAvailable
+		e.adoptSnapshotLocked(snap, observedAt)
+		if incompletePolicy {
 			currPorts = snapshotPortStates(snap, netCfg)
 		}
 		scanExtraEvents = append(scanExtraEvents, e.updateForwardBaseline(snap)...)
-		if event := e.updateFirewallPolicyBaseline(snap); event != nil {
+		if event := e.updatePolicyBaseline(snap); event != nil {
 			scanExtraEvents = append(scanExtraEvents, *event)
 		}
 		e.lastPorts = currPorts
@@ -3524,12 +3547,37 @@ func vpnTelemetryChanged(prev, next *unifi.Snapshot) bool {
 	return false
 }
 
-// adoptSnapshotLocked retains complete firewall, NAT and VPN observations during short
-// outages. The caller holds e.mu so a concurrent scan cannot replace the baseline.
-func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) {
+// missingClientHistoryLocked copies the stations in leave grace so a full scan
+// can use their last observations after releasing e.mu.
+func (e *Engine) missingClientHistoryLocked() []unifi.Client {
+	clients := make([]unifi.Client, 0, len(e.missingClients))
+	for _, mc := range e.missingClients {
+		clients = append(clients, mc.client)
+	}
+	return clients
+}
+
+// adoptSnapshotLocked retains complete observations during short outages and
+// reports changes to network configuration or coverage that need a fresh report.
+// The caller holds e.mu so a concurrent scan cannot replace the baseline.
+func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) bool {
+	switchPortsOK := next.PreserveUnavailableDeviceEnrichment(e.snap, e.lastSwitchPortsOK, now, 0)
+	clientEnrichOK := next.PreserveUnavailableClientEnrichment(e.snap, e.lastClientEnrichOK, now, 0, e.missingClientHistoryLocked()...)
 	e.lastNATOK = next.PreserveUnavailableNAT(e.snap, e.lastNATOK, now)
 	e.lastPolicyOK = next.PreserveUnavailableGatewayPolicies(e.snap, e.lastPolicyOK, now)
+	e.lastACLOK = next.PreserveUnavailableSwitchACLs(e.snap, e.lastACLOK, now, 0)
 	preserveUnavailableTelemetry(e.snap, next)
+	hadNetworks := e.snap != nil && (e.snap.NetworkConfigAvailable() || !e.lastNetworkOK.IsZero())
+	e.lastNetworkOK = next.PreserveUnavailableNetworks(e.snap, e.lastNetworkOK, now, 0)
+	hasNetworks := !e.lastNetworkOK.IsZero()
+	// Expiry or first recovery can change port and peer findings even if every
+	// Integration inventory row still has the same identity and device state.
+	changed := e.snap != nil && (switchPortsOK.IsZero() != e.lastSwitchPortsOK.IsZero() || clientEnrichOK.IsZero() != e.lastClientEnrichOK.IsZero() ||
+		next.SwitchACLTableAvailable() != e.snap.SwitchACLTableAvailable() || hadNetworks != hasNetworks)
+	e.lastSwitchPortsOK, e.lastClientEnrichOK = switchPortsOK, clientEnrichOK
+	if next.NetworkConfigAvailable() {
+		changed = e.networkBaseline.update(networksConfigSignature(next.Networks)) || changed
+	}
 	if vpnDetailAvailable(next) {
 		e.lastCompleteVPN = next.Health
 		e.lastCompleteVPNAt = now
@@ -3537,6 +3585,7 @@ func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) {
 		preserveVPNHealth(e.lastCompleteVPN, next)
 	}
 	e.snap = next
+	return changed
 }
 
 // preserveVPNHealth keeps a complete peer list while allowing the current health
@@ -3803,6 +3852,37 @@ func fallbackVLAN(name string) string {
 	return name
 }
 
+// peerContainmentApplies limits roam-triggered recomputes to networks whose
+// peer verdicts depend on the clients sharing an AP or SSID.
+func peerContainmentApplies(matrix *risk.IsolationMatrix, cl unifi.Client) bool {
+	return matrix != nil && slices.ContainsFunc(matrix.Containment, func(n risk.NetworkContainment) bool {
+		return (unifi.Network{ID: n.NetworkID, Name: n.NetworkName}).MatchesIdentity(cl.NetworkID, cl.NetworkName)
+	})
+}
+
+// equalBool distinguishes an omitted inventory flag from an explicit false.
+func equalBool(a, b *bool) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+// deviceInventoryChanged refreshes posture when a device joins, leaves, or changes state.
+func deviceInventoryChanged(prev, next []unifi.Device) bool {
+	if len(prev) != len(next) {
+		return true
+	}
+	byID := make(map[string]unifi.Device, len(prev))
+	for _, d := range prev {
+		byID[firstStr(d.MAC, d.ID, d.Name)] = d
+	}
+	for _, d := range next {
+		old, ok := byID[firstStr(d.MAC, d.ID, d.Name)]
+		if !ok || old.State != d.State || !equalBool(old.Adopted, d.Adopted) || old.Model != d.Model || old.Type != d.Type {
+			return true
+		}
+	}
+	return false
+}
+
 // wanScopeChanged detects changes to reachability that leave forwarding rules intact.
 func wanScopeChanged(prev, next *unifi.Snapshot) bool {
 	health := func(s *unifi.Snapshot) *unifi.SystemHealth {
@@ -3812,29 +3892,7 @@ func wanScopeChanged(prev, next *unifi.Snapshot) bool {
 		return &unifi.SystemHealth{}
 	}
 	a, b := health(prev), health(next)
-	if a.WANIP != b.WANIP || !slices.Equal(a.WANInterfaces, b.WANInterfaces) {
-		return true
-	}
-	if (prev.SecuritySettings == nil || !prev.SecuritySettings.UPnPEnabled) && (next.SecuritySettings == nil || !next.SecuritySettings.UPnPEnabled) {
-		return false
-	}
-	// An unknown checkbox and an enabled checkbox both permit a possible
-	// mapping, but provide different evidence for the gateway posture report.
-	vlans := func(s *unifi.Snapshot) map[string]string {
-		scope := make(map[string]string)
-		for _, n := range s.Networks {
-			if !n.IsLAN() {
-				continue
-			}
-			value := "unknown"
-			if n.UPnPLanEnabled != nil {
-				value = strconv.FormatBool(*n.UPnPLanEnabled)
-			}
-			scope[n.ID+"|"+n.Name] = value
-		}
-		return scope
-	}
-	return !maps.Equal(vlans(prev), vlans(next))
+	return a.WANIP != b.WANIP || !slices.Equal(a.WANInterfaces, b.WANInterfaces)
 }
 
 // portForwardSignature includes every normalized field and ignores controller row order.
@@ -3946,16 +4004,39 @@ func clientSkipReason(cl unifi.Client, excluded map[string]struct{}, allowedSubn
 	return ""
 }
 
-// updateFirewallPolicyBaseline compares successful observations from both full scans and polls.
-func (e *Engine) updateFirewallPolicyBaseline(s *unifi.Snapshot) *LiveEvent {
-	if s.Visibility != nil && !s.Visibility.GatewayPoliciesAvailable {
-		return nil
+// signatureBaseline keeps the last successful observation, including a known empty table.
+type signatureBaseline struct {
+	value       string
+	initialized bool
+}
+
+// update compares two successful reads so recovery cannot masquerade as an edit.
+func (b *signatureBaseline) update(value string) bool {
+	changed := b.initialized && b.value != value
+	b.value, b.initialized = value, true
+	return changed
+}
+
+// updatePolicyBaseline compares each policy feed with its own last successful read.
+func (e *Engine) updatePolicyBaseline(s *unifi.Snapshot) *LiveEvent {
+	var edits []string
+	if s.Visibility == nil || s.Visibility.GatewayPoliciesAvailable {
+		if e.policyBaseline.update(firewallPolicySignature(s.FirewallPolicies)) {
+			edits = append(edits, "firewall policies")
+		}
+		if e.zoneBaseline.update(zonesSignature(s.Zones)) {
+			edits = append(edits, "firewall zones")
+		}
 	}
-	sig := firewallPolicySignature(s.FirewallPolicies)
-	changed := e.policySigInit && sig != e.lastPolicySig
-	e.lastPolicySig, e.policySigInit = sig, true
-	if changed {
-		return &LiveEvent{Type: "policy_changed", Severity: "high", Summary: "UniFi firewall policies changed; re-auditing zone rules"}
+	if s.SwitchACLTableAvailable() && e.aclBaseline.update(switchACLSignature(s.SwitchACLs)) {
+		edits = append(edits, "switch ACLs")
+	}
+	if len(edits) > 0 {
+		summary := strings.Join(edits, " and ")
+		if len(edits) > 2 {
+			summary = strings.Join(edits[:len(edits)-1], ", ") + ", and " + edits[len(edits)-1]
+		}
+		return &LiveEvent{Type: "policy_changed", Severity: "high", Summary: "UniFi " + summary + " changed"}
 	}
 	return nil
 }

@@ -759,7 +759,7 @@ func (b *builder) simNodes() []SimNode {
 		name := cl.DisplayName()
 		if device != nil {
 			entity, name = "dev:"+mac, deviceLabel(*device)
-			role = strings.ToLower(cmp.Or(infraRole(*device), "device"))
+			role = strings.ToLower(cmp.Or(device.InfraRole(), "device"))
 			if cl.NetworkID == risk.GatewayNetworkID {
 				vlan, role = "Gateway & Mgmt", "gateway"
 			}
@@ -821,7 +821,7 @@ func (b *builder) simInfraEdges(kept map[string]bool) []SimEdge {
 		if !kept[id] {
 			continue
 		}
-		role := infraRole(d)
+		role := d.InfraRole()
 		roles[id] = role
 		switch role {
 		case "Gateway", "Switch", "AP":

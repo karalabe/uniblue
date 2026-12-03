@@ -643,17 +643,21 @@ func runWatch(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 // and transient controller telemetry outages preserve last-known settings,
 // WLANs, and switch port profiles without dropping posture findings.
 type watchSession struct {
-	cfg               *config.Config
-	minSev            checks.Severity
-	logger            *slog.Logger
-	prevState         *risk.State
-	lastSnap          *unifi.Snapshot
-	lastNATOK         time.Time
-	lastPolicyOK      time.Time
-	stateLoaded       bool
-	pendingWebhookID  string
-	pendingWebhookKey string
-	pendingDiff       risk.Diff
+	cfg                *config.Config
+	minSev             checks.Severity
+	logger             *slog.Logger
+	prevState          *risk.State
+	lastSnap           *unifi.Snapshot
+	lastNATOK          time.Time
+	lastPolicyOK       time.Time
+	lastNetworkOK      time.Time
+	lastACLOK          time.Time
+	lastSwitchPortsOK  time.Time
+	lastClientEnrichOK time.Time
+	stateLoaded        bool
+	pendingWebhookID   string
+	pendingWebhookKey  string
+	pendingDiff        risk.Diff
 
 	// Injectable scan, notification, and state-persistence hooks wired to live
 	// implementations in runWatch and stubbed in unit tests.
@@ -801,7 +805,11 @@ func (w *watchSession) adoptTelemetry(snap *unifi.Snapshot) {
 	now := time.Now()
 	w.lastNATOK = snap.PreserveUnavailableNATForInterval(w.lastSnap, w.lastNATOK, now, w.cfg.Scan.Interval)
 	w.lastPolicyOK = snap.PreserveUnavailableGatewayPoliciesForInterval(w.lastSnap, w.lastPolicyOK, now, w.cfg.Scan.Interval)
+	w.lastSwitchPortsOK = snap.PreserveUnavailableDeviceEnrichment(w.lastSnap, w.lastSwitchPortsOK, now, w.cfg.Scan.Interval)
+	w.lastClientEnrichOK = snap.PreserveUnavailableClientEnrichment(w.lastSnap, w.lastClientEnrichOK, now, w.cfg.Scan.Interval)
+	w.lastACLOK = snap.PreserveUnavailableSwitchACLs(w.lastSnap, w.lastACLOK, now, w.cfg.Scan.Interval)
 	preserveUnavailableWatchTelemetry(w.lastSnap, snap)
+	w.lastNetworkOK = snap.PreserveUnavailableNetworks(w.lastSnap, w.lastNetworkOK, now, w.cfg.Scan.Interval)
 	w.lastSnap = cloneWatchTelemetrySnapshot(snap)
 }
 
@@ -854,22 +862,21 @@ func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 	}
 }
 
-// cloneWatchTelemetrySnapshot copies only the controller telemetry fields
-// (visibility, settings, networks, policies, zones, NAT rules, WLANs and ports) needed by
-// preserveUnavailableWatchTelemetry so subsequent cycles can fall back cleanly
-// without retaining client slices. It clones the Devices slice and each
-// device's Ports slice, while nested slices inside each copied SwitchPort
-// (such as VLAN membership and MAC lists) remain shared.
+// cloneWatchTelemetrySnapshot retains the controller observations needed by the
+// next watch poll before probing and scoring can change the current inventory.
 func cloneWatchTelemetrySnapshot(snap *unifi.Snapshot) *unifi.Snapshot {
 	if snap == nil {
 		return nil
 	}
 	cp := &unifi.Snapshot{
-		Site:             snap.Site,
-		Networks:         slices.Clone(snap.Networks),
-		NATRules:         slices.Clone(snap.NATRules),
-		Zones:            slices.Clone(snap.Zones),
-		FirewallPolicies: slices.Clone(snap.FirewallPolicies),
+		Site:              snap.Site,
+		Clients:           slices.Clone(snap.Clients),
+		Networks:          slices.Clone(snap.Networks),
+		SwitchACLs:        slices.Clone(snap.SwitchACLs),
+		SwitchACLCoverage: snap.SwitchACLCoverage,
+		NATRules:          slices.Clone(snap.NATRules),
+		Zones:             slices.Clone(snap.Zones),
+		FirewallPolicies:  slices.Clone(snap.FirewallPolicies),
 	}
 	if snap.Visibility != nil {
 		visibility := *snap.Visibility
@@ -1275,14 +1282,20 @@ func loadEffectiveNetworkConfig(cfg *config.Config, snap *unifi.Snapshot) (confi
 	return overrides.EffectiveNetworkConfig(cfg.Network, merged), merged, nil
 }
 
+// fetchSnapshot reads the controller inventory before watch mode restores
+// station IDs used by per-host overrides.
+func fetchSnapshot(ctx context.Context, cfg config.UniFiConfig) (*unifi.Snapshot, error) {
+	ctrl, err := unifi.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return ctrl.FetchSnapshot(ctx)
+}
+
 // fetchConfiguredSnapshot pairs the freshly fetched inventory with its effective
 // network configuration and per-host overrides before any CLI consumer starts probing or reporting.
 func fetchConfiguredSnapshot(ctx context.Context, cfg *config.Config) (*unifi.Snapshot, config.NetworkConfig, overrides.Merged, error) {
-	ctrl, err := unifi.New(cfg.UniFi)
-	if err != nil {
-		return nil, config.NetworkConfig{}, overrides.Merged{}, err
-	}
-	snap, err := ctrl.FetchSnapshot(ctx)
+	snap, err := fetchSnapshot(ctx, cfg.UniFi)
 	if err != nil {
 		return nil, config.NetworkConfig{}, overrides.Merged{}, err
 	}
@@ -1301,12 +1314,16 @@ var watchAuditedSSHHostKeys = new(probe.SSHKeyAuditCache)
 // executeCycle evaluates findings and blast radius from one snapshot and one
 // set of overrides, preserving unavailable telemetry from the previous scan.
 func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.Check, watch *watchSession, prev *risk.State, includeCVE bool) (*scanResult, error) {
-	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
+	snap, err := fetchSnapshot(ctx, cfg.UniFi)
 	if err != nil {
 		return nil, err
 	}
 	if watch != nil {
 		watch.adoptTelemetry(snap)
+	}
+	netCfg, merged, err := loadEffectiveNetworkConfig(cfg, snap)
+	if err != nil {
+		return nil, err
 	}
 
 	// Union configured default ports with any specialty ports required by loaded

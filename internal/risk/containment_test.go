@@ -8,6 +8,9 @@ package risk
 
 import (
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -1218,4 +1221,160 @@ func TestPeerHiddenPPSKAssignments(t *testing.T) {
 			t.Fatalf("enabled=%v: %+v %+v", enabled, axis, cells)
 		}
 	}
+}
+
+// TestThirdPartyRouting checks both directions through service, boundary and containment evaluation.
+func TestThirdPartyRouting(t *testing.T) {
+	a := unifi.Network{ID: "guest", Name: "Guests", Purpose: "VLAN-ONLY", ZoneName: "Hotspot", Subnet: "192.0.2.1/24", IsolationEnabled: true, InternetAccessEnabled: new(false)}
+	b := unifi.Network{ID: "office", Name: "Office", ZoneName: "Internal", Subnet: "198.51.100.1/24"}
+	s := &unifi.Snapshot{Networks: []unifi.Network{a, b}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+	o := NewOracle(s, config.NetworkConfig{})
+	hosts := []unifi.Client{{NetworkID: a.ID, IP: "192.0.2.10"}, {NetworkID: b.ID, IP: "198.51.100.10"}}
+	check := func(c IsolationCell) {
+		t.Helper()
+		if c.Verdict != IsolationUnknown || c.Effective != "unknown" || !strings.Contains(c.MissingInput, "Third-Party Gateway") {
+			t.Error(c)
+		}
+	}
+	for i, src := range hosts {
+		check(o.Service(PositionForClient(src), hosts[1-i], "tcp", 443, "ipv4"))
+		check(o.AnyPort(PositionForClient(src), hosts[1-i], "ipv4"))
+	}
+	check(o.InternetEgress(hosts[0], "ipv4"))
+	for _, port := range []int{0, 443} {
+		ingress := o.firewallIngress(a, hosts[0], "tcp", port, "ipv4")
+		if len(ingress) != 1 {
+			t.Fatalf("third-party ingress on port %d: %+v", port, ingress)
+		}
+		check(ingress[0])
+	}
+	if ips := slices.Collect(gatewayInterfaceIPs(a, "ipv4")); len(ips) != 0 {
+		t.Errorf("third-party interface attributed to gateway: %v", ips)
+	}
+	if ips := slices.Collect(gatewayInterfaceIPs(b, "ipv4")); !slices.Equal(ips, []string{"198.51.100.1"}) {
+		t.Errorf("gateway interface addresses: %v", ips)
+	}
+	matrix, _, _ := EvaluateIsolation(s, nil, config.NetworkConfig{IsolatedVLANs: []string{"Guests"}, TrustedVLANs: []string{"Office"}})
+	seen := map[string]bool{}
+	for _, c := range matrix.Cells {
+		if c.SourceNetwork == "Guests" && c.DestNetwork != "Guests" || c.DestNetwork == "Guests" && c.SourceNetwork != "Guests" {
+			check(c)
+			seen[c.SourceNetwork+"/"+c.DestNetwork] = true
+		}
+	}
+	if !seen["Guests/Office"] || !seen["Office/Guests"] || !seen["Guests/Internet"] {
+		t.Fatal(seen)
+	}
+}
+
+// TestVPNAndOfflinePeerAttachments preserves configured Wi-Fi exposure across AP restarts.
+func TestVPNAndOfflinePeerAttachments(t *testing.T) {
+	rawStates := []string{"ONLINE", "OFFLINE", "UPDATING", "GETTING_READY", "CONNECTION_INTERRUPTED", "INFORM_ERROR", "ISOLATED", "PENDING_ADOPTION", "ONLINE"}
+	var rows []string
+	for i, raw := range rawStates {
+		rows = append(rows, fmt.Sprintf(`{"model":"U6-Pro","macAddress":"02:00:00:00:01:%02x","state":%q}`, i, raw))
+	}
+	const sites = "/proxy/network/integration/v1/sites"
+	mux := http.NewServeMux()
+	mux.HandleFunc(sites, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+	})
+	mux.HandleFunc(sites+"/site/devices", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"count":%d,"totalCount":%d,"data":[%s]}`, len(rows), len(rows), strings.Join(rows, ","))
+	})
+	mux.HandleFunc(sites+"/site/", func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+	})
+	ctrl := httptest.NewServer(mux)
+	defer ctrl.Close()
+	reader, err := unifi.New(config.UniFiConfig{URL: ctrl.URL, Site: "default", APIKey: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := reader.FetchSnapshot(t.Context())
+	if err != nil || len(inventory.Devices) != len(rawStates) {
+		t.Fatalf("fetch AP states: %v, inventory %+v", err, inventory)
+	}
+	n := unifi.Network{ID: "lan", Name: "Office"}
+	ap := unifi.Device{Type: "uap", MAC: "02:00:00:00:00:20", Adopted: new(true), Name: "Office AP"}
+	s := &unifi.Snapshot{Networks: []unifi.Network{n}, Devices: []unifi.Device{ap}, WLANs: []unifi.WLANConfig{{Enabled: true, Name: "Staff", NetworkID: n.ID, BroadcastAPMACs: []string{ap.MAC}}},
+		Clients: []unifi.Client{{NetworkID: n.ID, ClientType: "vpn"}, {NetworkID: n.ID, ClientType: "teleport"}}}
+	cl := unifi.Client{NetworkID: n.ID, APMAC: ap.MAC, ESSID: "Staff"}
+	var key string
+	for i, state := range rawStates {
+		s.Devices[0].State = inventory.Devices[i].State
+		s.Devices[0].BroadcastSSIDs = []string{"Staff"}
+		if state != "ONLINE" {
+			s.Devices[0].BroadcastSSIDs = []string{}
+		}
+		o := NewOracle(s, config.NetworkConfig{})
+		_, cells, fs := o.evaluatePeerContainmentAxis(n)
+		if state == "PENDING_ADOPTION" {
+			if len(cells) != 0 || len(fs) != 0 || s.WLANs[0].MayBroadcastOn(s.Devices[0], s.WLANs) {
+				t.Fatalf("pending AP acquired a peer attachment: %+v", cells)
+			}
+			continue
+		}
+		f := findPeerGap(t, fs, "isolation-same-ap-office")
+		if len(cells) != 1 || cells[0].Verdict != IsolationViolation || key != "" && StateFindingKey(f) != key {
+			t.Fatalf("%s changed peer isolation: %+v, %+v", state, cells, f)
+		}
+		key = StateFindingKey(f)
+		if c := o.Service(PositionForClient(cl), cl, "tcp", 443, "ipv4"); c.Effective != "allow" {
+			t.Fatal(state, c)
+		}
+		_, _, notes := AnalyzeUniFiPosture(s, nil, nil)
+		if hasNote := slices.ContainsFunc(notes, func(n PostureNote) bool {
+			return n.Severity == checks.SeverityInfo && n.Title == "UniFi device is offline" && strings.Contains(n.Detail, ap.Name)
+		}); hasNote != (state == "OFFLINE") {
+			t.Fatal(state, notes)
+		}
+	}
+	o := NewOracle(s, config.NetworkConfig{})
+	for _, purpose := range []string{"site-vpn", "vpn-client", "remote-user-vpn"} {
+		n.Purpose = purpose
+		_, cells, _ := o.evaluatePeerContainmentAxis(n)
+		if !n.IsVPN() || n.IsLAN() || len(cells) != 0 {
+			t.Error(purpose, cells)
+		}
+	}
+}
+
+// TestUnadoptedPeerAttachments checks that stale station rows cannot add an
+// unadopted radio to same-AP, cross-AP or wired-to-AP configuration paths.
+func TestUnadoptedPeerAttachments(t *testing.T) {
+	s := wiredPeerSite(3)
+	s.Clients = s.Clients[:1]
+	for i, mac := range []string{"02:00:00:00:01:a1", "02:00:00:00:01:a2"} {
+		s.Devices = append(s.Devices, unifi.Device{Type: "uap", MAC: mac, UplinkMAC: s.Devices[0].MAC, UplinkPort: i + 2})
+		s.Clients = append(s.Clients, unifi.Client{APMAC: mac, ESSID: "Shared", NetworkID: "c"})
+	}
+	s.WLANs = []unifi.WLANConfig{{Name: "Shared", Enabled: true, NetworkID: "c"}}
+	n := s.Networks[0]
+	check := func(mixed, cross bool) {
+		t.Helper()
+		o := NewOracle(s, config.NetworkConfig{})
+		_, cells, _ := o.evaluatePeerContainmentAxis(n)
+		for kind, want := range map[string]bool{"same-ap-wifi": mixed, "mixed-same-vlan": mixed, "cross-ap-wifi": cross} {
+			if slices.ContainsFunc(cells, func(c IsolationCell) bool { return c.PathKind == kind }) != want {
+				t.Fatalf("expected %s = %t: %+v", kind, want, cells)
+			}
+		}
+		if !cross {
+			for _, peer := range s.Clients {
+				c := o.Service(PositionForClient(s.Clients[2]), peer, "tcp", 443, "ipv4")
+				if c.Verdict != IsolationUnknown || !strings.Contains(c.MissingInput, "not adopted") {
+					t.Fatal(c)
+				}
+			}
+		}
+	}
+	check(true, true)
+	s.Devices[2].State = "offline"
+	check(true, true)
+	s.Devices[2].State = "pending"
+	check(true, false)
+	s.Devices[1].Adopted = new(false)
+	s.Devices[1].BroadcastSSIDs, s.Devices[2].BroadcastSSIDs = []string{"Old WLAN"}, []string{"Old WLAN"}
+	check(false, false)
 }

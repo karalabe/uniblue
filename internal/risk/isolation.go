@@ -195,9 +195,8 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 	}
 	explicit := toLowerSet(explicitTargets)
 	for _, n := range snap.Networks {
-		p := strings.ToLower(strings.TrimSpace(n.Purpose))
 		z := strings.ToLower(strings.TrimSpace(n.ZoneName))
-		if p == "wan" || p == "wan2" || p == "remote-user-vpn" || z == "external" || z == "vpn" || z == "gateway" {
+		if !n.IsLAN() {
 			continue
 		}
 		targeted := isNetworkInSet(n.Name, explicit) || (n.VLAN != "" && isNetworkInSet(n.VLAN, explicit))
@@ -2847,6 +2846,9 @@ func (o *Oracle) boundaryWithApproval(rawFindings []checks.Finding, intent confi
 //     maxExactBoundaryEvals.
 func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.IsolationIntent,
 	srcNet, dstNet unifi.Network, srcZone, dstZone, fam, expected string, peers *peerEndpoints, permitVerdict func(IsolationCell) IsolationVerdict) IsolationCell {
+	if srcNet.IsThirdPartyGateway() || dstNet.IsThirdPartyGateway() {
+		return o.routedCell(srcNet, dstNet, pathQuery{srcZone: srcZone, dstZone: dstZone, ipFamily: fam}, dstNet.Name, "trusted-lan-transit", expected)
+	}
 	var approvedCell *IsolationCell
 	srcIPSample := sampleNetworkIPForFamily(srcNet, o.snap, fam)
 	dstIPSample := sampleNetworkIPForFamily(dstNet, o.snap, fam)
@@ -3643,7 +3645,7 @@ doneGW:
 // A bare prefix describes the VLAN without identifying its router's address.
 func gatewayInterfaceIPs(n unifi.Network, fam string) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		if n.RouterDeviceMAC != "" || n.RouterUnresolved {
+		if n.RouterDeviceMAC != "" || n.RouterUnresolved || n.IsThirdPartyGateway() {
 			return
 		}
 		for _, p := range networkPrefixesForFamily(n, fam) {

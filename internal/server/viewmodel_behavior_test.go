@@ -1654,6 +1654,7 @@ func TestFindingSubjectEntityIDResolvesNonHostEntities(t *testing.T) {
 			{ID: "net-cam", Name: "Cameras"},
 		},
 		Devices: []unifi.Device{
+			{MAC: "02:00:00:00:00:02", Type: "udm", Adopted: new(false)},
 			{MAC: "aa:bb:cc:00:00:01", Name: "UDM Pro", Type: "udm"},
 		},
 	}
@@ -2045,6 +2046,10 @@ for (const [w, label, tone] of [
   [{security:"wpaeap",wpa3_enhanced_192:true}, "Enterprise (WPA3)", "ok"],
   [{}, "Unknown", "neutral"],
 ]) assert.deepEqual(wifiSecurityBadge(w), {label, tone});
+assert.match(humanReason({ref:"UB-UNIFI-VPN-WEAK-L2TP"}, {}).fix, /WireGuard/);
+assert.equal(humanReason({ref:"UB-UNIFI-VPN-WEAK-L2TP", title:"Weak ciphers (Branch VPN)"}, {}).title, "Weak ciphers (Branch VPN)");
+for (const role of ["nvr", "controller", "device"]) assert.notEqual(roleIcon(role), ICONS.laptop);
+assert.ok(isIndividualOverrideActionID("act:vpn-security:branch"));
 assert.match(humanReason({ref:"UB-UNIFI-WIFI-WEAK-CIPHER"}, {}).fix, /Disable WPA1 and TKIP/);
 assert.ok(isIndividualOverrideActionID("act:wan-pf:dnat:office"));
 assert.ok(wanPublication({kind:"dnat"}));
@@ -2119,5 +2124,53 @@ func TestUnresolvedDNATOverride(t *testing.T) {
 		}
 		runDashboardScript(t, `state = {view: `+string(data)+`}; renderCheckup(); assert.match(document.getElementById("view-checkup").innerHTML, /Internet edge coverage is incomplete/);`)
 
+	}
+}
+
+// TestInventoryRoles keeps Protect inventory separate from gateways in the entity index.
+func TestInventoryRoles(t *testing.T) {
+	s := &unifi.Snapshot{Devices: []unifi.Device{{Type: "uck", Model: "UNVR", MAC: "recorder", State: "offline"}}}
+	build := func() *PresentationModel {
+		return BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+	}
+	v := build()
+	if v.GatewayID != "" || v.Entities["dev:recorder"].Role != "nvr" || len(v.Physical) != 1 || v.Physical[0].State != "offline" {
+		t.Fatal(v.GatewayID, v.Physical)
+	}
+	s.Devices = append(s.Devices, unifi.Device{Model: "UX7", MAC: "replacement", Adopted: new(false)}, unifi.Device{Model: "UX7", MAC: "router"})
+	v = build()
+	if v.GatewayID != "dev:router" || v.Entities[v.GatewayID].Role != "gateway" {
+		t.Fatal(v.GatewayID)
+	}
+}
+
+// TestSitePostureWithoutGateway keeps site findings in the Checkup queue on bridged networks.
+func TestSitePostureWithoutGateway(t *testing.T) {
+	const sw = "02:00:00:00:00:01"
+	s := &unifi.Snapshot{
+		Devices: []unifi.Device{{Type: "udm", MAC: "02:00:00:00:00:03", State: "pending"},
+			{Type: "usw", MAC: sw, Adopted: new(true)}, {Type: "uap", Model: "UX7", MAC: "02:00:00:00:00:02"}},
+		WLANs:    []unifi.WLANConfig{{ID: "wifi", Name: "Guest", Enabled: true, Security: "open", IsGuest: true}},
+		Networks: []unifi.Network{{ID: "office", Name: "Office"}},
+		SecuritySettings: &unifi.SiteSecuritySettings{SNMPv1v2Enabled: true, SSHEnabled: true, SSHPasswordAuthKnown: true, SSHPasswordAuth: true,
+			GuestPreAuthSubnets: []string{"0.0.0.0/0"}, ReceiveRedirects: new(true), SynCookies: new(false), EnabledConntrackALGs: []string{"ftp"},
+			IPSMode: "ips", IPSEnabledNetworksPresent: true},
+	}
+	report, view := runFullPipelineForTest(t, s, nil, config.NetworkConfig{}, nil)
+	if view.GatewayID != "" {
+		t.Fatal("unexpected gateway", view.GatewayID)
+	}
+	for _, ref := range []string{"UB-UNIFI-WIFI-OPEN", "UB-UNIFI-SNMP-V1V2", "UB-UNIFI-SSH-PASSWORD", "UB-UNIFI-GUEST-PREAUTH-BROAD"} {
+		if !slices.ContainsFunc(report.Findings, func(f checks.Finding) bool { return f.CheckID == ref && f.Client.MAC == sw }) ||
+			!slices.ContainsFunc(view.Entities[devEntityID(sw)].Reasons, func(r Reason) bool { return r.Ref == ref }) ||
+			!slices.ContainsFunc(view.Queue, func(q QueueItem) bool { return q.SubjectID == devEntityID(sw) && q.ReasonRef == ref }) {
+			t.Errorf("missing site finding %s on switch or Checkup queue", ref)
+		}
+	}
+	for _, note := range report.PostureNotes {
+		if strings.Contains(note.Title, "ICMP redirects") || strings.Contains(note.Title, "SYN cookies") ||
+			strings.Contains(note.Title, "connection tracking helpers") || strings.Contains(note.Title, "IDS/IPS coverage") {
+			t.Error(note)
+		}
 	}
 }

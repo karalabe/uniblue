@@ -7,8 +7,11 @@
 package server
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -597,8 +600,63 @@ func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 	// so renaming a VLAN does not report a change to the fallback assignment.
 	settings := *s
 	settings.Dot1XFallbackNetworkName = ""
+	settings.EnabledConntrackALGs = slices.Sorted(slices.Values(s.EnabledConntrackALGs))
 	record, _ := json.Marshal(settings)
 	return string(record)
+}
+
+// tableSignature ignores controller row order while preserving duplicate rows.
+func tableSignature[T any](rows []T, normalize func(T) T) string {
+	parts := make([]string, 0, len(rows))
+	for _, row := range rows {
+		data, _ := json.Marshal(normalize(row))
+		parts = append(parts, string(data))
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, "\n")
+}
+
+// zonesSignature treats each zone's network membership as an unordered set.
+func zonesSignature(zones []unifi.FirewallZone) string {
+	return tableSignature(zones, func(z unifi.FirewallZone) unifi.FirewallZone {
+		z.NetworkIDs = slices.Sorted(slices.Values(z.NetworkIDs))
+		return z
+	})
+}
+
+// networksConfigSignature compares configuration independently of current DHCP usage.
+func networksConfigSignature(networks []unifi.Network) string {
+	return tableSignature(networks, func(n unifi.Network) unifi.Network {
+		n.ActiveLeases = 0
+		n.DHCPGuardServers = slices.Sorted(slices.Values(n.DHCPGuardServers))
+		n.IPv6Subnets = slices.Sorted(slices.Values(n.IPv6Subnets))
+		return n
+	})
+}
+
+// switchACLSignature preserves priority while ignoring the order of selector members.
+func switchACLSignature(acls []unifi.SwitchACL) string {
+	sorted := func(v []string) []string { return slices.Sorted(slices.Values(v)) }
+	endpoint := func(ep unifi.PolicyEndpoint) unifi.PolicyEndpoint {
+		ep.IPs, ep.NetworkIDs, ep.MACs = sorted(ep.IPs), sorted(ep.NetworkIDs), sorted(ep.MACs)
+		ep.GroupNames = sorted(ep.GroupNames)
+		ep.GroupMembers = maps.Clone(ep.GroupMembers)
+		for group, members := range ep.GroupMembers {
+			ep.GroupMembers[group] = sorted(members)
+		}
+		ep.Ports = slices.Sorted(slices.Values(ep.Ports))
+		ep.PortRanges = slices.SortedFunc(slices.Values(ep.PortRanges), func(a, b unifi.PortRange) int {
+			return cmp.Or(cmp.Compare(a.Start, b.Start), cmp.Compare(a.End, b.End))
+		})
+		return ep
+	}
+	// Built-in rows depend on optional switch capabilities and network aliases.
+	// Their configuration is already covered by settings drift.
+	return tableSignature(slices.DeleteFunc(slices.Clone(acls), unifi.IsGlobalSwitchACL), func(a unifi.SwitchACL) unifi.SwitchACL {
+		a.DeviceMACs, a.NetworkIDs = sorted(a.DeviceMACs), sorted(a.NetworkIDs)
+		a.Source, a.Destination = endpoint(a.Source), endpoint(a.Destination)
+		return a
+	})
 }
 
 // wlansOnlySignature computes a sorted, deterministic digest string over the

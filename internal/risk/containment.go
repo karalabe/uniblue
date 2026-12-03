@@ -313,7 +313,7 @@ func (o *Oracle) evaluateNetworkContainment(
 	// without imposing new expectations on LAN or Internet access.
 	if settings := snap.SecuritySettings; settings != nil {
 		for _, id := range settings.DeviceIsolationNetworkIDs {
-			if n, ok := o.netByID[id]; ok && !slices.ContainsFunc(entries, func(e netEntry) bool { return e.net.ID == id }) {
+			if n, ok := o.netByID[id]; ok && n.IsLAN() && !slices.ContainsFunc(entries, func(e netEntry) bool { return e.net.ID == id }) {
 				entries = append(entries, netEntry{net: n, archetype: "isolated", reason: "Device Isolation (ACL)", peersOnly: true})
 			}
 		}
@@ -836,10 +836,37 @@ func (g *peerGap) finding(o *Oracle, n unifi.Network) (checks.Finding, string) {
 	return f, detail
 }
 
+// onlyUnadoptedAPs distinguishes an SSID assigned solely to unadopted APs from
+// sites that provide WLAN settings without an AP inventory.
+func (o *Oracle) onlyUnadoptedAPs(w unifi.WLANConfig) bool {
+	unadopted := false
+	for _, d := range o.snap.Devices {
+		if d.InfraRole() != "AP" && len(d.BroadcastSSIDs) == 0 {
+			continue
+		}
+		if d.IsUnadopted() {
+			// A radio awaiting adoption can still report broadcasts from its old
+			// configuration. Only its assigned AP group describes this site's scope.
+			d.BroadcastSSIDs, d.BroadcastWLANIDs = nil, nil
+		}
+		if !w.MayBroadcastOn(d, o.snap.WLANs) {
+			continue
+		}
+		if !d.IsUnadopted() {
+			return false
+		}
+		unadopted = true
+	}
+	return unadopted
+}
+
 // evaluatePeerContainmentAxis assesses Layer-2 client-to-client isolation on n
 // across same-AP Wi-Fi l2_isolation, wired switch port isolation, mixed wired-to-AP
 // paths, cross-AP uplinks, and directional IPv4/IPv6 switch ACLs.
 func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, []IsolationCell, []checks.Finding) {
+	if n.IsVPN() {
+		return ContainmentAxis{State: "unknown", Detail: "VPN clients have no local peer attachment."}, nil, nil
+	}
 	snap := o.snap
 	var wired []peerAttachment
 	observedAP := make(map[string]bool)
@@ -848,7 +875,7 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 	wifiClients, unresolvedMedium := false, false
 	apMACs := make(map[string][]string)
 	for _, cl := range snap.Clients {
-		if !n.MatchesIdentity(cl.NetworkID, cl.NetworkName) {
+		if cl.IsVPNClient() || !n.MatchesIdentity(cl.NetworkID, cl.NetworkName) {
 			continue
 		}
 		if cl.IsWired {
@@ -862,6 +889,9 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 			wiredCount[ref]++
 			wired = append(wired, peerAttachment{label: cl.DisplayName(), ref: ref, client: cl})
 		} else if cl.APMAC != "" || cl.ESSID != "" {
+			if ap := o.devicesByMAC[config.CanonicalMAC(cl.APMAC)]; ap != nil && ap.IsUnadopted() {
+				continue
+			}
 			wifiClients = true
 			if mac, ok := config.ParseCanonicalMAC(cl.APMAC); ok {
 				apMACs[cl.ESSID] = append(apMACs[cl.ESSID], mac)
@@ -910,7 +940,7 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 	var wlans []unifi.WLANConfig
 	unisolatedByAP := make(map[string]map[string]bool)
 	for _, wlan := range snap.WLANs {
-		if !wlan.Enabled {
+		if !wlan.Enabled || len(apMACs[wlan.Name]) == 0 && o.onlyUnadoptedAPs(wlan) {
 			continue
 		}
 		if wlan.PPSKNetworksUnknown {
@@ -974,11 +1004,13 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 	// Include observed associations even if a radio or group feed is stale.
 	var aps []peerAttachment
 	for _, dev := range snap.Devices {
-		if !strings.EqualFold(dev.Type, "uap") && len(dev.BroadcastSSIDs) == 0 && !observedAP[config.CanonicalMAC(dev.MAC)] {
+		mac := config.CanonicalMAC(dev.MAC)
+		observed := observedAP[mac]
+		if dev.IsUnadopted() || !observed && dev.InfraRole() != "AP" && len(dev.BroadcastSSIDs) == 0 {
 			continue
 		}
 		ap := peerAttachment{label: firstNonEmptyStr(dev.Name, dev.MAC), ref: portRef(dev.UplinkMAC, dev.UplinkPort)}
-		if observedAP[config.CanonicalMAC(dev.MAC)] || slices.ContainsFunc(wlans, func(w unifi.WLANConfig) bool {
+		if observed || slices.ContainsFunc(wlans, func(w unifi.WLANConfig) bool {
 			return w.MayBroadcastOn(dev, snap.WLANs)
 		}) || wifiClients && len(wlans) == 0 && dev.BroadcastSSIDs == nil && len(dev.BroadcastWLANIDs) == 0 {
 			aps = append(aps, ap)
@@ -1257,7 +1289,7 @@ func summarizeLANEgressAxis(netName string, cells []IsolationCell) ContainmentAx
 		if !strings.EqualFold(c.SourceNetwork, netName) {
 			continue
 		}
-		if c.PathKind != "gateway-routed" && c.PathKind != "switch-routed" && c.PathKind != "gateway-local" {
+		if c.PathKind != "gateway-routed" && c.PathKind != "switch-routed" && c.PathKind != "third-party-routed" && c.PathKind != "gateway-local" {
 			continue
 		}
 		if strings.EqualFold(c.DestZone, "External") {
@@ -1325,7 +1357,7 @@ func (e containmentEvaluator) evaluateInternetEgress(
 	}
 
 	// The network-level Allow Internet Access toggle is authoritative when disabled.
-	if n.InternetAccessEnabled != nil && !*n.InternetAccessEnabled {
+	if !n.IsThirdPartyGateway() && n.InternetAccessEnabled != nil && !*n.InternetAccessEnabled {
 		var cells []IsolationCell
 		for _, fam := range fams {
 			c := IsolationCell{
@@ -1450,7 +1482,7 @@ func (e containmentEvaluator) evaluateRoutedAxis(
 		// rule and its UnsupportedReason is populated (no explicit External
 		// policies matched and the controller omitted InternetAccessEnabled),
 		// emit IsolationUnknown directly rather than running the solver.
-		if isInternet && len(policies) == 1 && policies[0].UnsupportedReason != "" {
+		if isInternet && !n.IsThirdPartyGateway() && len(policies) == 1 && policies[0].UnsupportedReason != "" {
 			states["unknown"] = true
 			cells = append(cells, IsolationCell{
 				SourceZone:    n.ZoneName,

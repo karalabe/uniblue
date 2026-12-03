@@ -22,6 +22,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/karalabe/uniblue/internal/config"
 )
 
 // feed keeps successful empty collections distinct from unavailable data.
@@ -408,6 +410,31 @@ func fixedAliases(users []rawHistoricalUser) aliases {
 	return active
 }
 
+// wired reports a confirmed Ethernet attachment on a legacy station.
+func (r rawClient) wired() bool { return r.IsWired != nil && *r.IsWired }
+
+// applyClientNetwork resolves the configured override in the same ID namespace as
+// the attachment. An observed network takes precedence during a reassignment.
+func (r rawClient) applyClientNetwork(c *Client, ids aliases, nets []Network) {
+	c.IsGuest, c.Authorized, c.Blocked = r.IsGuest, r.Authorized, r.Blocked
+	if c.ClientType == "" {
+		switch {
+		case c.IsWired:
+			c.ClientType = "wired"
+		case r.IsWired != nil || c.ESSID != "" || c.APMAC != "":
+			c.ClientType = "wireless"
+		}
+	}
+	id := r.NetworkID
+	if override := strings.TrimSpace(r.VirtualNetworkOverrideID); r.VirtualNetworkOverrideEnabled && override != "" {
+		c.VirtualNetworkOverrideID = firstNonEmpty(ids[override], override)
+		if id == "" && ids[override] != "" {
+			id = override
+		}
+	}
+	assignClientNetwork(c, id, r.Network, ids, nets)
+}
+
 // assignClientNetwork resolves a controller ID first. A unique name can identify
 // the network when either side lacks an ID. Clients without an attachment ID
 // can also match the unique longest prefix containing one of their addresses.
@@ -789,8 +816,13 @@ func (feeds policyInventory) apply(vis *SiteVisibility) {
 // NetworkEnrichmentUnavailable reports whether legacy network aliases were
 // unavailable when joining Integration inventory to site settings and WLANs.
 func (v *SiteVisibility) NetworkEnrichmentUnavailable() bool {
-	return slices.ContainsFunc(v.MissingFeeds, func(feed string) bool {
-		return strings.HasPrefix(feed, "network-enrichment (")
+	return v.missingFeed("network-enrichment")
+}
+
+// missingFeed matches the feed name independently of the reported error.
+func (v *SiteVisibility) missingFeed(name string) bool {
+	return v != nil && slices.ContainsFunc(v.MissingFeeds, func(feed string) bool {
+		return strings.HasPrefix(feed, name+" (")
 	})
 }
 
@@ -859,6 +891,172 @@ func (vis *SiteVisibility) preservePolicyCounts(prev *SiteVisibility) {
 			vis.ActiveLegacyFirewallRules = prev.ActiveLegacyFirewallRules
 		}
 	}
+}
+
+// NetworkConfigAvailable reports whether current network rows can be compared
+// with a full observation, including legacy-only networks and Integration details.
+func (s *Snapshot) NetworkConfigAvailable() bool {
+	return s.Visibility == nil || !s.Visibility.NetworkEnrichmentOutage && !slices.ContainsFunc(s.Visibility.MissingFeeds, func(feed string) bool {
+		name, _, _ := strings.Cut(feed, " (")
+		return name == "network-details"
+	})
+}
+
+// PreserveUnavailableNetworks keeps the last complete configuration through a
+// missed poll, while reporting current lease counts. A zero result means the
+// snapshot has no usable configuration baseline.
+func (s *Snapshot) PreserveUnavailableNetworks(prev *Snapshot, lastOK, now time.Time, interval time.Duration) time.Time {
+	if s.NetworkConfigAvailable() {
+		return cmp.Or(s.CollectedAt, now)
+	}
+	if prev == nil || lastOK.IsZero() || !now.Before(lastOK.Add(max(interval, 0)).Add(15*time.Minute)) {
+		return time.Time{}
+	}
+	leases := make(map[string]int, len(s.Networks))
+	for _, n := range s.Networks {
+		leases[n.ID] = n.ActiveLeases
+	}
+	s.Networks = slices.Clone(prev.Networks)
+	for i, n := range s.Networks {
+		s.Networks[i].ActiveLeases = leases[n.ID]
+	}
+	return lastOK
+}
+
+// inventoryLookup prefers a physical address because the two APIs can assign
+// different IDs to the same station. An ID can still identify a row without a MAC.
+func inventoryLookup[T any](rows []T, identity func(*T) (string, string)) func(mac, id string) *T {
+	byMAC, byID := make(map[string]*T, len(rows)), make(map[string]*T, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		mac, id := identity(row)
+		if key, ok := config.ParseCanonicalMAC(mac); ok {
+			byMAC[key] = row
+		}
+		if id != "" {
+			byID[id] = row
+		}
+	}
+	return func(mac, id string) *T {
+		key, _ := config.ParseCanonicalMAC(mac)
+		return cmp.Or(byMAC[key], byID[id])
+	}
+}
+
+// PreserveUnavailableDeviceEnrichment keeps the last observed switch ports, AP
+// broadcasts and hardware capabilities through a missed stat/device poll.
+func (s *Snapshot) PreserveUnavailableDeviceEnrichment(prev *Snapshot, lastOK, now time.Time, interval time.Duration) time.Time {
+	if !s.Visibility.missingFeed("switch-ports") {
+		return cmp.Or(s.CollectedAt, now)
+	}
+	if prev == nil || lastOK.IsZero() || !now.Before(lastOK.Add(max(interval, 0)).Add(15*time.Minute)) {
+		return time.Time{}
+	}
+	lookup := inventoryLookup(prev.Devices, func(d *Device) (string, string) { return d.MAC, d.ID })
+	for i := range s.Devices {
+		dev := &s.Devices[i]
+		old := lookup(dev.MAC, dev.ID)
+		if old == nil {
+			continue
+		}
+		// The model alone cannot distinguish an Express gateway from an adopted AP.
+		dev.Type = cmp.Or(old.Type, dev.Type)
+		dev.Adopted = cmp.Or(dev.Adopted, old.Adopted)
+		dev.SupportsGlobalACLs = cmp.Or(dev.SupportsGlobalACLs, old.SupportsGlobalACLs)
+		dev.SupportsCustomMACACLs = cmp.Or(dev.SupportsCustomMACACLs, old.SupportsCustomMACACLs)
+		dev.SupportsCustomIPACLs = cmp.Or(dev.SupportsCustomIPACLs, old.SupportsCustomIPACLs)
+		dev.SupportsL3Routing = cmp.Or(dev.SupportsL3Routing, old.SupportsL3Routing)
+		if dev.UplinkMAC == "" && old.UplinkMAC != "" {
+			dev.UplinkMAC, dev.UplinkName, dev.UplinkPort, dev.UplinkType = old.UplinkMAC, old.UplinkName, old.UplinkPort, old.UplinkType
+		}
+		if len(dev.Ports) == 0 && len(old.Ports) > 0 {
+			dev.Ports = slices.Clone(old.Ports)
+		}
+		if len(dev.BSSIDs) == 0 && len(old.BSSIDs) > 0 {
+			dev.BSSIDs = slices.Clone(old.BSSIDs)
+		}
+		if dev.BroadcastSSIDs == nil && len(dev.BroadcastWLANIDs) == 0 && (old.BroadcastSSIDs != nil || len(old.BroadcastWLANIDs) > 0) {
+			dev.BroadcastSSIDs = slices.Clone(old.BroadcastSSIDs)
+			dev.BroadcastWLANIDs = slices.Clone(old.BroadcastWLANIDs)
+		}
+	}
+	SyncGlobalSwitchACLs(s)
+	return lastOK
+}
+
+// PreserveUnavailableClientEnrichment keeps station identity and attachment
+// details through a missed stat/sta poll. Missing clients can supply the last
+// known attachment for stations that slept through the previous poll.
+func (s *Snapshot) PreserveUnavailableClientEnrichment(prev *Snapshot, lastOK, now time.Time, interval time.Duration, missing ...Client) time.Time {
+	if !s.Visibility.missingFeed("client-enrichment") {
+		return cmp.Or(s.CollectedAt, now)
+	}
+	if prev == nil || lastOK.IsZero() || !now.Before(lastOK.Add(max(interval, 0)).Add(15*time.Minute)) {
+		return time.Time{}
+	}
+	previous := prev.Clients
+	if len(missing) > 0 {
+		// Index the latest poll last so its observations take precedence.
+		previous = slices.Concat(missing, previous)
+	}
+	lookup := inventoryLookup(previous, func(cl *Client) (string, string) { return cl.MAC, cl.ID })
+	for i := range s.Clients {
+		cl := &s.Clients[i]
+		old := lookup(cl.MAC, cl.ID)
+		if old == nil {
+			continue
+		}
+		cl.ID = cmp.Or(old.ID, cl.ID)
+		cl.Authorized = cmp.Or(cl.Authorized, old.Authorized)
+		cl.IsGuest = cl.IsGuest || old.IsGuest
+		cl.Blocked = cl.Blocked || old.Blocked
+		cl.VirtualNetworkOverrideID = cmp.Or(cl.VirtualNetworkOverrideID, old.VirtualNetworkOverrideID)
+		cl.ESSID = cmp.Or(cl.ESSID, old.ESSID)
+		cl.APMAC = cmp.Or(cl.APMAC, old.APMAC)
+		// A port number from another switch would place a moved client on the wrong link.
+		if cl.SwitchPort == 0 && old.SwitchPort > 0 && (cl.SwitchMAC == "" || strings.EqualFold(cl.SwitchMAC, old.SwitchMAC)) {
+			cl.SwitchMAC, cl.SwitchPort = old.SwitchMAC, old.SwitchPort
+		}
+		if cl.NetworkID == "" && old.NetworkID != "" {
+			cl.NetworkID, cl.NetworkName, cl.VLAN = old.NetworkID, old.NetworkName, old.VLAN
+		}
+		cl.Hostname = cmp.Or(old.Hostname, cl.Hostname)
+		cl.OUI = cmp.Or(cl.OUI, old.OUI)
+		if len(cl.IPv6) == 0 && len(old.IPv6) > 0 {
+			cl.IPv6 = slices.Clone(old.IPv6)
+		}
+		if cl.FirstSeen == 0 && old.FirstSeen > 0 {
+			cl.FirstSeen = old.FirstSeen
+		}
+		if cl.LastSeen == 0 && old.LastSeen > 0 {
+			cl.LastSeen = old.LastSeen
+		}
+	}
+	return lastOK
+}
+
+// SwitchACLTableAvailable recognizes an observed table even when some selectors
+// are unsupported. Older snapshots can contain rules without coverage metadata.
+func (s *Snapshot) SwitchACLTableAvailable() bool {
+	return s.SwitchACLCoverage == nil || s.SwitchACLCoverage.Status == "complete" || s.SwitchACLCoverage.Status == "partial"
+}
+
+// PreserveUnavailableSwitchACLs keeps custom rules through a missed poll.
+// Built-in rules reflect the currently observed settings and switch capabilities.
+func (s *Snapshot) PreserveUnavailableSwitchACLs(prev *Snapshot, lastOK, now time.Time, interval time.Duration) time.Time {
+	if s.SwitchACLTableAvailable() {
+		return cmp.Or(s.CollectedAt, now)
+	}
+	if prev == nil || lastOK.IsZero() || !now.Before(lastOK.Add(max(interval, 0)).Add(15*time.Minute)) {
+		return time.Time{}
+	}
+	s.SwitchACLs = slices.Clone(prev.SwitchACLs)
+	s.SwitchACLCoverage = prev.SwitchACLCoverage
+	if s.Visibility != nil {
+		s.Visibility.SwitchACLsAvailable = prev.Visibility == nil || prev.Visibility.SwitchACLsAvailable
+	}
+	SyncGlobalSwitchACLs(s)
+	return lastOK
 }
 
 // IsGatewayPolicyFeed identifies missing zone and policy tables used for WAN evaluation.

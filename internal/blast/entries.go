@@ -84,7 +84,7 @@ func (b *builder) entries() {
 		k := networkKey(n)
 		role := roles[k]
 		isAppliance := appliance(b.roles[a.host].Category) || role == "camera" || role == "iot"
-		guest := cl.ESSID != "" && slices.ContainsFunc(b.Snapshot.WLANs, func(w unifi.WLANConfig) bool {
+		guest := cl.IsGuest || cl.ESSID != "" && slices.ContainsFunc(b.Snapshot.WLANs, func(w unifi.WLANConfig) bool {
 			return w.Enabled && w.IsGuest && w.Name == cl.ESSID && w.ServesNetwork(n.ID, n.Name)
 		})
 		if role == "guest" || role == "isolated" || isAppliance || guest || namesNetwork(b.NetCfg.IsolatedVLANs, n) {
@@ -139,6 +139,12 @@ func (b *builder) entries() {
 			}
 		}
 	}
+	unadopted := make(map[string]bool)
+	for _, d := range b.Snapshot.Devices {
+		if d.IsUnadopted() {
+			unadopted[canonicalMAC(d.MAC)] = true
+		}
+	}
 	for _, w := range b.Snapshot.WLANs {
 		if !wifiEntry(w) {
 			continue
@@ -147,21 +153,24 @@ func (b *builder) entries() {
 		aps := map[string]bool{}
 		hasAP := false
 		for _, d := range b.Snapshot.Devices {
-			if strings.EqualFold(d.Type, "uap") || len(d.BroadcastSSIDs) > 0 {
+			if d.InfraRole() == "AP" || len(d.BroadcastSSIDs) > 0 {
 				hasAP = true
-				if w.MayBroadcastOn(d, b.Snapshot.WLANs) {
-					aps[canonicalMAC(d.MAC)] = true
+				mac := canonicalMAC(d.MAC)
+				if !d.IsUnadopted() && w.MayBroadcastOn(d, b.Snapshot.WLANs) {
+					aps[mac] = true
 				}
 			}
 		}
 		for _, cl := range b.Snapshot.Clients {
-			if !cl.IsWired && cl.APMAC != "" && cl.ESSID == w.Name && w.ServesNetwork(cl.NetworkID, cl.NetworkName) {
+			if !cl.IsVPNClient() && !cl.IsWired && cl.APMAC != "" && !unadopted[canonicalMAC(cl.APMAC)] && cl.ESSID == w.Name && w.ServesNetwork(cl.NetworkID, cl.NetworkName) {
 				aps[canonicalMAC(cl.APMAC)] = true
 			}
 		}
 		if !hasAP {
 			for _, mac := range w.BroadcastAPMACs {
-				aps[mac] = true
+				if !unadopted[canonicalMAC(mac)] {
+					aps[canonicalMAC(mac)] = true
+				}
 			}
 			if len(aps) == 0 && w.BroadcastAPMACs == nil {
 				aps[""] = true

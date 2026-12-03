@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/karalabe/uniblue/internal/config"
 )
 
 // Snapshot is a point-in-time inventory collected from a single UniFi site.
@@ -451,6 +453,17 @@ type Client struct {
 	// VLAN is the numeric 802.1Q VLAN tag (empty or "0" for the untagged default LAN).
 	VLAN string `json:"vlan"`
 
+	// ClientType identifies the wired, wireless, VPN, or Teleport attachment.
+	ClientType string `json:"client_type,omitempty"`
+	// IsGuest reports whether the controller marks this station as a guest.
+	IsGuest bool `json:"is_guest,omitempty"`
+	// Authorized records guest authorization when the controller reports it.
+	Authorized *bool `json:"authorized,omitempty"`
+	// Blocked reports whether the controller blocks the client.
+	Blocked bool `json:"blocked,omitempty"`
+	// VirtualNetworkOverrideID identifies the network selected by an enabled client override.
+	VirtualNetworkOverrideID string `json:"virtual_network_override_id,omitempty"`
+
 	// IsWired reports whether the client is connected over Ethernet rather than Wi-Fi.
 	IsWired bool `json:"is_wired"`
 
@@ -477,6 +490,37 @@ type Client struct {
 
 	// LastSeen is the Unix timestamp (seconds) when UniFi last observed this MAC.
 	LastSeen int64 `json:"last_seen,omitempty"`
+}
+
+// AssociatedAPs identifies radios confirmed active by a current wireless station.
+func (s *Snapshot) AssociatedAPs() map[string]bool {
+	aps := make(map[string]bool)
+	for _, cl := range s.Clients {
+		if !cl.IsWired && !cl.IsVPNClient() && cl.APMAC != "" {
+			aps[config.CanonicalMAC(cl.APMAC)] = true
+		}
+	}
+	return aps
+}
+
+// SitePostureAnchor returns the adopted gateway or the first adopted device that can
+// own site-wide settings in the dashboard and finding history.
+func (s *Snapshot) SitePostureAnchor() Device {
+	first := Device{Name: "UniFi Gateway"}
+	for _, d := range s.Devices {
+		if d.IsGateway() && !d.IsUnadopted() {
+			return d
+		}
+		if first.MAC == "" && d.MAC != "" && !d.IsUnadopted() {
+			first = d
+		}
+	}
+	return first
+}
+
+// IsVPNClient reports whether the client connects through a VPN tunnel.
+func (c Client) IsVPNClient() bool {
+	return c.ClientType == "vpn" || c.ClientType == "teleport"
 }
 
 // DisplayName returns the most readable identifier available for a client,
@@ -544,7 +588,7 @@ func (c Client) AllIPs() []string {
 }
 
 // Device represents a piece of Ubiquiti infrastructure managed by the site
-// (gateway, switch, or wireless access point).
+// (gateway, switch, AP, Network controller, or video recorder).
 type Device struct {
 	// ID is the controller's inventory identifier when available.
 	ID string `json:"id,omitempty"`
@@ -563,6 +607,11 @@ type Device struct {
 
 	// Type categorizes the device (e.g., "udm", "usw", "uap").
 	Type string `json:"type"`
+
+	// State is the normalized device connection or adoption state.
+	State string `json:"state,omitempty"`
+	// Adopted records whether the controller has adopted the device, when reported.
+	Adopted *bool `json:"adopted,omitempty"`
 
 	// Version is the currently installed firmware version string.
 	Version string `json:"version"`
@@ -609,17 +658,83 @@ type Device struct {
 	BroadcastWLANIDs []string `json:"broadcast_wlan_ids,omitempty"`
 }
 
-// IsGateway reports whether the controller identifies this device as a UniFi router.
+// gatewayFamily distinguishes integrated consoles from standalone routers.
+func gatewayFamily(kind string) string {
+	switch kind {
+	case "udm", "udr", "udr7", "udw", "ucg", "ux", "ux7", "efg":
+		return "console"
+	case "uxg", "ugw", "usg":
+		return "standalone"
+	case "gateway", "router":
+		return "gateway"
+	}
+	return ""
+}
+
+// deviceType resolves the role assigned by the controller. Express hardware
+// can serve as either a gateway or an AP, depending on how it was adopted.
+func deviceType(kind, model string) string {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	switch kind {
+	case "uck":
+		// Legacy controllers also use the Cloud Key type for Protect recorders.
+		if inferDeviceTypeFromModel(model) == "nvr" {
+			return "nvr"
+		}
+		return "uck"
+	case "controller", "console", "cloud key":
+		return "uck"
+	case "usw", "switch", "core switch", "core-switch", "edge switch", "edge-switch":
+		return "usw"
+	case "uap", "ap", "access point", "access-point":
+		return "uap"
+	case "unvr", "envr", "nvr":
+		return "nvr"
+	}
+	if gatewayFamily(kind) != "" {
+		return kind
+	}
+	return firstNonEmpty(inferDeviceTypeFromModel(model), kind)
+}
+
+// IsGateway reports whether the device serves as a UniFi router.
 func (d Device) IsGateway() bool {
-	switch strings.ToLower(strings.TrimSpace(d.Type)) {
-	case "udm", "ugw", "uxg", "ucg":
-		return true
+	return gatewayFamily(deviceType(d.Type, d.Model)) != ""
+}
+
+// HostsNetworkController reports whether the device can host Network in its assigned role.
+func (d Device) HostsNetworkController() bool {
+	kind := deviceType(d.Type, d.Model)
+	return kind == "uck" || gatewayFamily(kind) == "console"
+}
+
+// InfraRole identifies the infrastructure function of this device.
+func (d Device) InfraRole() string {
+	kind := deviceType(d.Type, d.Model)
+	switch kind {
+	case "usw":
+		return "Switch"
+	case "uap":
+		return "AP"
+	case "uck":
+		return "Controller"
+	case "nvr":
+		return "NVR"
 	}
-	switch inferDeviceTypeFromModel(d.Model) {
-	case "udm", "ugw", "uxg":
-		return true
+	if gatewayFamily(kind) != "" {
+		return "Gateway"
 	}
-	return false
+	return ""
+}
+
+// IsOffline reports an explicit disconnect or adoption failure.
+func (d Device) IsOffline() bool {
+	return d.State == "offline" || d.State == "adoption_failed"
+}
+
+// IsUnadopted reports whether inventory explicitly excludes the device from managed service.
+func (d Device) IsUnadopted() bool {
+	return d.Adopted != nil && !*d.Adopted || d.State == "pending" || d.State == "adopting" || d.State == "adoption_failed"
 }
 
 // SwitchPort describes one physical Ethernet or SFP port on a UniFi switch,
@@ -983,6 +1098,11 @@ func sortedNonempty(values []string) []string {
 func (w WLANConfig) MayBroadcastOn(d Device, wlans []WLANConfig) bool {
 	if w.ID != "" && slices.Contains(d.BroadcastWLANIDs, w.ID) {
 		return true
+	}
+	// Disconnected and restarting APs can report an empty VAP table. Use
+	// the configured AP group until the radio reports its broadcasts again.
+	if len(d.BroadcastWLANIDs) == 0 && len(d.BroadcastSSIDs) == 0 && !d.IsUnadopted() && d.State != "" && !strings.EqualFold(d.State, "online") {
+		d.BroadcastSSIDs = nil
 	}
 	if d.BroadcastSSIDs != nil || len(d.BroadcastWLANIDs) > 0 {
 		if !slices.Contains(d.BroadcastSSIDs, w.Name) {
@@ -1369,6 +1489,11 @@ type Network struct {
 
 	// Purpose describes how UniFi uses the network (e.g., "corporate", "guest", "wan").
 	Purpose string `json:"purpose"`
+
+	// VPNType identifies the VPN protocol and whether this network hosts a server.
+	VPNType string `json:"vpn_type,omitempty"`
+	// L2TPAllowWeakCiphers reports whether the L2TP server permits legacy ciphers.
+	L2TPAllowWeakCiphers bool `json:"l2tp_allow_weak_ciphers,omitempty"`
 
 	// VLAN is the numeric VLAN tag assigned to the network, if VLAN tagging is enabled.
 	VLAN string `json:"vlan"`
@@ -1931,6 +2056,16 @@ type apiEnvelope[T any] struct {
 
 // rawClient maps the wire fields returned by /api/s/<site>/stat/sta.
 type rawClient struct {
+	// IsGuest reports whether the controller marks this station as a guest.
+	IsGuest bool `json:"is_guest,omitempty"`
+	// Authorized records guest authorization when the controller reports it.
+	Authorized *bool `json:"authorized,omitempty"`
+	// Blocked reports whether the controller blocks the client.
+	Blocked bool `json:"blocked,omitempty"`
+	// VirtualNetworkOverrideID identifies the network selected by an enabled client override.
+	VirtualNetworkOverrideID string `json:"virtual_network_override_id,omitempty"`
+	// VirtualNetworkOverrideEnabled distinguishes a current assignment from a saved ID.
+	VirtualNetworkOverrideEnabled bool `json:"virtual_network_override_enabled"`
 	// ID is the local station record identifier.
 	ID string `json:"_id"`
 	// UserID identifies the known client across station sessions.
@@ -1944,7 +2079,7 @@ type rawClient struct {
 	NetworkID     string     `json:"network_id"`
 	Network       string     `json:"network"`
 	VLAN          flexString `json:"vlan"`
-	IsWired       bool       `json:"is_wired"`
+	IsWired       *bool      `json:"is_wired"`
 	ESSID         string     `json:"essid"`
 	SwMAC         string     `json:"sw_mac"`
 	SwPort        int        `json:"sw_port"`
@@ -1959,6 +2094,10 @@ type rawClient struct {
 
 // rawDevice maps the wire fields returned by /api/s/<site>/stat/device.
 type rawDevice struct {
+	// State is the legacy numeric adoption or connection state.
+	State *int `json:"state,omitempty"`
+	// Adopted records whether the controller has adopted the device, when reported.
+	Adopted *bool `json:"adopted,omitempty"`
 	// WAN1 identifies the first internet port independently of its display name.
 	WAN1 *rawWANPort `json:"wan1"`
 	// WAN2 identifies the second internet port independently of its display name.
@@ -2202,6 +2341,10 @@ type rawPortConf struct {
 
 // rawNetwork maps the wire fields returned by /api/s/<site>/rest/networkconf.
 type rawNetwork struct {
+	// VPNType identifies the VPN protocol and whether this network hosts a server.
+	VPNType string `json:"vpn_type,omitempty"`
+	// L2TPAllowWeakCiphers reports whether the L2TP server permits legacy ciphers.
+	L2TPAllowWeakCiphers bool `json:"l2tp_allow_weak_ciphers,omitempty"`
 	// Enabled distinguishes disabled networks from firmware that omits the switch.
 	Enabled *bool `json:"enabled"`
 	// UPnPLanEnabled is omitted on newer LANs with automatic mapping disabled.
@@ -2304,6 +2447,9 @@ type integrationClient struct {
 
 // integrationDevice maps a device entry returned by GET /integration/v1/sites/{id}/devices.
 type integrationDevice struct {
+	// Type identifies the adopted role when the controller includes it in the device list.
+	Type string `json:"type"`
+
 	ID                string `json:"id"`
 	MACAddress        string `json:"macAddress"`
 	IPAddress         string `json:"ipAddress"`
@@ -2415,6 +2561,9 @@ type integrationDeviceDetail struct {
 
 // integrationNetwork maps a network/VLAN entry returned by GET /integration/v1/sites/{id}/networks.
 type integrationNetwork struct {
+	// VPN settings come from the matching legacy network configuration.
+	vpnType              string
+	l2tpAllowWeakCiphers bool
 	// Enabled distinguishes disabled networks from firmware that omits the switch.
 	Enabled *bool `json:"enabled"`
 	// upnpLanEnabled comes exclusively from a matching legacy configuration.

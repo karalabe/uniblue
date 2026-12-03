@@ -534,8 +534,7 @@ func TestTemporaryFeedDenialDoesNotEmitPolicyChanged(t *testing.T) {
 		e.missingClients = make(map[string]missingClient)
 	}
 	e.updateForwardBaseline(&unifi.Snapshot{PortForwards: fwds})
-	e.lastPolicySig = firewallPolicySignature(nil)
-	e.policySigInit = true
+	e.updatePolicyBaseline(&unifi.Snapshot{})
 	e.events = nil
 	e.mu.Unlock()
 

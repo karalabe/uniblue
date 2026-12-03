@@ -690,3 +690,21 @@ func TestSNMPFindingOverride(t *testing.T) {
 		t.Fatal("SNMP override also accepted SSH")
 	}
 }
+
+// TestVPNFindingOverride keeps each VPN server independently addressable.
+func TestVPNFindingOverride(t *testing.T) {
+	f := checks.Finding{CheckID: "UB-UNIFI-VPN-WEAK-L2TP", Property: "vpn:branch", EffectiveSeverity: checks.SeverityHigh}
+	other := f
+	other.Property = "vpn:office"
+	id := FindingActionID(f, nil)
+	if id != "act:vpn-security:branch" || config.ValidRiskActionID("act:vpn-security:*") {
+		t.Fatal(id)
+	}
+	e := EvaluateRisks(EvaluateInput{Findings: []checks.Finding{f, other}, Merged: Merged{Risks: []RiskOverride{{ID: id, Source: SourceConfig, Disposition: DispositionAccept}}}})
+	if _, ok := e.FindingRule(f.Key()); !ok {
+		t.Fatal("missing VPN decision")
+	}
+	if _, ok := e.FindingRule(other.Key()); ok {
+		t.Fatal("decision affected another server")
+	}
+}

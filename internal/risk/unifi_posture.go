@@ -117,7 +117,42 @@ func AnalyzeUniFiPosture(
 		}
 	}
 
-	gw := primaryGatewayDevice(snap)
+	site := snap.SitePostureAnchor()
+	hasGateway := site.IsGateway()
+	gw := site
+	if !hasGateway {
+		gw = unifi.Device{Name: "UniFi Gateway"}
+	}
+
+	for _, d := range snap.Devices {
+		if d.InfraRole() == "" || !d.IsOffline() || d.State == "offline" && d.IsUnadopted() {
+			continue
+		}
+		title := "UniFi device is offline"
+		if d.State == "adoption_failed" {
+			title = "UniFi device adoption failed"
+		}
+		notes = append(notes, PostureNote{checks.SeverityInfo, title,
+			fmt.Sprintf("Check the connection and adoption status of %s in the device inventory.", firstNonEmptyStr(d.Name, d.Model, d.MAC))})
+	}
+	for _, n := range snap.Networks {
+		if n.Disabled || !strings.EqualFold(n.VPNType, "l2tp-server") {
+			continue
+		}
+		if !n.L2TPAllowWeakCiphers {
+			notes = append(notes, PostureNote{checks.SeverityLow, "Legacy L2TP/IPsec VPN server",
+				fmt.Sprintf("Plan a migration from L2TP/IPsec to WireGuard for %s.", n.Name)})
+			continue
+		}
+		findings = append(findings, checks.Finding{
+			CheckID: "UB-UNIFI-VPN-WEAK-L2TP", Title: "L2TP VPN allows weak ciphers (" + n.Name + ")",
+			Category: "unifi-config", Property: "vpn:" + firstNonEmptyStr(n.ID, strings.ToLower(strings.TrimSpace(n.Name))),
+			Client:       unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: gw.Name, NetworkID: n.ID, NetworkName: n.Name},
+			BaseSeverity: checks.SeverityHigh, EffectiveSeverity: checks.SeverityHigh,
+			Evidence:    "The enabled L2TP/IPsec server permits clients to negotiate weak encryption.",
+			Remediation: checks.Remediation{Summary: "Disable weak ciphers on this VPN server and migrate clients to WireGuard."},
+		})
+	}
 
 	// 1. Audit configured Wi-Fi SSIDs (encryption, PMF, L2 isolation, VLAN placement).
 	enabledSSIDs := make(map[string]unifi.WLANConfig)
@@ -202,7 +237,7 @@ func AnalyzeUniFiPosture(
 			findings = append(findings, checks.Finding{
 				CheckID: "UB-UNIFI-WIFI-OPEN", Title: fmt.Sprintf("%s (%s)", title, w.Name),
 				Category: "wifi-security", Property: wlanProp, BaseSeverity: sev, EffectiveSeverity: sev,
-				Client:   unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: "Wi-Fi: " + w.Name, NetworkName: affected},
+				Client:   unifi.Client{MAC: site.MAC, IP: site.IP, Name: "Wi-Fi: " + w.Name, NetworkName: affected},
 				Evidence: evidence, Remediation: checks.Remediation{Summary: fix, UniFiActions: []string{"enable_wpa2_wpa3_on_ssid"}},
 			})
 		case "unknown":
@@ -220,7 +255,7 @@ func AnalyzeUniFiPosture(
 				CheckID:  "UB-UNIFI-WIFI-WEAK-CIPHER",
 				Title:    fmt.Sprintf("Legacy WPA1 or TKIP Wi-Fi Encryption Enabled (%s)", w.Name),
 				Category: "wifi-security", Property: wlanProp, BaseSeverity: sev, EffectiveSeverity: sev,
-				Client:   unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: "Wi-Fi: " + w.Name, NetworkName: affected},
+				Client:   unifi.Client{MAC: site.MAC, IP: site.IP, Name: "Wi-Fi: " + w.Name, NetworkName: affected},
 				Evidence: fmt.Sprintf("SSID %q allows %s (WPA mode %q, cipher %q) on %s.", w.Name, class, w.WPAMode, w.WPAEnc, firstNonEmptyStr(networkNames, "an unresolved network")),
 				Remediation: checks.Remediation{Summary: "Disable WPA1 and TKIP. Use WPA2-AES (CCMP) or WPA2/WPA3 Transition with AES.",
 					UniFiActions: []string{"enable_wpa2_wpa3_on_ssid"}},
@@ -246,8 +281,8 @@ func AnalyzeUniFiPosture(
 				BaseSeverity:      checks.SeverityHigh,
 				EffectiveSeverity: checks.SeverityHigh,
 				Client: unifi.Client{
-					MAC:         gw.MAC,
-					IP:          gw.IP,
+					MAC:         site.MAC,
+					IP:          site.IP,
 					Name:        "Wi-Fi: " + w.Name,
 					NetworkName: trusted[0],
 				},
@@ -280,8 +315,8 @@ func AnalyzeUniFiPosture(
 				BaseSeverity:      checks.SeverityMedium,
 				EffectiveSeverity: checks.SeverityMedium,
 				Client: unifi.Client{
-					MAC:         gw.MAC,
-					IP:          gw.IP,
+					MAC:         site.MAC,
+					IP:          site.IP,
 					Name:        "Wi-Fi: " + w.Name,
 					NetworkName: affected,
 				},
@@ -382,11 +417,11 @@ func AnalyzeUniFiPosture(
 		}
 	}
 
-	notes = append(notes, networkSettingsNotes(snap, gw.IsGateway(), trustedSet, isolatedSet, toLowerSet(mgmtVLANs))...)
+	notes = append(notes, networkSettingsNotes(snap, hasGateway, trustedSet, isolatedSet, toLowerSet(mgmtVLANs))...)
 
 	// 3. Audit UniFi Site/Gateway Security Controls (SSH, UPnP, IDS/IPS, Honeypot, DoH, Teleport).
 	if s := snap.SecuritySettings; s != nil && !s.GlobalNetworkOnly {
-		gateway := unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: gw.Name}
+		siteClient := unifi.Client{MAC: site.MAC, IP: site.IP, Name: site.Name}
 		if s.SNMPv1v2Enabled {
 			severity := checks.SeverityMedium
 			evidence := "Community-based SNMP sends monitoring credentials in cleartext."
@@ -396,12 +431,12 @@ func AnalyzeUniFiPosture(
 			}
 			findings = append(findings, checks.Finding{
 				CheckID: "UB-UNIFI-SNMP-V1V2", Title: "Community-based SNMP is enabled",
-				Category: "unifi-config", Property: "site-setting:snmp-v1v2", Client: gateway,
+				Category: "unifi-config", Property: "site-setting:snmp-v1v2", Client: siteClient,
 				BaseSeverity: severity, EffectiveSeverity: severity, Evidence: evidence,
 				Remediation: checks.Remediation{Summary: "Disable SNMPv1/v2c. Configure SNMPv3 with authentication and encryption for monitoring."},
 			})
 		}
-		if s.IPSSuppressedAlerts > 0 || s.IPSAllowlistedEntries > 0 {
+		if hasGateway && (s.IPSSuppressedAlerts > 0 || s.IPSAllowlistedEntries > 0) {
 			notes = append(notes, PostureNote{checks.SeverityInfo, "IDS/IPS exceptions are configured",
 				fmt.Sprintf("The site has %d alert suppressions and %d allowlist entries.", s.IPSSuppressedAlerts, s.IPSAllowlistedEntries)})
 		}
@@ -413,7 +448,7 @@ func AnalyzeUniFiPosture(
 			notes = append(notes, PostureNote{checks.SeverityInfo, "Wireless auto-adoption is enabled",
 				"UniFi uses a hidden SSID for wireless auto-adoption of new devices."})
 		}
-		if gw.IsGateway() {
+		if hasGateway {
 			if s.ReceiveRedirects != nil && *s.ReceiveRedirects {
 				notes = append(notes, PostureNote{checks.SeverityLow, "The gateway accepts ICMP redirects",
 					"Received redirects can change the next hop the gateway uses for a destination."})
@@ -448,7 +483,7 @@ func AnalyzeUniFiPosture(
 				if reason != "" {
 					findings = append(findings, checks.Finding{
 						CheckID: "UB-UNIFI-GUEST-PREAUTH-BROAD", Title: "Broad guest pre-authorization allowance (" + subnet + ")",
-						Category: "unifi-config", Property: "guest-preauth:" + subnet, BaseSeverity: severity, EffectiveSeverity: severity, Client: gateway,
+						Category: "unifi-config", Property: "guest-preauth:" + subnet, BaseSeverity: severity, EffectiveSeverity: severity, Client: siteClient,
 						Evidence:    fmt.Sprintf("Before portal authorization, the allowance for %s covers %s.", subnet, reason),
 						Remediation: checks.Remediation{Summary: "In Guest Access, limit pre-authorization allowances to the hosts needed to sign in."},
 					})
@@ -460,7 +495,7 @@ func AnalyzeUniFiPosture(
 			if networkInTier(n, trustedSet) {
 				findings = append(findings, checks.Finding{
 					CheckID: "UB-UNIFI-SWITCH-DOT1X-FALLBACK", Title: "802.1X Fallback VLAN Points to Trusted Network",
-					Category: "unifi-config", BaseSeverity: checks.SeverityHigh, EffectiveSeverity: checks.SeverityHigh, Client: gateway,
+					Category: "unifi-config", BaseSeverity: checks.SeverityHigh, EffectiveSeverity: checks.SeverityHigh, Client: siteClient,
 					Evidence:    fmt.Sprintf("The 802.1X fallback network %q is trusted.", firstNonEmptyStr(n.Name, n.ID)),
 					Remediation: checks.Remediation{Summary: "Assign an isolated fallback VLAN for clients that cannot authenticate."},
 				})
@@ -469,7 +504,7 @@ func AnalyzeUniFiPosture(
 		if strings.EqualFold(s.STPVersion, "disabled") {
 			findings = append(findings, checks.Finding{
 				CheckID: "UB-UNIFI-SWITCH-STP-DISABLED", Title: "Global Switch Spanning Tree (STP) Disabled",
-				Category: "unifi-config", BaseSeverity: checks.SeverityMedium, EffectiveSeverity: checks.SeverityMedium, Client: gateway,
+				Category: "unifi-config", BaseSeverity: checks.SeverityMedium, EffectiveSeverity: checks.SeverityMedium, Client: siteClient,
 				Evidence:    "Global Switch Settings disable spanning tree, leaving redundant Layer 2 paths vulnerable to loops.",
 				Remediation: checks.Remediation{Summary: "Enable RSTP or STP in Global Switch Settings."},
 			})
@@ -490,13 +525,9 @@ func AnalyzeUniFiPosture(
 				Category:          "unifi-config",
 				BaseSeverity:      sev,
 				EffectiveSeverity: sev,
-				Client: unifi.Client{
-					MAC:  gw.MAC,
-					IP:   gw.IP,
-					Name: gw.Name,
-				},
-				Port:     22,
-				Evidence: fmt.Sprintf("Site Device Authentication has x_ssh_enabled=true and x_ssh_auth_password_enabled=true (%s)", detail),
+				Client:            siteClient,
+				Port:              22,
+				Evidence:          fmt.Sprintf("Site Device Authentication has x_ssh_enabled=true and x_ssh_auth_password_enabled=true (%s)", detail),
 				Remediation: checks.Remediation{
 					Summary: "Device SSH is enabled across all adopted UniFi switches and APs using a shared site password. Disable Device SSH in UniFi Settings -> System -> Advanced when not actively debugging, or switch strictly to SSH public-key authentication.",
 					UniFiActions: []string{
@@ -539,7 +570,7 @@ func AnalyzeUniFiPosture(
 			})
 		}
 
-		if s.IPSMode == "disabled" || s.IPSMode == "off" {
+		if hasGateway && (s.IPSMode == "disabled" || s.IPSMode == "off") {
 			notes = append(notes, PostureNote{
 				Severity: checks.SeverityMedium,
 				Title:    "UniFi Intrusion Detection/Prevention (IDS/IPS) is disabled",
@@ -674,7 +705,7 @@ func networkSettingsNotes(snap *unifi.Snapshot, hasGateway bool, trusted, isolat
 			continue
 		}
 		name := firstNonEmptyStr(n.Name, n.ID)
-		if scopedIPS && !strings.EqualFold(n.Purpose, "vlan-only") && !strings.EqualFold(n.Purpose, "third-party") &&
+		if scopedIPS && !n.IsThirdPartyGateway() &&
 			n.RouterDeviceMAC == "" && !n.RouterUnresolved && !slices.Contains(s.IPSEnabledNetworkIDs, n.ID) {
 			uncovered = append(uncovered, name)
 		}
@@ -747,26 +778,6 @@ func guestAllowanceScope(subnet string, networks []unifi.Network, trusted, manag
 		return checks.SeverityMedium, "the IPv6 unique local address block " + ula.String()
 	}
 	return 0, ""
-}
-
-// primaryGatewayDevice locates the site's primary UniFi gateway from
-// snap.Devices, matching gateway types/models first, then a root device with
-// no uplink, then the first listed device, and finally a placeholder record.
-func primaryGatewayDevice(snap *unifi.Snapshot) unifi.Device {
-	for _, d := range snap.Devices {
-		if d.IsGateway() {
-			return d
-		}
-	}
-	for _, d := range snap.Devices {
-		if d.UplinkName == "" {
-			return d
-		}
-	}
-	if len(snap.Devices) > 0 {
-		return snap.Devices[0]
-	}
-	return unifi.Device{Name: "UniFi Gateway"}
 }
 
 // isOwnedUniFiRadio reports whether a rogue-AP entry is known to belong to an

@@ -238,3 +238,12 @@ func TestBuildWANRoutesSkipsReturnOnlyPolicies(t *testing.T) {
 		t.Fatalf("expected only inbound NEW policy route, got %+v", routes)
 	}
 }
+
+// TestRecorderAndGatewayInventory keeps a model-only router distinct from a Protect recorder.
+func TestRecorderAndGatewayInventory(t *testing.T) {
+	s := &unifi.Snapshot{Devices: []unifi.Device{{Type: "uck", Model: "UNVR Pro"}, {Model: "UDR7"}}}
+	m := Build(s, nil, config.NetworkConfig{})
+	if m.Gateway == nil || m.Gateway.Model != "UDR7" || len(m.Infra) != 1 || m.Infra[0].Role != "NVR" || m.Infra[0].IsGateway {
+		t.Fatal(m.Gateway, m.Infra)
+	}
+}

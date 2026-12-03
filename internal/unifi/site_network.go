@@ -195,7 +195,7 @@ func (s *Snapshot) ReflectorIPs() []string {
 	}
 	if eligible {
 		for _, d := range s.Devices {
-			if d.IsGateway() {
+			if d.IsGateway() && !d.IsUnadopted() {
 				if ip, err := netip.ParseAddr(strings.TrimSpace(d.IP)); err == nil && !disabled[ip.Unmap()] {
 					ips = append(ips, ip.Unmap().String())
 				}

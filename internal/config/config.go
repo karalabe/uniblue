@@ -858,7 +858,7 @@ func ValidRiskActionID(id string) bool {
 		return target == "snmp-v1v2"
 	case "switch-config":
 		return target == "dot1x-fallback" || target == "stp"
-	case "wan-pf", "gateway-local", "gateway-routed", "wifi-security":
+	case "wan-pf", "gateway-local", "gateway-routed", "wifi-security", "vpn-security":
 		// Controller rules and WLANs may be identified by ID or display name.
 		return target[len(target)-1] != ':' && !strings.Contains(target, "*")
 	case "dynamic-mapping":

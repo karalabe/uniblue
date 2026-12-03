@@ -940,6 +940,8 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			ID:                    rn.ID,
 			Name:                  rn.Name,
 			Purpose:               purpose,
+			VPNType:               rn.vpnType,
+			L2TPAllowWeakCiphers:  rn.l2tpAllowWeakCiphers,
 			VLAN:                  string(rn.VLANID),
 			Subnet:                subnet,
 			IPv6Subnets:           rn.collectedIPv6,
@@ -967,6 +969,17 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 		networks = append(networks, n)
 	}
 	netIDs := networkAliases(networks, legacyNets)
+	// Integration lists can omit VPN server networks entirely. Keep their
+	// configuration available for posture and for stations assigned to a pool.
+	for _, r := range legacyNets {
+		if !(Network{Purpose: r.Purpose}).IsVPN() || netIDs[r.ID] != "" || netIDs[r.ExternalID] != "" {
+			continue
+		}
+		n := r.network(devMACByID)
+		n.ID = firstNonEmpty(r.ExternalID, r.ID)
+		netIDs.add(n.ID, r.ID, r.ExternalID)
+		networks = append(networks, n)
+	}
 	enrichGatewayIPv6Subnets(networks, netIDs, ldr.items)
 
 	tmlByID := make(map[string]integrationTrafficMatchingList, len(tr.items))
@@ -1013,13 +1026,14 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			seenMAC[mac] = struct{}{}
 		}
 		cl := Client{
-			ID:       strings.TrimSpace(rc.ID),
-			MAC:      mac,
-			IP:       strings.TrimSpace(rc.IPAddress),
-			IPv6:     dedupeIPs(rc.IPv6Addresses),
-			Hostname: strings.TrimSpace(rc.Name),
-			Name:     strings.TrimSpace(rc.Name),
-			IsWired:  strings.EqualFold(rc.Type, "WIRED"),
+			ID:         strings.TrimSpace(rc.ID),
+			MAC:        mac,
+			IP:         strings.TrimSpace(rc.IPAddress),
+			IPv6:       dedupeIPs(rc.IPv6Addresses),
+			Hostname:   strings.TrimSpace(rc.Name),
+			Name:       strings.TrimSpace(rc.Name),
+			IsWired:    strings.EqualFold(rc.Type, "WIRED"),
+			ClientType: strings.ToLower(strings.TrimSpace(rc.Type)),
 		}
 		if lc, ok := legacyClientByMAC[mac]; ok {
 			// Prefer the legacy user_id/_id when available so client IDs stay
@@ -1037,12 +1051,12 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			if len(lc.IPv6Addresses) > 0 {
 				cl.IPv6 = dedupeIPs(append(cl.IPv6, lc.IPv6Addresses...))
 			}
-			cl.IsWired = cl.IsWired || lc.IsWired
+			cl.IsWired = cl.IsWired || (cl.ClientType == "" && lc.wired())
 			cl.ESSID = strings.TrimSpace(lc.ESSID)
 			cl.SwitchMAC = strings.ToLower(strings.TrimSpace(lc.SwMAC))
 			cl.SwitchPort = lc.SwPort
 			cl.APMAC = strings.ToLower(strings.TrimSpace(lc.APMAC))
-			cl.TxBytes, cl.RxBytes = clientByteCounters(cl.IsWired || lc.IsWired, lc.TxBytes, lc.RxBytes, lc.WiredTxBytes, lc.WiredRxBytes)
+			cl.TxBytes, cl.RxBytes = clientByteCounters(cl.IsWired, lc.TxBytes, lc.RxBytes, lc.WiredTxBytes, lc.WiredRxBytes)
 			cl.FirstSeen = lc.FirstSeen
 			cl.LastSeen = lc.LastSeen
 		}
@@ -1064,7 +1078,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			}
 		}
 		lc := legacyClientByMAC[mac]
-		assignClientNetwork(&cl, lc.NetworkID, lc.Network, netIDs, networks)
+		lc.applyClientNetwork(&cl, netIDs, networks)
 		clients = append(clients, cl)
 	}
 	// Merge any active clients visible in legacy stat/sta that Integration v1
@@ -1078,7 +1092,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 		if name == "" && ip != "" {
 			name = userNameByFixedIP[ip]
 		}
-		txBytes, rxBytes := clientByteCounters(lc.IsWired, lc.TxBytes, lc.RxBytes, lc.WiredTxBytes, lc.WiredRxBytes)
+		txBytes, rxBytes := clientByteCounters(lc.wired(), lc.TxBytes, lc.RxBytes, lc.WiredTxBytes, lc.WiredRxBytes)
 		cl := Client{
 			ID:         firstNonEmpty(lc.UserID, lc.ID),
 			MAC:        mac,
@@ -1087,7 +1101,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			Hostname:   strings.TrimSpace(lc.Hostname),
 			Name:       name,
 			OUI:        strings.TrimSpace(lc.OUI),
-			IsWired:    lc.IsWired,
+			IsWired:    lc.wired(),
 			ESSID:      strings.TrimSpace(lc.ESSID),
 			SwitchMAC:  strings.ToLower(strings.TrimSpace(lc.SwMAC)),
 			SwitchPort: lc.SwPort,
@@ -1097,7 +1111,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			FirstSeen:  lc.FirstSeen,
 			LastSeen:   lc.LastSeen,
 		}
-		assignClientNetwork(&cl, lc.NetworkID, lc.Network, netIDs, networks)
+		lc.applyClientNetwork(&cl, netIDs, networks)
 		clients = append(clients, cl)
 	}
 
@@ -1124,15 +1138,20 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			IP:         strings.TrimSpace(rd.IPAddress),
 			Name:       strings.TrimSpace(rd.Name),
 			Model:      rd.Model,
-			Type:       inferDeviceTypeFromModel(rd.Model),
+			Type:       deviceType(rd.Type, rd.Model),
+			State:      normalizeDeviceState(rd.State),
 			Version:    rd.FirmwareVersion,
 			Upgradable: rd.FirmwareUpdatable,
 		}
 		if ld, ok := legacyDevByMAC[config.CanonicalMAC(mac)]; ok {
 			applySwitchCaps(&dev, ld.SwitchCaps)
 			dev.ID = firstNonEmpty(dev.ID, ld.ExternalID, ld.ID, ld.DeviceID)
+			dev.Adopted = ld.Adopted
+			if dev.State == "" {
+				dev.State = ld.deviceState()
+			}
 			if ld.Type != "" {
-				dev.Type = strings.ToLower(ld.Type)
+				dev.Type = deviceType(ld.Type, rd.Model)
 			}
 			if ld.Uplink != nil {
 				dev.UplinkMAC = strings.ToLower(strings.TrimSpace(ld.Uplink.UplinkMAC))
@@ -1438,40 +1457,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 	netByID := make(map[string]Network, len(nr.items))
 	devIDs := deviceAliases(nil, dr.items)
 	for _, rn := range nr.items {
-		routerMAC := ""
-		if strings.EqualFold(strings.TrimSpace(rn.GatewayType), "switch") && rn.GatewayDevice != "" {
-			routerMAC = firstNonEmpty(devIDs[rn.GatewayDevice], canonicalMAC(rn.GatewayDevice))
-		}
-		dhcpStart, dhcpEnd := "", ""
-		if rn.DHCPDEnabled == nil || *rn.DHCPDEnabled {
-			dhcpStart = strings.TrimSpace(rn.DHCPDStart)
-			dhcpEnd = strings.TrimSpace(rn.DHCPDStop)
-		}
-		n := Network{
-			Disabled:              rn.Enabled != nil && !*rn.Enabled,
-			ID:                    rn.ID,
-			Name:                  rn.Name,
-			Purpose:               strings.ToLower(strings.TrimSpace(rn.Purpose)),
-			UPnPLanEnabled:        rn.lanUPnP(),
-			VLAN:                  string(rn.VLAN),
-			Subnet:                rn.IPSubnet,
-			IPv6Subnets:           rn.ipv6Prefixes(),
-			IsolationEnabled:      rn.NetworkIsolationEnabled,
-			InternetAccessEnabled: rn.InternetAccessEnabled,
-			DomainName:            strings.TrimSpace(rn.DomainName),
-			RouterDeviceMAC:       routerMAC,
-			RouterUnresolved:      strings.EqualFold(rn.GatewayType, "switch") && routerMAC == "",
-			DHCPGuardEnabled:      rn.DHCPGuardEnabled,
-			DHCPGuardServers:      rn.trustedDHCPServers(),
-			MDNSReflectorEnabled:  rn.MDNSEnabled,
-			DNSServers:            rn.dnsServers(),
-			DHCPStart:             dhcpStart,
-			DHCPEnd:               dhcpEnd,
-		}
-		if n.IsLAN() {
-			n.IGMPSnooping = rn.IGMPSnooping
-		}
-		networks = append(networks, n)
+		networks = append(networks, rn.network(devIDs))
 	}
 	netIDs := networkAliases(networks, nr.items)
 	enrichGatewayIPv6Subnets(networks, netIDs, dr.items)
@@ -1489,7 +1475,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 	fixed := fixedAliases(telem.knownUsers)
 	clients := make([]Client, 0, len(cr.items))
 	for _, rc := range cr.items {
-		txBytes, rxBytes := clientByteCounters(rc.IsWired, rc.TxBytes, rc.RxBytes, rc.WiredTxBytes, rc.WiredRxBytes)
+		txBytes, rxBytes := clientByteCounters(rc.wired(), rc.TxBytes, rc.RxBytes, rc.WiredTxBytes, rc.WiredRxBytes)
 		cl := Client{
 			ID:          firstNonEmpty(rc.UserID, rc.ID),
 			MAC:         strings.ToLower(strings.TrimSpace(rc.MAC)),
@@ -1501,7 +1487,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			NetworkID:   rc.NetworkID,
 			NetworkName: rc.Network,
 			VLAN:        string(rc.VLAN),
-			IsWired:     rc.IsWired,
+			IsWired:     rc.wired(),
 			ESSID:       strings.TrimSpace(rc.ESSID),
 			SwitchMAC:   strings.ToLower(strings.TrimSpace(rc.SwMAC)),
 			SwitchPort:  rc.SwPort,
@@ -1512,7 +1498,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			LastSeen:    rc.LastSeen,
 		}
 
-		assignClientNetwork(&cl, rc.NetworkID, rc.Network, netIDs, networks)
+		rc.applyClientNetwork(&cl, netIDs, networks)
 		if cl.Name == "" || strings.EqualFold(cl.Name, cl.MAC) {
 			if name := fixed[cl.IP]; name != "" {
 				cl.Name = name
@@ -1526,17 +1512,15 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 	defaultNetName := defaultLANName(networks)
 	devices := make([]Device, 0, len(dr.items))
 	for _, rd := range dr.items {
-		devType := strings.ToLower(strings.TrimSpace(rd.Type))
-		if devType == "" {
-			devType = inferDeviceTypeFromModel(rd.Model)
-		}
 		dev := Device{
 			ID:         firstNonEmpty(rd.ExternalID, rd.ID, rd.DeviceID),
 			MAC:        strings.ToLower(strings.TrimSpace(rd.MAC)),
 			IP:         strings.TrimSpace(rd.IP),
 			Name:       strings.TrimSpace(rd.Name),
 			Model:      rd.Model,
-			Type:       devType,
+			Type:       deviceType(rd.Type, rd.Model),
+			State:      rd.deviceState(),
+			Adopted:    rd.Adopted,
 			Version:    rd.Version,
 			Upgradable: rd.Upgradable,
 			Ports:      convertSwitchPorts(rd, netByID, portConfByID, defaultNetName),
@@ -1756,15 +1740,63 @@ func applyDeviceVAPs(dev *Device, rd rawDevice) {
 	dev.BroadcastWLANIDs = sortedNonempty(dev.BroadcastWLANIDs)
 }
 
+// deviceState translates legacy state codes without assuming missing telemetry means offline.
+func (d rawDevice) deviceState() string {
+	if d.State != nil {
+		switch *d.State {
+		case 0:
+			return "offline"
+		case 1:
+			return "online"
+		case 2:
+			return "pending"
+		case 4:
+			return "upgrading"
+		case 5:
+			return "provisioning"
+		case 6:
+			return "heartbeat_missed"
+		case 7:
+			return "adopting"
+		case 9:
+			return "inform_error"
+		case 10:
+			return "adoption_failed"
+		case 11:
+			return "isolated"
+		}
+	}
+	return ""
+}
+
+// normalizeDeviceState translates Integration state names to the legacy inventory vocabulary.
+func normalizeDeviceState(raw string) string {
+	state := strings.ToLower(strings.TrimSpace(raw))
+	switch state {
+	case "pending_adoption":
+		return "pending"
+	case "updating":
+		return "upgrading"
+	case "getting_ready":
+		return "provisioning"
+	case "connection_interrupted":
+		return "heartbeat_missed"
+	}
+	return state
+}
+
+var modelSeparators = strings.NewReplacer("-", "", "_", "", " ", "")
+
 // inferDeviceTypeFromModel maps a UniFi device model code to a normalized
-// controller device type ("udm", "uxg", "ugw", "usw", "uap", "uck") when legacy
-// stat/device telemetry is absent, instead of misusing device state ("online").
+// controller type when the legacy inventory omits it.
 func inferDeviceTypeFromModel(model string) string {
 	m := strings.ToUpper(strings.TrimSpace(model))
-	compact := strings.NewReplacer("-", "", "_", "", " ", "").Replace(m)
+	compact := modelSeparators.Replace(m)
 	switch {
 	case m == "":
 		return ""
+	case compact == "GATEWAY", compact == "ROUTER":
+		return strings.ToLower(compact)
 	case strings.HasPrefix(compact, "UXG"):
 		return "uxg"
 	case strings.HasPrefix(compact, "UDM"), strings.HasPrefix(compact, "UDR"), strings.HasPrefix(compact, "UDW"),
@@ -1772,9 +1804,9 @@ func inferDeviceTypeFromModel(model string) string {
 		compact == "UX" || strings.HasPrefix(compact, "UX7") || strings.HasPrefix(m, "UX-"),
 		strings.Contains(compact, "DREAMMACHINE"), strings.Contains(compact, "DREAMROUTER"),
 		strings.Contains(compact, "DREAMWALL"), strings.Contains(compact, "CLOUDGATEWAY"),
-		strings.Contains(compact, "UNIFIEXPRESS"):
+		strings.Contains(compact, "UNIFIEXPRESS"), strings.Contains(compact, "ENTERPRISEFORTRESSGATEWAY"):
 		return "udm"
-	case strings.HasPrefix(compact, "USG"), strings.HasPrefix(compact, "UGW"):
+	case strings.HasPrefix(compact, "USG"), strings.HasPrefix(compact, "UGW"), strings.Contains(compact, "SECURITYGATEWAY"):
 		return "ugw"
 	case strings.HasPrefix(compact, "USW"), strings.HasPrefix(compact, "USL"), strings.HasPrefix(compact, "USC"),
 		strings.HasPrefix(compact, "US8"), strings.HasPrefix(compact, "US16"), strings.HasPrefix(compact, "US24"),
@@ -1784,7 +1816,9 @@ func inferDeviceTypeFromModel(model string) string {
 		strings.HasPrefix(compact, "U7"), strings.HasPrefix(compact, "UWB"), strings.HasPrefix(compact, "UDB"),
 		strings.HasPrefix(compact, "UK"), strings.HasPrefix(compact, "AC"):
 		return "uap"
-	case strings.HasPrefix(compact, "UCK"), strings.HasPrefix(compact, "UNVR"), strings.Contains(compact, "CLOUDKEY"):
+	case strings.HasPrefix(compact, "UNVR"), strings.HasPrefix(compact, "ENVR"), strings.Contains(compact, "NETWORKVIDEORECORDER"):
+		return "nvr"
+	case strings.HasPrefix(compact, "UCK"), strings.Contains(compact, "CLOUDKEY"):
 		return "uck"
 	default:
 		return ""
@@ -1846,10 +1880,51 @@ func indexPortConfs(confs []rawPortConf) map[string]rawPortConf {
 	return out
 }
 
+// network converts a legacy configuration even when Integration omits the VPN pool.
+func (rn rawNetwork) network(devIDs aliases) Network {
+	routerMAC := ""
+	if strings.EqualFold(strings.TrimSpace(rn.GatewayType), "switch") && rn.GatewayDevice != "" {
+		routerMAC = firstNonEmpty(devIDs[rn.GatewayDevice], canonicalMAC(rn.GatewayDevice))
+	}
+	dhcpStart, dhcpEnd := "", ""
+	if rn.DHCPDEnabled == nil || *rn.DHCPDEnabled {
+		dhcpStart = strings.TrimSpace(rn.DHCPDStart)
+		dhcpEnd = strings.TrimSpace(rn.DHCPDStop)
+	}
+	n := Network{
+		Disabled:              rn.Enabled != nil && !*rn.Enabled,
+		ID:                    rn.ID,
+		Name:                  rn.Name,
+		Purpose:               strings.ToLower(strings.TrimSpace(rn.Purpose)),
+		UPnPLanEnabled:        rn.lanUPnP(),
+		VPNType:               rn.VPNType,
+		L2TPAllowWeakCiphers:  rn.L2TPAllowWeakCiphers,
+		VLAN:                  string(rn.VLAN),
+		Subnet:                rn.IPSubnet,
+		IPv6Subnets:           rn.ipv6Prefixes(),
+		IsolationEnabled:      rn.NetworkIsolationEnabled,
+		InternetAccessEnabled: rn.InternetAccessEnabled,
+		DomainName:            strings.TrimSpace(rn.DomainName),
+		RouterDeviceMAC:       routerMAC,
+		RouterUnresolved:      strings.EqualFold(rn.GatewayType, "switch") && routerMAC == "",
+		DHCPGuardEnabled:      rn.DHCPGuardEnabled,
+		DHCPGuardServers:      rn.trustedDHCPServers(),
+		MDNSReflectorEnabled:  rn.MDNSEnabled,
+		DNSServers:            rn.dnsServers(),
+		DHCPStart:             dhcpStart,
+		DHCPEnd:               dhcpEnd,
+	}
+	if n.IsLAN() {
+		n.IGMPSnooping = rn.IGMPSnooping
+	}
+
+	return n
+}
+
 // nativeLAN finds the untagged LAN represented by a native network reference.
 func nativeLAN(networks []Network) (Network, bool) {
 	for _, n := range networks {
-		if !strings.HasPrefix(strings.ToLower(n.Purpose), "wan") && (n.VLAN == "" || n.VLAN == "0" || n.VLAN == "1") {
+		if n.IsLAN() && (n.VLAN == "" || n.VLAN == "0" || n.VLAN == "1") {
 			return n, true
 		}
 	}
@@ -2254,9 +2329,7 @@ func enrichGatewayIPv6Subnets(networks []Network, ids aliases, devices []rawDevi
 		if len(d.NetworkTable) == 0 {
 			continue
 		}
-		switch strings.ToLower(firstNonEmpty(d.Type, inferDeviceTypeFromModel(d.Model))) {
-		case "udm", "udr", "udw", "ucg", "uxg", "ugw", "usg", "efg", "gateway", "router":
-		default:
+		if !(Device{Type: d.Type, Model: d.Model}).IsGateway() {
 			continue
 		}
 		for _, row := range d.NetworkTable {
@@ -3227,6 +3300,7 @@ func (c *Controller) enrichIntegrationNetworks(ctx context.Context, siteBase str
 		if !ok || (rn.ExternalID != "" && rn.ExternalID != items[i].ID && rn.ID != items[i].ID) {
 			continue
 		}
+		items[i].vpnType, items[i].l2tpAllowWeakCiphers = rn.VPNType, rn.L2TPAllowWeakCiphers
 		items[i].upnpLanEnabled = rn.lanUPnP()
 		if items[i].Enabled == nil {
 			items[i].Enabled = rn.Enabled

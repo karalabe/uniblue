@@ -169,12 +169,26 @@ func UniqueWANInterfaces(rows []WANInterface) []WANInterface {
 
 // isWAN recognizes both classic WAN purposes and zone-based external networks.
 func (n Network) isWAN() bool {
-	return strings.HasPrefix(strings.ToLower(n.Purpose), "wan") || strings.EqualFold(n.ZoneName, "External")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(n.Purpose)), "wan") || strings.EqualFold(strings.TrimSpace(n.ZoneName), "External")
+}
+
+// IsVPN identifies tunnel networks by their purpose or firewall zone.
+func (n Network) IsVPN() bool {
+	return strings.Contains(strings.ToLower(n.Purpose), "vpn") || strings.EqualFold(strings.TrimSpace(n.ZoneName), "VPN")
+}
+
+// IsThirdPartyGateway reports whether routing belongs to a router outside UniFi.
+func (n Network) IsThirdPartyGateway() bool {
+	switch strings.ToLower(strings.TrimSpace(n.Purpose)) {
+	case "vlan-only", "third-party", "third_party", "third_party_gateway", "unmanaged":
+		return true
+	}
+	return false
 }
 
 // IsLAN reports whether the network can participate in LAN-side UPnP configuration.
 func (n Network) IsLAN() bool {
-	return !n.isWAN() && !strings.Contains(strings.ToLower(n.Purpose), "vpn") && !strings.EqualFold(n.ZoneName, "VPN") && !strings.EqualFold(n.ZoneName, "Gateway")
+	return !n.isWAN() && !n.IsVPN() && !strings.EqualFold(strings.TrimSpace(n.ZoneName), "Gateway")
 }
 
 // lanUPnP interprets a missing LAN checkbox only on an actual legacy configuration row.

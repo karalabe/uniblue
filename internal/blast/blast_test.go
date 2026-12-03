@@ -733,6 +733,7 @@ func TestInfraCompromiseScopes(t *testing.T) {
 		{Name: "wgsrv1", User: "Remote Laptop", Type: "wireguard-server", LocalIP: "192.0.2.2"},
 		{Name: "wgsrv1", User: "Remote Laptop", Type: "wireguard-server", LocalIP: "192.0.2.3"},
 		{Name: "wgsrv1", User: "Phone", Type: "wireguard-server", LocalIP: "192.0.2.4"},
+		{Name: "Tablet", Type: "UniFi Teleport"},
 	}}
 	// Integrated console hosts the controller, so losing it owns all managed switches/APs too.
 	r = run(gw)
@@ -749,6 +750,9 @@ func TestInfraCompromiseScopes(t *testing.T) {
 			t.Errorf("missing WireGuard leg for %q: %+v", label, r.Legs)
 		}
 	}
+	if !slices.ContainsFunc(r.Legs, func(l TransportSurvival) bool { return l.From == "Tablet" && l.Class == "e2e" }) {
+		t.Fatal(r.Legs)
+	}
 	r = run("controller")
 	if r.HostedOn != "Console" || !slices.Equal(r.Manages, []string{"Console", "Core", "Office AP"}) || !slices.Contains(r.Clients, "desk") {
 		t.Fatal(r)
@@ -764,6 +768,38 @@ func TestInfraCompromiseScopes(t *testing.T) {
 	}
 	if r = run("Cloud Key"); r.HostedOn != "Cloud Key" || len(r.Manages) != 3 || !slices.Contains(r.Manages, "Console") {
 		t.Fatal(r)
+	}
+}
+
+// TestThirdPartyRouterScope checks which clients actually depend on the UniFi gateway.
+func TestThirdPartyRouterScope(t *testing.T) {
+	gateway := unifi.Device{MAC: "02:00:00:00:00:01", Type: "uxg", Name: "Router"}
+	s := &unifi.Snapshot{Devices: []unifi.Device{gateway}, Networks: []unifi.Network{network("local"), network("bridged")},
+		Clients: []unifi.Client{client("local host", "192.0.2.2", "local"), client("bridged host", "198.51.100.2", "bridged")}}
+	s.Networks[1].Purpose = "THIRD_PARTY_GATEWAY"
+	r, err := EvaluateInfraCompromise(Input{Snapshot: s}, gateway.MAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(r.RoutedVLANs, []string{"local"}) || !slices.Equal(r.Clients, []string{"local host"}) {
+		t.Fatal(r.RoutedVLANs, r.Clients)
+	}
+}
+
+// TestRecorderScope keeps Protect storage independent of the Network controller.
+func TestRecorderScope(t *testing.T) {
+	in := Input{Snapshot: &unifi.Snapshot{Devices: []unifi.Device{
+		{Type: "uck", Model: "UNVR-Pro", Name: "Recorder", MAC: "02:00:00:00:00:01"},
+		{Model: "UX7", Name: "Express", MAC: "02:00:00:00:00:02"},
+		{Type: "usw", Name: "Switch", MAC: "02:00:00:00:00:03"},
+	}}}
+	r, err := EvaluateInfraCompromise(in, "Recorder")
+	if err != nil || r.Scope != "NVR" || r.HostedOn != "" || len(r.Manages) != 0 || len(r.Effects) != 1 || !strings.Contains(r.Effects[0], "footage") {
+		t.Fatal(r, err)
+	}
+	r, err = EvaluateInfraCompromise(in, "controller")
+	if err != nil || r.HostedOn != "Express" || slices.Contains(r.Manages, "Recorder") {
+		t.Fatal(r, err)
 	}
 }
 
@@ -2922,6 +2958,17 @@ func TestWiFiEntryAssignments(t *testing.T) {
 	if got := positions(); !slices.Equal(got, []string{"a/Shared/" + live, "a/Shared/" + other}) {
 		t.Fatalf("unscoped APs = %v", got)
 	}
+	s.Devices[0].State, s.Devices[0].Adopted = "offline", new(true)
+	s.Devices[0].BroadcastSSIDs = []string{}
+	if got := positions(); !slices.Equal(got, []string{"a/Shared/" + live, "a/Shared/" + other}) {
+		t.Fatal("offline adopted AP changed Wi-Fi entry points", got)
+	}
+	s.Devices[1].State = "pending"
+	s.Clients = []unifi.Client{{APMAC: other, ESSID: "Shared", NetworkID: "a"}}
+	if got := positions(); !slices.Equal(got, []string{"a/Shared/" + live}) {
+		t.Fatal("stale association on pending AP", got)
+	}
+	s.Clients = nil
 	s.Devices = nil
 	if got := positions(); !slices.Equal(got, []string{"a/Shared/"}) {
 		t.Fatalf("unknown attachment = %v", got)

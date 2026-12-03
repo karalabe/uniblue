@@ -22,6 +22,7 @@ import (
 // a missing or malformed settings row cannot establish a new drift baseline.
 func TestSecuritySettingsDrift(t *testing.T) {
 	for _, settings := range []unifi.SiteSecuritySettings{
+		{BroadcastPing: new(true)}, {AutoUpgradeEnabled: new(false)}, {EnabledConntrackALGs: []string{"ftp", "sip"}},
 		{GuestPortalEnabled: true}, {GuestPortalAuth: "password"}, {GuestPortalHasAltAuth: true},
 		{GuestPreAuthSubnets: []string{"192.0.2.1"}}, {GuestPreAuthDomains: []string{"portal.example"}},
 		{SNMPv1v2Enabled: true}, {SNMPv3Enabled: true}, {SNMPDefaultCommunity: true}, {DNSFiltering: true},
@@ -346,6 +347,27 @@ func TestAnomalyTrackerPortTamperAndBehavioralSignals(t *testing.T) {
 	}
 }
 
+// TestIoTUploadAcrossStationOutage covers a camera uploading 6 MiB per minute
+// whose next real counter observation arrives after two five-minute windows.
+func TestIoTUploadAcrossStationOutage(t *testing.T) {
+	now := time.Now()
+	camera := unifi.Client{MAC: "02:00:00:00:00:01", TxBytes: 1 << 20}
+	start := &unifi.Snapshot{Clients: []unifi.Client{camera}}
+	classes := map[string]classify.Result{camera.MAC: {Category: classify.CategoryCamera}}
+	tr := newAnomalyTracker()
+	tr.Seed(start, nil, now)
+
+	outage := &unifi.Snapshot{Clients: []unifi.Client{{MAC: camera.MAC}},
+		Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"client-enrichment (HTTP 503)"}}}
+	midpoint := now.Add(5 * time.Minute)
+	outage.PreserveUnavailableClientEnrichment(start, now, midpoint, 0)
+	tr.EvaluateIoTUploadSpikes(outage.Clients, classes, midpoint)
+	camera.TxBytes += 60 << 20
+	if events := tr.EvaluateIoTUploadSpikes([]unifi.Client{camera}, classes, now.Add(10*time.Minute)); len(events) != 0 {
+		t.Fatalf("steady upload during station outage generated %v", events)
+	}
+}
+
 // TestEvaluateIoTUploadSpikesIPv6OnlyClient verifies that an IPv6-only IoT
 // device classified via classify.ClassifyAll triggers iot_upload_spike when it
 // uploads 200 MiB within the anomaly window.
@@ -477,5 +499,43 @@ func TestVPNCountHealthOutage(t *testing.T) {
 		if ev := a.EvaluateSiteTelemetry(s, nil); len(ev) != 0 || a.lastVPNCount != 3 {
 			t.Fatal(ev, a.lastVPNCount)
 		}
+	}
+}
+
+// TestPolicyTableOrder checks equivalent selector and membership orderings without mutating inventory.
+func TestPolicyTableOrder(t *testing.T) {
+	rule := unifi.SwitchACL{ID: "rule", Index: 1, DeviceMACs: []string{"b", "a"}, NetworkIDs: []string{"z", "y"},
+		Source: unifi.PolicyEndpoint{Ports: []int{443, 80}, GroupMembers: map[string][]string{"clients": {"b", "a"}}}}
+	other := unifi.SwitchACL{ID: "other"}
+	before := switchACLSignature([]unifi.SwitchACL{rule, other})
+	if rule.DeviceMACs[0] != "b" || rule.Source.Ports[0] != 443 || rule.Source.GroupMembers["clients"][0] != "b" {
+		t.Fatal("signature mutated ACL")
+	}
+	slices.Reverse(rule.DeviceMACs)
+	slices.Reverse(rule.NetworkIDs)
+	slices.Reverse(rule.Source.Ports)
+	slices.Reverse(rule.Source.GroupMembers["clients"])
+	if before != switchACLSignature([]unifi.SwitchACL{other, rule}) {
+		t.Fatal("ACL member order changed signature")
+	}
+	rule.Index++
+	if before == switchACLSignature([]unifi.SwitchACL{other, rule}) {
+		t.Fatal("ACL priority lost")
+	}
+	z := unifi.FirewallZone{ID: "one", NetworkIDs: []string{"b", "a"}}
+	sig := zonesSignature([]unifi.FirewallZone{z, {ID: "two"}})
+	slices.Reverse(z.NetworkIDs)
+	if sig != zonesSignature([]unifi.FirewallZone{{ID: "two"}, z}) {
+		t.Fatal("zone member order changed signature")
+	}
+	z.NetworkIDs = z.NetworkIDs[:1]
+	if sig == zonesSignature([]unifi.FirewallZone{{ID: "two"}, z}) {
+		t.Fatal("zone membership lost")
+	}
+	settings := &unifi.SiteSecuritySettings{EnabledConntrackALGs: []string{"sip", "ftp"}}
+	sig = settingsOnlySignature(settings)
+	slices.Reverse(settings.EnabledConntrackALGs)
+	if sig != settingsOnlySignature(settings) {
+		t.Fatal("ALG enumeration order changed settings")
 	}
 }

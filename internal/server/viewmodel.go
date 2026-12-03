@@ -222,6 +222,16 @@ type Entity struct {
 	Model string `json:"model,omitempty"`
 	// Firmware is the reported firmware version for UniFi devices and enrolled child devices.
 	Firmware string `json:"firmware,omitempty"`
+	// ClientType identifies the wired, wireless, VPN, or Teleport attachment.
+	ClientType string `json:"client_type,omitempty"`
+	// IsGuest reports whether the controller marks this station as a guest.
+	IsGuest bool `json:"is_guest,omitempty"`
+	// Authorized records guest authorization when the controller reports it.
+	Authorized *bool `json:"authorized,omitempty"`
+	// Blocked reports whether the controller blocks the client.
+	Blocked bool `json:"blocked,omitempty"`
+	// VirtualNetworkOverrideID identifies the network selected by an enabled client override.
+	VirtualNetworkOverrideID string `json:"virtual_network_override_id,omitempty"`
 	// IsWired reports whether a host is connected over Ethernet rather than Wi-Fi.
 	IsWired bool `json:"is_wired,omitempty"`
 	// IsBMC reports whether a host was identified as an out-of-band server management controller.
@@ -398,6 +408,10 @@ type WANFlow struct {
 // PhysicalRow represents one UniFi device row in the Physical Blueprint lens,
 // ordered in real LLDP tree order with depth indentation (or UplinkUnknown).
 type PhysicalRow struct {
+	// State is the normalized device connection or adoption state.
+	State string `json:"state,omitempty"`
+	// Adopted records whether the controller has adopted the device, when reported.
+	Adopted *bool `json:"adopted,omitempty"`
 	// DeviceID is the UniFi device entity ID ("dev:<mac>").
 	DeviceID string `json:"device_id"`
 	// Name is the device display name.
@@ -996,8 +1010,7 @@ func findingSubjectEntityID(f checks.Finding, snap *unifi.Snapshot) string {
 	if strings.HasPrefix(mac, "gw:") {
 		if snap != nil {
 			for _, d := range snap.Devices {
-				t := strings.ToLower(strings.TrimSpace(d.Type))
-				if t == "udm" || t == "ugw" || t == "uxg" {
+				if d.IsGateway() && !d.IsUnadopted() {
 					return devEntityID(d.MAC)
 				}
 			}
@@ -1198,19 +1211,10 @@ func BuildPresentationModel(
 	}
 
 	// 1. Register UniFi Infrastructure Devices + Gateway ID.
+	siteDevice := snap.SitePostureAnchor()
 	gwMAC := ""
-	for _, d := range snap.Devices {
-		t := strings.ToLower(d.Type)
-		m := strings.ToLower(d.Model)
-		if t == "udm" || t == "ugw" || t == "uxg" || strings.Contains(m, "udm") || strings.Contains(m, "ucg") {
-			gwMAC = strings.ToLower(d.MAC)
-			break
-		}
-	}
-	if gwMAC == "" && len(snap.Devices) > 0 {
-		gwMAC = strings.ToLower(snap.Devices[0].MAC)
-	}
-	if gwMAC != "" {
+	if siteDevice.IsGateway() && siteDevice.MAC != "" {
+		gwMAC = strings.ToLower(siteDevice.MAC)
 		pm.GatewayID = devEntityID(gwMAC)
 	}
 
@@ -1229,15 +1233,7 @@ func BuildPresentationModel(
 		if external {
 			side = "outside"
 		}
-		role := "switch"
-		t := strings.ToLower(d.Type)
-		m := strings.ToLower(d.Model)
-		switch {
-		case mac == gwMAC:
-			role = "gateway"
-		case t == "uap" || strings.Contains(m, "iw") || strings.Contains(m, "ap"):
-			role = "ap"
-		}
+		role := strings.ToLower(cmp.Or(d.InfraRole(), "device"))
 		weight := 2
 		if role == "gateway" {
 			weight = 3
@@ -1262,7 +1258,7 @@ func BuildPresentationModel(
 
 			controllerID: d.ID,
 		}
-		if usesSwitchIsolation && (len(d.Ports) > 0 || t == "usw") && d.SupportsGlobalACLs != nil {
+		if usesSwitchIsolation && (len(d.Ports) > 0 || role == "switch") && d.SupportsGlobalACLs != nil {
 			switch {
 			case !*d.SupportsGlobalACLs:
 				ent.SwitchACLSupport = "unsupported"
@@ -1405,32 +1401,37 @@ func BuildPresentationModel(
 		}
 
 		ent := &Entity{
-			controllerID: cl.ID,
-			ID:           hid,
-			Kind:         "host",
-			Label:        cl.DisplayName(),
-			Subtitle:     cv.Class.Role,
-			Role:         role,
-			Side:         side,
-			Weight:       weight,
-			State:        VerdictOK,
-			MaxSeverity:  "ok",
-			StateLabel:   "No findings",
-			ScannedAt:    scannedAt,
-			Skipped:      cv.Skipped,
-			SkipReason:   cv.SkipReason,
-			DeviceID:     devID,
-			PortID:       portID,
-			NetworkID:    netEntByName[strings.ToLower(cl.NetworkName)],
-			NetworkName:  cl.NetworkName,
-			APID:         apID,
-			ESSID:        cl.ESSID,
-			IP:           cl.IP,
-			IPv6:         cl.IPv6,
-			MAC:          mac,
-			Vendor:       firstStr(cv.Class.Vendor, cl.OUI),
-			IsWired:      cl.IsWired,
-			IsBMC:        isBMC,
+			controllerID:             cl.ID,
+			ID:                       hid,
+			Kind:                     "host",
+			Label:                    cl.DisplayName(),
+			Subtitle:                 cv.Class.Role,
+			Role:                     role,
+			Side:                     side,
+			Weight:                   weight,
+			State:                    VerdictOK,
+			MaxSeverity:              "ok",
+			StateLabel:               "No findings",
+			ScannedAt:                scannedAt,
+			Skipped:                  cv.Skipped,
+			SkipReason:               cv.SkipReason,
+			DeviceID:                 devID,
+			PortID:                   portID,
+			NetworkID:                netEntByName[strings.ToLower(cl.NetworkName)],
+			NetworkName:              cl.NetworkName,
+			APID:                     apID,
+			ESSID:                    cl.ESSID,
+			IP:                       cl.IP,
+			IPv6:                     cl.IPv6,
+			MAC:                      mac,
+			Vendor:                   firstStr(cv.Class.Vendor, cl.OUI),
+			IsWired:                  cl.IsWired,
+			ClientType:               cl.ClientType,
+			IsGuest:                  cl.IsGuest,
+			Authorized:               cl.Authorized,
+			Blocked:                  cl.Blocked,
+			VirtualNetworkOverrideID: cl.VirtualNetworkOverrideID,
+			IsBMC:                    isBMC,
 		}
 
 		// Attach placement verdict computed by topology.Build (with MAC fallback for IPv6-only hosts).
@@ -2067,12 +2068,14 @@ func BuildPresentationModel(
 			// Host-scoped UniFi findings (rogue wired AP, public admin tunnel/proxy,
 			// dynamic NAT mapping) attach to the concrete host entity first, falling
 			// back to a matching UniFi device or the gateway for site/WLAN findings.
-			var target *Entity
-			if hid := lookupHostID(f.Client); hid != "" {
-				target = pm.Entities[hid]
-			}
+			sitePosture := strings.HasPrefix(f.CheckID, "UB-UNIFI-WIFI-") || strings.HasPrefix(f.CheckID, "UB-UNIFI-SNMP-") ||
+				strings.HasPrefix(f.CheckID, "UB-UNIFI-SSH-") || strings.HasPrefix(f.CheckID, "UB-UNIFI-GUEST-")
+			target := pm.Entities[lookupHostID(f.Client)]
 			if target == nil && f.Client.MAC != "" {
 				target = pm.Entities[devEntityID(f.Client.MAC)]
+			}
+			if sitePosture && siteDevice.MAC != "" && (target == nil || strings.EqualFold(f.Client.MAC, siteDevice.MAC)) {
+				target = pm.Entities[devEntityID(siteDevice.MAC)]
 			}
 			if target == nil {
 				target = pm.Entities[pm.GatewayID]
@@ -2746,6 +2749,8 @@ func buildPhysicalRows(
 			Model:         d.Model,
 			IP:            d.IP,
 			Type:          d.Type,
+			State:         d.State,
+			Adopted:       d.Adopted,
 			Version:       d.Version,
 			Upgradable:    d.Upgradable,
 			Side:          device.Side,
@@ -2759,7 +2764,7 @@ func buildPhysicalRows(
 			SFPStartIdx:   sfpStart,
 			ClientCount:   apClientCount[mac],
 		}
-		if len(d.BroadcastSSIDs) > 0 || strings.EqualFold(d.Type, "uap") || strings.Contains(strings.ToLower(d.Model), "iw") || strings.Contains(strings.ToLower(d.Model), "ap") {
+		if !d.IsUnadopted() && (!d.IsOffline() || row.ClientCount > 0) && (len(d.BroadcastSSIDs) > 0 || d.InfraRole() == "AP") {
 			row.SSIDs = d.BroadcastSSIDs
 			if row.SSIDs == nil {
 				for _, w := range snap.WLANs {

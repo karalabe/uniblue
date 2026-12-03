@@ -113,23 +113,23 @@ func unclassifiedAsset() AssetProfile {
 // InferDeviceAsset estimates the impact of a UniFi infrastructure device.
 func InferDeviceAsset(dev unifi.Device) AssetProfile {
 	kind := strings.ToLower(strings.TrimSpace(dev.Type))
-	switch kind {
-	case "unvr", "nvr":
+	switch dev.InfraRole() {
+	case "NVR":
 		return recordingAsset()
-	case "uck", "controller", "console", "cloud key":
+	case "Controller":
 		// UniFi also reports stand-alone Protect recorders as Cloud Keys.
 		if recorder.MatchString(dev.Model) {
 			return recordingAsset()
 		}
 		return inferred(TierCrown, "This controller manages the network configuration.", ConsequenceControlPlane, ConsequenceContinuity)
-	case "udm", "udr", "udw", "ucg", "uxg", "ugw", "usg", "gateway", "router":
+	case "Gateway":
 		return inferred(TierCrown, "The network relies on this gateway for routing and access.", ConsequenceControlPlane, ConsequenceContinuity)
-	case "usw", "switch", "core switch", "core-switch", "edge switch", "edge-switch":
+	case "Switch":
 		if coreSwitch.MatchString(kind + " " + dev.Name + " " + dev.Model) {
 			return inferred(TierCrown, "This core switch connects major parts of the network.", ConsequenceControlPlane, ConsequenceContinuity)
 		}
 		return inferred(TierHigh, "Devices depend on this switch for network access.", ConsequenceControlPlane, ConsequenceContinuity)
-	case "uap", "ap", "access point", "access-point":
+	case "AP":
 		return inferred(TierHigh, "Wireless devices depend on this access point.", ConsequenceControlPlane, ConsequenceContinuity)
 	}
 	return unclassifiedAsset()

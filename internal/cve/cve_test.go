@@ -1482,6 +1482,9 @@ func TestMapUniFiDeviceProductsInferredUGWAndUDMProSE(t *testing.T) {
 			dev:  unifi.Device{Type: "ugw", Model: "USG-3P", Name: "Legacy GW", Version: "4.4.57.5578372"},
 			want: []string{"unifi_security_gateway_firmware"},
 		},
+		{name: "Protect recorder in legacy inventory", dev: unifi.Device{Model: "ENVR", Type: "uck"}, want: []string{"enterprise_network_video_recorder_firmware"}},
+		{name: "Protect recorder", dev: unifi.Device{Type: "nvr", Model: "UNVR-Pro"}, want: []string{"unifi_network_video_recorder_pro_firmware"}},
+		{name: "Recorder without model", dev: unifi.Device{Type: "nvr"}},
 		{
 			name: "UDMPROSE maps to UDM Special Edition firmware",
 			dev:  unifi.Device{Type: "udm", Model: "UDMPROSE", Name: "Rack GW", Version: "4.0.21"},

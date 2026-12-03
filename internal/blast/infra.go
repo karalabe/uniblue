@@ -51,35 +51,20 @@ type InfraReport struct {
 	Legs []TransportSurvival `json:"legs,omitempty"`
 }
 
-// infraRole maps the controller's normalized device types to the roles that enforce policy.
-func infraRole(d unifi.Device) string {
-	switch strings.ToLower(d.Type) {
-	case "uap":
-		return "AP"
-	case "usw":
-		return "Switch"
-	case "udm", "ugw", "ucg", "uxg":
-		return "Gateway"
-	case "uck":
-		return "Controller"
-	}
-	return ""
-}
-
 func deviceLabel(d unifi.Device) string { return cmp.Or(d.Name, d.Model, d.MAC) }
 
 // controllerHost identifies the physical host running the Network application.
 // It checks in.ControllerHost against adopted device IPs first, then client
 // IPs and hostnames, falling back to a Cloud Key or a non-classic integrated
-// gateway (UDM/UCG) console when no direct address match is found.
+// gateway console when no direct address match is found.
 func controllerHost(in Input) unifi.Device {
 	s := in.Snapshot
 	var console unifi.Device
 	for _, d := range s.Devices {
-		if in.ControllerHost != "" && d.IP == in.ControllerHost {
+		if in.ControllerHost != "" && d.IP == in.ControllerHost && d.HostsNetworkController() {
 			return d
 		}
-		if infraRole(d) == "Controller" || console.MAC == "" && integratedGateway(d) && s.ControllerType != "classic" {
+		if d.InfraRole() == "Controller" || console.MAC == "" && d.HostsNetworkController() && s.ControllerType != "classic" {
 			console = d
 		}
 	}
@@ -92,10 +77,6 @@ func controllerHost(in Input) unifi.Device {
 		console.Name = in.ControllerHost
 	}
 	return console
-}
-
-func integratedGateway(d unifi.Device) bool {
-	return strings.EqualFold(d.Type, "udm") || strings.EqualFold(d.Type, "ucg")
 }
 
 // infraTarget resolves raw to the logical "controller" sentinel, a unique
@@ -118,8 +99,8 @@ func infraTarget(s *unifi.Snapshot, host unifi.Device, raw string) (unifi.Device
 	if len(found) > 1 {
 		return unifi.Device{}, "", fmt.Errorf("several devices are named %q. Select one by its MAC address", target)
 	}
-	if len(found) == 1 && infraRole(found[0]) != "" {
-		return found[0], infraRole(found[0]), nil
+	if len(found) == 1 && found[0].InfraRole() != "" {
+		return found[0], found[0].InfraRole(), nil
 	}
 	if matches(host) {
 		return host, "Controller", nil
@@ -185,7 +166,7 @@ func wanNetwork(n unifi.Network) bool {
 // vlanRouter returns the MAC of the device routing a local network. An empty
 // MAC selects the site gateway only when the controller resolved the network.
 func vlanRouter(n unifi.Network) (string, bool) {
-	return canonicalMAC(n.RouterDeviceMAC), networkKey(n) != "" && !wanNetwork(n) && !n.RouterUnresolved
+	return canonicalMAC(n.RouterDeviceMAC), networkKey(n) != "" && !wanNetwork(n) && !n.IsThirdPartyGateway() && !n.RouterUnresolved
 }
 
 // switchSubtree follows LLDP toward the leaves and visits each MAC once, even in a stale loop.
@@ -236,7 +217,7 @@ func EvaluateAllInfra(in Input) []InfraReport {
 	}
 	add("controller")
 	for _, d := range in.Snapshot.Devices {
-		if infraRole(d) == "" {
+		if d.InfraRole() == "" {
 			continue
 		}
 		add(cmp.Or(d.MAC, d.Name))
@@ -281,15 +262,17 @@ func EvaluateInfraCompromise(in Input, targetMAC string) (InfraReport, error) {
 	}
 	r := InfraReport{TargetID: targetID, Target: deviceLabel(d), Scope: role}
 	mac := canonicalMAC(d.MAC)
-	// An integrated gateway (UDM/UCG) hosting the Network application exposes
+	// An integrated gateway hosting the Network application exposes
 	// full controller privileges alongside its gateway role.
-	control := role == "Controller" || integratedGateway(d) && mac != "" && mac == canonicalMAC(host.MAC)
+	control := role == "Controller" || d.HostsNetworkController() && mac != "" && mac == canonicalMAC(host.MAC)
 	owned := map[string]bool{}
 	if mac != "" {
 		owned[mac] = true
 	}
 	var subtree map[string]bool
 	switch role {
+	case "NVR":
+		r.Effects = append(r.Effects, "Access to the recorder exposes stored camera footage and recording settings.")
 	case "AP":
 		r.Effects = append(r.Effects, "Wi-Fi encryption ends at this AP. It can read wireless frames from its clients and bypass isolation between them.",
 			"Wi-Fi passphrases and RADIUS shared secrets configured on this AP are exposed.")
@@ -314,7 +297,7 @@ func EvaluateInfraCompromise(in Input, targetMAC string) (InfraReport, error) {
 		r.Effects = append(r.Effects, "The controller can reconfigure adopted equipment. Site Wi-Fi passphrases, device SSH credentials, and controller administrator credentials are at risk.")
 		for _, dev := range s.Devices {
 			devMAC := canonicalMAC(dev.MAC)
-			switch infraRole(dev) {
+			switch dev.InfraRole() {
 			case "AP", "Switch", "Gateway":
 				if devMAC == "" || devMAC != mac {
 					r.Manages = append(r.Manages, deviceLabel(dev))
@@ -341,15 +324,19 @@ func EvaluateInfraCompromise(in Input, targetMAC string) (InfraReport, error) {
 	}
 	gwOwned := role == "Gateway"
 	for _, dev := range s.Devices {
-		if infraRole(dev) == "Gateway" && owned[canonicalMAC(dev.MAC)] {
+		if dev.IsGateway() && owned[canonicalMAC(dev.MAC)] {
 			gwOwned = true
 			break
 		}
 	}
+	thirdParty := make(map[string]bool)
 	routed := make(map[string]bool)
 	byName := make(map[string]unifi.Network)
 	for _, n := range s.Networks {
 		byName[strings.ToLower(n.Name)] = n
+		if n.IsThirdPartyGateway() {
+			thirdParty[networkKey(n)] = true
+		}
 		if router, ok := vlanRouter(n); ok && ((router == "" && gwOwned) || owned[router]) {
 			r.RoutedVLANs = append(r.RoutedVLANs, cmp.Or(n.Name, n.ID))
 			routed[networkKey(n)] = true
@@ -368,7 +355,7 @@ func EvaluateInfraCompromise(in Input, targetMAC string) (InfraReport, error) {
 			}
 			class := "unknown"
 			vpnType := strings.ToLower(strings.TrimSpace(vpn.Type))
-			if strings.HasPrefix(vpnType, "wireguard") || strings.HasPrefix(vpnType, "openvpn") || strings.Contains(vpnType, "ipsec") {
+			if strings.HasPrefix(vpnType, "wireguard") || strings.HasPrefix(vpnType, "openvpn") || strings.Contains(vpnType, "ipsec") || strings.Contains(vpnType, "teleport") {
 				class = "e2e"
 			}
 			r.Legs = append(r.Legs, TransportSurvival{From: label, To: r.Target,
@@ -416,7 +403,7 @@ func EvaluateInfraCompromise(in Input, targetMAC string) (InfraReport, error) {
 		// by L3 switches: the gateway still sits on upstream routed/WAN paths and
 		// can initiate connections from the Gateway zone, though local peer traffic
 		// does not cross it.
-		viaRouter := routed[net] || (gwOwned && net != "")
+		viaRouter := routed[net] || (gwOwned && net != "" && !thirdParty[net])
 		if attached || viaRouter {
 			r.Clients = append(r.Clients, cl.DisplayName())
 			r.Legs = append(r.Legs, outbound[hostKey(cl)]...)
