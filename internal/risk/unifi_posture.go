@@ -34,10 +34,10 @@ var oobVLANPattern = regexp.MustCompile(`(?i)\b(oob|mgmt|management|bmc|ipmi|idr
 // Wi-Fi SSID inventory, neighboring AP counts, WAN/VPN health, and recent
 // controller security/admin log highlights for JSON reports and the Web UI.
 type UniFiPostureSummary struct {
-	// Settings holds non-secret site-wide security controls (SSH, UPnP, IDS/IPS, Honeypot, DoH, Teleport).
+	// Settings holds non-secret site-wide security controls (SSH, SNMP, UPnP, IDS/IPS, Honeypot, DoH, Teleport, Guest Access, and global switch/multicast settings).
 	Settings *unifi.SiteSecuritySettings `json:"settings,omitempty"`
 
-	// Health holds gateway WAN status, reported WAN IP, and active VPN session counts.
+	// Health holds gateway WAN status, per-WAN interfaces/IPs, and active VPN session details.
 	Health *unifi.SystemHealth `json:"health,omitempty"`
 
 	// WLANs lists configured Wi-Fi SSIDs and their encryption and isolation settings.
@@ -79,9 +79,12 @@ func CountPostureLogs(logs []unifi.ControllerLogEvent) PostureLogCounts {
 	return counts
 }
 
-// AnalyzeUniFiPosture audits Wi-Fi security (WLAN configs + Evil-Twin/Rogue APs),
-// UniFi device SSH, UPnP, IDS/IPS, Honeypot, DNS Shield, and recent controller
-// security logs, emitting high-signal findings and clean posture notes.
+// AnalyzeUniFiPosture audits Wi-Fi security (WLAN/PPSK/OWE configs + Evil-Twin/Rogue APs),
+// weak L2TP VPN ciphers, SNMPv1/v2c, guest pre-auth allowances and captive portals,
+// global 802.1X/STP switch settings, UniFi device SSH, per-VLAN UPnP, IDS/IPS
+// coverage, Honeypot, DNS Shield, DHCP guarding, cross-VLAN mDNS reflection,
+// separate policy engine visibility, and recent controller security logs, emitting
+// high-signal findings and clean posture notes.
 func AnalyzeUniFiPosture(
 	snap *unifi.Snapshot,
 	trustedSet, isolatedSet map[string]struct{},
@@ -419,7 +422,7 @@ func AnalyzeUniFiPosture(
 
 	notes = append(notes, networkSettingsNotes(snap, hasGateway, trustedSet, isolatedSet, toLowerSet(mgmtVLANs))...)
 
-	// 3. Audit UniFi Site/Gateway Security Controls (SSH, UPnP, IDS/IPS, Honeypot, DoH, Teleport).
+	// 3. Audit UniFi Site/Gateway Security Controls (SNMP, Guest Access, global 802.1X/STP, SSH, UPnP, IDS/IPS, Honeypot, DoH, Teleport).
 	if s := snap.SecuritySettings; s != nil && !s.GlobalNetworkOnly {
 		siteClient := unifi.Client{MAC: site.MAC, IP: site.IP, Name: site.Name}
 		if s.SNMPv1v2Enabled {

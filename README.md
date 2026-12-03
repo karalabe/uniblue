@@ -36,9 +36,9 @@ Run `./uniblue demo -listen 127.0.0.1:8080` to explore the demo dashboard, or sa
 
 - **Human-first UI with full technical proof one click away:** The built-in web dashboard organizes your network into six calm tabs: **Checkup**, **House & Cables**, **Blast Radius**, **Devices & Wi-Fi**, **Activity**, and **Overrides**. Click any alert, device, switch port, or isolation check for clear fix steps, with collapsible raw technical details underneath.
 - **Blast-radius simulation & What-If fixes:** Trace lateral reach across your VLANs in **Proven**, **Realistic**, or **Worst-Case** mode, and toggle simulatable fixes to see which firewall rule, switch port, or software update cuts the most exposure.
-- **UniFi-aware risk scoring:** An exposed service on an isolated IoT VLAN is very different from the same service sitting next to your personal laptop or forwarded to the internet. UniBlue reads your UniFi networks, Firewall Zones, port forwards (distinguishing TCP vs. UDP), and switch ports automatically.
-- **Honest about what it knows:** UniBlue never flashes a fake green "all clear" while devices are still being checked, never assumes "blocked" when firewall or switch ACL telemetry is missing, and never guesses an application name behind opaque TLS or a shared CDN.
-- **Gentle and strictly read-only:** Probes are rate-paced and read-only so fragile IoT gear (HVAC controllers, solar inverters, cameras) stays undisturbed. Raw print ports (`9100`, `515`, `_pdl-datastream`) have a hard zero-byte guard so UniBlue never prints garbage pages.
+- **UniFi-aware risk scoring:** An exposed service on an isolated IoT VLAN is very different from the same service sitting next to your personal laptop or forwarded to the internet. UniBlue reads your UniFi networks, Firewall Zones, switch ACLs, port forwards and custom DNAT/1:1 NAT rules (distinguishing TCP vs. UDP across single- and dual-WAN gateways), Wi-Fi SSIDs (including PPSK), and switch ports automatically.
+- **Honest about what it knows:** UniBlue never flashes a fake green "all clear" while devices are still being checked, never assumes "blocked" when firewall, switch ACL, or third-party gateway telemetry is missing, and never guesses an application name behind opaque TLS or a shared CDN.
+- **Gentle and strictly read-only:** Probes are rate-paced and read-only so fragile IoT gear (HVAC controllers, solar inverters, cameras) stays undisturbed. Raw print ports (`9100`, `515`, `_pdl-datastream`) have a hard zero-byte guard so UniBlue never prints garbage pages, and scans skip active UniFi Honeypot IPs automatically.
 - **124 built-in checks + 170+ protocol recognizers:** Combines Praetorian's `nerva` fingerprinter with 124 declarative YAML checks and wire protocol probes covering smart-home gear, cameras/NVRs, printers, server BMCs, UPSs, projectors, Bitcoin/Ethereum nodes, DNS/NTP/PCP/STUN, and more.
 
 ## Quickstart
@@ -92,26 +92,36 @@ Prefer the terminal or scheduled checks? Every feature works from the CLI too:
 
 ### 1. Network isolation & shared services (IPv4 + IPv6)
 
-UniBlue evaluates your UniFi Zone-Based Firewall rules in order, respecting IPv4 vs. IPv6, new vs. established return traffic, and whether a path is routed by your gateway or an L3 switch:
+UniBlue evaluates your UniFi Zone-Based Firewall rules and switch ACLs in order, including the built-in Global Switch Device Isolation and L3 Isolation ACLs and each switch's ACL hardware support, handling IPv4 vs. IPv6, new vs. established return traffic, and gateway vs. L3-switch routing:
 
 - **Approved workflows stay out of your way:** Declare intentional shared paths (such as guests printing to an office IPPS printer on TCP 631, or admin SSH scoped by `source_ips`, `source_macs`, `source_group`, or `policy_name`) in `network.isolation_policy.approved_paths`. UniBlue verifies approved paths work while confirming unapproved ports or sources stay blocked, keeping your action queue clean.
-- **Catches subtle leaks:** Spots IPv6 rules that quietly bypass IPv4 blocks (such as a guest network reaching a server BMC over IPv6), separates UDP game forwards from TCP admin services sharing a port number, and marks boundaries `unknown` whenever switch ACLs or firewall feeds are unavailable.
+- **Guest Access & separate policy engines:** Models guest reachability from UniFi Pre-Authorization Allowances and Post-Authorization Restrictions (auditing overly broad pre-auth subnets and unauthenticated captive portals), marks third-party gateway (`vlan-only`) networks `unknown` honestly, and lists active Traffic Rules, Traffic Routes, Object-Oriented Network policies, and legacy firewall rules. When an allow-capable Traffic Rule or Object-Oriented policy could open a LAN path, isolation shows `unknown` instead of a false green.
+- **Catches subtle leaks:** Spots IPv6 rules that quietly bypass IPv4 blocks (such as a guest network reaching a server BMC over IPv6), separates UDP game forwards from TCP admin services sharing a port number, and marks boundaries `unknown` when switch ACL or firewall feeds stay unavailable past a short grace window.
 
 ### 2. Outdoor cables & physical switch ports
 
-UniBlue inspects every switch, gateway, and In-Wall AP port, including link state, PoE wattage, connected devices, MAC port security, and VLAN tagging (`Block All` vs. `Allow All`):
+UniBlue inspects every switch, gateway, and In-Wall AP port, including link state, PoE wattage, connected devices, MAC port security, 802.1X NAC (including fallback VLANs that land on trusted networks), Voice VLANs, SPAN mirror ports, link aggregation (LAG), per-port and global Spanning Tree (STP), WAN ports (even when renamed), and VLAN tagging (`Block All` vs. `Allow All`):
 
 - **Outdoor switches & feeder cables (`network.external_devices`):** Mark any switch or AP installed outside (garage, shed, exterior wall). UniBlue flags active unused sockets on it **and** traces the indoor feeder cable back to the parent switch so you know whether an outdoor cable carries all of your home networks.
-- **Live tamper & health alerts (`uniblue serve`):** Watches for physical link changes, PoE power drops (cable-swap indicator), inline hub MAC-table surges, STP loops, Evil-Twin Wi-Fi SSIDs, dormant devices waking up, wired/Wi-Fi swaps, and UniFi firewall or port-forward drift.
+- **Live tamper & health alerts (`uniblue serve`):** Watches for physical link changes, PoE power drops (cable-swap indicator), inline hub MAC-table surges, STP loops, Evil-Twin Wi-Fi SSIDs, dormant devices waking up, wired/Wi-Fi swaps, WAN IP transitions, and UniFi firewall, zone, switch ACL, port-forward/DNAT, or site-setting drift.
 
-### 3. Blast radius & counterfactual action queue
+### 3. Wi-Fi, WAN exposure & UniFi site posture
 
-UniBlue builds a reachability graph from your UniFi policies, port forwards, observed services, and matched CVEs to rank which fixes shrink exposure most:
+UniBlue audits your controller's wireless, WAN, VPN, and site-wide security controls alongside host findings:
+
+- **Wi-Fi security, PPSK & per-AP scoping:** Audits Open, WEP, WPA1/TKIP, OWE, WPA3, and Enterprise SSIDs, resolves multi-VLAN Private Pre-Shared Keys (PPSK) without ever storing passphrases, and maps per-AP broadcast scopes (AP groups and radio VAP tables) to catch cross-SSID Layer-2 leaks on shared VLANs while keeping offline or upgrading APs stable.
+- **Port forwards, custom DNAT & dual-WAN:** Evaluates both classic port forwards and UniFi custom DNAT/1:1 NAT rules across single- and dual-WAN gateways (WAN1/WAN2), checking CGNAT and tracking IP changes per WAN interface.
+- **Site settings & VPN hygiene:** Audits per-VLAN UPnP (graded by UPnP Secure Mode), community-based SNMPv1/v2c (without storing community strings), device SSH password auth, weak L2TP VPN ciphers, IDS/IPS network coverage, DHCP Guard trusted servers, and cross-VLAN mDNS bridging.
+- **Outage-safe polling:** During transient controller outages, keeps using the last good copy of policies, networks, switch ACLs, and device/client details for about 15 minutes after the last successful read (one extra poll interval in `watch`) so temporary API hiccups do not drop findings or trigger false alert storms.
+
+### 4. Blast radius & counterfactual action queue
+
+UniBlue builds a reachability graph from your UniFi policies, port forwards and custom DNAT rules, observed services, and matched CVEs to rank which fixes shrink exposure most:
 
 - **Three simulation modes:** **Proven** (confirmed zero-click takeovers and hardware control), **Realistic** (default; adds conditional control checks, potentially backported critical/KEV CVEs, SMBv1/unsigned SMB, and weak SSH auth/crypto), and **Worst-Case** (adds unversioned or platform-gated critical/KEV CVE assumptions, admin-port credential pivots, compromised-gear client pivots, unverified routes, and non-cascading same-VLAN L2 exposure).
 - **What-If fixes & asset value:** Toggle simulatable fixes in the dashboard or pass repeatable `?fix=<action-id>` params to the API to preview exposure cuts. Ranking weighs device value tiers (`network.assets`) and frequently targeted stacks, and flags fixes that would interrupt approved paths.
 
-### 4. Declarative checks & safe protocol probes
+### 5. Declarative checks & safe protocol probes
 
 Built-in checks live in `checks/generic/` and `checks/community/` and are compiled directly into the binary. You can add your own read-only YAML checks via `scan.checks_dir`:
 
@@ -130,9 +140,9 @@ scan:
   disable_ssh_auth_probe: true
 ```
 
-`uniblue check test` honors `scan.disable_ssh_auth_probe` and per-listener opt-outs from `overrides.probe_opt_outs` and `<state>.overrides.json`. It skips `scan.ssh_key_audit`. During full and targeted rescans, an explicitly configured key audit still runs on its selected targets. Those rescans share answers for one hour and keep the last answer during the five-minute cooldown after a failed refresh.
+`uniblue check test` honors `scan.disable_ssh_auth_probe` and per-listener opt-outs from `overrides.probe_opt_outs` and `<state>.overrides.json`. With an explicit `-config` that sets `unifi.url`, it also logs in to read active Honeypot IPs, refuses to probe them, and stops if the controller cannot be read. It skips `scan.ssh_key_audit`. During full and targeted rescans, an explicitly configured key audit still runs on its selected targets. Those rescans share answers for one hour and keep the last answer during the five-minute cooldown after a failed refresh.
 
-### 5. Offline security bug (CVE) & hardware vendor databases
+### 6. Offline security bug (CVE) & hardware vendor databases
 
 UniBlue matches your UniFi firmware and LAN services offline against the official NVD + CISA KEV vulnerability catalog and IEEE MAC vendor tables (~550 KB).
 
@@ -156,7 +166,7 @@ You can also sync or query the databases manually from the CLI:
 ./uniblue oui sync
 ```
 
-### 6. Optional local feeds (NVRs, smart-home bridges, flows & switch ACLs)
+### 7. Optional local feeds (NVRs, smart-home bridges, flows & switch ACLs)
 
 Everything works out of the box with just your UniFi console. For deeper visibility into things UniFi cannot see directly, `config.example.yaml` shows how to attach optional read-only local files:
 
@@ -232,10 +242,10 @@ All `/api/v1/*` endpoints return JSON (except the SSE stream) and share one erro
 | `GET /api/v1/findings` | Active findings (`?severity=high&host=<ip\|mac>&category=...`) |
 | `GET /api/v1/cves` | Exact and potential CVE rollups (`?host=<ip\|mac>&kev=true&severity=...`) |
 | `GET /api/v1/hosts` | Host inventory (`?vlan=<name>&state=exposed\|review\|ok\|unknown&role=...`) |
-| `GET /api/v1/hosts/{id}` | Single host or UniFi device detail by entity ID (`host:<mac>` / `dev:<mac>`), MAC, or IPv4/IPv6 (including gateway WAN IP) |
+| `GET /api/v1/hosts/{id}` | Single host or UniFi device detail by entity ID (`host:<mac>` / `dev:<mac>`), MAC, or IPv4/IPv6 (including primary gateway WAN IP) |
 | `GET /api/v1/hosts/{id}/blast` | Per-host blast simulation (`?mode=realistic\|proven\|worst`, repeatable `&fix=<action-id>`) with reached paths, L2 exposure, open What-If actions in `relevant_actions`, and matching override decisions in `suppressed_actions` when present |
-| `GET /api/v1/devices` | UniFi infrastructure device inventory (gateways, switches, APs), filterable by `?state=&role=` |
-| `GET /api/v1/devices/{id}` | Single UniFi device detail by entity ID (`dev:<mac>`), MAC, or LAN/WAN IP |
+| `GET /api/v1/devices` | UniFi infrastructure device inventory (gateways, switches, APs, controllers, NVRs), filterable by `?state=&role=` |
+| `GET /api/v1/devices/{id}` | Single UniFi device detail by entity ID (`dev:<mac>`), MAC, or LAN or primary WAN IP |
 | `GET /api/v1/isolation` | Effective VLAN/zone isolation matrix (`?verdict=violation&source=...&dest=...`) |
 | `GET /api/v1/blast` | Prioritized and suppressed actions, exposures, cloud egress, and UniFi gear scopes (`?lane=fix-now\|reduce-exposure\|verify&priority=P1..P5&host=<id\|mac\|ip>&include_simulation=true`) |
 | `GET /api/v1/overrides` | Effective overrides, ownership, drift status, and YAML export |
@@ -263,10 +273,10 @@ In `json` format, each POST sends `{"version": 1, "id", "timestamp", "site", "su
 | `diff.escalated_findings` | Existing finding whose effective severity increased |
 | `diff.new_cves` | Newly matched High/Critical exact CVE or CISA KEV promotion (includes `min_fixed_version`) |
 | `diff.new_trusted_clients` | Previously unseen device joining a trusted VLAN |
-| `diff.new_port_forwards` | Newly enabled WAN port-forwarding rule |
+| `diff.new_port_forwards` | Newly enabled WAN port-forwarding or custom DNAT/1:1 NAT rule |
 | `admin_activity` | UniFi console admin logins, account edits, and settings changes |
-| `policy_changed` | Firewall policy or WAN port-forward rule set changed |
-| `config_drift` | Controller security controls (SSH, UPnP, IPS, Honeypot, DoH, Teleport) or Wi-Fi security changed |
+| `policy_changed` | Firewall policy, zone, switch ACL, or WAN port-forward/DNAT rule set changed |
+| `config_drift` | Controller security controls (SSH, SNMP, UPnP, IDS/IPS, Honeypot, DoH, Teleport, Guest Access, global switch/multicast settings) or Wi-Fi security changed |
 | `honeypot_hit` | Internal LAN host probed UniFi's internal Honeypot |
 | `port_link_up`<br>`port_link_down`<br>`port_config_changed` | Link or port-config changes on ports zoned `external`, `external_uplink`, or `unused` (`port_link_down` on unused ports is `info`, so it only pushes if `min_severity` is `info`) |
 | `port_poe_tamper` | PoE device replaced by a non-PoE host on an `external` or `unused` port |
@@ -274,7 +284,7 @@ In `json` format, each POST sends `{"version": 1, "id", "timestamp", "site", "su
 | `wifi_evil_twin` | Unknown AP broadcasting one of your site's Wi-Fi SSIDs |
 | `client_medium_swap` | Trusted-VLAN device switched between wired and Wi-Fi with the same MAC |
 
-> **Kept on the dashboard only (not pushed to webhooks):** WAN IPS/IDS blocked scanner traffic (`ids_threat`), internal port link/PoE/config flaps, STP blocks, dormant device wakeups, untrusted-VLAN joins or medium swaps, low/info findings, and resolved items.
+> **Kept on the dashboard only (not pushed to webhooks):** WAN IPS/IDS blocked scanner traffic (`ids_threat`), WAN IP/status changes, internal port link/PoE/config flaps, STP blocks, dormant device wakeups, untrusted-VLAN joins or medium swaps, low/info findings, and resolved items.
 
 ### Why not run UniBlue inside your agent?
 
@@ -288,12 +298,12 @@ Keeping UniBlue separate from your AI agent container or process is strongly rec
 
 UniBlue automatically detects how to talk to your UniFi console:
 
-- **UniFi Network Integration API v1** (`X-API-Key`, recommended with 2FA): `/proxy/network/integration/v1/...`
-- **UniFi OS** (UDM Pro, UDM SE, Cloud Gateways, modern Cloud Keys): `/api/auth/login` + `/proxy/network/...`
+- **UniFi Network Integration API v1** (`X-API-Key`, recommended with 2FA): `/proxy/network/integration/v1/...` (with Integration Wi-Fi broadcast and device-detail fallbacks when the API key cannot read the legacy endpoints)
+- **UniFi OS** (UDM, UDR, UDW, UCG, UX/UX7, EFG, modern Cloud Keys): `/api/auth/login` + `/proxy/network/...`
 - **Classic Network Controller** (older Cloud Key / standalone Network App): `/api/login` + `/api/s/<site>/...`
 - **UniFi Site Manager API** (cloud bridge for consoles without local API keys, such as UDR7): set `unifi.url` to `https://api.ui.com/v1/connector/consoles/<console-id>` (find `<console-id>` via `GET https://api.ui.com/v1/hosts` with header `X-API-Key: <cloud-key>`, created at `https://unifi.ui.com/settings/api-keys`) and pass that key via `UNIBLUE_UNIFI_API_KEY`. TLS certificate verification is enforced automatically for public hosts; set `unifi.request_delay` (e.g., `750ms`) and a slower `-poll` interval (e.g., `-poll 60s`) to stay within Site Manager rate limits.
 
-Wired and wirelessly meshed UniFi APs are supported. Ubiquiti's separate **AmpliFi** consumer line (HD, Instant, Alien) is not supported, as it does not run the UniFi Network API.
+Standalone UXG and USG gateways are supported through the console or Network App that manages them. Wired and wirelessly meshed UniFi APs (including UX/UX7 adopted as APs), UNVR/ENVR appliances, and third-party gateway deployments (switches and APs without a UniFi gateway) are supported. Ubiquiti's separate **AmpliFi** consumer line (HD, Instant, Alien) is not supported, as it does not run the UniFi Network API.
 
 ## Contributing
 

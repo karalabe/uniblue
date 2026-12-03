@@ -361,7 +361,7 @@ type Diff struct {
 	// NewTrustedClients lists previously unseen devices that appeared on a trusted VLAN.
 	NewTrustedClients []unifi.Client `json:"new_trusted_clients,omitempty"`
 
-	// NewPortForwards lists newly enabled WAN port-forwarding rules.
+	// NewPortForwards lists newly enabled WAN port-forwarding and custom DNAT/1:1 NAT rules.
 	NewPortForwards []unifi.PortForward `json:"new_port_forwards,omitempty"`
 
 	// NewCVEs lists newly matched (or newly KEV-listed) exact-version CVEs.

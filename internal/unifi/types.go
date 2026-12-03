@@ -5,10 +5,11 @@
 // license that can be found in the LICENSE file.
 
 // Package unifi implements a minimal, read-only client for fetching topology,
-// active clients, UniFi infrastructure inventory, port-forwarding rules,
-// Zone-Based Firewall policies, switch ACLs, and security telemetry across
-// UniFi's Integration API v1, UniFi OS gateways (e.g., UDM Pro), and classic
-// Network controllers (e.g., older Cloud Key Gen2 deployments).
+// active clients, UniFi infrastructure inventory, port-forwarding and custom
+// DNAT/1:1 NAT rules, Zone-Based Firewall policies, switch ACLs, Wi-Fi/PPSK
+// configs, and site security telemetry across UniFi's Integration API v1,
+// UniFi OS consoles (e.g., UDM/UCG/UDR/UX/EFG), and classic Network
+// controllers (e.g., older Cloud Key Gen2 deployments).
 package unifi
 
 import (
@@ -41,7 +42,7 @@ type Snapshot struct {
 	// Clients holds all currently active hosts reported by the controller.
 	Clients []Client `json:"clients"`
 
-	// Devices holds UniFi infrastructure gear (gateways, switches, access points).
+	// Devices holds UniFi infrastructure gear (gateways, switches, access points, controllers, NVRs).
 	Devices []Device `json:"devices"`
 
 	// Networks holds the configured LANs and VLANs on the site.
@@ -65,8 +66,9 @@ type Snapshot struct {
 	// RogueAPs holds neighboring/foreign BSSIDs observed by UniFi APs.
 	RogueAPs []RogueAP `json:"rogue_aps,omitempty"`
 
-	// SecuritySettings summarizes gateway/site security controls (SSH, UPnP,
-	// IDS/IPS, Honeypot, DNS Shield, Teleport) without retaining credentials.
+	// SecuritySettings summarizes gateway, switch, and site security controls
+	// (SSH, SNMP, UPnP, IDS/IPS, Honeypot, DNS Shield, Teleport, Guest Access,
+	// and global switch/multicast settings) without retaining credentials.
 	SecuritySettings *SiteSecuritySettings `json:"security_settings,omitempty"`
 
 	// Health summarizes WAN status, active public IP, and live VPN sessions.
@@ -1017,10 +1019,11 @@ type WLANConfig struct {
 	// Enabled reports whether this SSID is currently active.
 	Enabled bool `json:"enabled"`
 
-	// Security is the authentication/encryption mode ("wpapsk", "open", "wep", "wpaeap").
+	// Security is the authentication/encryption mode ("wpapsk", "open", "owe", "owe_transition", "wep", "wpaeap").
 	Security string `json:"security"`
 
-	// WPAMode is the configured WPA protocol generation ("wpa2", "wpa3", "wpa1").
+	// WPAMode is the configured WPA protocol generation ("wpa2", "wpa3", "wpa1", "auto", or "owe");
+	// WPA3 transition is reported by WPA3Support and WPA3Transition.
 	WPAMode string `json:"wpa_mode"`
 
 	// WPA3Support reports whether WPA3 transition or WPA3-only mode is enabled.
@@ -1208,8 +1211,8 @@ type L3IsolationRule struct {
 	DestinationNetworkIDs []string `json:"destination_network_ids,omitempty"`
 }
 
-// SiteSecuritySettings summarizes non-secret controller, gateway and switch
-// security settings collected from /rest/setting.
+// SiteSecuritySettings summarizes non-secret controller, gateway, and switch
+// security settings collected from /rest/setting and /v2/api/site/{site}/global/config/network.
 type SiteSecuritySettings struct {
 	// GlobalNetworkOnly indicates that only v2 network settings were available on this poll.
 	GlobalNetworkOnly bool `json:"global_network_only,omitempty"`

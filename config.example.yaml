@@ -6,7 +6,8 @@
 
 # Minimal UniBlue configuration.
 # Everything except your UniFi URL and credentials is derived automatically
-# from UniFi's own networks, firewall zones, isolation flags, and policies.
+# from UniFi's own networks, firewall zones, switch ACLs, isolation flags,
+# port forwards, custom DNAT rules, and policies.
 #
 # You can even skip config.yaml altogether using environment variables:
 #   UNIBLUE_UNIFI_URL=https://192.168.1.1
@@ -39,7 +40,7 @@ unifi:
 # network:
 #   trusted_vlans: ["Default"]
 #   isolated_vlans: ["IoT", "Guest"]
-#   exclude_ips: []
+#   exclude_ips: []  # Active UniFi Honeypot IPs are excluded automatically
 #
 #   # Override asset value and record physical or virtual ownership by MAC or ID.
 #   assets:
