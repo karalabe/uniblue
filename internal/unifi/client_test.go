@@ -2812,3 +2812,332 @@ func TestIntegrationBroadcastAssignments(t *testing.T) {
 		})
 	}
 }
+
+// TestWANCollections exercises both snapshot collectors with the same gateway
+// and NAT inventory. Integration supplies additional uplink names and IDs.
+func TestWANCollections(t *testing.T) {
+	const api = "/proxy/network/api/s/default/"
+	const site = integrationV1Prefix + "/sites/site/"
+	rows := map[string]string{
+		"/api/auth/login":              "{}",
+		integrationV1Prefix + "/sites": `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`,
+		site + "clients":               `{"count":0,"totalCount":0,"data":[]}`, site + "devices": `{"count":0,"totalCount":0,"data":[]}`,
+		site + "networks":          `{"count":3,"totalCount":3,"data":[{"id":"office","name":"Office"},{"id":"iot","name":"IoT"},{"id":"extra","name":"Extra"}]}`,
+		site + "wans":              `{"data":[{"id":"w2","name":"Internet 2"},{"id":"w1","name":"Internet 1"}]}`,
+		api + "stat/sta":           `{"data":[]}`,
+		api + "stat/device":        `{"data":[{"type":"udm","wan1":{"ip":"100.64.1.1","ifname":"eth8","name":"eth8","up":true,"port_idx":9},"wan2":{"ip":"198.51.100.2","up":true,"port_idx":10}}]}`,
+		api + "stat/health":        `{"data":[{"subsystem":"wan","status":"ok","wan_ip":"100.64.1.1"}]}`,
+		api + "rest/setting":       `{"data":[{"key":"usg","upnp_enabled":true,"upnp_secure_mode":true,"upnp_wan_interface":"wan2"}]}`,
+		api + "rest/networkconf":   `{"data":[{"_id":"old","external_id":"office","name":"Office","ip_subnet":"192.0.2.1/24"},{"_id":"iot","name":"IoT","upnp_lan_enabled":true},{"_id":"old-wan","external_id":"w2","name":"Internet 2","purpose":"wan","wan_networkgroup":"WAN2"}]}`,
+		api + "rest/firewallgroup": `{"data":[{"_id":"ports","group_type":"port-group","group_members":["443"]}]}`,
+		api + "rest/portforward":   `{"data":[{"_id":"web","name":"Website","enabled":true}]}`,
+		"/proxy/network/v2/api/site/default/nat": `[
+			{"_id":"web","description":"Website","type":"DESTINATION","enabled":true,"in_interface":"wan2","out_interface":"lan","protocol":"tcp","translated_ip":"192.0.2.9","translated_port":8443,"source_filter":{"filter_type":"NETWORK_CONF","network_conf_id":"old"},"destination_filter":{"filter_type":"FIREWALL_GROUPS","port_group_id":"ports"}},
+			{"id":"host","type":"DNAT","enabled":true,"in_interface":"old-wan","ip_address":"192.0.2.4","protocol":"all"},
+			{"id":"skip","type":"SNAT","enabled":true}]`,
+	}
+	var failed atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == failed.Load() {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if body, ok := rows[r.URL.Path]; ok {
+			io.WriteString(w, body)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	for _, mode := range []string{"session", "integration"} {
+		t.Run(mode, func(t *testing.T) {
+			failed.Store("")
+			cfg := config.UniFiConfig{URL: srv.URL, Site: "default", Username: "reader", Password: "fixture"}
+			if mode == "integration" {
+				cfg.APIKey = "fixture"
+			}
+			c, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := c.FetchSnapshot(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !s.Visibility.NATRulesAvailable || len(s.NATRules) != 3 {
+				t.Fatalf("NAT inventory: %+v, %+v", s.NATRules, s.Visibility)
+			}
+			fs := s.AllWANForwards()
+			if len(fs) != 3 || fs[0].ID != "web" || fs[1].ID != "dnat:web" || fs[1].Name != "Website" || fs[1].OutInterface != "lan" || fs[1].FwdPort != "8443" || fs[1].DstPort != "443" || fs[1].Src != "192.0.2.0/24" || !fs[1].ExposesEndpoint(8443, "tcp") || fs[1].ExposesEndpoint(8443, "udp") || s.UniquePortForwardName("Website") {
+				t.Fatalf("joined forwards: %+v", fs)
+			}
+			if f := fs[2]; !strings.EqualFold(f.Interface, "wan2") || f.Kind != "dnat" || f.Name != "host" || f.Src != "any" || !f.AllPorts || f.DstPort != "1-65535" || f.FwdPort != "1-65535" || !f.ExposesEndpoint(65535, "udp") || !f.ExposesEndpoint(1, "tcp") || f.ExposesPort(65536) {
+				t.Fatalf("all ports: %+v", f)
+			}
+			if s.Health == nil || s.Health.WANIP != "100.64.1.1" || s.Health.WANStatus != "ok" || len(s.Health.WANInterfaces) != 2 {
+				t.Fatalf("health: %+v", s.Health)
+			}
+			w := s.Health.WANInterfaces[0]
+			if w.Name != "wan" || w.IfName != "eth8" || w.PortIdx != 9 || !w.Up || w.IP != s.Health.WANIP {
+				t.Fatal(w)
+			}
+			if mode == "integration" && (w.NetworkID != "w1" || w.DisplayName != "Internet 1" || s.Health.WANInterfaces[1].NetworkID != "w2") {
+				t.Fatal(s.Health.WANInterfaces)
+			}
+			if s.SecuritySettings == nil || s.SecuritySettings.UPnPWANInterface != "wan2" || !s.SecuritySettings.UPnPSecureMode {
+				t.Fatal(s.SecuritySettings)
+			}
+			for _, n := range s.Networks {
+				switch n.Name {
+				case "Office":
+					if n.UPnPLanEnabled == nil || s.UPnPAppliesToNetwork(n) {
+						t.Fatal(n)
+					}
+				case "IoT":
+					if n.UPnPLanEnabled == nil || !s.UPnPAppliesToNetwork(n) {
+						t.Fatal(n)
+					}
+				case "Extra":
+					if n.UPnPLanEnabled != nil || !s.UPnPAppliesToNetwork(n) {
+						t.Fatal(n)
+					}
+				}
+			}
+			for _, dependency := range []string{"rest/firewallgroup", "rest/networkconf"} {
+				if mode == "session" && dependency == "rest/networkconf" {
+					continue
+				}
+				failed.Store(api + dependency)
+				next, err := c.FetchSnapshot(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if next.Visibility.NATRulesAvailable || next.NATRules != nil {
+					t.Fatal(next.NATRules, next.Visibility)
+				}
+				next.PreserveUnavailableNAT(s, s.CollectedAt, next.CollectedAt)
+				if !next.Visibility.NATRulesAvailable || !reflect.DeepEqual(next.AllWANForwards(), fs) {
+					t.Fatalf("%s changed a cached rule: %+v", dependency, next.AllWANForwards())
+				}
+			}
+		})
+	}
+}
+
+// TestNATAvailability distinguishes an unsupported endpoint from every form of lost visibility.
+func TestNATAvailability(t *testing.T) {
+	for _, status := range []int{200, 404, 405, 501, 401, 403, 429, 500, 502, 503, 0} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if status == 0 {
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(status)
+				if status == 200 {
+					io.WriteString(w, "[]")
+				}
+			}))
+			defer srv.Close()
+			c, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.rateLimitBase, c.rateLimitMax = time.Millisecond, time.Millisecond
+			ctx := t.Context()
+			if status == 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 20*time.Millisecond)
+				defer cancel()
+			}
+			rows, err := fetchNATRules(ctx, c, "/v2/api/site/default/nat")
+			s := &Snapshot{Visibility: new(SiteVisibility)}
+			s.applyNAT(feed[rawNATRule]{rows, err}, groupIndex{}, nil, nil, nil, nil)
+			want := status == 200 || status == 404 || status == 405 || status == 501
+			missing := slices.ContainsFunc(s.Visibility.MissingFeeds, func(m string) bool { return strings.HasPrefix(m, "nat-rules (") })
+			if s.Visibility.NATRulesAvailable != want || missing == want || want && (s.NATRules == nil || len(s.NATRules) != 0) {
+				t.Fatalf("rules=%v visibility=%+v err=%v", s.NATRules, s.Visibility, err)
+			}
+		})
+	}
+}
+
+// TestDNATFilters checks how unresolved selectors propagate through the normalized rule.
+func TestDNATFilters(t *testing.T) {
+	groups := indexGroups([]firewallGroup{{ID: "a", Type: "address-group", Members: []string{"198.51.100.8"}}, {ID: "p", Type: "port-group", Members: []string{"80", "443"}}, {ID: "blank", Type: "port-group", Members: []string{""}}})
+	for _, tc := range []struct {
+		label                       string
+		src, dst                    rawNATFilter
+		target                      string
+		wantSrc, wantDst, wantPort  string
+		srcUnknown, dstUnknown, all bool
+	}{
+		{label: "inline", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "198.51.100.0/24"}, dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "203.0.113.1", Port: "80"}, wantSrc: "198.51.100.0/24", wantDst: "203.0.113.1", wantPort: "80"},
+		{label: "empty source", src: rawNATFilter{Type: "ADDRESS_AND_PORT"}, wantSrc: "any", all: true},
+		{label: "remote port", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "198.51.100.8", Port: "1024-2048"}, wantSrc: "198.51.100.8", all: true},
+		{label: "groups", src: rawNATFilter{Type: "FIREWALL_GROUPS", AddressGroup: "a"}, dst: rawNATFilter{Type: "FIREWALL_GROUPS", GroupIDs: []string{"p", "a"}}, wantSrc: "198.51.100.8", wantDst: "198.51.100.8", wantPort: "443,80"},
+		{label: "empty port group member", dst: rawNATFilter{Type: "FIREWALL_GROUPS", PortGroup: "blank"}, dstUnknown: true},
+		{label: "missing port group", dst: rawNATFilter{Type: "FIREWALL_GROUPS", PortGroup: "missing"}, dstUnknown: true},
+		{label: "wrong group type", dst: rawNATFilter{Type: "FIREWALL_GROUPS", AddressGroup: "p"}, dstUnknown: true},
+		{label: "partial group", src: rawNATFilter{Type: "FIREWALL_GROUPS", GroupIDs: []string{"a", "missing"}}, srcUnknown: true, all: true},
+		{label: "inverted address", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "203.0.113.4", InvertAddress: true}, dst: rawNATFilter{Type: "ADDRESS_AND_PORT", InvertAddress: true}, srcUnknown: true, dstUnknown: true, all: true},
+		{label: "inverted port", dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "53", InvertPort: true}, dstUnknown: true},
+		{label: "invalid selectors", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "invalid"}, dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "65536"}, srcUnknown: true, dstUnknown: true},
+		{label: "unknown type", src: rawNATFilter{Type: "FUTURE"}, dst: rawNATFilter{Type: "FUTURE"}, srcUnknown: true, dstUnknown: true},
+		{label: "missing network", src: rawNATFilter{Type: "NETWORK_CONF", NetworkID: "missing"}, srcUnknown: true, all: true},
+		{label: "invalid translation", target: "invalid", dstUnknown: true, all: true},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			ip := tc.target
+			if ip == "" {
+				ip = "192.0.2.7"
+			}
+			r := rawNATRule{ID: "test", Type: "DNAT", Enabled: true, IPAddress: ip, Source: tc.src, Destination: tc.dst}
+			s := &Snapshot{Visibility: new(SiteVisibility)}
+			s.applyNAT(feed[rawNATRule]{items: []rawNATRule{r}}, groups, nil, nil, nil, nil)
+			f := s.AllWANForwards()[0]
+			if f.SrcPort != string(tc.src.Port) || f.SourceUnknown != tc.srcUnknown || f.TargetUnknown != tc.dstUnknown || f.AllPorts != tc.all || tc.wantSrc != "" && f.Src != tc.wantSrc || f.DestinationIP != tc.wantDst || tc.wantPort != "" && (f.DstPort != tc.wantPort || f.FwdPort != tc.wantPort) {
+				t.Fatal(f)
+			}
+		})
+	}
+	s := &Snapshot{Networks: []Network{{ID: "outside", ZoneName: "External"}, {ID: "uplink", Purpose: "wan-backup"}, {ID: "inside", ZoneName: "Internal"}}}
+	for _, iface := range []string{"", "both", "all", "wan", "wan2", "outside", "uplink", "inside", "unknown"} {
+		for _, kind := range []string{"DNAT", "DESTINATION", "SNAT", "MASQUERADE"} {
+			f := PortForward{ID: "r", Enabled: true, Interface: iface}
+			s.NATRules = []NATRule{{PortForward: f, Type: kind}, {PortForward: f, Type: kind, Exclude: true}, {Type: kind}}
+			want := (kind == "DNAT" || kind == "DESTINATION") && iface != "inside"
+			fs := s.AllWANForwards()
+			if len(fs) == 1 && fs[0].TargetUnknown != (iface == "unknown") {
+				t.Fatal(fs)
+			}
+			if got := len(fs); got != 0 && !want || got != 1 && want {
+				t.Errorf("%s on %q: %d forwards", kind, iface, got)
+			}
+		}
+	}
+}
+
+// TestForwardWANSelection covers both concrete listeners and all-uplink forwards.
+func TestForwardWANSelection(t *testing.T) {
+	s := &Snapshot{Health: &SystemHealth{WANIP: "10.0.0.1", WANInterfaces: []WANInterface{
+		{Name: "wan", DisplayName: "Primary", NetworkID: "p", IP: "100.64.0.1", Up: true},
+		{Name: "wan2", DisplayName: "Backup", NetworkID: "b", IP: "198.51.100.2", Up: true},
+	}}}
+	for _, tc := range []struct {
+		iface, ip string
+		want      bool
+	}{
+		{"wan", "", true}, {"Primary", "any", true}, {"p", "", true}, {"wan2", "", false}, {"Backup", "", false}, {"b", "", false},
+		{"both", "", false}, {"all", "", false}, {"", "", false}, {"unknown", "", false}, {"wan", "203.0.113.8", false},
+		{"wan2", "::1", true}, {"wan2", "169.254.1.1", true}, {"", "fd00::1", true},
+	} {
+		if got := s.IsForwardBehindCGNAT(PortForward{Interface: tc.iface, DestinationIP: tc.ip}); got != tc.want {
+			t.Errorf("%q %q: got %v", tc.iface, tc.ip, got)
+		}
+	}
+
+	s.Health.WANInterfaces[1].Up = false
+	if !s.IsForwardBehindCGNAT(PortForward{}) {
+		t.Fatal("down backup counted as active")
+	}
+	s.Health.WANInterfaces = nil
+	if !s.IsForwardBehindCGNAT(PortForward{}) {
+		t.Fatal("lost health fallback")
+	}
+	s.Health.WANIP = ""
+	if s.IsForwardBehindCGNAT(PortForward{}) {
+		t.Fatal("empty inventory classified")
+	}
+}
+
+// TestNATDependencies verifies that a partial inventory cannot replace a complete rule table.
+func TestNATDependencies(t *testing.T) {
+	failure := errors.New("unavailable")
+	networks := []Network{{ID: "lan", Subnet: "192.0.2.0/24", IPv6Subnet: "2001:db8::/64"}, {ID: "wan-id", ZoneName: "External"}}
+	legacy := []rawNetwork{{ID: "external-id", Purpose: "wan", WANNetworkGroup: "WAN2"}, {ID: "old-inside", Purpose: "corporate"}}
+	netFilter := rawNATFilter{Type: "NETWORK_CONF", NetworkID: "absent"}
+	groupFilter := rawNATFilter{Type: "FIREWALL_GROUPS", GroupIDs: []string{"z", "a"}}
+	for _, tc := range []struct {
+		label, iface     string
+		src, dst         rawNATFilter
+		netErr, groupErr error
+		missing          string
+	}{
+		{label: "unknown interface", iface: "new-uplink", netErr: failure, missing: "network-enrichment"},
+		{label: "known LAN", iface: "lan", netErr: failure},
+		{label: "known WAN", iface: "wan-id", netErr: failure},
+		{label: "network source", src: netFilter, netErr: failure, missing: "network-enrichment"},
+		{label: "network destination", dst: netFilter, netErr: failure, missing: "network-enrichment"},
+		{label: "group source", src: groupFilter, groupErr: failure, missing: "firewall-groups"},
+		{label: "group destination", dst: groupFilter, groupErr: failure, missing: "firewall-groups"},
+		{label: "independent filter", src: rawNATFilter{Type: "NETWORK_CONF", NetworkID: "lan"}, netErr: failure, groupErr: failure},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			s := &Snapshot{Visibility: new(SiteVisibility), Networks: networks}
+			independent := rawNATRule{ID: "first", Type: "DNAT", Enabled: true, IPAddress: "192.0.2.7"}
+			r := rawNATRule{ID: "second", Type: "DESTINATION", Enabled: true, InInterface: tc.iface, IPAddress: "192.0.2.8", Source: tc.src, Destination: tc.dst}
+			for _, active := range []bool{true, false} {
+				r.Enabled = active
+				excluded := r
+				excluded.Enabled, excluded.Exclude = true, true
+				outbound := r
+				outbound.Enabled, outbound.Type = true, "SNAT"
+				s.Visibility = new(SiteVisibility)
+				s.applyNAT(feed[rawNATRule]{items: []rawNATRule{independent, r, excluded, outbound}}, groupIndex{}, nil, nil, tc.netErr, tc.groupErr)
+				missing := tc.missing != "" && active
+				if s.Visibility.NATRulesAvailable == missing || (s.NATRules == nil) != missing {
+					t.Fatalf("rules=%+v visibility=%+v", s.NATRules, s.Visibility)
+				}
+				if missing && !strings.Contains(strings.Join(s.Visibility.MissingFeeds, ","), tc.missing) {
+					t.Fatal(s.Visibility.MissingFeeds)
+				}
+			}
+		})
+	}
+	s := &Snapshot{Visibility: new(SiteVisibility), Networks: networks}
+	r := rawNATRule{Type: "DNAT", Enabled: true, IPAddress: "192.0.2.7", IPVersion: " IPV4 ", Source: rawNATFilter{Type: "NETWORK_CONF", NetworkID: "lan"}, Destination: rawNATFilter{Type: "NETWORK_CONF", NetworkID: "external-id"}}
+	for _, id := range []string{"external-id", "wan-id"} {
+		r.Destination.NetworkID = id
+		s.applyNAT(feed[rawNATRule]{items: []rawNATRule{r}}, groupIndex{}, nil, legacy, nil, nil)
+		f := s.AllWANForwards()[0]
+		if f.ID != "" || f.Kind != "dnat" || f.Src != "192.0.2.0/24" || f.SrcRef != "net:lan" || f.TargetUnknown || f.IPVersion != "ipv4" || id == "external-id" && f.Interface != "wan2" {
+			t.Fatal(f)
+		}
+	}
+	r.Source = groupFilter
+	r.InInterface = "new-uplink"
+	s.applyNAT(feed[rawNATRule]{items: []rawNATRule{r}}, groupIndex{}, nil, legacy, nil, nil)
+	if f := s.AllWANForwards()[0]; !f.TargetUnknown || f.SrcRef != "group:a,z" {
+		t.Fatal(f)
+	}
+	// A cached binding keeps its original scope even if a later inventory
+	// contains a LAN using the same name.
+	next := &Snapshot{Visibility: new(SiteVisibility), Networks: []Network{{ID: "new-uplink"}}}
+	next.PreserveUnavailableNAT(s, time.Now(), time.Now())
+	if !reflect.DeepEqual(next.AllWANForwards(), s.AllWANForwards()) {
+		t.Fatal(next.NATRules)
+	}
+	r.InInterface = "OLD-Inside"
+	s.applyNAT(feed[rawNATRule]{items: []rawNATRule{r}}, groupIndex{}, nil, legacy, nil, nil)
+	if len(s.AllWANForwards()) != 0 {
+		t.Fatal("legacy-only LAN binding treated as a WAN forward")
+	}
+}
+
+// TestRedundantGatewayWANSlots exercises a backup gateway and a renamed connection.
+func TestRedundantGatewayWANSlots(t *testing.T) {
+	configs := []rawNetwork{{ID: "old", Name: "Internet 2", Purpose: "wan"}, {ID: "backup", Name: "Backup", Purpose: "wan", WANNetworkGroup: "WAN2"}}
+	devices := []rawDevice{{WAN1: &rawWANPort{}, WAN2: &rawWANPort{IP: "192.0.2.3"}}, {WAN2: &rawWANPort{Up: true, IP: "192.0.2.2"}}}
+	for range 2 {
+		s := new(Snapshot)
+		s.applyWANInterfaces(devices, configs, nil)
+		if len(s.Health.WANInterfaces) != 2 || s.Health.WANIP != "192.0.2.2" {
+			t.Fatal(s.Health)
+		}
+		if w := s.Health.WANInterfaces[1]; !w.Up || w.IP != s.Health.WANIP || w.NetworkID != "backup" {
+			t.Fatal(w)
+		}
+		slices.Reverse(devices)
+	}
+}

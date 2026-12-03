@@ -153,8 +153,8 @@ func (f *Fingerprinter) Identify(snap *unifi.Snapshot, profiles []probe.HostProf
 	// belongs to the address actually probed and the port that supplied the signal.
 	forwards := make(map[string][]unifi.PortForward)
 	if snap != nil {
-		for _, pf := range snap.PortForwards {
-			if pf.Enabled && pf.FwdIP != "" {
+		for _, pf := range snap.AllWANForwards() {
+			if pf.Enabled && !pf.TargetUnknown && pf.FwdIP != "" {
 				forwards[pf.FwdIP] = append(forwards[pf.FwdIP], pf)
 			}
 		}

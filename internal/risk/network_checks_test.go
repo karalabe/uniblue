@@ -271,3 +271,29 @@ func TestExtendedNetworkChecksPositiveAndCounterexamples(t *testing.T) {
 		t.Fatalf("expected 0 findings and 0 notes on clean counterexample snapshot, got findings=%+v notes=%+v", cleanFindings, cleanNotes)
 	}
 }
+
+// TestCGNATForwardScope reports only the upstream addresses carrying enabled translations.
+func TestCGNATForwardScope(t *testing.T) {
+	s := &unifi.Snapshot{Health: &unifi.SystemHealth{WANInterfaces: []unifi.WANInterface{
+		{Name: "wan", DisplayName: "Fiber", IP: "100.64.1.1", Up: true}, {Name: "wan2", DisplayName: "Cable", IP: "203.0.113.3", Up: true},
+	}}, PortForwards: []unifi.PortForward{{Interface: "wan"}}}
+	for _, tc := range []struct {
+		iface string
+		want  bool
+	}{{"wan2", false}, {"both", true}, {"wan", true}} {
+		s.NATRules = []unifi.NATRule{{Type: "DNAT", PortForward: unifi.PortForward{Enabled: true, Interface: tc.iface}}}
+		_, notes := AnalyzeExtendedNetworkChecks(s, config.NetworkConfig{})
+		found := false
+		for _, n := range notes {
+			if strings.Contains(n.Title, "CGNAT") {
+				found = true
+				if !strings.Contains(n.Title, "Fiber") || !strings.Contains(n.Title, "100.64.1.1") || strings.Contains(n.Title, "Cable") {
+					t.Fatal(n)
+				}
+			}
+		}
+		if found != tc.want {
+			t.Fatalf("%s: %+v", tc.iface, notes)
+		}
+	}
+}

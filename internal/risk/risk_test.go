@@ -1313,7 +1313,7 @@ func TestWANServiceActionIdentity(t *testing.T) {
 
 // TestPrivateRecursiveDNS keeps LAN recursion in inventory until a forward publishes it.
 func TestPrivateRecursiveDNS(t *testing.T) {
-	oracle := NewOracle(&unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}, config.NetworkConfig{})
+	oracle := NewOracle(&unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}, config.NetworkConfig{})
 	f := checks.Finding{CheckID: "UB-0010", BaseSeverity: checks.SeverityLow, ClaimKind: checks.ClaimConfirmedPermission, Client: unifi.Client{NetworkID: "lan"}, Port: 53, Transport: "udp", ObservedIPs: []string{"10.0.0.3", "fd00::3"}}
 	if got := scoreFinding(f, nil, oracle); got.EffectiveSeverity != checks.SeverityInfo || !got.IsInventoryOnly() {
 		t.Fatal(got)
@@ -1361,7 +1361,7 @@ func TestResolverWANPaths(t *testing.T) {
 		{"unknown forwards", func(s *unifi.Snapshot) { s.Visibility.PortForwardsAvailable = false }, checks.SeverityLow},
 		{"unknown firewall", func(s *unifi.Snapshot) { s.Visibility.GatewayPoliciesAvailable = false }, checks.SeverityLow},
 	} {
-		s := &unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Clients: []unifi.Client{cl}, Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
+		s := &unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Clients: []unifi.Client{cl}, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
 		tc.modify(s)
 		r := Evaluate(s, []checks.Finding{f}, config.NetworkConfig{})
 		i := slices.IndexFunc(r.Findings, func(g checks.Finding) bool { return g.CheckID == f.CheckID })
@@ -1439,5 +1439,125 @@ func TestBuildStatePreservesOverrideEvidence(t *testing.T) {
 	delete(next.RiskOverrideBaselines, "bundle")
 	if original := prev.RiskOverrideBaselines["bundle"]; original.CVEIDs[0] != "CVE-A" || original.MemberIDs[0] != "member" || !*original.MTLSEnforced {
 		t.Fatalf("building a new state mutated previous evidence: %+v", original)
+	}
+}
+
+// TestDNATExposure follows an all-port translation through classification,
+// listener decisions and the persisted forward baseline.
+func TestDNATExposure(t *testing.T) {
+	cl := unifi.Client{ID: "archive", IP: "192.0.2.9", NetworkID: "lan"}
+	r := unifi.NATRule{Type: "DNAT", PortForward: unifi.PortForward{
+		ID: "one", Name: "WireGuard", Enabled: true, AllPorts: true, Proto: "all", DstPort: "1-65535", FwdIP: cl.IP, FwdPort: "1-65535",
+	}}
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true},
+		Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Clients: []unifi.Client{cl}, NATRules: []unifi.NATRule{r}}
+	for _, tc := range []struct {
+		source   string
+		unknown  bool
+		severity checks.Severity
+	}{
+		{"any", false, checks.SeverityCritical}, {"203.0.113.8", false, checks.SeverityHigh}, {"unresolved", true, checks.SeverityCritical},
+	} {
+		s.NATRules[0].Src, s.NATRules[0].SourceUnknown = tc.source, tc.unknown
+		rep := Evaluate(s, nil, config.NetworkConfig{})
+		if len(rep.WANSurface) != 1 || rep.WANSurface[0].Class != "one-to-one-nat" || rep.WANSurface[0].Severity != tc.severity {
+			t.Fatal(rep.WANSurface)
+		}
+		if !slices.ContainsFunc(rep.Findings, func(f checks.Finding) bool {
+			return f.CheckID == "UB-UNIFI-PORTFWD" && f.Property == "portfwd:dnat:one" && f.EffectiveSeverity == tc.severity && strings.Contains(f.Title, "1:1 NAT") && strings.Contains(f.Evidence, "1:1 NAT")
+		}) {
+			t.Fatal(rep.Findings)
+		}
+		o := NewOracle(s, config.NetworkConfig{})
+		for _, p := range []string{"tcp", "udp"} {
+			want := "allow"
+			if tc.unknown {
+				want = "unknown"
+			}
+			if got := o.ListenerWAN(cl, cl.IP, p, 54321); got != want {
+				t.Errorf("%s %s: %s", tc.source, p, got)
+			}
+		}
+	}
+	s.NATRules[0] = r
+	st := BuildState(s, Report{}, config.NetworkConfig{})
+	for _, edit := range []func(*unifi.PortForward){
+		func(f *unifi.PortForward) { f.Src = "198.51.100.4" }, func(f *unifi.PortForward) { f.Interface = "wan2" },
+		func(f *unifi.PortForward) { f.DestinationIP = "203.0.113.4" }, func(f *unifi.PortForward) { f.IPVersion = "both" },
+	} {
+		s.NATRules[0] = r
+		edit(&s.NATRules[0].PortForward)
+		if d := ComputeDiff(st, s, Report{}, config.NetworkConfig{}); len(d.NewPortForwards) != 1 || d.NewPortForwards[0].ID != "dnat:one" {
+			t.Fatal(d)
+		}
+	}
+	s.NATRules = nil
+	s.PortForwards = []unifi.PortForward{r.PortForward}
+	if d := ComputeDiff(st, s, Report{}, config.NetworkConfig{}); len(d.NewPortForwards) != 1 {
+		t.Fatal("classic forward collided with custom NAT")
+	}
+}
+
+// TestListenerWANScope distinguishes unknown custom NAT and dynamic leases from a verified deny.
+func TestListenerWANScope(t *testing.T) {
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true},
+		Networks:         []unifi.Network{{ID: "off", Name: "Off", ZoneName: "Internal", UPnPLanEnabled: new(false)}, {ID: "on", Name: "On", ZoneName: "Internal", UPnPLanEnabled: new(true)}},
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true, UPnPSecureMode: true}}
+	cl := unifi.Client{IP: "192.0.2.9"}
+	state := func(net, want string) {
+		t.Helper()
+		cl.NetworkID = net
+		o := NewOracle(s, config.NetworkConfig{})
+		if got := o.ListenerWAN(cl, cl.IP, "tcp", 22); got != want {
+			t.Fatalf("%s: %s, want %s", net, got, want)
+		}
+	}
+	state("off", "deny")
+	state("on", "unknown")
+	state("missing", "unknown")
+	s.SecuritySettings.UPnPSecureMode = false
+	state("off", "unknown")
+	state("on", "unknown")
+	s.Networks[1].UPnPLanEnabled = new(false)
+	state("off", "deny")
+	state("on", "deny")
+	if s.UPnPAppliesToNetwork(unifi.Network{}) {
+		t.Fatal("all LANs disabled")
+	}
+	s.SecuritySettings.UPnPEnabled = false
+	state("on", "deny")
+	s.Visibility.NATRulesAvailable = false
+	state("off", "unknown")
+	s.Visibility.NATRulesAvailable = true
+	s.NATRules = []unifi.NATRule{{Type: "DNAT", PortForward: unifi.PortForward{Enabled: true, TargetUnknown: true}}}
+	state("off", "unknown")
+	cl.IP = "192.0.2.10"
+	state("off", "unknown")
+	s.NATRules[0].FwdIP = "::ffff:192.0.2.9"
+	state("off", "deny")
+	cl.IP = "192.0.2.9"
+	state("off", "unknown")
+	s.NATRules[0].Exclude = true
+	state("off", "deny")
+}
+
+// TestPortForwardSourceIdentity keeps object membership changes out of new-forward alerts.
+func TestPortForwardSourceIdentity(t *testing.T) {
+	for _, tc := range []struct{ ref, before, after string }{
+		{"group:office", "192.0.2.1,192.0.2.2", "unresolved"},
+		{"net:office", "2001:db8:1::/64", "2001:db8:2::/64"},
+	} {
+		f := unifi.PortForward{Enabled: true, Interface: "WAN2", Src: tc.before, SrcRef: tc.ref}
+		snap := &unifi.Snapshot{PortForwards: []unifi.PortForward{f}}
+		before := BuildState(snap, Report{}, config.NetworkConfig{})
+		f.Src, f.Interface = tc.after, "wan2"
+		snap.PortForwards[0] = f
+		if d := ComputeDiff(before, snap, Report{}, config.NetworkConfig{}); len(d.NewPortForwards) != 0 {
+			t.Fatal(d.NewPortForwards)
+		}
+		snap.PortForwards[0].SrcRef += "-other"
+		if d := ComputeDiff(before, snap, Report{}, config.NetworkConfig{}); len(d.NewPortForwards) != 1 {
+			t.Fatal("configured source change missed")
+		}
 	}
 }

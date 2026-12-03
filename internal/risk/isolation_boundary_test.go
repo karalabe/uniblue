@@ -1620,7 +1620,7 @@ func TestOracleInternet(t *testing.T) {
 		Networks:         s.Networks,
 		Devices:          s.Devices,
 		FirewallPolicies: []unifi.FirewallPolicy{dualAllow, unscopedAllow, blockWan1, partialAllow},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	mo := NewOracle(multiWAN, config.NetworkConfig{})
 	if got := mo.Internet(dst, "tcp", 9443, "ipv4"); len(got) != 2 {
@@ -1646,7 +1646,7 @@ func TestOracleInternet(t *testing.T) {
 		},
 		Devices:          s.Devices,
 		FirewallPolicies: []unifi.FirewallPolicy{blockDNS, allowExt},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	eo := NewOracle(extSnap, config.NetworkConfig{})
 	if got := eo.AnyPort(Position{NetworkID: "lan", IP: dst.IP}, unifi.Client{IP: "8.8.8.8", NetworkID: "wan1"}, "ipv4"); got.Effective != "deny" {
@@ -1710,7 +1710,7 @@ func TestOracleInternet(t *testing.T) {
 			{ID: "ll-pf", Enabled: true, FwdIP: "169.254.7.12", FwdPort: "443", DstPort: "443", Proto: "tcp"},
 		},
 		FirewallPolicies: []unifi.FirewallPolicy{loopbackAllow, remoteAllow, zoneRule(5, "External", "Hotspot", "BLOCK", "all")},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	wo := NewOracle(wanEdgeSnap, config.NetworkConfig{})
 	if got := wo.Internet(unifi.Client{NetworkID: "hot", IP: "169.254.7.12"}, "tcp", 443, "ipv4"); len(got) != 0 {
@@ -1756,7 +1756,7 @@ func TestOracleInternet(t *testing.T) {
 	missingSnap := &unifi.Snapshot{
 		Networks:   []unifi.Network{{ID: "lan", Name: "Office", ZoneName: "Internal"}},
 		Devices:    s.Devices,
-		Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: false, PortForwardsAvailable: false},
+		Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: false, NATRulesAvailable: true, PortForwardsAvailable: false},
 	}
 	missCells := NewOracle(missingSnap, config.NetworkConfig{}).Internet(dst, "tcp", 443, "ipv4")
 	if len(missCells) < 2 || missCells[0].Verdict != IsolationUnknown || missCells[1].Verdict != IsolationUnknown {
@@ -1767,7 +1767,7 @@ func TestOracleInternet(t *testing.T) {
 		Networks:         []unifi.Network{{ID: "lan", Name: "Office", ZoneName: "Internal"}},
 		Devices:          s.Devices,
 		FirewallPolicies: []unifi.FirewallPolicy{allow},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	if got := NewOracle(noWANSnap, config.NetworkConfig{}).Internet(dst, "tcp", 8443, "ipv4"); len(got) != 1 || got[0].Verdict != IsolationUnknown {
 		t.Fatalf("WAN-scoped rule without WAN inventory must resolve unknown, got %+v", got)

@@ -513,7 +513,7 @@ func startSessionPolicies(ctx context.Context, c *Controller, base, legacy strin
 }
 
 // apply resolves policies only after the matching site inventories have been assembled.
-func (feeds sessionPolicyFeeds) apply(s *Snapshot, raw []rawNetwork, devices aliases, guest guestRestrictions) groupIndex {
+func (feeds sessionPolicyFeeds) apply(s *Snapshot, raw []rawNetwork, devices aliases, guest guestRestrictions) (groupIndex, error) {
 	zr, pr, ar, gr := <-feeds.zones, <-feeds.policies, <-feeds.acls, <-feeds.groups
 	nets := networkAliases(s.Networks, raw)
 	groups := indexGroups(gr.items)
@@ -549,6 +549,9 @@ func (feeds sessionPolicyFeeds) apply(s *Snapshot, raw []rawNetwork, devices ali
 			id = ""
 		}
 		s.Networks[i].ZoneID, s.Networks[i].ZoneName = id, zones[id].Name
+		if !s.Networks[i].IsLAN() {
+			s.Networks[i].UPnPLanEnabled = nil
+		}
 	}
 	for _, row := range pr.items {
 		var w v2Policy
@@ -589,7 +592,7 @@ func (feeds sessionPolicyFeeds) apply(s *Snapshot, raw []rawNetwork, devices ali
 			recordMissingFeed(s, fmt.Sprintf("%s (%s)", f.name, shortFetchErr(f.err)))
 		}
 	}
-	return groups
+	return groups, gr.err
 }
 
 // normalizeNetworkRefs prevents unresolved ID filters from becoming definitive mismatches.

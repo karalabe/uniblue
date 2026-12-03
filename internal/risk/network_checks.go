@@ -36,15 +36,20 @@ func AnalyzeExtendedNetworkChecks(
 
 	// 1. Upstream NAT / CGNAT WAN reachability disclaimer (never overstate
 	// public internet reachability behind RFC1918 / RFC6598 CGNAT WAN IPs).
-	if snap.Health != nil && snap.Health.WANIP != "" {
-		if addr, err := netip.ParseAddr(strings.TrimSpace(snap.Health.WANIP)); err == nil {
-			if isPrivateOrCGNAT(addr) && len(snap.PortForwards) > 0 {
-				notes = append(notes, PostureNote{
-					Severity: checks.SeverityInfo,
-					Title:    fmt.Sprintf("Gateway WAN IP (%s) is behind upstream NAT / CGNAT", snap.Health.WANIP),
-					Detail:   "Local port forwards establish configured gateway translations, not guaranteed direct public internet reachability. Verify upstream ISP/router NAT or use an independent external vantage before concluding internet exposure.",
-				})
+	seenWAN := make(map[string]bool)
+	for _, f := range snap.AllWANForwards() {
+		if !f.Enabled {
+			continue
+		}
+		for _, w := range snap.ForwardWANInterfaces(f) {
+			label := strings.TrimSpace(firstNonEmptyStr(w.DisplayName, w.Name) + " " + w.IP)
+			if seenWAN[label] || !w.IsBehindCGNAT() {
+				continue
 			}
+			seenWAN[label] = true
+			notes = append(notes, PostureNote{Severity: checks.SeverityInfo,
+				Title:  fmt.Sprintf("Gateway WAN (%s) is behind upstream NAT / CGNAT", label),
+				Detail: "This WAN carries an enabled translation. Public reachability depends on the upstream router forwarding traffic to this address."})
 		}
 	}
 
@@ -363,18 +368,6 @@ func AnalyzeExtendedNetworkChecks(
 	}
 
 	return findings, notes
-}
-
-// isPrivateOrCGNAT reports whether addr falls in RFC 1918 private, IPv6
-// unique-local (fc00::/7, via Addr.IsPrivate), loopback, link-local, or
-// RFC 6598 CGNAT address space rather than public internet space.
-func isPrivateOrCGNAT(addr netip.Addr) bool {
-	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
-		return true
-	}
-	// RFC 6598 Shared Address Space (100.64.0.0/10) used by ISP CGNAT.
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	return cgnat.Contains(addr)
 }
 
 // dhcpPoolSize returns the inclusive number of IPv4 addresses between startStr

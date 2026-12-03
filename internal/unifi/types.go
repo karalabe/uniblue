@@ -42,6 +42,8 @@ type Snapshot struct {
 
 	// PortForwards holds WAN-to-LAN port-forwarding rules configured on the gateway.
 	PortForwards []PortForward `json:"port_forwards"`
+	// NATRules holds custom gateway translations from the v2 NAT inventory.
+	NATRules []NATRule `json:"nat_rules,omitempty"`
 
 	// Zones holds UniFi Zone-Based Firewall zones when supported by the console.
 	Zones []FirewallZone `json:"zones,omitempty"`
@@ -166,11 +168,16 @@ type SiteVisibility struct {
 	// SettingsAvailable reports whether site security settings (/rest/setting) were retrieved.
 	SettingsAvailable bool `json:"settings_available" yaml:"settings_available"`
 
+	// HealthAvailable reports whether the controller supplied site health telemetry.
+	HealthAvailable bool `json:"health_available" yaml:"health_available"`
+
 	// VPNAvailable reports whether live VPN connection telemetry was retrieved cleanly.
 	VPNAvailable bool `json:"vpn_available" yaml:"vpn_available"`
 
 	// PortForwardsAvailable reports whether static WAN port-forward rules were retrieved cleanly.
 	PortForwardsAvailable bool `json:"port_forwards_available" yaml:"port_forwards_available"`
+	// NATRulesAvailable reports whether custom translations are known, including unsupported controllers.
+	NATRulesAvailable bool `json:"nat_rules_available" yaml:"nat_rules_available"`
 
 	// PortProfilesAvailable reports whether switch port profiles (/rest/portconf) were retrieved cleanly.
 	PortProfilesAvailable bool `json:"port_profiles_available" yaml:"port_profiles_available"`
@@ -303,8 +310,8 @@ func (s *Snapshot) PortHintsByIP() map[string][]int {
 		byIP[ip][port] = struct{}{}
 	}
 
-	for _, pf := range s.PortForwards {
-		if !pf.Enabled || pf.FwdIP == "" {
+	for _, pf := range s.AllWANForwards() {
+		if !pf.Enabled || pf.TargetUnknown || pf.FwdIP == "" {
 			continue
 		}
 		// Only seed ports that include TCP (skip pure UDP forwards such as WireGuard).
@@ -350,7 +357,7 @@ func (s *Snapshot) PortHintsByIP() map[string][]int {
 // UniquePortForwardName reports whether a name identifies exactly one enabled rule.
 func (s *Snapshot) UniquePortForwardName(name string) bool {
 	var matches int
-	for _, pf := range s.PortForwards {
+	for _, pf := range s.AllWANForwards() {
 		if pf.Enabled && strings.EqualFold(pf.Name, name) {
 			matches++
 		}
@@ -1041,6 +1048,8 @@ type L3IsolationRule struct {
 // SiteSecuritySettings summarizes non-secret controller, gateway and switch
 // security settings collected from /rest/setting.
 type SiteSecuritySettings struct {
+	// UPnPWANInterface identifies the internet interface used for automatic mappings.
+	UPnPWANInterface string `json:"upnp_wan_interface,omitempty"`
 	// Dot1XEnabled reports whether the site enforces port authentication. Nil means the setting was unavailable.
 	Dot1XEnabled *bool `json:"dot1x_enabled,omitempty"`
 	// Dot1XFallbackNetworkID identifies the VLAN assigned on authentication fallback.
@@ -1143,6 +1152,8 @@ type VPNConnection struct {
 
 // SystemHealth summarizes gateway WAN health and active VPN sessions.
 type SystemHealth struct {
+	// WANInterfaces describes the individual gateway uplinks reported by device telemetry.
+	WANInterfaces []WANInterface `json:"wan_interfaces,omitempty"`
 	// WANStatus is the gateway WAN subsystem status string (e.g., "ok").
 	WANStatus string `json:"wan_status,omitempty"`
 
@@ -1239,6 +1250,8 @@ type ControllerLogEvent struct {
 // Network describes a UniFi LAN or VLAN segment along with its structural
 // isolation and firewall-zone placement reported by the controller.
 type Network struct {
+	// UPnPLanEnabled reports whether clients on this network can request mappings. Nil means unknown.
+	UPnPLanEnabled *bool `json:"upnp_lan_enabled,omitempty"`
 	// RouterUnresolved reports a switch-managed network whose router is missing from inventory.
 	RouterUnresolved bool `json:"router_unresolved,omitempty"`
 	// ID is the internal controller identifier referenced by clients and zones.
@@ -1548,6 +1561,12 @@ func (ep PolicyEndpoint) CoversAllPorts() bool {
 // PortForward represents a gateway NAT rule exposing an internal host and port
 // to the public internet.
 type PortForward struct {
+	// Kind identifies custom DNAT rules. Classic port forwards leave it empty.
+	Kind string `json:"kind,omitempty"`
+	// AllPorts reports a translation preserving every destination port.
+	AllPorts bool `json:"all_ports,omitempty"`
+	// TargetUnknown reports an unresolved destination filter or translation target.
+	TargetUnknown bool `json:"target_unknown,omitempty"`
 	// DestinationIP selects the external address on which the rule listens.
 	DestinationIP string `json:"destination_ip,omitempty"`
 	// SourceUnknown reports an active source filter that could not be resolved.
@@ -1576,6 +1595,15 @@ type PortForward struct {
 	// Src restricts allowed source IPs on WAN ("any" means open to the whole internet).
 	Src string `json:"src"`
 
+	// SrcRef identifies the configured source independently of resolved addresses.
+	SrcRef string `json:"src_ref,omitempty"`
+
+	// SrcPort limits the remote transport port without narrowing the set of source IPs.
+	SrcPort string `json:"src_port,omitempty"`
+
+	// OutInterface identifies a custom translation's egress interface when configured.
+	OutInterface string `json:"out_interface,omitempty"`
+
 	// Interface optionally names the external WAN interface (e.g., "wan", "wan2", "both").
 	Interface string `json:"interface,omitempty"`
 
@@ -1586,14 +1614,17 @@ type PortForward struct {
 // ExposesPort reports whether an enabled port-forwarding rule forwards traffic
 // to the given internal port (supporting single ports and "start-end" ranges).
 func (p PortForward) ExposesPort(port int) bool {
-	if !p.Enabled || port <= 0 {
+	if !p.Enabled || p.TargetUnknown || port <= 0 || port > 65535 {
 		return false
 	}
-	return portMatchesSpec(p.FwdPort, port)
+	return p.AllPorts || portMatchesSpec(p.FwdPort, port)
 }
 
 // SingleBackendPort returns the translated listener when both sides specify a single port.
 func (p PortForward) SingleBackendPort() (int, bool) {
+	if p.AllPorts || p.TargetUnknown {
+		return 0, false
+	}
 	backend := strings.TrimSpace(p.FwdPort)
 	if backend == "" {
 		backend = strings.TrimSpace(p.DstPort)
@@ -1615,6 +1646,9 @@ func (p PortForward) SingleBackendPort() (int, bool) {
 // forward is contained in ports, falling back to DstPort when FwdPort is blank
 // (untranslated port forwards).
 func (p PortForward) OnlyBackendPort(ports ...int) bool {
+	if p.AllPorts || p.TargetUnknown {
+		return false
+	}
 	spec := strings.TrimSpace(p.FwdPort)
 	if spec == "" {
 		spec = p.DstPort
@@ -1847,6 +1881,14 @@ type rawDevice struct {
 
 // rawWANPort describes a gateway's physical WAN interface.
 type rawWANPort struct {
+	// IP is the address currently assigned to this uplink.
+	IP string `json:"ip"`
+	// Up reports whether the uplink is active.
+	Up bool `json:"up"`
+	// IfName identifies the physical gateway interface.
+	IfName string `json:"ifname"`
+	// Name is the interface name on firmware that omits ifname.
+	Name string `json:"name"`
 	// PortIdx is the physical port number.
 	PortIdx int `json:"port_idx"`
 }
@@ -2037,6 +2079,10 @@ type rawPortConf struct {
 
 // rawNetwork maps the wire fields returned by /api/s/<site>/rest/networkconf.
 type rawNetwork struct {
+	// UPnPLanEnabled is omitted on newer LANs with automatic mapping disabled.
+	UPnPLanEnabled *bool `json:"upnp_lan_enabled"`
+	// WANNetworkGroup associates the WAN configuration with a physical uplink.
+	WANNetworkGroup string `json:"wan_networkgroup"`
 	// ExternalID is the integration network identifier.
 	ExternalID string `json:"external_id"`
 	// IPv6Subnets lists additional configured prefixes on this VLAN.
@@ -2228,6 +2274,8 @@ type integrationDeviceDetail struct {
 
 // integrationNetwork maps a network/VLAN entry returned by GET /integration/v1/sites/{id}/networks.
 type integrationNetwork struct {
+	// upnpLanEnabled comes exclusively from a matching legacy configuration.
+	upnpLanEnabled *bool
 	// collectedIPv6 holds the prefixes gathered from list, detail, and legacy records.
 	collectedIPv6 []string
 	// DeviceID identifies the routing switch for a switch-managed network.

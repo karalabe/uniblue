@@ -98,7 +98,7 @@ func TestVPNCountAlongsideStablePeer(t *testing.T) {
 	wg := unifi.VPNConnection{ID: "wg", Type: "wireguard-server"}
 	snap := &unifi.Snapshot{
 		Health:     &unifi.SystemHealth{ActiveVPNUsers: 1, VPNConnections: []unifi.VPNConnection{wg}},
-		Visibility: &unifi.SiteVisibility{VPNAvailable: true},
+		Visibility: &unifi.SiteVisibility{VPNAvailable: true, HealthAvailable: true},
 	}
 	tracker := newAnomalyTracker()
 	tracker.Seed(snap, nil, time.Now())
@@ -124,7 +124,7 @@ func TestVPNCountAlongsideStablePeer(t *testing.T) {
 func TestPreserveUnavailableVPN(t *testing.T) {
 	prev := &unifi.Snapshot{
 		Health:     &unifi.SystemHealth{WANStatus: "ok", WANIP: "192.0.2.1", ActiveVPNUsers: 2, VPNConnections: []unifi.VPNConnection{{ID: "wg"}}},
-		Visibility: &unifi.SiteVisibility{VPNAvailable: true},
+		Visibility: &unifi.SiteVisibility{VPNAvailable: true, HealthAvailable: true},
 	}
 	for _, tc := range []struct {
 		name   string
@@ -139,8 +139,8 @@ func TestPreserveUnavailableVPN(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			next := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{}, Health: tc.health}
 			var e Engine
-			e.adoptSnapshotLocked(prev)
-			e.adoptSnapshotLocked(next)
+			e.adoptSnapshotLocked(prev, time.Now())
+			e.adoptSnapshotLocked(next, time.Now())
 			h := next.Health
 			if next.Visibility.VPNAvailable || h == nil || h.WANStatus != tc.wan || h.WANIP != "" || h.ActiveVPNUsers != tc.count || !slices.Equal(h.VPNConnections, prev.Health.VPNConnections) {
 				t.Fatalf("preserved health = %+v, visibility = %+v", h, next.Visibility)
@@ -406,5 +406,69 @@ func TestWirelessConfigurationDrift(t *testing.T) {
 	w.BroadcastAPMACs = nil
 	if wlansOnlySignature([]unifi.WLANConfig{w}) != base {
 		t.Error("missing optional AP groups triggered drift")
+	}
+}
+
+// TestUplinkRotationAndUPnPDrift verifies independent WAN baselines and gateway mapping settings.
+func TestUplinkRotationAndUPnPDrift(t *testing.T) {
+	a := newAnomalyTracker()
+	s := &unifi.Snapshot{Health: &unifi.SystemHealth{WANInterfaces: []unifi.WANInterface{
+		{Name: "wan", IP: "192.0.2.1"}, {Name: "wan2", IP: "198.51.100.1"},
+	}}, SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true, UPnPSecureMode: true, UPnPWANInterface: "wan"}}
+	a.Seed(s, nil, time.Now())
+	slices.Reverse(s.Health.WANInterfaces)
+	s.Health.WANIP = "203.0.113.1"
+	if ev := a.EvaluateSiteTelemetry(s, nil); len(ev) != 0 {
+		t.Fatal(ev)
+	}
+	s.Health.WANInterfaces[0].IP = "198.51.100.2"
+	ev := a.EvaluateSiteTelemetry(s, nil)
+	if len(ev) != 1 || ev[0].Type != "wan_ip_changed" || !strings.Contains(ev[0].Summary, "wan2") || !strings.Contains(ev[0].Summary, "198.51.100.1 -> 198.51.100.2") {
+		t.Fatal(ev)
+	}
+	for _, set := range []func(){func() { s.SecuritySettings.UPnPSecureMode = false }, func() { s.SecuritySettings.UPnPWANInterface = "wan2" }} {
+		set()
+		ev = a.EvaluateSiteTelemetry(s, nil)
+		if len(ev) != 1 || ev[0].Type != "config_drift" {
+			t.Fatal(ev)
+		}
+		if ev = a.EvaluateSiteTelemetry(s, nil); len(ev) != 0 {
+			t.Fatal(ev)
+		}
+	}
+}
+
+// TestDuplicateWANSlots keeps a shadow gateway from reporting an IP rotation on every poll.
+func TestDuplicateWANSlots(t *testing.T) {
+	a := newAnomalyTracker()
+	h := &unifi.SystemHealth{WANInterfaces: []unifi.WANInterface{
+		{Name: "wan", Up: true, IP: "192.0.2.1"}, {Name: "wan", IP: "192.0.2.2"},
+	}}
+	for range 2 {
+		if ev := a.trackWANIPs(h); len(ev) != 0 {
+			t.Fatal(ev)
+		}
+		slices.Reverse(h.WANInterfaces)
+	}
+	h.WANInterfaces[0].IP = "192.0.2.3"
+	if ev := a.trackWANIPs(h); len(ev) != 1 || !strings.Contains(ev[0].Summary, "192.0.2.1 -> 192.0.2.3") {
+		t.Fatal(ev)
+	}
+}
+
+// TestVPNCountHealthOutage keeps a WAN-only observation from resetting the aggregate baseline.
+func TestVPNCountHealthOutage(t *testing.T) {
+	now := time.Now()
+	good := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{HealthAvailable: true, VPNAvailable: true}, Health: &unifi.SystemHealth{ActiveVPNUsers: 3}}
+	a := newAnomalyTracker()
+	var e Engine
+	e.adoptSnapshotLocked(good, now)
+	a.Seed(good, nil, now)
+	outage := &unifi.Snapshot{Visibility: new(unifi.SiteVisibility), Health: &unifi.SystemHealth{WANInterfaces: []unifi.WANInterface{{Name: "wan", IP: "192.0.2.1"}}}}
+	for _, s := range []*unifi.Snapshot{outage, good} {
+		e.adoptSnapshotLocked(s, now.Add(16*time.Minute))
+		if ev := a.EvaluateSiteTelemetry(s, nil); len(ev) != 0 || a.lastVPNCount != 3 {
+			t.Fatal(ev, a.lastVPNCount)
+		}
 	}
 }

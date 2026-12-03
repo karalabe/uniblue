@@ -57,7 +57,9 @@ type anomalyTracker struct {
 	seenEvilTwins    map[string]struct{} // bssid -> already alerted
 	lastVPNKeys      map[string]unifi.VPNConnection
 	lastVPNCount     int
+	haveVPNCount     bool
 	lastWANIP        string
+	lastWANIPs       map[string]string
 	lastWANStatus    string
 	lastSettingsSig  string
 	lastWLANSig      string
@@ -112,9 +114,12 @@ func (a *anomalyTracker) Seed(snap *unifi.Snapshot, ports map[string]portLiveSta
 		a.seenLogIDs[ev.ID] = struct{}{}
 	}
 	if snap.Health != nil {
-		a.lastWANIP = snap.Health.WANIP
+		a.trackWANIPs(snap.Health)
 		a.lastWANStatus = snap.Health.WANStatus
-		a.lastVPNCount = snap.Health.ActiveVPNUsers
+		if snap.Visibility == nil || snap.Visibility.HealthAvailable {
+			a.lastVPNCount = snap.Health.ActiveVPNUsers
+			a.haveVPNCount = true
+		}
 		// A partial list can omit peers or identify them differently from the full list.
 		if vpnDetailAvailable(snap) {
 			a.lastVPNKeys = indexVPNConnections(snap.Health.VPNConnections)
@@ -431,13 +436,7 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 
 	// 3. Detect WAN failover / public IP rotation and live VPN session connect/disconnect.
 	if snap.Health != nil {
-		if a.lastWANIP != "" && snap.Health.WANIP != "" && snap.Health.WANIP != a.lastWANIP {
-			events = append(events, LiveEvent{
-				Type:     "wan_ip_changed",
-				Severity: "high",
-				Summary:  fmt.Sprintf("Gateway public WAN IP changed (%s -> %s)", a.lastWANIP, snap.Health.WANIP),
-			})
-		}
+		events = append(events, a.trackWANIPs(snap.Health)...)
 		if a.lastWANStatus != "" && snap.Health.WANStatus != "" && snap.Health.WANStatus != a.lastWANStatus {
 			sev := "info"
 			if !strings.EqualFold(snap.Health.WANStatus, "ok") {
@@ -448,9 +447,6 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 				Severity: sev,
 				Summary:  fmt.Sprintf("Gateway WAN health changed (%s -> %s)", a.lastWANStatus, snap.Health.WANStatus),
 			})
-		}
-		if snap.Health.WANIP != "" {
-			a.lastWANIP = snap.Health.WANIP
 		}
 		if snap.Health.WANStatus != "" {
 			a.lastWANStatus = snap.Health.WANStatus
@@ -488,8 +484,8 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 		}
 		// Some sessions appear only in the health count. Keep tracking that count
 		// on older controllers, but preserve a known peer baseline through outages.
-		if detailAvailable || len(a.lastVPNKeys) == 0 {
-			if (hadBaseline || !detailAvailable) && len(events) == beforePeers && snap.Health.ActiveVPNUsers != a.lastVPNCount {
+		if (snap.Visibility == nil || snap.Visibility.HealthAvailable) && (detailAvailable || len(a.lastVPNKeys) == 0) {
+			if a.haveVPNCount && (hadBaseline || !detailAvailable) && len(events) == beforePeers && snap.Health.ActiveVPNUsers != a.lastVPNCount {
 				sev := "info"
 				verb := "disconnected"
 				if snap.Health.ActiveVPNUsers > a.lastVPNCount {
@@ -503,6 +499,7 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 				})
 			}
 			a.lastVPNCount = snap.Health.ActiveVPNUsers
+			a.haveVPNCount = true
 		}
 	}
 
@@ -595,8 +592,8 @@ func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 		}
 		return strconv.FormatBool(*v)
 	}
-	return fmt.Sprintf("sec:%v|%v|%d|%v|%v|%s|%v|%s|%v|%q|%q|%q|%s|%q|%s|%q",
-		s.SSHEnabled, s.SSHPasswordAuth, s.SSHKeyCount,
+	return fmt.Sprintf("sec:%v|%v|%d|%v|%q|%v|%v|%s|%v|%s|%v|%q|%q|%q|%s|%q|%s|%q",
+		s.SSHEnabled, s.SSHPasswordAuth, s.SSHKeyCount, s.UPnPSecureMode, s.UPnPWANInterface,
 		s.UPnPEnabled, s.UPnPNATPMPEnabled, s.IPSMode,
 		s.HoneypotEnabled, s.DoHState, s.TeleportEnabled,
 		s.DeviceIsolationNetworkIDs, s.SwitchACLExclusions, s.L3Isolation,
@@ -657,4 +654,34 @@ func firstStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+// trackWANIPs compares like uplinks across polls. The aggregate health field
+// can follow failover, so it has its own baseline while slot data is absent.
+func (a *anomalyTracker) trackWANIPs(h *unifi.SystemHealth) []LiveEvent {
+	var events []LiveEvent
+	record := func(name, prev, ip string) {
+		if ip != "" && prev != "" && ip != prev {
+			events = append(events, LiveEvent{Type: "wan_ip_changed", Severity: "high", Summary: fmt.Sprintf("Gateway %s IP changed (%s -> %s)", name, prev, ip)})
+		}
+	}
+	if len(h.WANInterfaces) == 0 {
+		record("WAN", a.lastWANIP, h.WANIP)
+		if h.WANIP != "" {
+			a.lastWANIP = h.WANIP
+		}
+		return events
+	}
+	a.lastWANIP = ""
+	if a.lastWANIPs == nil {
+		a.lastWANIPs = make(map[string]string)
+	}
+	for _, w := range unifi.UniqueWANInterfaces(h.WANInterfaces) {
+		if w.IP == "" || w.Name == "" {
+			continue
+		}
+		record(w.Name, a.lastWANIPs[w.Name], w.IP)
+		a.lastWANIPs[w.Name] = w.IP
+	}
+	return events
 }

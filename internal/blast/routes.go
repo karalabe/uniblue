@@ -75,7 +75,7 @@ func (b *builder) isExpectedGatewayRule(c risk.IsolationCell) bool {
 // portForward resolves the exact publication so its public port and intended
 // service class come from the same rule that authorized this socket.
 func (b *builder) portForward(c risk.IsolationCell, s socket) (unifi.PortForward, bool) {
-	for _, pf := range b.Snapshot.PortForwards {
+	for _, pf := range b.Snapshot.AllWANForwards() {
 		pf.FwdPort = cmp.Or(pf.FwdPort, pf.DstPort)
 		if address(pf.FwdIP) != s.ip || !pf.ExposesEndpoint(s.port, s.proto) {
 			continue
@@ -293,8 +293,8 @@ func (b *builder) hasEnabledPortForwardFor(rawIP string) bool {
 	if ip == "" {
 		return false
 	}
-	for _, pf := range b.Snapshot.PortForwards {
-		if pf.Enabled && address(pf.FwdIP) == ip {
+	for _, pf := range b.Snapshot.AllWANForwards() {
+		if pf.Enabled && !pf.TargetUnknown && address(pf.FwdIP) == ip {
 			return true
 		}
 	}
@@ -519,13 +519,31 @@ func (b *builder) routes() {
 				"The controller did not report all private key VLAN assignments. Check which networks a wireless client can join with each key.")
 		}
 	}
-	upnpUnknown := b.Snapshot.SecuritySettings != nil && b.Snapshot.SecuritySettings.UPnPEnabled && len(b.Snapshot.DynamicMappings) == 0
-	if upnpUnknown {
-		hosts := make([]string, 0, len(b.clients))
-		for _, a := range b.clients {
-			hosts = append(hosts, a.host)
+	upnpUnknown := func(cl unifi.Client) bool {
+		return len(b.Snapshot.DynamicMappings) == 0 && b.Snapshot.UPnPAppliesToNetwork(b.network(cl.NetworkID, cl.NetworkName))
+	}
+	var upnpHosts []string
+	natUnknown := ""
+	unresolvedTargets := make(map[string]bool)
+	if visibility != nil && !visibility.NATRulesAvailable {
+		natUnknown = "custom NAT rules unavailable"
+	} else {
+		for _, f := range b.Snapshot.AllWANForwards() {
+			if !f.Enabled || !f.TargetUnknown {
+				continue
+			}
+			ip, err := netip.ParseAddr(f.FwdIP)
+			if err != nil {
+				natUnknown = "custom NAT destination unresolved"
+				break
+			}
+			if ip.Unmap().IsGlobalUnicast() {
+				unresolvedTargets[ip.Unmap().String()] = true
+			}
 		}
-		b.verify(root(Internet), "upnp-leases", "site", "Check automatic UPnP and NAT-PMP port mappings", "UPnP or NAT-PMP is turned on at the gateway, but active port mappings are unavailable, so UniBlue cannot confirm that LAN devices are unreachable from the internet.", hosts...)
+	}
+	if natUnknown != "" && len(b.clients) == 0 {
+		b.missing(root(Internet), risk.IsolationCell{PathKind: "dnat", MissingInput: natUnknown}, "")
 	}
 	for _, a := range b.clients {
 		cl := a.client
@@ -534,7 +552,16 @@ func (b *builder) routes() {
 			b.missing(root(Internet), risk.IsolationCell{MissingInput: "port-forward telemetry unavailable"}, a.host)
 			b.link(root(Internet), fact{permission, a.host, "network access"}, unknown, 0, 0)
 		}
-		if upnpUnknown {
+		reason := natUnknown
+		if len(unresolvedTargets) != 0 && slices.ContainsFunc(cl.AllIPs(), func(ip string) bool { return unresolvedTargets[address(ip)] }) {
+			reason = "custom NAT destination unresolved"
+		}
+		if reason != "" {
+			b.missing(root(Internet), risk.IsolationCell{PathKind: "dnat", MissingInput: reason}, a.host)
+			b.link(root(Internet), fact{permission, a.host, "network access"}, unknown, 0, 0)
+		}
+		if upnpUnknown(cl) {
+			upnpHosts = append(upnpHosts, a.host)
 			b.link(root(Internet), fact{permission, a.host, "network access"}, unknown, 0, 0)
 		}
 		if b.unknownPhysical {
@@ -586,13 +613,16 @@ func (b *builder) routes() {
 			}
 		}
 	}
+	if len(upnpHosts) > 0 {
+		b.verify(root(Internet), "upnp-leases", "site", "Check automatic UPnP and NAT-PMP port mappings", "Active port mappings are unavailable for networks on which UPnP may be enabled.", upnpHosts...)
+	}
 	byHost := map[string][]socket{}
 	for s := range b.sockets {
 		byHost[s.host] = append(byHost[s.host], s)
 	}
 	groups := map[fact][]publication{}
 	for _, a := range b.clients {
-		b.internet(a, byHost[a.host], groups, upnpUnknown)
+		b.internet(a, byHost[a.host], groups, upnpUnknown(a.client) || natUnknown != "")
 	}
 	b.linkPublications(groups)
 
@@ -880,6 +910,9 @@ func (b *builder) missing(from fact, c risk.IsolationCell, host string) {
 		code = "cross-ssid"
 		title = "Verify cross-SSID isolation on " + label
 		reason = c.DecisiveReason + " " + c.MissingInput + " " + c.RecommendedFix
+	case c.PathKind == "dnat" || strings.Contains(why, "custom nat"):
+		code, key, title = "wan-nat", "site", "Verify custom NAT rules"
+		reason = c.MissingInput
 	case strings.Contains(why, "switch acl"):
 		code = "switch-acls"
 		title = "Check switch ACL rules for " + label
@@ -947,13 +980,13 @@ type publication struct {
 // internet adds every independent WAN route for a host's sockets, peeling away
 // shadowing gateway-routed policies and deduplicating UniFi's auto-generated
 // "Allow Port Forward" companion policy only when the port forward is active.
-func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]publication, upnpUnknown bool) {
+func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]publication, ingressUnknown bool) {
 	anyIngress := false
 	for _, s := range sockets {
 		if !owns(a.client, s.ip) {
 			continue
 		}
-		if upnpUnknown {
+		if ingressUnknown {
 			b.link(root(Internet), s.fact(), unknown, 0, 0)
 			b.link(root(Internet), fact{consequence, a.host, "public access to " + serviceName(s.proto, s.port)}, unknown, 0, 0)
 		}
@@ -1049,6 +1082,9 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 							expected, webOnly, sshOnly = false, false, false
 						}
 					}
+					if pf.Kind == "dnat" {
+						title = "Review " + pf.Label() + " rule " + name
+					}
 					if pf.DstPort != "" {
 						entryLabel = "WAN " + strings.ToUpper(s.proto) + "/" + pf.DstPort
 					}
@@ -1126,7 +1162,7 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 	}
 	// Emit a positive "contained" boundary only when all WAN telemetry (gateway
 	// policies, port forwards, and UPnP lease state) is complete and no ingress exists.
-	if !anyIngress && !upnpUnknown && len(sockets) > 0 && b.Snapshot.Visibility != nil && b.Snapshot.Visibility.GatewayPoliciesAvailable && b.Snapshot.Visibility.PortForwardsAvailable {
+	if !anyIngress && !ingressUnknown && len(sockets) > 0 && b.Snapshot.Visibility != nil && b.Snapshot.Visibility.GatewayPoliciesAvailable && b.Snapshot.Visibility.PortForwardsAvailable {
 		b.link(root(Internet), fact{blocked, a.host, "network access"}, trivial, 0, 0)
 	}
 }

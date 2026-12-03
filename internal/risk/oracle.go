@@ -455,18 +455,32 @@ func (o *Oracle) Internet(dst unifi.Client, proto string, port int, fam string) 
 			DestHost: dst.DisplayName(), DestIP: canonicalIsolationIP(ip), DestFunction: "service", Transport: proto, Port: port,
 			IPFamily: fam, PathKind: kind, Enforcer: enforcer, Expected: "deny", Effective: "allow", Verdict: IsolationViolation}
 	}
-	if o.snap.Visibility != nil && !o.snap.Visibility.PortForwardsAvailable {
-		ip := ""
-		if len(ips) > 0 {
+	unknown := func(kind, reason, ip string) {
+		if ip == "" && len(ips) > 0 {
 			ip = ips[0]
 		}
-		c := ingress(ip, "port-forward", o.gwName)
+		c := ingress(ip, kind, o.gwName)
 		c.EnforcerMACs = enforcerMACs(o.gwMAC)
-		c.Effective, c.Verdict = "unknown", IsolationUnknown
-		c.MissingInput = "WAN port-forward telemetry unavailable from controller"
+		c.Effective, c.Verdict, c.MissingInput = "unknown", IsolationUnknown, reason
 		cells = append(cells, c)
 	}
-	for _, f := range o.snap.PortForwards {
+	if v := o.snap.Visibility; v != nil {
+		if !v.PortForwardsAvailable {
+			unknown("port-forward", "WAN port-forward telemetry unavailable from controller", "")
+		}
+		if !v.NATRulesAvailable {
+			unknown("dnat", "Custom NAT rules unavailable from controller", "")
+		}
+	}
+	for _, f := range o.snap.AllWANForwards() {
+		if f.Enabled && f.TargetUnknown {
+			if ip, err := netip.ParseAddr(f.FwdIP); err != nil {
+				unknown("dnat", "Custom NAT destination unresolved for "+f.Name, "")
+			} else if slices.Contains(routableIPs, ip.Unmap().String()) {
+				unknown("dnat", "Custom NAT destination unresolved for "+f.Name, f.FwdIP)
+			}
+			continue
+		}
 		f.FwdPort = firstNonEmptyStr(f.FwdPort, f.DstPort)
 		if !slices.Contains(routableIPs, canonicalIsolationIP(f.FwdIP)) || !matchesIPFamily(f.IPVersion, fam) || !f.ExposesEndpoint(port, proto) {
 			continue
@@ -477,9 +491,15 @@ func (o *Oracle) Internet(dst unifi.Client, proto string, port int, fam string) 
 		if f.SourceUnknown {
 			c.Effective, c.Verdict, c.DecisiveReason = "unknown", IsolationUnknown, ""
 			c.MissingInput = "WAN port forward source filter is unresolved"
+			if f.Kind == "dnat" {
+				c.PathKind, c.MissingInput = "dnat", "Custom NAT source filter is unresolved"
+			}
 		} else if f.IsSourceRestricted() {
 			c.SourceNetwork = f.Src
 			c.DecisiveReason = "WAN port forward restricted to " + f.Src
+		}
+		if !f.SourceUnknown && f.SrcPort != "" {
+			c.DecisiveReason += " using remote source port " + f.SrcPort
 		}
 		cells = append(cells, c)
 	}
@@ -545,7 +565,7 @@ func (o *Oracle) ListenerWAN(cl unifi.Client, ip, proto string, port int) string
 	if o.snap.Visibility == nil && o.snap.PortForwards == nil {
 		state = "unknown"
 	}
-	if o.snap.SecuritySettings != nil && o.snap.SecuritySettings.UPnPEnabled && len(o.snap.DynamicMappings) == 0 {
+	if len(o.snap.DynamicMappings) == 0 && o.snap.UPnPAppliesToNetwork(o.network(cl.NetworkID, cl.NetworkName)) {
 		state = "unknown"
 	}
 	for _, cell := range o.Internet(cl, proto, port, fam) {

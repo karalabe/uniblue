@@ -456,7 +456,7 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 			}
 		}
 	}
-	for _, pf := range snap.PortForwards {
+	for _, pf := range snap.AllWANForwards() {
 		scope := wanScope(pf.IsSourceRestricted())
 		t.forwardTargets(pf, func(id string, l listener, portSpec string) {
 			record(id, l, portSpec, scope, nil)

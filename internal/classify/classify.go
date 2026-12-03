@@ -220,7 +220,7 @@ func (c *Classifier) classifyClients(snap *unifi.Snapshot, profiles []probe.Host
 
 	// Track internal IPs that receive active WAN TCP HTTP/HTTPS forwards (80/443).
 	wanWebIPs := make(map[string]bool)
-	for _, pf := range snap.PortForwards {
+	for _, pf := range snap.AllWANForwards() {
 		if !pf.Enabled || pf.FwdIP == "" {
 			continue
 		}

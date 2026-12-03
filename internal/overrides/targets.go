@@ -74,7 +74,7 @@ func scanTargets(snap *unifi.Snapshot, known map[string]string) targets {
 	for _, d := range snap.Devices {
 		record(d.IP, cmp.Or(config.CanonicalMAC(d.MAC), d.ID, address(d.IP)))
 	}
-	for _, pf := range snap.PortForwards {
+	for _, pf := range snap.AllWANForwards() {
 		if pf.Enabled {
 			id := cmp.Or(pf.ID, fmt.Sprintf("%s-%s-%s-%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort))
 			t.forwards[RiskKey(id)] = pf

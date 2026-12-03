@@ -125,7 +125,7 @@ func (e *RiskEvaluation) SuppressDiff(diff *risk.Diff, nextState *risk.State, sn
 	}
 	diff.NewPortForwards = slices.DeleteFunc(diff.NewPortForwards, forward)
 	if snap != nil {
-		for _, pf := range snap.PortForwards {
+		for _, pf := range snap.AllWANForwards() {
 			forward(pf)
 		}
 	}

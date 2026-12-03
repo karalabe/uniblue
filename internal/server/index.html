@@ -2380,7 +2380,7 @@ function humanReason(r, ent) {
     },
     "UB-UNIFI-UPNP-ENABLED": {
       title: "Automatic port opening (UPnP) is turned on",
-      why: "UPnP lets any gadget or infected app quietly open a door from the internet into your home network without asking you.",
+      why: r.evidence || "Devices on UPnP-enabled networks can request inbound port mappings.",
       fix: r.remediation || "In UniFi → Settings → Internet, turn off UPnP and add manual port forwards only for apps you intentionally expose."
     },
     "VLAN-PLACEMENT": {
@@ -2966,7 +2966,7 @@ function isOutdoorPerimeterItem(vm, item) {
 }
 
 function wanPublication(f) {
-  return f.kind === "forward" || f.kind === "firewall";
+  return f.kind === "forward" || f.kind === "dnat" || f.kind === "firewall";
 }
 
 // Blast and check findings use socket and port spellings for the same remedy.
@@ -3320,7 +3320,7 @@ function renderCheckup() {
     ringOffset = C * 0.25;
     ringLabel = "?";
     heroTitle = "Internet edge coverage is incomplete";
-    heroSub = "Some router firewall or port-forward feeds were unavailable from UniFi, so UniBlue cannot confirm the internet front door is locked.";
+    heroSub = "Some WAN rules or telemetry are unresolved, so UniBlue cannot verify internet reachability.";
   } else if (unassessed > 0) {
     ringColor = "var(--warn-solid)";
     ringOffset = C * 0.25;
@@ -4681,7 +4681,7 @@ function renderDevices() {
     html += `<div class="card">
       <div class="card-hd">
         <div class="card-title">${ICONS.globe} Open Doors to the Internet (${wanFlows.length} total)</div>
-        <span class="small">Port forwards and inbound firewall rules</span>
+        <span class="small">Port forwards, custom NAT and inbound firewall rules</span>
       </div>`;
     for (const f of wanFlows) {
       const target = f.kind === "firewall" ? f.id : f.target_id || vm.gateway_id || "";

@@ -428,7 +428,7 @@ func TestVPNOutagePolls(t *testing.T) {
 		Health:     &unifi.SystemHealth{ActiveVPNUsers: 1, VPNConnections: []unifi.VPNConnection{{ID: "wg"}}},
 	}
 	now := time.Now()
-	e.adoptSnapshotLocked(complete)
+	e.adoptSnapshotLocked(complete, now)
 	e.anomalies.Seed(complete, nil, now)
 	e.recomputeAndPublish(t.Context(), false, nil)
 	poll := func(snap *unifi.Snapshot, count int, peers []unifi.VPNConnection) {
@@ -629,9 +629,8 @@ func TestEngineBaselinePreservationFirstForwardDetectionAndConcurrency(t *testin
 	}
 	eng.mu.Lock()
 	eng.snap = snap
-	eng.lastFwdSig = portForwardSignature(nil)
+	eng.updateForwardBaseline(snap)
 	eng.lastPolicySig = firewallPolicySignature(nil)
-	eng.fwdSigInit = true
 	eng.policySigInit = true
 	eng.mu.Unlock()
 
@@ -777,15 +776,15 @@ func TestAnomalyTrackerTransientFeedHistoryRefreshAndPortBaseline(t *testing.T) 
 	atLegacyVPN := newAnomalyTracker()
 	atLegacyVPN.Seed(&unifi.Snapshot{
 		Health:     &unifi.SystemHealth{ActiveVPNUsers: 0},
-		Visibility: &unifi.SiteVisibility{VPNAvailable: false},
+		Visibility: &unifi.SiteVisibility{VPNAvailable: false, HealthAvailable: true},
 	}, nil, now)
 	evsUp := atLegacyVPN.EvaluateSiteTelemetry(&unifi.Snapshot{
 		Health:     &unifi.SystemHealth{ActiveVPNUsers: 1},
-		Visibility: &unifi.SiteVisibility{VPNAvailable: false},
+		Visibility: &unifi.SiteVisibility{VPNAvailable: false, HealthAvailable: true},
 	}, nil)
 	evsDown := atLegacyVPN.EvaluateSiteTelemetry(&unifi.Snapshot{
 		Health:     &unifi.SystemHealth{ActiveVPNUsers: 0},
-		Visibility: &unifi.SiteVisibility{VPNAvailable: false},
+		Visibility: &unifi.SiteVisibility{VPNAvailable: false, HealthAvailable: true},
 	}, nil)
 	if len(evsUp) != 1 || evsUp[0].Type != "vpn_session_changed" || len(evsDown) != 1 || evsDown[0].Type != "vpn_session_changed" {
 		t.Fatalf("expected 2 vpn_session_changed fallback events, got up=%+v down=%+v", evsUp, evsDown)
@@ -3244,5 +3243,110 @@ func TestWirelessCollectionOutage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestNATPollLifecycle exercises publication and event baselines through an outage,
+// a scope edit and an authoritative empty response.
+func TestNATPollLifecycle(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := unifi.NATRule{Type: "DNAT", PortForward: unifi.PortForward{ID: "svc", Name: "App", Enabled: true, Proto: "tcp", FwdIP: "192.0.2.9", DstPort: "443", FwdPort: "8443"}}
+	now := time.Now()
+	poll := func(ok bool, rules ...unifi.NATRule) StateSnapshot {
+		t.Helper()
+		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: ok}, NATRules: rules}
+		e.applySnapshotDelta(t.Context(), s, now)
+		return e.Snapshot()
+	}
+	poll(true)
+	count := func(st StateSnapshot, kind string) int {
+		var n int
+		for _, ev := range st.Events {
+			if ev.Type == kind {
+				n++
+			}
+		}
+		return n
+	}
+	added := poll(true, rule)
+	if count(added, "port_forward_added") != 1 || len(added.Report.WANSurface) != 1 {
+		t.Fatal(added.Events)
+	}
+	for _, outage := range []bool{true, true, false} {
+		var state StateSnapshot
+		if outage {
+			state = poll(false)
+		} else {
+			state = poll(true, rule)
+		}
+		if len(state.Report.WANSurface) != 1 || !state.View.Visibility.NATRulesAvailable || count(state, "policy_changed") != 1 || count(state, "port_forward_removed") != 0 {
+			t.Fatalf("outage=%v, events=%v, visibility=%+v", outage, state.Events, state.View.Visibility)
+		}
+	}
+	now = now.Add(14 * time.Minute)
+	if !poll(false).View.Visibility.NATRulesAvailable {
+		t.Fatal("NAT cache expired early")
+	}
+	now = now.Add(time.Minute)
+	stale := poll(false)
+	if stale.View.Visibility.NATRulesAvailable || len(stale.Report.WANSurface) != 1 || count(stale, "port_forward_removed") != 0 {
+		t.Fatal(stale.View.Visibility, stale.Report.WANSurface)
+	}
+	rule.Interface = "wan2"
+	rule.DestinationIP = "203.0.113.5"
+	edit := poll(true, rule)
+	if count(edit, "policy_changed") != 2 || count(edit, "port_forward_added") != 1 || edit.Report.WANSurface[0].Forward.Interface != "wan2" {
+		t.Fatal(edit.Events)
+	}
+	removed := poll(true)
+	if len(removed.Report.WANSurface) != 0 || count(removed, "port_forward_removed") != 1 {
+		t.Fatal(removed.Events)
+	}
+}
+
+// TestForwardSignature checks edits that keep the rule name and socket tuple intact.
+func TestForwardSignature(t *testing.T) {
+	f := unifi.PortForward{ID: "rule", Enabled: true}
+	base := portForwardSignature([]unifi.PortForward{f})
+	for _, edit := range []func(*unifi.PortForward){
+		func(p *unifi.PortForward) { p.Kind = "dnat" }, func(p *unifi.PortForward) { p.Interface = "wan2" },
+		func(p *unifi.PortForward) { p.DestinationIP = "203.0.113.2" }, func(p *unifi.PortForward) { p.IPVersion = "ipv6" },
+		func(p *unifi.PortForward) { p.SourceUnknown = true }, func(p *unifi.PortForward) { p.TargetUnknown = true }, func(p *unifi.PortForward) { p.AllPorts = true },
+	} {
+		changed := f
+		edit(&changed)
+		if portForwardSignature([]unifi.PortForward{changed}) == base {
+			t.Fatal(changed)
+		}
+	}
+}
+
+// TestNetworkEnrichmentOutage keeps UPnP severity and listener scope tied to stable VLAN IDs.
+func TestNetworkEnrichmentOutage(t *testing.T) {
+	cl := unifi.Client{IP: "10.0.0.53", NetworkID: "office"}
+	prev := &unifi.Snapshot{Networks: []unifi.Network{{ID: "iot", UPnPLanEnabled: new(false)}, {ID: "office", Name: "Old name", UPnPLanEnabled: new(false)}}}
+	var e Engine
+	e.adoptSnapshotLocked(prev, time.Now())
+	next := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, MissingFeeds: []string{"network-enrichment (unavailable)"}},
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true},
+		Networks:         []unifi.Network{{ID: "office", Name: "Office", ZoneName: "Internal"}, {ID: "iot", UPnPLanEnabled: new(false)}},
+		Clients:          []unifi.Client{cl}}
+	e.adoptSnapshotLocked(next, time.Now())
+	if got := next.Networks[0].UPnPLanEnabled; got == nil || *got {
+		t.Fatal(next.Networks)
+	}
+	_, fs, _ := risk.AnalyzeUniFiPosture(next, nil, nil)
+	i := slices.IndexFunc(fs, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-UPNP-ENABLED" })
+	if i < 0 || fs[i].EffectiveSeverity != checks.SeverityLow {
+		t.Fatal(fs)
+	}
+	if got := risk.NewOracle(next, config.NetworkConfig{}).ListenerWAN(cl, cl.IP, "udp", 53); got != "deny" {
+		t.Fatal(got)
 	}
 }

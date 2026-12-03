@@ -284,7 +284,7 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 
 	// Track which internal IPs receive public WAN TCP HTTP/HTTPS forwards.
 	wanWebIPs := make(map[string]bool)
-	for _, pf := range snap.PortForwards {
+	for _, pf := range snap.AllWANForwards() {
 		if pf.Enabled && pf.FwdIP != "" && (pf.ExposesEndpoint(80, "tcp") || pf.ExposesEndpoint(443, "tcp")) {
 			wanWebIPs[pf.FwdIP] = true
 		}
@@ -494,8 +494,8 @@ func buildWANRoutes(snap *unifi.Snapshot) []WANRoute {
 	}
 	byIP := make(map[string]*fwdGroup)
 	var ips []string
-	for _, pf := range snap.PortForwards {
-		if !pf.Enabled || pf.FwdIP == "" {
+	for _, pf := range snap.AllWANForwards() {
+		if !pf.Enabled || pf.TargetUnknown || pf.FwdIP == "" {
 			continue
 		}
 		g, ok := byIP[pf.FwdIP]

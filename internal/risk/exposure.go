@@ -154,6 +154,18 @@ func LoadExposureClassifier(fsys fs.FS) (*ExposureClassifier, error) {
 // Optional probe profiles let SSH entrypoints escalate severity via
 // ObservedSSHAccess when password or credential-free login is observed.
 func (c *ExposureClassifier) Classify(pf unifi.PortForward, cl unifi.Client, profiles ...probe.HostProfile) ExposureAssessment {
+	if pf.AllPorts {
+		sev := checks.SeverityCritical
+		if pf.IsSourceRestricted() {
+			sev = checks.SeverityHigh
+		}
+		return ExposureAssessment{Forward: pf, Client: cl, Class: "one-to-one-nat", RuleName: "1:1 NAT exposes all ports",
+			Severity: sev, Summary: "Limit the destination translation to the ports required by this host.", Actions: []string{"review_port_forward"}}
+	}
+	if pf.TargetUnknown {
+		return ExposureAssessment{Forward: pf, Client: cl, Class: "unclassified-wan", RuleName: "Unresolved translation",
+			Severity: checks.SeverityMedium, Summary: "Verify the destination filter and translated address on the gateway.", Actions: []string{"review_port_forward"}}
+	}
 	if port, ok := pf.SingleBackendPort(); ok && pf.Enabled && strings.EqualFold(pf.Proto, "tcp") &&
 		ObservedTLSClientAuth(profiles, cl, pf.FwdIP, port) == "required" {
 		return ExposureAssessment{
@@ -468,8 +480,8 @@ func AnalyzePosture(snap *unifi.Snapshot, findings []checks.Finding, netCfg conf
 		}
 	}
 	seenUnnamed := make(map[string]struct{})
-	for _, pf := range snap.PortForwards {
-		if !pf.Enabled {
+	for _, pf := range snap.AllWANForwards() {
+		if !pf.Enabled || pf.TargetUnknown {
 			continue
 		}
 		cl, ok := clientsByIP[pf.FwdIP]

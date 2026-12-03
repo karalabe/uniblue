@@ -231,6 +231,7 @@ type siteTelemetry struct {
 	globalSwitch *rawGlobalSwitch
 	settingsOK   bool
 	health       *SystemHealth
+	healthOK     bool
 	vpnOK        bool
 	knownUsers   []rawHistoricalUser
 	recentLogs   []ControllerLogEvent
@@ -274,7 +275,7 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 	v2OK, rvOK := vpnErr == nil, rv.err == nil
 	v2Unsup, rvUnsup := isOptionalEndpointUnsupported(vpnErr), isOptionalEndpointUnsupported(rv.err)
 	vpnOK := (v2OK || v2Unsup) && (rvOK || rvUnsup) && (v2OK || rvOK)
-	t := siteTelemetry{wlans: w.items, wlansOK: w.err == nil, wlansErr: w.err, rogueAPs: r.items, knownUsers: u.items, portConfs: p.items, portConfsOK: p.err == nil, portConfsErr: p.err, recentLogs: l.items, vpnOK: vpnOK}
+	t := siteTelemetry{wlans: w.items, wlansOK: w.err == nil, wlansErr: w.err, rogueAPs: r.items, knownUsers: u.items, portConfs: p.items, portConfsOK: p.err == nil, portConfsErr: p.err, recentLogs: l.items, healthOK: h.err == nil && len(h.items) > 0, vpnOK: vpnOK}
 	if groups := <-groups; groups.err == nil {
 		t.apGroups = groups.items
 	}
@@ -677,6 +678,7 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 				s.SSHKeyCount = len(keys)
 			}
 		case "usg":
+			s.UPnPWANInterface = mapString(m, "upnp_wan_interface")
 			s.UPnPEnabled = mapBool(m, "upnp_enabled")
 			s.UPnPNATPMPEnabled = mapBool(m, "upnp_nat_pmp_enabled")
 			s.UPnPSecureMode = mapBool(m, "upnp_secure_mode")

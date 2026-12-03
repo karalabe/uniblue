@@ -365,7 +365,7 @@ type WANFlow struct {
 	// ID is the backing rule entity ID, synthetic "wanfwd:<idx>", or "wan-coverage:missing".
 	ID string `json:"id"`
 	// Kind distinguishes inbound firewall rules ("firewall"), port forwards ("forward"),
-	// and incomplete WAN telemetry warnings ("coverage").
+	// custom destination NAT ("dnat"), and incomplete WAN telemetry warnings ("coverage").
 	Kind string `json:"kind"`
 	// Label is the compact protocol/port mapping or telemetry notice shown on the badge.
 	Label string `json:"label"`
@@ -841,7 +841,7 @@ func blastCoversForward(snap *unifi.Snapshot, f checks.Finding, has func(string)
 		return has("act:wan-pf:" + id)
 	}
 	host := blastHostKey(f.Client)
-	for _, pf := range snap.PortForwards {
+	for _, pf := range snap.AllWANForwards() {
 		if !pf.Enabled {
 			continue
 		}
@@ -1494,8 +1494,7 @@ func BuildPresentationModel(
 		if hp.Client.MAC == "" && hp.Client.PrimaryIP() == "" && mac != "" {
 			hp = profileByMAC[mac]
 		}
-		behindCGNAT := isSnapshotWANBehindCGNAT(snap)
-		ent.Services = buildHostServices(cv, hp, lookupWANForIPs(cl.AllIPs()), netIsolated[strings.ToLower(cl.NetworkName)], behindCGNAT)
+		ent.Services = buildHostServices(cv, hp, lookupWANForIPs(cl.AllIPs()), netIsolated[strings.ToLower(cl.NetworkName)], snap)
 		if len(hp.ConnectOnlyPorts) > 0 {
 			ent.ConnectOnlyPorts = append([]int(nil), hp.ConnectOnlyPorts...)
 		}
@@ -2120,7 +2119,7 @@ func BuildPresentationModel(
 					Port:     f.Port,
 				}))
 				// Retain the exact listener so an override on one address family cannot hide a finding on the other.
-				idx := serviceForFinding(he, f, lookupWANForIPs(f.EndpointIPs()), netIsolated[strings.ToLower(he.NetworkName)], isSnapshotWANBehindCGNAT(snap))
+				idx := serviceForFinding(he, f, lookupWANForIPs(f.EndpointIPs()), netIsolated[strings.ToLower(he.NetworkName)], snap)
 				if idx >= 0 {
 					r := &he.Reasons[len(he.Reasons)-1]
 					r.serviceIndex = idx + 1
@@ -2158,6 +2157,17 @@ func BuildPresentationModel(
 			Severity:   a.Severity.String(),
 		}
 		pf := a.Forward
+		if pf.Kind == "dnat" {
+			flow.Kind = pf.Kind
+			flow.Label = pf.Label() + " " + flow.Label
+		}
+		if snap.IsForwardBehindCGNAT(pf) {
+			flow.Label += " (behind upstream NAT / CGNAT)"
+		}
+		if pf.TargetUnknown {
+			flow.State = VerdictUnknown
+			flow.Label = pf.Label() + " destination unresolved"
+		}
 		if f, ok := forwardFindings["portfwd:"+firstStr(pf.ID, fmt.Sprintf("%s-%s-%s-%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort))]; ok {
 			flow.ActionID, flow.findingKey = overrides.FindingActionID(f, snap), risk.StateFindingKey(f)
 		}
@@ -2175,13 +2185,16 @@ func BuildPresentationModel(
 				missingPF = true
 			}
 		}
-		if missingFW || missingPF {
+		if missingFW || missingPF || !vis.NATRulesAvailable {
 			var missing []string
 			if missingFW {
 				missing = append(missing, "firewall policies")
 			}
 			if missingPF {
 				missing = append(missing, "port forwards")
+			}
+			if !vis.NATRulesAvailable {
+				missing = append(missing, "custom NAT rules")
 			}
 			pm.missingWANFeeds = len(missing)
 			pm.WANFlows = append(pm.WANFlows, WANFlow{
@@ -2993,13 +3006,26 @@ func hasOpenPort(ports []int, target int) bool {
 type wanSourceScope uint8
 
 const (
-	wanRestricted wanSourceScope = iota
+	wanNoForward wanSourceScope = iota
+	wanCGNATRestricted
+	wanCGNATUnresolved
+	wanCGNATOpen
+	wanRestricted
 	wanUnresolved
 	wanOpen
 )
 
 // forwardSourceScope distinguishes an unresolved controller object from an open rule.
-func forwardSourceScope(p unifi.PortForward) wanSourceScope {
+func forwardSourceScope(snap *unifi.Snapshot, p unifi.PortForward) wanSourceScope {
+	if snap.IsForwardBehindCGNAT(p) {
+		if p.SourceUnknown {
+			return wanCGNATUnresolved
+		}
+		if p.IsSourceRestricted() {
+			return wanCGNATRestricted
+		}
+		return wanCGNATOpen
+	}
 	if p.SourceUnknown {
 		return wanUnresolved
 	}
@@ -3009,10 +3035,13 @@ func forwardSourceScope(p unifi.PortForward) wanSourceScope {
 	return wanOpen
 }
 
+// restricted reports source restrictions independently of upstream translation.
+func (s wanSourceScope) restricted() bool { return s == wanRestricted || s == wanCGNATRestricted }
+
 // reachLabel describes configured WAN reachability for the available source evidence.
-func (s wanSourceScope) reachLabel(cgnat bool) string {
+func (s wanSourceScope) reachLabel() string {
 	switch {
-	case cgnat:
+	case s >= wanCGNATRestricted && s <= wanCGNATOpen:
 		return "wan-cgnat"
 	case s == wanUnresolved:
 		return "wan-unknown"
@@ -3025,7 +3054,7 @@ func (s wanSourceScope) reachLabel(cgnat bool) string {
 
 // buildHostServices builds the deduplicated per-host service rows with computed
 // WAN, LAN, and VLAN reachability labels.
-func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureAssessment, vlanIsolated, behindCGNAT bool) []ServiceView {
+func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureAssessment, vlanIsolated bool, snap *unifi.Snapshot) []ServiceView {
 	wanUDPPorts := make(map[int]wanSourceScope)
 	type wideUDPForward struct {
 		spec      string
@@ -3050,12 +3079,12 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 	}
 	const maxExpandedUDPPorts = 64
 	for _, a := range wan {
-		if !a.Forward.Enabled {
+		if !a.Forward.Enabled || a.Forward.TargetUnknown {
 			continue
 		}
 		if a.Forward.MatchesTransport("udp") {
 			spec := strings.TrimSpace(firstStr(a.Forward.FwdPort, a.Forward.DstPort))
-			scope := forwardSourceScope(a.Forward)
+			scope := forwardSourceScope(snap, a.Forward)
 			for _, seg := range strings.Split(spec, ",") {
 				seg = strings.TrimSpace(seg)
 				if seg == "" {
@@ -3092,7 +3121,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 			return defaultReach, false
 		}
 		matched := false
-		scope := wanRestricted
+		scope := wanNoForward
 		for _, a := range wan {
 			if !a.Forward.ExposesEndpoint(port, transport) {
 				continue
@@ -3104,12 +3133,12 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 				continue
 			}
 			matched = true
-			scope = max(scope, forwardSourceScope(a.Forward))
+			scope = max(scope, forwardSourceScope(snap, a.Forward))
 		}
 		if !matched {
 			return defaultReach, false
 		}
-		return scope.reachLabel(behindCGNAT), scope == wanRestricted
+		return scope.reachLabel(), scope.restricted()
 	}
 
 	// Merge observations only after each listener has its own reachability label.
@@ -3249,9 +3278,9 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 			Port:             p,
 			Transport:        "udp",
 			Name:             name,
-			Reachable:        info.reachLabel(behindCGNAT),
+			Reachable:        info.reachLabel(),
 			State:            "configured-forward",
-			SourceRestricted: info == wanRestricted,
+			SourceRestricted: info.restricted(),
 			Label:            fmt.Sprintf("%s :%d", strings.ToUpper(name), p),
 		})
 	}
@@ -3287,33 +3316,14 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 				Port:             wf.startPort,
 				Transport:        "udp",
 				Name:             "udp",
-				Reachable:        wf.scope.reachLabel(behindCGNAT),
+				Reachable:        wf.scope.reachLabel(),
 				State:            "configured-forward",
-				SourceRestricted: wf.scope == wanRestricted,
+				SourceRestricted: wf.scope.restricted(),
 				Label:            fmt.Sprintf("UDP :%s", wf.spec),
 			})
 		}
 	}
 	return out
-}
-
-// isSnapshotWANBehindCGNAT is a reachability heuristic reporting whether the
-// gateway's WAN IP falls in private (RFC 1918 or IPv6 ULA via Addr.IsPrivate),
-// CGNAT (100.64.0.0/10), loopback, or link-local space; a private upstream
-// address alone cannot prove whether an upstream router forwards traffic.
-func isSnapshotWANBehindCGNAT(snap *unifi.Snapshot) bool {
-	if snap == nil || snap.Health == nil || snap.Health.WANIP == "" {
-		return false
-	}
-	addr, err := netip.ParseAddr(strings.TrimSpace(snap.Health.WANIP))
-	if err != nil {
-		return false
-	}
-	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
-		return true
-	}
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	return cgnat.Contains(addr)
 }
 
 // findMatchingServiceIndex prefers listener addresses and falls back to legacy
@@ -3418,7 +3428,7 @@ func recordObservedService(ent *Entity, f checks.Finding) {
 
 // serviceForFinding resolves the observed listener, adding a service when a
 // finding identifies an endpoint outside the original port inventory.
-func serviceForFinding(ent *Entity, f checks.Finding, endpointWAN []risk.ExposureAssessment, vlanIsolated, behindCGNAT bool) int {
+func serviceForFinding(ent *Entity, f checks.Finding, endpointWAN []risk.ExposureAssessment, vlanIsolated bool, snap *unifi.Snapshot) int {
 	if f.Port <= 0 {
 		return -1
 	}
@@ -3432,17 +3442,17 @@ func serviceForFinding(ent *Entity, f checks.Finding, endpointWAN []risk.Exposur
 	}
 	srcRestricted := false
 	matchedWAN := false
-	scope := wanRestricted
+	scope := wanNoForward
 	for _, a := range endpointWAN {
 		if !a.Forward.ExposesEndpoint(f.Port, proto) {
 			continue
 		}
 		matchedWAN = true
-		scope = max(scope, forwardSourceScope(a.Forward))
+		scope = max(scope, forwardSourceScope(snap, a.Forward))
 	}
 	if matchedWAN {
-		srcRestricted = scope == wanRestricted
-		reach = scope.reachLabel(behindCGNAT)
+		srcRestricted = scope.restricted()
+		reach = scope.reachLabel()
 	}
 	ent.Services = append(ent.Services, ServiceView{
 		Port:             f.Port,

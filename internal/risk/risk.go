@@ -41,7 +41,7 @@ const offlineFindingTTL = 7 * 24 * time.Hour
 const transientPatchActionGrace = 2 * time.Hour
 
 // CurrentScoringVersion identifies the baseline for finding scores and ranked action identities.
-const CurrentScoringVersion = 4
+const CurrentScoringVersion = 5
 
 // Report holds the complete risk-scored output of a single UniBlue scan.
 type Report struct {
@@ -424,9 +424,10 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 	}
 
 	// Index enabled port forwards by destination IP for O(1) exposure lookups.
+	forwards := snap.AllWANForwards()
 	forwardsByIP := make(map[string][]unifi.PortForward)
-	for _, pf := range snap.PortForwards {
-		if pf.Enabled && pf.FwdIP != "" {
+	for _, pf := range forwards {
+		if pf.Enabled && !pf.TargetUnknown && pf.FwdIP != "" {
 			ip := canonicalIsolationIP(pf.FwdIP)
 			forwardsByIP[ip] = append(forwardsByIP[ip], pf)
 		}
@@ -436,7 +437,7 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 
 	oracle := NewOracle(snap, netCfg)
 	isoMatrix, isoFindings, isoNotes := oracle.evaluateIsolation(rawFindings, netCfg)
-	scored := make([]checks.Finding, 0, len(rawFindings)+len(snap.PortForwards))
+	scored := make([]checks.Finding, 0, len(rawFindings)+len(forwards))
 	for _, f := range rawFindings {
 		var forwards []unifi.PortForward
 		for _, ip := range f.EndpointIPs() {
@@ -449,7 +450,7 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 	// (distinguishing expected Ethereum P2P / WireGuard listeners from risky web
 	// proxies or critical RPC/RDP/database exposures).
 	var wanSurface []ExposureAssessment
-	for _, pf := range snap.PortForwards {
+	for _, pf := range forwards {
 		if !pf.Enabled {
 			continue
 		}
@@ -464,7 +465,13 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 		}
 
 		assessment := classifier.Classify(pf, cl, profiles...)
+		if pf.Kind == "dnat" && !pf.AllPorts {
+			assessment.RuleName = "DNAT: " + assessment.RuleName
+		}
 		var reasons []string
+		if pf.TargetUnknown {
+			reasons = append(reasons, "WAN translation target or destination filter unresolved")
+		}
 		if pf.SourceUnknown {
 			reasons = append(reasons, "WAN source filter unresolved")
 		} else if !pf.IsSourceRestricted() {
@@ -483,6 +490,10 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 		if expanded := pf.ExpandFwdPorts(1); len(expanded) > 0 {
 			fwdPort = expanded[0]
 		}
+		evidence := fmt.Sprintf("%s rule %q forwards %s WAN:%s to %s:%s (src=%s)", pf.Label(), pf.Name, pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort, fallbackAny(pf.Src))
+		if pf.SrcPort != "" {
+			evidence += " with remote source port " + pf.SrcPort
+		}
 		scored = append(scored, checks.Finding{
 			CheckID:           "UB-UNIFI-PORTFWD",
 			Title:             fmt.Sprintf("%s (%s -> %s:%s)", assessment.RuleName, pf.DstPort, pf.FwdIP, pf.FwdPort),
@@ -493,7 +504,7 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 			EffectiveSeverity: assessment.Severity,
 			RiskReasons:       reasons,
 			Client:            cl,
-			Evidence:          fmt.Sprintf("rule %q forwards %s WAN:%s to %s:%s (src=%s)", pf.Name, pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort, fallbackAny(pf.Src)),
+			Evidence:          evidence,
 			Remediation: checks.Remediation{
 				Summary:      assessment.Summary,
 				UniFiActions: assessment.Actions,
@@ -869,7 +880,7 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 				st.TrustedClients[cl.MAC] = cl.DisplayName()
 			}
 		}
-		for _, pf := range snap.PortForwards {
+		for _, pf := range snap.AllWANForwards() {
 			if pf.Enabled {
 				st.PortForwards[PortForwardKey(pf)] = fmt.Sprintf("%s (%s:%s -> %s:%s)", pf.Name, pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort)
 			}
@@ -1178,7 +1189,7 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 		}
 	}
 
-	for _, pf := range snap.PortForwards {
+	for _, pf := range snap.AllWANForwards() {
 		if !pf.Enabled {
 			continue
 		}
@@ -1332,7 +1343,7 @@ func ComputeActionDiff(
 	// duplicate unless the port-forward action now has strictly higher priority.
 	if len(carriedBundles) > 0 {
 		covered := make(map[string]int)
-		for _, pf := range snap.PortForwards {
+		for _, pf := range snap.AllWANForwards() {
 			if pf.ID == "" && pf.Name != "" && !snap.UniquePortForwardName(pf.Name) {
 				continue
 			}
@@ -1582,7 +1593,7 @@ func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]s
 		}
 	}
 	if snap != nil {
-		for _, pf := range snap.PortForwards {
+		for _, pf := range snap.AllWANForwards() {
 			add(pf.FwdIP)
 		}
 		for _, m := range snap.DynamicMappings {
@@ -1644,7 +1655,7 @@ func (s wanService) matchesForward(pf unifi.PortForward, owners map[string]strin
 
 // hasPublicRoute distinguishes a hidden service from a removed publication.
 func (s wanService) hasPublicRoute(snap *unifi.Snapshot, owners map[string]string) bool {
-	for _, pf := range snap.PortForwards {
+	for _, pf := range snap.AllWANForwards() {
 		if s.matchesForward(pf, owners) {
 			return true
 		}
@@ -2171,7 +2182,14 @@ func matchesVLAN(cl unifi.Client, set map[string]struct{}) bool {
 
 // PortForwardKey creates a stable key for tracking enabled port-forward rules.
 func PortForwardKey(pf unifi.PortForward) string {
-	return fmt.Sprintf("%s|%s|%s|%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort)
+	parts := []string{pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort, strings.ToLower(pf.Interface), pf.DestinationIP, cmp.Or(pf.SrcRef, pf.Src)}
+	if pf.Kind != "" {
+		parts = append(parts, "kind="+pf.Kind)
+	}
+	if pf.IPVersion != "" && !strings.EqualFold(pf.IPVersion, "ipv4") {
+		parts = append(parts, "family="+pf.IPVersion)
+	}
+	return strings.Join(parts, "|")
 }
 
 // toLowerSet normalizes a string slice into a trimmed, lowercase lookup map.

@@ -430,20 +430,21 @@ func AnalyzeUniFiPosture(
 		}
 
 		if s.UPnPEnabled {
+			severity, evidence := upnpPosture(s, snap.Networks)
 			findings = append(findings, checks.Finding{
 				CheckID:           "UB-UNIFI-UPNP-ENABLED",
-				Title:             "Gateway UPnP Enabled (Silent Dynamic WAN Port Forwards Allowed)",
+				Title:             "Gateway UPnP Enabled",
 				Category:          "unifi-config",
-				BaseSeverity:      checks.SeverityHigh,
-				EffectiveSeverity: checks.SeverityHigh,
+				BaseSeverity:      severity,
+				EffectiveSeverity: severity,
 				Client: unifi.Client{
 					MAC:  gw.MAC,
 					IP:   gw.IP,
 					Name: gw.Name,
 				},
-				Evidence: fmt.Sprintf("Gateway UPnP is enabled (upnp_enabled=true, nat_pmp=%v, secure_mode=%v)", s.UPnPNATPMPEnabled, s.UPnPSecureMode),
+				Evidence: evidence,
 				Remediation: checks.Remediation{
-					Summary: "UPnP allows any LAN or IoT device (or malware) to silently open inbound WAN port forwards without appearing in static UniFi port-forward rules. Disable UPnP and create explicit port forwards only where needed.",
+					Summary: "Disable UPnP where automatic port mappings are unnecessary. Review active mappings on enabled VLANs.",
 					UniFiActions: []string{
 						"disable_gateway_upnp",
 					},
@@ -608,4 +609,46 @@ func macStem(mac string) string {
 		return strings.ToLower(strings.TrimSpace(mac))
 	}
 	return strings.Join(parts[:5], ":")
+}
+
+// upnpPosture weighs the networks allowed to request mappings and whether a
+// requester can expose another host.
+func upnpPosture(s *unifi.SiteSecuritySettings, networks []unifi.Network) (checks.Severity, string) {
+	var enabled, unknown []string
+	var lans int
+	for _, n := range networks {
+		if !n.IsLAN() {
+			continue
+		}
+		lans++
+		name := firstNonEmptyStr(n.Name, n.ID, n.VLAN, "unnamed network")
+		switch {
+		case n.UPnPLanEnabled == nil:
+			unknown = append(unknown, name)
+		case *n.UPnPLanEnabled:
+			enabled = append(enabled, name)
+		}
+	}
+	evidence := fmt.Sprintf("Gateway UPnP is enabled globally (nat_pmp=%v, secure_mode=%v).", s.UPnPNATPMPEnabled, s.UPnPSecureMode)
+	if s.UPnPWANInterface != "" {
+		evidence += " WAN interface: " + s.UPnPWANInterface + "."
+	}
+	if lans > 0 && len(enabled)+len(unknown) == 0 {
+		return checks.SeverityLow, evidence + " No LAN VLAN currently enables UPnP."
+	}
+	if len(enabled) > 0 {
+		sort.Strings(enabled)
+		evidence += " Enabled VLANs: " + strings.Join(enabled, ", ") + "."
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		evidence += " Unknown per-VLAN scope: " + strings.Join(unknown, ", ") + "."
+	}
+	if lans == 0 {
+		evidence += " Per-VLAN scope is unknown."
+	}
+	if s.UPnPSecureMode {
+		return checks.SeverityMedium, evidence + " Secure mode restricts mappings to the requesting host. A compromised host on an enabled VLAN can open inbound ports for itself."
+	}
+	return checks.SeverityHigh, evidence + " Secure mode is OFF. Hosts on enabled VLANs can create third-party port forwards to other internal hosts."
 }

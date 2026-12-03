@@ -172,7 +172,7 @@ func (b *builder) inventory() {
 			add(unifi.Client{IP: ip})
 		}
 	}
-	for _, f := range b.Snapshot.PortForwards {
+	for _, f := range b.Snapshot.AllWANForwards() {
 		if f.Enabled {
 			addBackend(f.FwdIP)
 		}
@@ -686,8 +686,8 @@ func (b *builder) cve(m cve.Match, bundles serviceBundles) {
 // is disabled. One representative per port range suffices to expose the forward,
 // while observed services inside that range keep their exact port checks.
 func (b *builder) publications() {
-	for _, p := range b.Snapshot.PortForwards {
-		if !p.Enabled {
+	for _, p := range b.Snapshot.AllWANForwards() {
+		if !p.Enabled || p.TargetUnknown {
 			continue
 		}
 		host, ok := b.resolvePublishedIP(p.FwdIP)

@@ -27,7 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -601,7 +601,7 @@ func runWatch(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		minSev: minSev,
 		logger: logger,
 		scanFn: func(ctx context.Context) (*scanResult, error) {
-			return executeCycle(ctx, cfg, checkList, session.lastSnap, session.prevState, true)
+			return executeCycle(ctx, cfg, checkList, session, session.prevState, true)
 		},
 		sendFn:       notifier.Send,
 		sendWithIDFn: notifier.SendWithID,
@@ -639,6 +639,7 @@ type watchSession struct {
 	logger            *slog.Logger
 	prevState         *risk.State
 	lastSnap          *unifi.Snapshot
+	lastNATOK         time.Time
 	stateLoaded       bool
 	pendingWebhookID  string
 	pendingWebhookKey string
@@ -729,10 +730,6 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 	}
 
 	snap, report := cycle.snap, cycle.report
-	if preserveUnavailableWatchTelemetry(w.lastSnap, snap) {
-		report = mergePreservedWatchPosture(snap, report, cycle.netCfg)
-	}
-	w.lastSnap = cloneWatchTelemetrySnapshot(snap)
 
 	if w.prevState.NeedsScoringRebaseline() {
 		w.logger.Info("upgrading scoring baseline silently", "version", risk.CurrentScoringVersion)
@@ -788,23 +785,28 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 	return nil
 }
 
+// adoptTelemetry applies the last clean observations before probing or scoring.
+// A failed webhook can delay the alert baseline independently of this inventory.
+func (w *watchSession) adoptTelemetry(snap *unifi.Snapshot) {
+	w.lastNATOK = snap.PreserveUnavailableNATForInterval(w.lastSnap, w.lastNATOK, time.Now(), w.cfg.Scan.Interval)
+	preserveUnavailableWatchTelemetry(w.lastSnap, snap)
+	w.lastSnap = cloneWatchTelemetrySnapshot(snap)
+}
+
 // preserveUnavailableWatchTelemetry carries forward last-known SecuritySettings,
-// WLANs, and profile-governed switch port fields when a watch cycle encounters
-// a transient controller telemetry fetch error, returning true if snap was updated.
-func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) bool {
+// LAN UPnP settings, WLANs and switch port profiles across controller outages.
+func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 	if prevSnap == nil || nextSnap == nil || nextSnap.Visibility == nil {
-		return false
+		return
 	}
-	changed := false
+	nextSnap.PreserveUnavailableUPnP(prevSnap)
 	if !nextSnap.Visibility.SettingsAvailable && nextSnap.SecuritySettings == nil && prevSnap.SecuritySettings != nil {
 		cp := *prevSnap.SecuritySettings
 		nextSnap.SecuritySettings = &cp
 		unifi.SyncGlobalSwitchACLs(nextSnap)
-		changed = true
 	}
 	if !nextSnap.Visibility.WLANsAvailable && len(nextSnap.WLANs) == 0 && len(prevSnap.WLANs) > 0 {
 		nextSnap.WLANs = append([]unifi.WLANConfig(nil), prevSnap.WLANs...)
-		changed = true
 	}
 	if !nextSnap.Visibility.PortProfilesAvailable && len(prevSnap.Devices) > 0 && len(nextSnap.Devices) > 0 {
 		prevPorts := make(map[string]unifi.SwitchPort)
@@ -820,39 +822,32 @@ func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) bool 
 				p := &nextSnap.Devices[di].Ports[pi]
 				if old, ok := prevPorts[fmt.Sprintf("%s|%d", dmac, p.PortIdx)]; ok {
 					if p.ProfileManaged {
-						before := *p
 						p.RestorePortProfile(old)
-						changed = changed || !reflect.DeepEqual(before, *p)
 						continue
 					}
 					if p.OpMode == "" && old.OpMode != "" {
 						p.OpMode = old.OpMode
-						changed = true
 					}
 					if p.Forward == "" && old.Forward != "" {
 						p.Forward = old.Forward
-						changed = true
 					}
 					if p.TaggedVLANMgmt == "" && old.TaggedVLANMgmt != "" {
 						p.TaggedVLANMgmt = old.TaggedVLANMgmt
-						changed = true
 					}
 					if p.NativeNetworkName == "" && old.NativeNetworkName != "" {
 						p.NativeNetworkName = old.NativeNetworkName
 						if p.NativeNetworkID == "" {
 							p.NativeNetworkID = old.NativeNetworkID
 						}
-						changed = true
 					}
 				}
 			}
 		}
 	}
-	return changed
 }
 
 // cloneWatchTelemetrySnapshot copies only the controller telemetry fields
-// (SecuritySettings, WLANs, and Devices with Ports) needed by
+// (SecuritySettings, Networks, NATRules, WLANs, and Devices with Ports) needed by
 // preserveUnavailableWatchTelemetry so subsequent cycles can fall back cleanly
 // without retaining client slices. It clones the Devices slice and each
 // device's Ports slice, while nested slices inside each copied SwitchPort
@@ -862,7 +857,9 @@ func cloneWatchTelemetrySnapshot(snap *unifi.Snapshot) *unifi.Snapshot {
 		return nil
 	}
 	cp := &unifi.Snapshot{
-		Site: snap.Site,
+		Site:     snap.Site,
+		Networks: slices.Clone(snap.Networks),
+		NATRules: slices.Clone(snap.NATRules),
 	}
 	if snap.SecuritySettings != nil {
 		sec := *snap.SecuritySettings
@@ -883,38 +880,6 @@ func cloneWatchTelemetrySnapshot(snap *unifi.Snapshot) *unifi.Snapshot {
 		}
 	}
 	return cp
-}
-
-// watchFindingKey returns a stable deduplication key (check|host|port|property)
-// used when merging preserved controller posture findings back into a watch report.
-func watchFindingKey(f checks.Finding) string {
-	host := strings.ToLower(strings.TrimSpace(f.Client.MAC))
-	if host == "" {
-		host = strings.ToLower(strings.TrimSpace(f.Client.PrimaryIP()))
-	}
-	return fmt.Sprintf("%s|%s|%d|%s", f.CheckID, host, f.Port, f.Property)
-}
-
-// mergePreservedWatchPosture re-evaluates controller posture against a snapshot
-// patched by preserveUnavailableWatchTelemetry, appending any restored findings
-// missing from report and refreshing UniFiPosture, SwitchPorts, and PostureNotes
-// so transient telemetry outages do not drop posture findings.
-func mergePreservedWatchPosture(snap *unifi.Snapshot, report risk.Report, netCfg config.NetworkConfig) risk.Report {
-	eval := risk.Evaluate(snap, nil, netCfg)
-	seen := make(map[string]struct{}, len(report.Findings))
-	for _, f := range report.Findings {
-		seen[watchFindingKey(f)] = struct{}{}
-	}
-	for _, f := range eval.Findings {
-		if _, ok := seen[watchFindingKey(f)]; !ok {
-			report.Findings = append(report.Findings, f)
-			seen[watchFindingKey(f)] = struct{}{}
-		}
-	}
-	report.UniFiPosture = eval.UniFiPosture
-	report.SwitchPorts = eval.SwitchPorts
-	report.PostureNotes = eval.PostureNotes
-	return report
 }
 
 // runInventory connects to UniFi and prints the discovered networks, zones,
@@ -1300,12 +1265,14 @@ var watchAuditedSSHHostKeys = new(probe.SSHKeyAuditCache)
 
 // executeCycle evaluates findings and blast radius from one snapshot and one
 // set of overrides, preserving unavailable telemetry from the previous scan.
-func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.Check, prevSnap *unifi.Snapshot, prev *risk.State, includeCVE bool) (*scanResult, error) {
+func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.Check, watch *watchSession, prev *risk.State, includeCVE bool) (*scanResult, error) {
 	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	preserveUnavailableWatchTelemetry(prevSnap, snap)
+	if watch != nil {
+		watch.adoptTelemetry(snap)
+	}
 
 	// Union configured default ports with any specialty ports required by loaded
 	// community checks so dropping a YAML check into checks/ works automatically.
@@ -1901,7 +1868,7 @@ func countCleanProbedHosts(profiles []probe.HostProfile, findings []checks.Findi
 // printInventory renders the UniFi snapshot tables cleanly for `uniblue inventory`.
 func printInventory(w io.Writer, snap *unifi.Snapshot, classes map[string]classify.Result) {
 	fmt.Fprintf(w, "UniFi Site: %s (%s) | Clients: %d | Devices: %d | Networks: %d | Zones: %d | Port Forwards: %d\n\n",
-		snap.Site, snap.ControllerType, len(snap.Clients), len(snap.Devices), len(snap.Networks), len(snap.Zones), len(snap.PortForwards))
+		snap.Site, snap.ControllerType, len(snap.Clients), len(snap.Devices), len(snap.Networks), len(snap.Zones), len(snap.AllWANForwards()))
 
 	if len(snap.Networks) > 0 {
 		clientsPerNet := make(map[string]int, len(snap.Networks))
@@ -1985,11 +1952,11 @@ func printInventory(w io.Writer, snap *unifi.Snapshot, classes map[string]classi
 	}
 	_ = tw.Flush()
 
-	if len(snap.PortForwards) > 0 {
+	if len(snap.AllWANForwards()) > 0 {
 		fmt.Fprintln(w, "\nPort Forwards:")
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(tw, "NAME\tENABLED\tPROTO\tWAN PORT\tTARGET\tSRC")
-		for _, pf := range snap.PortForwards {
+		for _, pf := range snap.AllWANForwards() {
 			fmt.Fprintf(tw, "%s\t%v\t%s\t%s\t%s:%s\t%s\n",
 				pf.Name, pf.Enabled, pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort, pf.Src)
 		}

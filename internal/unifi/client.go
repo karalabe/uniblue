@@ -773,12 +773,20 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 
 	apiPrefix, site := c.sessionPrefixAndSite()
 	site = url.PathEscape(site)
+	natCh := asyncFeed(func() ([]rawNATRule, error) { return fetchNATRules(ctx, c, apiPrefix+"/v2/api/site/"+site+"/nat") })
 	legacyBase := apiPrefix + "/api/s/" + site + "/"
 	legacyNetworks := asyncFeed(func() ([]rawNetwork, error) { return getLegacyRows[rawNetwork](ctx, c, legacyBase+"rest/networkconf") })
 	groupCh := asyncFeed(func() ([]firewallGroup, error) {
 		return getLegacyRows[firewallGroup](ctx, c, legacyBase+"rest/firewallgroup")
 	})
 	siteBase := fmt.Sprintf("%s/sites/%s", integrationV1Prefix, url.PathEscape(c.currentSiteID()))
+	wansCh := asyncFeed(func() ([]integrationWAN, error) {
+		// Both gateway slots fit in one page, including controllers that only
+		// return the data array without pagination metadata.
+		var page apiEnvelope[integrationWAN]
+		err := c.getJSON(ctx, siteBase+"/wans?limit=200", &page)
+		return page.Data, err
+	})
 
 	go func() {
 		telemetryCh <- c.fetchSiteTelemetry(ctx)
@@ -942,6 +950,9 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			DHCPStart:             extractIntegrationDHCPStart(rn),
 			DHCPEnd:               extractIntegrationDHCPEnd(rn),
 		}
+		if n.IsLAN() {
+			n.UPnPLanEnabled = rn.upnpLanEnabled
+		}
 		if rn.DeviceID != "" || strings.EqualFold(rn.Management, "SWITCH") || rn.RouterDeviceMAC != "" {
 			n.RouterDeviceMAC = firstNonEmpty(devMACByID[rn.DeviceID], devMACByID[rn.RouterDeviceMAC], canonicalMAC(n.RouterDeviceMAC))
 			n.RouterUnresolved = n.RouterDeviceMAC == ""
@@ -962,8 +973,9 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	legacyClientByMAC := make(map[string]rawClient, len(lcr.items))
 	for _, lc := range lcr.items {
 		if m := strings.ToLower(strings.TrimSpace(lc.MAC)); m != "" {
-			// Without networkconf, legacy IDs cannot identify Integration networks.
-			if ln.err != nil {
+			// During an enrichment outage, keep references known to the Integration
+			// inventory and let the name or subnet identify legacy-only references.
+			if ln.err != nil && netIDs[lc.NetworkID] == "" {
 				lc.NetworkID = ""
 			}
 			legacyClientByMAC[m] = lc
@@ -1129,7 +1141,8 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 		devices = append(devices, dev)
 	}
 
-	forwards := convertPortForwards(fr.items, indexGroups(gr.items))
+	groups := indexGroups(gr.items)
+	forwards := convertPortForwards(fr.items, groups)
 
 	// Populate active client lease counts strictly for clients inside each DHCP pool.
 	hasDHCP, hasMDNS := populateNetworkDHCPAndMDNS(networks, clients)
@@ -1214,6 +1227,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			WLANsAvailable:           telem.wlansOK,
 			SettingsAvailable:        telem.settingsOK,
 			VPNAvailable:             telem.vpnOK,
+			HealthAvailable:          telem.healthOK,
 			PortForwardsAvailable:    fr.err == nil,
 			PortProfilesAvailable:    telem.portConfsOK,
 			DHCPAvailable:            hasDHCP,
@@ -1221,6 +1235,9 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			MissingFeeds:             missingFeeds,
 		},
 	}
+	wans := <-wansCh
+	snap.applyWANInterfaces(ldr.items, legacyNets, wans.items)
+	snap.applyNAT(<-natCh, groups, netIDs, legacyNets, ln.err, gr.err)
 	applyGlobalSwitchACLs(snap, telem.globalSwitch, netIDs, devMACByID)
 	return snap, nil
 }
@@ -1363,6 +1380,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 
 	apiPrefix, site := c.sessionPrefixAndSite()
 	site = url.PathEscape(site)
+	natCh := asyncFeed(func() ([]rawNATRule, error) { return fetchNATRules(ctx, c, apiPrefix+"/v2/api/site/"+site+"/nat") })
 	feeds := startSessionPolicies(ctx, c, apiPrefix+"/v2/api/site/"+site+"/", apiPrefix+"/api/s/"+site+"/")
 
 	go func() {
@@ -1425,6 +1443,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			ID:                    rn.ID,
 			Name:                  rn.Name,
 			Purpose:               strings.ToLower(strings.TrimSpace(rn.Purpose)),
+			UPnPLanEnabled:        rn.lanUPnP(),
 			VLAN:                  string(rn.VLAN),
 			Subnet:                rn.IPSubnet,
 			IPv6Subnets:           rn.ipv6Prefixes(),
@@ -1557,6 +1576,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			WLANsAvailable:           telem.wlansOK,
 			SettingsAvailable:        telem.settingsOK,
 			VPNAvailable:             telem.vpnOK,
+			HealthAvailable:          telem.healthOK,
 			PortForwardsAvailable:    fr.err == nil,
 			PortProfilesAvailable:    telem.portConfsOK,
 			DHCPAvailable:            hasDHCP,
@@ -1564,8 +1584,10 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			MissingFeeds:             missingFeeds,
 		},
 	}
-	groups := feeds.apply(snap, nr.items, devIDs, telem.guest)
+	groups, groupsErr := feeds.apply(snap, nr.items, devIDs, telem.guest)
 	applyGlobalSwitchACLs(snap, telem.globalSwitch, netIDs, devIDs)
+	snap.applyWANInterfaces(dr.items, nr.items, nil)
+	snap.applyNAT(<-natCh, groups, netIDs, nr.items, nr.err, groupsErr)
 	snap.PortForwards = convertPortForwards(fr.items, groups)
 	return snap, nil
 }
@@ -2152,6 +2174,7 @@ func convertPortForwards(raw []rawPortForward, groups groupIndex) []PortForward 
 			ipVer = "ipv4"
 		}
 		src := strings.TrimSpace(rf.Src)
+		srcRef := inlineSourceRef(src)
 		unknown := false
 		// When modern controllers emit src_limiting_enabled, treat it as
 		// authoritative over legacy src: false resets to "any", FIREWALL_GROUP
@@ -2160,9 +2183,12 @@ func convertPortForwards(raw []rawPortForward, groups groupIndex) []PortForward 
 		if rf.SrcLimitingEnabled != nil {
 			switch {
 			case !*rf.SrcLimitingEnabled:
-				src = "any"
+				src, srcRef = "any", "any"
 			case strings.EqualFold(rf.SrcLimitingType, "FIREWALL_GROUP"):
 				ips, ok := groups.lookup(rf.SrcGroupID).addresses()
+				srcRef = "group:" + rf.SrcGroupID
+				ips = slices.Clone(ips)
+				slices.Sort(ips)
 				src = strings.Join(ips, ",")
 				unknown = !ok
 			case strings.EqualFold(rf.SrcLimitingType, "IP") || rf.SrcLimitingType == "":
@@ -2182,7 +2208,7 @@ func convertPortForwards(raw []rawPortForward, groups groupIndex) []PortForward 
 			DstPort: string(rf.DstPort),
 			FwdIP:   strings.TrimSpace(rf.Fwd),
 			FwdPort: string(rf.FwdPort),
-			Src:     src, SourceUnknown: unknown, DestinationIP: rf.DestinationIP,
+			Src:     src, SrcRef: srcRef, SourceUnknown: unknown, DestinationIP: rf.DestinationIP,
 			Interface: strings.ToLower(strings.TrimSpace(rf.PfwdInterface)),
 			IPVersion: ipVer,
 		})
@@ -3115,6 +3141,7 @@ func (c *Controller) enrichIntegrationNetworks(ctx context.Context, siteBase str
 		if !ok || (rn.ExternalID != "" && rn.ExternalID != items[i].ID && rn.ID != items[i].ID) {
 			continue
 		}
+		items[i].upnpLanEnabled = rn.lanUPnP()
 		if extractIntegrationSubnet(items[i]) == "" && rn.IPSubnet != "" {
 			items[i].Subnet = rn.IPSubnet
 		}

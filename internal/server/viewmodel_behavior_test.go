@@ -402,8 +402,8 @@ func TestMissingWANTelemetryEmitsUnknownCoverageFlow(t *testing.T) {
 	if !foundCov {
 		t.Fatalf("expected Unknown coverage WANFlow when firewall/port-forward feeds are missing, got %+v", pm.WANFlows)
 	}
-	if pm.Headline != "Coverage incomplete: 2 WAN telemetry feeds unavailable." {
-		t.Fatalf("expected exact 2 missing WAN telemetry feeds headline, got %q", pm.Headline)
+	if pm.Headline != "Coverage incomplete: 3 WAN telemetry feeds unavailable." {
+		t.Fatalf("expected exact 3 missing WAN telemetry feeds headline, got %q", pm.Headline)
 	}
 }
 
@@ -1309,7 +1309,7 @@ func TestDualStackIPv4PortForwardDoesNotMarkIPv6ServiceWAN(t *testing.T) {
 				{Port: 443, Transport: "tcp", Protocol: "mqtt", AddressFamily: "ipv6", State: probe.ServiceStateObservedProtocol},
 			},
 		}
-		svcs := buildHostServices(cv, hp, wanV4Only, false, false)
+		svcs := buildHostServices(cv, hp, wanV4Only, false, nil)
 		if len(svcs) != 2 {
 			t.Fatalf("expected 2 services, got %+v", svcs)
 		}
@@ -1333,7 +1333,7 @@ func TestDualStackIPv4PortForwardDoesNotMarkIPv6ServiceWAN(t *testing.T) {
 				{Port: 443, Transport: "tcp", Protocol: "https", AddressFamily: "ipv6", State: probe.ServiceStateObservedProtocol},
 			},
 		}
-		svcs := buildHostServices(cv, hp, wanV4Only, true, false)
+		svcs := buildHostServices(cv, hp, wanV4Only, true, nil)
 		if len(svcs) != 2 {
 			t.Fatalf("expected 2 separate rows when only IPv4 is forwarded, got %+v", svcs)
 		}
@@ -1358,7 +1358,7 @@ func TestDualStackIPv4PortForwardDoesNotMarkIPv6ServiceWAN(t *testing.T) {
 				{Port: 443, Transport: "tcp", Protocol: "https", AddressFamily: "ipv6", State: probe.ServiceStateObservedProtocol},
 			},
 		}
-		svcs := buildHostServices(cvOpen, hp, wanV4Only, false, false)
+		svcs := buildHostServices(cvOpen, hp, wanV4Only, false, nil)
 		byFam := map[string]ServiceView{}
 		for _, s := range svcs {
 			byFam[s.AddressFamily] = s
@@ -1383,7 +1383,7 @@ func TestIPv6ServiceForwardMatchesObservedIP(t *testing.T) {
 	forward := unifi.PortForward{Enabled: true, Proto: "tcp", FwdPort: "443"}
 	for i, ip := range cl.IPv6 {
 		forward.FwdIP = ip
-		rows := buildHostServices(ClientView{Client: cl}, hp, []risk.ExposureAssessment{{Forward: forward}}, false, false)
+		rows := buildHostServices(ClientView{Client: cl}, hp, []risk.ExposureAssessment{{Forward: forward}}, false, nil)
 		if len(rows) != 2 || rows[i].Reachable != "wan" || rows[1-i].Reachable != "lan" {
 			t.Fatalf("forward to %s: got %+v", ip, rows)
 		}
@@ -1403,7 +1403,7 @@ func TestForwardedIPv6OpenPort(t *testing.T) {
 	}}
 	for _, target := range cl.IPv6 {
 		wan := []risk.ExposureAssessment{{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: target, FwdPort: "443"}}}
-		rows := buildHostServices(ClientView{Client: cl, OpenPorts: hp.OpenPorts}, hp, wan, false, false)
+		rows := buildHostServices(ClientView{Client: cl, OpenPorts: hp.OpenPorts}, hp, wan, false, nil)
 		if len(rows) != 2 {
 			t.Fatalf("forward to %s: want both IPv6 listeners, got %+v", target, rows)
 		}
@@ -1432,7 +1432,7 @@ func TestAddresslessServiceCoversScannedPort(t *testing.T) {
 	finding := checks.Finding{Port: 3000, ObservedIPs: []string{cl.IP}}
 
 	t.Run("without_forward", func(t *testing.T) {
-		rows := buildHostServices(cv, hp, nil, false, false)
+		rows := buildHostServices(cv, hp, nil, false, nil)
 		if len(rows) != 1 || rows[0].Name != "http" || rows[0].Reachable != "lan" {
 			t.Fatalf("want one LAN HTTP row, got %+v", rows)
 		}
@@ -1448,7 +1448,7 @@ func TestAddresslessServiceCoversScannedPort(t *testing.T) {
 			OpenPorts: []int{3000},
 			Services:  []probe.Service{{Port: 3000, Protocol: "http", AddressFamily: "ipv6"}},
 		}
-		rows := buildHostServices(ClientView{Client: client, OpenPorts: profile.OpenPorts}, profile, nil, false, false)
+		rows := buildHostServices(ClientView{Client: client, OpenPorts: profile.OpenPorts}, profile, nil, false, nil)
 		if len(rows) != 2 {
 			t.Fatalf("want separate IPv4 scan and IPv6 HTTP rows, got %+v", rows)
 		}
@@ -1463,7 +1463,7 @@ func TestAddresslessServiceCoversScannedPort(t *testing.T) {
 
 	t.Run("with_ipv4_forward", func(t *testing.T) {
 		wan := []risk.ExposureAssessment{{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: cl.IP, FwdPort: "3000"}}}
-		rows := buildHostServices(cv, hp, wan, false, false)
+		rows := buildHostServices(cv, hp, wan, false, nil)
 		if len(rows) != 2 {
 			t.Fatalf("want separate LAN and WAN rows, got %+v", rows)
 		}
@@ -1483,12 +1483,12 @@ func TestAddresslessServiceReachability(t *testing.T) {
 	cl := unifi.Client{IPv6: []string{"2001:db8::1", "2001:db8::2"}}
 	hp := probe.HostProfile{Client: cl, Services: []probe.Service{{AddressFamily: "ipv6", Port: 443, Protocol: "https"}}}
 	wan := []risk.ExposureAssessment{{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: cl.IPv6[0], FwdPort: "443"}}}
-	rows := buildHostServices(ClientView{Client: cl}, hp, wan, false, false)
+	rows := buildHostServices(ClientView{Client: cl}, hp, wan, false, nil)
 	if len(rows) != 1 || rows[0].Reachable != "lan" {
 		t.Fatalf("want a LAN service for the unresolved address, got %+v", rows)
 	}
 	hp.Services = append(hp.Services, probe.Service{IP: cl.IPv6[0], Port: 443, Protocol: "https"})
-	rows = buildHostServices(ClientView{Client: cl}, hp, wan, false, false)
+	rows = buildHostServices(ClientView{Client: cl}, hp, wan, false, nil)
 	for i, reach := range []string{"wan", "lan"} {
 		f := checks.Finding{Port: 443, ObservedIPs: []string{cl.IPv6[i]}}
 		if idx := findMatchingServiceIndex(rows, f); idx < 0 || rows[idx].Reachable != reach {
@@ -1506,7 +1506,7 @@ func TestMergedServiceMatchesEveryAddress(t *testing.T) {
 		{IP: cl.IPv6[0], AddressFamily: "ipv6", Port: 443, Protocol: "https"},
 		{IP: cl.IPv6[1], AddressFamily: "ipv6", Port: 443, Protocol: "https"},
 	}}
-	rows := buildHostServices(ClientView{Client: cl}, hp, nil, false, false)
+	rows := buildHostServices(ClientView{Client: cl}, hp, nil, false, nil)
 	if len(rows) != 1 || rows[0].AddressFamily != "" {
 		t.Fatalf("want one dual-stack row, got %+v", rows)
 	}
@@ -2034,7 +2034,74 @@ for (const [w, label, tone] of [
   [{}, "Unknown", "neutral"],
 ]) assert.deepEqual(wifiSecurityBadge(w), {label, tone});
 assert.match(humanReason({ref:"UB-UNIFI-WIFI-WEAK-CIPHER"}, {}).fix, /Disable WPA1 and TKIP/);
+assert.ok(isIndividualOverrideActionID("act:wan-pf:dnat:office"));
+assert.ok(wanPublication({kind:"dnat"}));
 assert.ok(isIndividualOverrideActionID("act:wifi-security:open:office"));
 assert.ok(isIndividualOverrideActionID("act:wifi-security:weak-cipher:office"));
 assert.equal(humanReason({ref:"UB-UNIFI-WIFI-OPEN", evidence:"Anyone in range can join."}, {}).why, "Anyone in range can join.");`)
+}
+
+// TestDNATDashboard follows the rule identity and per-uplink reach through the dashboard and topology.
+func TestDNATDashboard(t *testing.T) {
+	cl := unifi.Client{ID: "srv", MAC: "02:00:00:00:00:09", IP: "192.0.2.9", Name: "Server", NetworkID: "lan"}
+	rule := unifi.NATRule{Type: "DNAT", PortForward: unifi.PortForward{ID: "rule", Name: "App", Enabled: true, Proto: "tcp", Interface: "wan", DstPort: "8443", FwdPort: "9443", FwdIP: cl.IP}}
+	public := unifi.PortForward{ID: "rule", Name: "Web", Enabled: true, Proto: "tcp", Interface: "wan2", DstPort: "443", FwdPort: "443", FwdIP: cl.IP}
+	s := &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}},
+		NATRules: []unifi.NATRule{rule}, PortForwards: []unifi.PortForward{public}, Health: &unifi.SystemHealth{WANInterfaces: []unifi.WANInterface{
+			{Name: "wan", IP: "100.64.1.1", Up: true}, {Name: "wan2", IP: "203.0.113.1", Up: true},
+		}}}
+	const id = "act:wan-pf:dnat:rule"
+	rep, pm := runFullPipelineForTest(t, s, []probe.HostProfile{{Client: cl, OpenPorts: []int{443, 9443}}}, config.NetworkConfig{}, nil)
+	index := slices.IndexFunc(pm.WANFlows, func(f WANFlow) bool { return f.Kind == "dnat" && f.ActionID == id })
+	if index < 0 || !strings.Contains(pm.WANFlows[index].Label, "CGNAT") || !strings.Contains(pm.WANFlows[index].Label, "DNAT") {
+		t.Fatal(pm.WANFlows)
+	}
+	ent := pm.Entities[pm.WANFlows[index].TargetID]
+	if ent == nil {
+		t.Fatal("missing DNAT target")
+	}
+	for _, svc := range []struct {
+		port  int
+		reach string
+	}{{443, "wan"}, {9443, "wan-cgnat"}} {
+		if !slices.ContainsFunc(ent.Services, func(r ServiceView) bool { return r.Port == svc.port && r.Reachable == svc.reach }) {
+			t.Fatal(ent.Services)
+		}
+	}
+	if !slices.ContainsFunc(topology.Build(s, nil, config.NetworkConfig{}).WANRoutes, func(r topology.WANRoute) bool { return strings.Contains(r.Label, "8443") }) {
+		t.Fatal("missing DNAT topology route")
+	}
+	fi := slices.IndexFunc(rep.Findings, func(f checks.Finding) bool { return f.Property == "portfwd:dnat:rule" })
+	if fi < 0 || overrides.FindingActionID(rep.Findings[fi], s) != id || !config.ValidRiskActionID(id) || !blastCoversForward(s, rep.Findings[fi], func(got string) bool { return got == id }) {
+		t.Fatal(rep.Findings)
+	}
+	ent = &Entity{}
+	serviceForFinding(ent, rep.Findings[fi], rep.WANSurface, false, s)
+	if len(ent.Services) != 1 || ent.Services[0].Reachable != "wan-cgnat" {
+		t.Fatal(ent.Services)
+	}
+	s.NATRules[0].AllPorts = true
+	s.NATRules[0].FwdPort = "1-65535"
+	s.NATRules[0].DstPort = "1-65535"
+	_, pm = runFullPipelineForTest(t, s, nil, config.NetworkConfig{}, nil)
+	if !slices.ContainsFunc(pm.WANFlows, func(f WANFlow) bool { return f.Kind == "dnat" && strings.Contains(f.Label, "1:1 NAT") }) {
+		t.Fatal(pm.WANFlows)
+	}
+}
+
+// TestUnresolvedDNATOverride keeps incomplete coverage visible after attaching an override reference.
+func TestUnresolvedDNATOverride(t *testing.T) {
+	for _, severity := range []string{"medium", "high"} {
+		pm := &PresentationModel{WANFlows: []WANFlow{{Kind: "dnat", ActionID: "act:wan-pf:dnat:router", State: VerdictUnknown, Severity: severity}}}
+		AttachOverrides(pm, nil, config.NetworkConfig{}, nil, overrides.Merged{}, nil, true)
+		if pm.WANFlows[0].Override == nil || pm.WANFlows[0].State != VerdictUnknown || !strings.Contains(pm.Headline, "Coverage incomplete") {
+			t.Fatal(pm.WANFlows, pm.Headline)
+		}
+		data, err := json.Marshal(pm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runDashboardScript(t, `state = {view: `+string(data)+`}; renderCheckup(); assert.match(document.getElementById("view-checkup").innerHTML, /Internet edge coverage is incomplete/);`)
+
+	}
 }

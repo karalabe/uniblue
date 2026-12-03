@@ -223,7 +223,7 @@ func TestWANServiceScopingAndRetarget(t *testing.T) {
 	web := unifi.Client{MAC: "02:00:00:00:00:10", IP: "10.0.10.10", IPv6: []string{"2001:db8::10"}, Hostname: "web", NetworkID: "lan", NetworkName: "LAN"}
 	nas := unifi.Client{MAC: "02:00:00:00:00:20", IP: "10.0.10.20", Hostname: "nas", NetworkID: "lan", NetworkName: "LAN"}
 	nets := []unifi.Network{{ID: "lan", Name: "LAN", Purpose: "corporate", ZoneName: "Internal", Subnet: "10.0.10.0/24"}}
-	vis := &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, WLANsAvailable: true}
+	vis := &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, WLANsAvailable: true}
 	nonVerify := func(actions []blast.Action) []blast.Action {
 		var out []blast.Action
 		for _, a := range actions {

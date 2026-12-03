@@ -160,17 +160,17 @@ func TestPolicySelectorsAndGuestOverrides(t *testing.T) {
 func TestSourceTelemetry(t *testing.T) {
 	yes, no := true, false
 	r := rawPortForward{Src: "192.0.2.1", SrcLimitingEnabled: &no, DestinationIP: "198.51.100.1"}
-	if p := convertPortForwards([]rawPortForward{r}, groupIndex{})[0]; p.IsSourceRestricted() || p.SourceUnknown || p.DestinationIP != r.DestinationIP {
+	if p := convertPortForwards([]rawPortForward{r}, groupIndex{})[0]; p.IsSourceRestricted() || p.SourceUnknown || p.SrcRef != "any" || p.DestinationIP != r.DestinationIP {
 		t.Fatal(p)
 	}
 	r.SrcLimitingEnabled = &yes
 	r.SrcLimitingType = "FIREWALL_GROUP"
 	r.SrcGroupID = "group"
-	if !convertPortForwards([]rawPortForward{r}, groupIndex{})[0].SourceUnknown {
+	if p := convertPortForwards([]rawPortForward{r}, groupIndex{})[0]; !p.SourceUnknown || p.SrcRef != "group:group" {
 		t.Fatal("missing group accepted")
 	}
-	g := indexGroups([]firewallGroup{{ID: "group", Type: "address-group", Members: []string{"192.0.2.0/24"}}})
-	if p := convertPortForwards([]rawPortForward{r}, g)[0]; p.SourceUnknown || !p.IsSourceRestricted() {
+	g := indexGroups([]firewallGroup{{ID: "group", Type: "address-group", Members: []string{"192.0.2.2", "192.0.2.1"}}})
+	if p := convertPortForwards([]rawPortForward{r}, g)[0]; p.SourceUnknown || !p.IsSourceRestricted() || p.SrcRef != "group:group" || p.Src != "192.0.2.1,192.0.2.2" {
 		t.Fatal(p)
 	}
 	if signalDBM(-64, 32) != -64 || signalDBM(0, -78) != -78 || signalDBM(0, 32) != 0 {

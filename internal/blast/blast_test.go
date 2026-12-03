@@ -167,7 +167,7 @@ func TestOutdoorPortMembershipAndRecorder(t *testing.T) {
 func TestParallelFamiliesAndStableQueue(t *testing.T) {
 	cl := client("web", "192.0.2.2", "web")
 	cl.IPv6 = []string{"2001:db8::2"}
-	s := &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("web")}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+	s := &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("web")}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 		PortForwards: []unifi.PortForward{{ID: "v4", Enabled: true, Proto: "tcp", FwdIP: cl.IP, FwdPort: "8443", IPVersion: "ipv4"}, {ID: "v6", Enabled: true, Proto: "tcp", FwdIP: cl.IPv6[0], FwdPort: "8443", IPVersion: "ipv6"}}}
 	in := Input{Snapshot: s}
 	before, _ := json.Marshal(s)
@@ -204,7 +204,7 @@ func TestParallelFamiliesAndStableQueue(t *testing.T) {
 func TestMissingEnforcementAndVersionEvidence(t *testing.T) {
 	cl := client("storage", "198.51.100.1", "storage")
 	iot := client("plug", "192.0.2.2", "iot")
-	s := &unifi.Snapshot{Networks: []unifi.Network{network("iot"), network("storage")}, Clients: []unifi.Client{iot, cl}, Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true}}
+	s := &unifi.Snapshot{Networks: []unifi.Network{network("iot"), network("storage")}, Clients: []unifi.Client{iot, cl}, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true}}
 	in := Input{Snapshot: s, NetCfg: config.NetworkConfig{IsolationPolicy: config.IsolationIntent{IoTVLANs: []string{"iot"}}}}
 	observed(&in, cl, 5900, checks.GrantControl)
 	in.Findings = append(in.Findings, checks.Finding{Client: cl, CheckID: "NERVA-SSH-WEAK-KEX", Port: 22, BaseSeverity: checks.SeverityMedium})
@@ -442,7 +442,7 @@ func TestAutoPortForwardAndScopedPolicyPorts(t *testing.T) {
 		Devices:          []unifi.Device{gw},
 		FirewallPolicies: []unifi.FirewallPolicy{autoPF, gwAny, otherPort},
 		PortForwards:     []unifi.PortForward{{ID: "pf-web", Name: "Web", Enabled: true, Proto: "tcp", FwdIP: web.IP, FwdPort: "8443", IPVersion: "ipv4"}},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	r := Evaluate(Input{Snapshot: s, Assets: map[string]classify.AssetProfile{"web": {Tier: classify.TierCrown}, "02:00:00:00:00:01": {Tier: classify.TierCrown}}})
 	pf := action(t, r, "act:wan-pf:pf-web")
@@ -473,7 +473,7 @@ func TestUnknownRouteBlocksCreditAndMissingEvidenceNeverContains(t *testing.T) {
 		Clients:          []unifi.Client{nas},
 		FirewallPolicies: []unifi.FirewallPolicy{v6Unknown},
 		PortForwards:     []unifi.PortForward{{ID: "pf-v4", Name: "NAS v4", Enabled: true, Proto: "tcp", FwdIP: nas.IP, FwdPort: "443", IPVersion: "ipv4"}},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	in := Input{Snapshot: s, Assets: map[string]classify.AssetProfile{"nas": {Tier: classify.TierCrown}}}
 	observed(&in, nas, 443, checks.GrantControl)
@@ -488,7 +488,7 @@ func TestUnknownRouteBlocksCreditAndMissingEvidenceNeverContains(t *testing.T) {
 		Networks:         []unifi.Network{network("storage")},
 		Clients:          []unifi.Client{client("nas", "192.0.2.20", "storage")},
 		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	rUPnP := Evaluate(Input{Snapshot: sUPnP, Profiles: []probe.HostProfile{{Client: sUPnP.Clients[0], OpenPorts: []int{443}}}})
 	if x := exposure(t, rUPnP, Internet, "nas", "network access"); x.State != "unknown" {
@@ -516,7 +516,7 @@ func TestUnknownRouteBlocksCreditAndMissingEvidenceNeverContains(t *testing.T) {
 		Networks:     []unifi.Network{network("storage")},
 		Clients:      []unifi.Client{dupA, dupB},
 		PortForwards: []unifi.PortForward{{ID: "pf-dup", Name: "Dup", Enabled: true, Proto: "tcp", FwdIP: "192.0.2.50", FwdPort: "443"}},
-		Visibility:   &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:   &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	rDup := Evaluate(Input{Snapshot: sDup, Profiles: []probe.HostProfile{{Client: dupA, OpenPorts: []int{443}}}})
 	if x := exposure(t, rDup, Internet, "host-a", "network access"); x.State != "unknown" {
@@ -575,7 +575,7 @@ func TestShadowedWANRuleAndCacheDeterminism(t *testing.T) {
 	s := &unifi.Snapshot{
 		Devices:          []unifi.Device{gw},
 		FirewallPolicies: []unifi.FirewallPolicy{first, second},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	r := Evaluate(Input{Snapshot: s, Assets: map[string]classify.AssetProfile{"02:00:00:00:00:01": {Tier: classify.TierCrown}}})
 	if a := action(t, r, "act:gateway-local:r1"); a.HighestTierReduced != "" {
@@ -619,7 +619,7 @@ func TestShadowedWANRuleAndCacheDeterminism(t *testing.T) {
 		Networks:         []unifi.Network{network("servers")},
 		Clients:          []unifi.Client{eligible},
 		FirewallPolicies: []unifi.FirewallPolicy{neg},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 	}
 	inNeg := Input{
 		Snapshot: sNeg,
@@ -656,7 +656,7 @@ func TestShadowedWANRuleAndCacheDeterminism(t *testing.T) {
 		Snapshot: &unifi.Snapshot{
 			Devices:          []unifi.Device{gwV4},
 			FirewallPolicies: []unifi.FirewallPolicy{wgBoth, v6Context},
-			Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
+			Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
 		},
 		Assets: map[string]classify.AssetProfile{"02:00:00:00:00:01": {Tier: classify.TierCrown}},
 	})
@@ -1012,7 +1012,7 @@ func TestTargetVelocityPriorityAndTieBreak(t *testing.T) {
 	upnpHost.MAC = "02:00:00:00:01:70"
 	inUPnP := Input{
 		Snapshot: &unifi.Snapshot{
-			Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, SettingsAvailable: true},
+			Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, SettingsAvailable: true},
 			SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true},
 			Networks:         []unifi.Network{network("lan")},
 			Clients:          []unifi.Client{upnpHost},
@@ -1090,7 +1090,7 @@ func TestRelabellingInvariance(t *testing.T) {
 		dev1 := unifi.Client{ID: "c1", MAC: "02:00:00:00:02:01", Name: camName, IP: "192.0.2.11", NetworkID: "n1", NetworkName: vlan1Name}
 		dev2 := unifi.Client{ID: "c2", MAC: "02:00:00:00:02:02", Name: nasName, IP: "198.51.100.11", NetworkID: "n2", NetworkName: vlan2Name}
 		snap := &unifi.Snapshot{
-			Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, WLANsAvailable: true},
+			Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, WLANsAvailable: true},
 			Networks: []unifi.Network{
 				{ID: "n1", Name: vlan1Name, ZoneName: "z1", VLAN: "10", Subnet: "192.0.2.1/24", IsolationEnabled: true},
 				{ID: "n2", Name: vlan2Name, ZoneName: "z2", VLAN: "20", Subnet: "198.51.100.1/24"},
@@ -2096,7 +2096,7 @@ func TestPublicListenerPosture(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			port := strconv.Itoa(tc.port)
 			pf := unifi.PortForward{ID: "forward", Enabled: true, Proto: "tcp", DstPort: port, FwdIP: cl.IP, FwdPort: port}
-			in := Input{Snapshot: &unifi.Snapshot{Networks: []unifi.Network{network("lan")}, Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}, Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true, GatewayPoliciesAvailable: true}},
+			in := Input{Snapshot: &unifi.Snapshot{Networks: []unifi.Network{network("lan")}, Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}},
 				Assets: map[string]classify.AssetProfile{cl.ID: {Tier: classify.TierHigh}}, TargetSignals: []TargetSignal{{Asset: cl.ID, Velocity: cve.TargetVelocity{Class: cve.VelocityHighProfile}}},
 				Profiles: []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, SSH: &probe.SSHInfo{Port: 22, AuthMethods: tc.methods, NoneAuthAccepted: tc.open}}}}
 			if tc.vulnerable {
@@ -2346,7 +2346,7 @@ func TestDNSListenerScope(t *testing.T) {
 	cl := client("resolver", "10.0.0.53", "lan")
 	for _, proto := range []string{"tcp", "udp"} {
 		hp := probe.HostProfile{Client: cl, Services: []probe.Service{{Protocol: "dns", Port: 53, Transport: proto}}}
-		s := &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("lan")}, Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
+		s := &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("lan")}, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
 		in := Input{Snapshot: s, Profiles: []probe.HostProfile{hp}}
 		has := func() bool {
 			return slices.ContainsFunc(Evaluate(in).Actions, func(a Action) bool { return a.ID == "act:service:resolver:"+proto+"/53" })
@@ -2517,7 +2517,7 @@ func TestSwitchRoutingLabel(t *testing.T) {
 // TestKeyOnlyHygiene caps the remaining benefit of a public SSH restriction on a high-profile host.
 func TestKeyOnlyHygiene(t *testing.T) {
 	cl := client("storage", "192.0.2.7", "lan")
-	in := Input{Snapshot: &unifi.Snapshot{Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true, GatewayPoliciesAvailable: true}, Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("lan")}, PortForwards: []unifi.PortForward{{ID: "ssh", Enabled: true, FwdIP: cl.IP, Proto: "tcp", DstPort: "22"}}},
+	in := Input{Snapshot: &unifi.Snapshot{Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}, Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("lan")}, PortForwards: []unifi.PortForward{{ID: "ssh", Enabled: true, FwdIP: cl.IP, Proto: "tcp", DstPort: "22"}}},
 		Assets:        map[string]classify.AssetProfile{cl.ID: {Tier: classify.TierCrown}},
 		TargetSignals: []TargetSignal{{Asset: cl.ID, Velocity: cve.TargetVelocity{Class: cve.VelocityHighProfile}}},
 		Profiles:      []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, SSH: &probe.SSHInfo{Port: 22, AuthMethods: []string{"publickey"}}}},
@@ -2618,7 +2618,7 @@ func TestClientCertificatePublication(t *testing.T) {
 				pf.Src = "198.51.100.8"
 				entry = InternetSource
 			}
-			in := Input{Snapshot: &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true}, Networks: []unifi.Network{network("lan")}, Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}},
+			in := Input{Snapshot: &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true}, Networks: []unifi.Network{network("lan")}, Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}},
 				Assets: map[string]classify.AssetProfile{cl.ID: {Tier: classify.TierCrown}}, Profiles: []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, Services: []probe.Service{svc}}}}
 			if mode == "CVE" || mode == "post-auth CVE" {
 				in.CVEMatches = []cve.Match{{Confidence: cve.ConfidenceExact, Record: cve.Record{ID: "CVE-2025-1234", Severity: checks.SeverityCritical, AttackVector: "N", KEV: true},
@@ -3039,5 +3039,71 @@ func TestMultiAPServiceCache(t *testing.T) {
 	}
 	if calls != before+2 {
 		t.Fatalf("queried gateway management %d times", calls-before)
+	}
+}
+
+// TestCustomNATAndLeaseScope verifies independent rule cuts and scopes unknown Internet edges to applicable hosts.
+func TestCustomNATAndLeaseScope(t *testing.T) {
+	a, b := client("office", "192.0.2.9", "off"), client("guest", "198.51.100.9", "on")
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true},
+		Networks: []unifi.Network{{ID: "off", Name: "off", ZoneName: "Internal", UPnPLanEnabled: new(false)}, {ID: "on", Name: "on", ZoneName: "Internal", UPnPLanEnabled: new(true)}},
+		Clients:  []unifi.Client{a, b}, SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true, UPnPSecureMode: true}}
+	in := Input{Snapshot: s, Profiles: []probe.HostProfile{{Client: a, ProbeIP: a.IP, OpenPorts: []int{443}}, {Client: b, ProbeIP: b.IP, OpenPorts: []int{443}}}}
+	r := Evaluate(in)
+	if slices.ContainsFunc(r.Exposures, func(x Exposure) bool { return x.Entry == Internet && x.Asset == a.ID && x.State == "unknown" }) {
+		t.Fatalf("disabled VLAN inherited lease uncertainty: %+v", r.Exposures)
+	}
+	if x := exposure(t, r, Internet, b.ID, "network access"); x.State != "unknown" {
+		t.Fatal(x)
+	}
+	v := action(t, r, "act:verify:upnp-leases:site")
+	if !v.targetAssets[b.ID] || v.targetAssets[a.ID] {
+		t.Fatal(v)
+	}
+	s.SecuritySettings.UPnPSecureMode = false
+	r = Evaluate(in)
+	v = action(t, r, v.ID)
+	if !v.targetAssets[a.ID] || !v.targetAssets[b.ID] {
+		t.Fatal(v)
+	}
+	if x := exposure(t, r, Internet, a.ID, "network access"); x.State != "unknown" {
+		t.Fatal(x)
+	}
+	s.Networks[1].UPnPLanEnabled = new(false)
+	r = Evaluate(in)
+	if slices.ContainsFunc(r.Exposures, func(x Exposure) bool { return x.Entry == Internet && x.State == "unknown" }) || slices.ContainsFunc(r.Actions, func(a Action) bool { return a.ID == v.ID }) {
+		t.Fatal("UPnP verification survived last VLAN opt-out")
+	}
+	s.NATRules = []unifi.NATRule{{Type: "DNAT", PortForward: unifi.PortForward{ID: "host", Name: "Server", Enabled: true, AllPorts: true, Proto: "all", FwdIP: a.IP, FwdPort: "1-65535", DstPort: "1-65535"}}}
+	r = Evaluate(in)
+	action(t, r, "act:wan-pf:dnat:host")
+	if x := exposure(t, r, Internet, a.ID, "public access to tcp/443"); x.State != "exposed" {
+		t.Fatal(x)
+	}
+	s.NATRules[0].Name = "Firewall Router UI"
+	s.NATRules[0].TargetUnknown = true
+	for _, target := range []string{"::ffff:" + a.IP, "", "invalid"} {
+		s.NATRules[0].FwdIP = target
+		r = Evaluate(in)
+		v = action(t, r, "act:verify:wan-nat:site")
+		if !v.targetAssets[a.ID] || v.targetAssets[b.ID] != (target != "::ffff:"+a.IP) {
+			t.Fatal(target, v)
+		}
+		if x := exposure(t, r, Internet, a.ID, "network access"); x.State != "unknown" {
+			t.Fatal(x)
+		}
+		if unrelated := slices.ContainsFunc(r.Exposures, func(x Exposure) bool { return x.Entry == Internet && x.Asset == b.ID && x.State == "unknown" }); unrelated != v.targetAssets[b.ID] {
+			t.Fatal(r.Exposures)
+		}
+		if slices.ContainsFunc(r.Actions, func(a Action) bool { return a.ID == "act:verify:firewall:site" || a.ID == "act:verify:router:site" }) {
+			t.Fatal(r.Actions)
+		}
+	}
+	s.Visibility.NATRulesAvailable, s.NATRules = false, nil
+	r = Evaluate(in)
+	for _, cl := range s.Clients {
+		if x := exposure(t, r, Internet, cl.ID, "network access"); x.State != "unknown" {
+			t.Fatal(x)
+		}
 	}
 }

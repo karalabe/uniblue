@@ -575,6 +575,9 @@ func AttachOverrides(pm *PresentationModel, snap *unifi.Snapshot, baseNetCfg con
 			switch {
 			case ref.Status == "active":
 				flow.State = VerdictOK
+			case flow.State == VerdictUnknown:
+				// Inactive overrides leave incomplete WAN coverage visible.
+				continue
 			case flow.Kind == "firewall" || sevStrRank(flow.Severity) >= sevStrRank("high"):
 				flow.State = VerdictExposed
 			default:

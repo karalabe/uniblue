@@ -875,7 +875,7 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 	// WAN-exposed hosts ahead of asset tier before truncating to the top 60.
 	sim := &Simulation{
 		InventoryCount: len(nodes), Nodes: nodes[:min(60, len(nodes))],
-		PolicyCount: len(b.Snapshot.FirewallPolicies) + len(b.Snapshot.SwitchACLs) + len(b.Snapshot.PortForwards),
+		PolicyCount: len(b.Snapshot.FirewallPolicies) + len(b.Snapshot.SwitchACLs) + len(b.Snapshot.AllWANForwards()),
 	}
 	actions := make(map[string]*Action, len(report.Actions))
 	for i := range report.Actions {

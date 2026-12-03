@@ -401,3 +401,28 @@ func TestPPSKPlacement(t *testing.T) {
 		}
 	}
 }
+
+// TestUPnPVLANPosture distinguishes inactive LAN scope and third-party mappings.
+func TestUPnPVLANPosture(t *testing.T) {
+	for _, tc := range []struct {
+		enabled  *bool
+		secure   bool
+		want     checks.Severity
+		evidence string
+	}{
+		{new(false), false, checks.SeverityLow, "No LAN VLAN"}, {new(true), true, checks.SeverityMedium, "requesting host"},
+		{nil, true, checks.SeverityMedium, "Unknown per-VLAN scope"}, {new(true), false, checks.SeverityHigh, "third-party"},
+	} {
+		s := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true, UPnPSecureMode: tc.secure, UPnPWANInterface: "wan2"},
+			Networks: []unifi.Network{{Name: "Office", UPnPLanEnabled: tc.enabled}, {Purpose: "wan2"}, {ZoneName: "VPN"}}}
+		_, fs, _ := AnalyzeUniFiPosture(s, nil, nil)
+		i := slices.IndexFunc(fs, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-UPNP-ENABLED" })
+		if i < 0 {
+			t.Fatal("missing UPnP finding")
+		}
+		f := fs[i]
+		if f.BaseSeverity != tc.want || f.EffectiveSeverity != tc.want || !strings.Contains(f.Evidence, tc.evidence) || !strings.Contains(f.Evidence, "wan2") || tc.want != checks.SeverityLow && !strings.Contains(f.Evidence, "Office") {
+			t.Fatal(f)
+		}
+	}
+}

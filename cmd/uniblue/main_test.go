@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -579,7 +580,8 @@ func TestWatchSessionPreservesUnavailableSettingsAcrossTransientOutage(t *testin
 	var cycle int
 	var sentDiffs []risk.Diff
 	var logBuf bytes.Buffer
-	sess := &watchSession{
+	var sess *watchSession
+	sess = &watchSession{
 		cfg:    cfg,
 		minSev: checks.SeverityMedium,
 		logger: slog.New(slog.NewTextHandler(&logBuf, nil)),
@@ -591,6 +593,7 @@ func TestWatchSessionPreservesUnavailableSettingsAcrossTransientOutage(t *testin
 			} else {
 				snap = makeHealthySnap()
 			}
+			sess.adoptTelemetry(snap)
 			rep := risk.Evaluate(snap, nil, cfg.Network)
 			return &scanResult{snap: snap, netCfg: cfg.Network, report: rep}, nil
 		},
@@ -1165,7 +1168,8 @@ func TestWatchGlobalSwitchACLRefresh(t *testing.T) {
 		SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
 		SwitchACLs:        []unifi.SwitchACL{{ID: "custom", Index: 20}},
 	}
-	if !preserveUnavailableWatchTelemetry(cloneWatchTelemetrySnapshot(prev), next) || len(next.SwitchACLs) != 2 ||
+	preserveUnavailableWatchTelemetry(cloneWatchTelemetrySnapshot(prev), next)
+	if len(next.SwitchACLs) != 2 ||
 		!unifi.IsGlobalSwitchACL(next.SwitchACLs[1]) || next.SwitchACLs[1].Index != 21 {
 		t.Fatalf("missing built-in after watch refresh: %+v", next.SwitchACLs)
 	}
@@ -1180,8 +1184,8 @@ func TestWatchDeviceLock(t *testing.T) {
 		PortIdx: 1, ProfileManaged: true, PortConfID: "profile", TrustedPortMAC: "00:00:5e:00:53:ab", TrustedPortStatus: "untrusted",
 	}}}}}
 	next := &unifi.Snapshot{Devices: []unifi.Device{{MAC: prev.Devices[0].MAC, Ports: []unifi.SwitchPort{{PortIdx: 1, ProfileManaged: true, PortConfID: "profile"}}}}, Visibility: &unifi.SiteVisibility{}}
-	changed := preserveUnavailableWatchTelemetry(prev, next)
-	if port := next.Devices[0].Ports[0]; changed || port.DeviceLocked() || port.TrustedPortStatus != "" {
+	preserveUnavailableWatchTelemetry(prev, next)
+	if port := next.Devices[0].Ports[0]; port.DeviceLocked() || port.TrustedPortStatus != "" {
 		t.Fatalf("watch restored device-lock telemetry during a profile outage: %+v", port)
 	}
 }
@@ -1213,4 +1217,118 @@ func TestPortsDeviceLockColumn(t *testing.T) {
 	if !slices.Equal(locks, []string{"UNIFI", "UNIFI!", "unknown", "MAC", "off", "802.1X", "unknown"}) {
 		t.Fatal(out.String())
 	}
+}
+
+// TestWatchNATOutage keeps the forwarding baseline across failed polls but accepts a confirmed removal.
+func TestWatchNATOutage(t *testing.T) {
+	r := unifi.NATRule{Type: "DNAT", PortForward: unifi.PortForward{ID: "svc", Enabled: true, FwdIP: "192.0.2.9", FwdPort: "443"}}
+	w := &watchSession{cfg: config.Default()}
+	previous := &unifi.Snapshot{CollectedAt: time.Now(), Visibility: &unifi.SiteVisibility{NATRulesAvailable: true}, NATRules: []unifi.NATRule{r}}
+	w.adoptTelemetry(previous)
+	baseline := risk.BuildState(previous, risk.Report{}, config.NetworkConfig{})
+	for _, available := range []bool{false, false, true} {
+		next := &unifi.Snapshot{CollectedAt: previous.CollectedAt.Add(time.Minute), Visibility: &unifi.SiteVisibility{NATRulesAvailable: available}}
+		w.adoptTelemetry(next)
+		if !next.Visibility.NATRulesAvailable || (len(next.AllWANForwards()) == 1) == available {
+			t.Fatalf("available=%t rules=%v", available, next.NATRules)
+		}
+		if diff := risk.ComputeDiff(baseline, next, risk.Report{}, config.NetworkConfig{}); len(diff.NewPortForwards) != 0 {
+			t.Fatal(diff)
+		}
+		baseline = risk.BuildState(next, risk.Report{}, config.NetworkConfig{})
+		previous = next
+	}
+}
+
+// TestExecuteCycleNATGrace scores the same DNS evidence through clean, cached,
+// expired and first-poll NAT reads at the default watch interval.
+func TestExecuteCycleNATGrace(t *testing.T) {
+	var status atomic.Int32
+	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/nat"):
+			if code := status.Load(); code != http.StatusOK {
+				http.Error(w, "unavailable", int(code))
+				return
+			}
+			io.WriteString(w, `[]`)
+		case strings.HasSuffix(r.URL.Path, "/sites"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/clients"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"resolver","macAddress":"02:00:00:00:00:53","ipAddress":"127.0.0.1","ipv6Addresses":["fd00::53"]}]}`)
+		case strings.HasSuffix(r.URL.Path, "/networks"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"lan","name":"Office"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/firewall/zones"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"internal","name":"Internal","networkIds":["lan"]}]}`)
+		case strings.HasSuffix(r.URL.Path, "/stat/sta"):
+			io.WriteString(w, `{"data":[{"mac":"02:00:00:00:00:53","network_id":"lan"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/rest/networkconf"):
+			if status.Load() == http.StatusServiceUnavailable {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			io.WriteString(w, `{"data":[{"_id":"lan","name":"Office","purpose":"corporate","upnp_lan_enabled":false}]}`)
+		default:
+			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+		}
+	}))
+	defer ctrl.Close()
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.Scan.Interval = 15 * time.Minute
+	cfg.Scan.Ports = []int{1}
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cfg.Network.PassiveFlowsPath = filepath.Join(t.TempDir(), "flows.json")
+	if err := os.WriteFile(cfg.Network.PassiveFlowsPath, []byte(`[{"local_ip":"fd00::53","port":53,"transport":"udp","protocol":"dns"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	evidence := []*checks.Check{{ID: "UB-0010", Title: "Recursive DNS", Severity: checks.SeverityLow, Claim: checks.ClaimConfirmedPermission,
+		Preconditions: checks.Preconditions{ServiceProtoAny: []string{"dns"}}, Probe: checks.ProbeSpec{Type: "observe", Match: checks.MatchSpec{EvidenceSummary: "Recorded DNS recursion"}}}}
+	cycle := func(w *watchSession, code int, available bool) risk.Diff {
+		t.Helper()
+		status.Store(int32(code))
+		scan, err := executeCycle(t.Context(), cfg, evidence, w, w.prevState, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := scan.snap
+		if s.Visibility.NATRulesAvailable != available {
+			t.Fatalf("NATRulesAvailable = %t, want %t", s.Visibility.NATRulesAvailable, available)
+		}
+		if code == http.StatusServiceUnavailable && (s.Networks[0].UPnPLanEnabled == nil || *s.Networks[0].UPnPLanEnabled) {
+			t.Fatal(s.Networks)
+		}
+		if got := risk.NewOracle(s, scan.netCfg).PrivateLANListener(s.Clients[0], "fd00::53", "udp", 53); got != available {
+			t.Fatalf("private listener=%v, networks=%+v, client=%+v, paths=%+v", got, s.Networks, s.Clients[0], risk.NewOracle(s, scan.netCfg).Internet(s.Clients[0], "udp", 53, "ipv6"))
+		}
+		i := slices.IndexFunc(scan.report.Findings, func(f checks.Finding) bool { return f.CheckID == "UB-0010" })
+		wantSeverity := checks.SeverityLow
+		if available {
+			wantSeverity = checks.SeverityInfo
+		}
+		if i < 0 || scan.report.Findings[i].EffectiveSeverity != wantSeverity {
+			t.Fatal(scan.report.Findings)
+		}
+		if verify := slices.ContainsFunc(scan.blast.Actions, func(a blast.Action) bool { return a.ID == "act:verify:wan-nat:site" }); verify == available {
+			t.Fatal(scan.blast.Actions)
+		}
+		diff := risk.ComputeDiff(w.prevState, s, scan.report, scan.netCfg)
+		w.prevState = buildCycleState(w.prevState, s, scan.report, scan, &diff)
+		return diff
+	}
+	watch := watchSession{cfg: cfg}
+	cycle(&watch, http.StatusOK, true)
+	now := watch.lastNATOK
+	cleanAt := now.Add(-16 * time.Minute)
+	watch.lastNATOK = cleanAt
+	for range 2 {
+		d := cycle(&watch, http.StatusServiceUnavailable, true)
+		if watch.lastNATOK != cleanAt || len(d.NewActions)+len(d.EscalatedActions)+len(d.ResolvedActionIDs)+len(d.EscalatedFindings) != 0 {
+			t.Fatal(d)
+		}
+	}
+	watch.lastNATOK = now.Add(-31 * time.Minute)
+	cycle(&watch, http.StatusServiceUnavailable, false)
+	cycle(&watch, http.StatusOK, true)
+	cycle(&watchSession{cfg: cfg}, http.StatusForbidden, false)
 }
