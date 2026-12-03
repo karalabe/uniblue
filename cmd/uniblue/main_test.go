@@ -1332,3 +1332,67 @@ func TestExecuteCycleNATGrace(t *testing.T) {
 	cycle(&watch, http.StatusOK, true)
 	cycle(&watchSession{cfg: cfg}, http.StatusForbidden, false)
 }
+
+// TestWatchGuestPolicyOutage checks the CLI's compact baseline across consecutive failures.
+func TestWatchGuestPolicyOutage(t *testing.T) {
+	w := &watchSession{cfg: config.Default()}
+	first := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true, ActiveObjectPolicies: 2},
+		SecuritySettings: &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPreAuthSubnets: []string{"192.0.2.3"}}}
+	w.adoptTelemetry(first)
+	for range 2 {
+		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"object-oriented-network-configs (HTTP 503)"}},
+			FirewallPolicies: []unifi.FirewallPolicy{{Name: "Pre-Authorization Allowances", Origin: "SYSTEM_DEFINED", Action: "ALLOW", Enabled: true,
+				Source: unifi.PolicyEndpoint{ZoneName: "Hotspot"}, Destination: unifi.PolicyEndpoint{AnyTarget: true}}}}
+		unifi.SyncGuestAccessPolicies(s)
+		w.adoptTelemetry(s)
+		p := s.FirewallPolicies[0]
+		if s.Visibility.ActiveObjectPolicies != 2 || !slices.Equal(p.Destination.IPs, first.SecuritySettings.GuestPreAuthSubnets) || p.UnsupportedReason != "" || !p.Enabled || p.Destination.AnyTarget {
+			t.Fatal(s.Visibility, p)
+		}
+	}
+	empty := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true}, SecuritySettings: &unifi.SiteSecuritySettings{GuestAccessPresent: true}}
+	w.adoptTelemetry(empty)
+	if empty.Visibility.ActiveObjectPolicies != 0 || len(empty.SecuritySettings.GuestPreAuthSubnets) != 0 {
+		t.Fatal(empty)
+	}
+}
+
+// TestWatchGatewayPolicyGrace checks the scheduled interval, repeated failures and guest settings changes.
+func TestWatchGatewayPolicyGrace(t *testing.T) {
+	cfg := config.Default()
+	cfg.Scan.Interval = 30 * time.Minute
+	w := watchSession{cfg: cfg}
+	outage := func() *unifi.Snapshot {
+		return &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true},
+			SecuritySettings: &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPreAuthSubnets: []string{"192.0.2.2"}}}
+	}
+	failed := outage()
+	w.adoptTelemetry(failed)
+	if failed.Visibility.GatewayPoliciesAvailable || !w.lastPolicyOK.IsZero() {
+		t.Fatal("startup outage accepted")
+	}
+	clean := outage()
+	clean.CollectedAt = time.Now().Add(-40 * time.Minute)
+	clean.Visibility.GatewayPoliciesAvailable = true
+	clean.SecuritySettings.GuestPreAuthSubnets = []string{"192.0.2.1"}
+	clean.Zones = []unifi.FirewallZone{{ID: "guest", Name: "Hotspot"}}
+	clean.FirewallPolicies = []unifi.FirewallPolicy{{Name: "Pre-Authorization Allowances", Origin: "SYSTEM_DEFINED", Action: "ALLOW", Enabled: true,
+		Source: unifi.PolicyEndpoint{ZoneName: "Hotspot"}, Destination: unifi.PolicyEndpoint{AnyTarget: true}}}
+	unifi.SyncGuestAccessPolicies(clean)
+	w.adoptTelemetry(clean)
+	for range 2 {
+		s := outage()
+		w.adoptTelemetry(s)
+		if w.lastPolicyOK != clean.CollectedAt || !s.Visibility.GatewayPoliciesAvailable || len(s.Zones) != 1 || len(s.FirewallPolicies) != 1 ||
+			!slices.Equal(s.FirewallPolicies[0].Destination.IPs, s.SecuritySettings.GuestPreAuthSubnets) ||
+			!slices.Equal(clean.FirewallPolicies[0].Destination.IPs, clean.SecuritySettings.GuestPreAuthSubnets) {
+			t.Fatal(s)
+		}
+	}
+	w.lastPolicyOK = time.Now().Add(-45 * time.Minute)
+	expired := outage()
+	w.adoptTelemetry(expired)
+	if expired.Visibility.GatewayPoliciesAvailable || len(expired.FirewallPolicies)+len(expired.Zones) != 0 {
+		t.Fatal(expired)
+	}
+}

@@ -24,24 +24,25 @@ import (
 // UniFi snapshot. Queries do not mutate Oracle state and are safe to run
 // concurrently as long as the caller does not mutate the borrowed snapshot.
 type Oracle struct {
-	compromised         map[string]bool
-	snap                *unifi.Snapshot
-	intent              config.IsolationIntent
-	gwName, gwMAC, gwIP string
-	gwPoliciesAvailable bool
-	gwMissingReason     string
-	switchACLStatus     string
-	switchACLReason     string
-	sortedPolicies      []unifi.FirewallPolicy
-	sortedACLs          []unifi.SwitchACL
-	serviceSourcePorts  []int
-	netByID, netByName  map[string]unifi.Network
-	devicesByMAC        map[string]*unifi.Device
-	clientsByMAC        map[string]unifi.Client
-	clientsByIP         map[string][]unifi.Client
-	ports               map[checks.SwitchPortRef]unifi.SwitchPort
-	infrastructure      map[checks.SwitchPortRef]bool
-	aps                 map[string]peerAttachment
+	compromised              map[string]bool
+	snap                     *unifi.Snapshot
+	intent                   config.IsolationIntent
+	gwName, gwMAC, gwIP      string
+	gwPoliciesAvailable      bool
+	gwMissingReason          string
+	unmodeledGatewayPolicies string
+	switchACLStatus          string
+	switchACLReason          string
+	sortedPolicies           []unifi.FirewallPolicy
+	sortedACLs               []unifi.SwitchACL
+	serviceSourcePorts       []int
+	netByID, netByName       map[string]unifi.Network
+	devicesByMAC             map[string]*unifi.Device
+	clientsByMAC             map[string]unifi.Client
+	clientsByIP              map[string][]unifi.Client
+	ports                    map[checks.SwitchPortRef]unifi.SwitchPort
+	infrastructure           map[checks.SwitchPortRef]bool
+	aps                      map[string]peerAttachment
 }
 
 // NewOracle builds a reachability evaluator over an immutable snapshot and
@@ -136,12 +137,23 @@ func newPolicyOracle(snap *unifi.Snapshot) *Oracle {
 		if !o.gwPoliciesAvailable {
 			o.gwMissingReason = "gateway firewall policies were unavailable from the controller"
 			for _, f := range snap.Visibility.MissingFeeds {
-				if strings.Contains(strings.ToLower(f), "firewall") {
+				if unifi.IsGatewayPolicyFeed(f) {
 					o.gwMissingReason = f
 					break
 				}
 			}
 		}
+		var engines []string
+		if snap.Visibility.ActiveTrafficAllowRules > 0 {
+			engines = append(engines, "UniFi Traffic Rules")
+		}
+		if snap.Visibility.ActiveObjectPolicies > 0 {
+			engines = append(engines, "Object-Oriented Network policies")
+		}
+		if !o.gwPoliciesAvailable && snap.Visibility.ActiveLegacyFirewallRules > 0 {
+			o.gwMissingReason += "; legacy firewall rules are active"
+		}
+		o.unmodeledGatewayPolicies = strings.Join(engines, " and ")
 	} else if len(snap.FirewallPolicies) == 0 {
 		o.gwPoliciesAvailable = false
 		o.gwMissingReason = "snapshot omits firewall policies and their collection status"
@@ -935,7 +947,7 @@ func (o *Oracle) endpointPath(srcNet, dstNet unifi.Network, srcZone, dstZone str
 				action: "deny",
 				reason: "Allow Internet Access is disabled on the network",
 			})
-			return c
+			return o.gatewayCoverage(c)
 		}
 		// External egress always traverses the gateway and falls back to the
 		// network's Allow Internet Access toggle when no explicit rule matches.
@@ -1436,6 +1448,7 @@ func (o *Oracle) pathEnforcesACL(path routingPath, acl *unifi.SwitchACL) bool {
 // path: any verified deny settles the path immediately, while an allow requires
 // every enforcer to permit the packet.
 func (o *Oracle) routedCell(srcNet, dstNet unifi.Network, q pathQuery, destHost, destFunction, expected string) IsolationCell {
+	q.srcIsolated = srcNet.IsolationEnabled
 	cell := IsolationCell{
 		SourceZone:    firstNonEmptyStr(q.srcZone, srcNet.Name),
 		SourceNetwork: srcNet.Name,
@@ -1524,11 +1537,7 @@ func (o *Oracle) enforcerCell(cell IsolationCell, owner string, q pathQuery) Iso
 	}
 	switch {
 	case !o.gwPoliciesAvailable:
-		applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: fmt.Sprintf(
-			"Gateway firewall policy telemetry is unavailable (%s); isolation cannot be verified without controller firewall rules.",
-			firstNonEmptyStr(o.gwMissingReason, "firewall policy feed missing"),
-		)})
-		cell.RecommendedFix = "Grant the configured account read access to the site firewall zones and policies to verify gateway isolation."
+		return o.unavailableGatewayCoverage(cell)
 	case strings.TrimSpace(q.srcZone) == "" || strings.TrimSpace(q.dstZone) == "":
 		applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: fmt.Sprintf(
 			"Unresolved firewall zone for %s -> %s; controller did not map one or both networks to a Zone-Based Firewall zone.",
@@ -1536,6 +1545,31 @@ func (o *Oracle) enforcerCell(cell IsolationCell, owner string, q pathQuery) Iso
 		)})
 	default:
 		applyDecisionToCell(&cell, evaluateGatewayPolicies(o.sortedPolicies, q))
+	}
+	return o.gatewayCoverage(cell)
+}
+
+// unavailableGatewayCoverage retains the controller failure and any known legacy rule context.
+func (o *Oracle) unavailableGatewayCoverage(cell IsolationCell) IsolationCell {
+	applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: fmt.Sprintf(
+		"Gateway firewall policy telemetry is unavailable (%s); isolation cannot be verified without controller firewall rules.",
+		firstNonEmptyStr(o.gwMissingReason, "firewall policy feed missing"),
+	)})
+	cell.RecommendedFix = "Grant the configured account read access to the site firewall zones and policies to verify gateway isolation."
+	return cell
+}
+
+// gatewayCoverage accounts for other policy engines that can permit LAN-origin traffic.
+func (o *Oracle) gatewayCoverage(cell IsolationCell) IsolationCell {
+	if cell.Effective != "deny" {
+		return cell
+	}
+	if !o.gwPoliciesAvailable && o.snap.Visibility != nil && o.snap.Visibility.ActiveLegacyFirewallRules > 0 {
+		return o.unavailableGatewayCoverage(cell)
+	}
+	if o.unmodeledGatewayPolicies != "" && !strings.EqualFold(cell.SourceZone, "External") {
+		applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: "Active policies outside Zone-Based Firewall evaluation: " + o.unmodeledGatewayPolicies})
+		cell.RecommendedFix = "Review active " + o.unmodeledGatewayPolicies + " for permits that apply to this path."
 	}
 	return cell
 }

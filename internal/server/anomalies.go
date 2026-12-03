@@ -592,12 +592,13 @@ func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 		}
 		return strconv.FormatBool(*v)
 	}
-	return fmt.Sprintf("sec:%v|%v|%d|%v|%q|%v|%v|%s|%v|%s|%v|%q|%q|%q|%s|%q|%s|%q",
+	return fmt.Sprintf("sec:%v|%v|%d|%v|%q|%v|%v|%s|%v|%s|%v|%q|%q|%q|%s|%q|%s|%q|%t|%q|%t|%q|%q|%t",
 		s.SSHEnabled, s.SSHPasswordAuth, s.SSHKeyCount, s.UPnPSecureMode, s.UPnPWANInterface,
 		s.UPnPEnabled, s.UPnPNATPMPEnabled, s.IPSMode,
 		s.HoneypotEnabled, s.DoHState, s.TeleportEnabled,
 		s.DeviceIsolationNetworkIDs, s.SwitchACLExclusions, s.L3Isolation,
-		optionalBool(s.Dot1XEnabled), s.Dot1XFallbackNetworkID, optionalBool(s.DHCPSnooping), s.STPVersion)
+		optionalBool(s.Dot1XEnabled), s.Dot1XFallbackNetworkID, optionalBool(s.DHCPSnooping), s.STPVersion,
+		s.GuestPortalEnabled, s.GuestPortalAuth, s.GuestPortalHasAltAuth, s.GuestPreAuthSubnets, s.GuestPreAuthDomains, s.GuestPreAuthInvalid)
 }
 
 // wlansOnlySignature computes a sorted, deterministic digest string over the

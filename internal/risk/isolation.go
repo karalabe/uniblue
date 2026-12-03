@@ -116,21 +116,22 @@ type IsolationMatrix struct {
 }
 
 type pathQuery struct {
-	srcZone    string
-	srcNetID   string
-	srcNetName string
-	srcIP      string
-	srcMAC     string
-	srcPort    int
-	dstZone    string
-	dstNetID   string
-	dstNetName string
-	dstIP      string
-	dstMAC     string
-	proto      string
-	port       int
-	ipFamily   string // "ipv4" | "ipv6"
-	state      string // "new" | "established"
+	srcIsolated bool
+	srcZone     string
+	srcNetID    string
+	srcNetName  string
+	srcIP       string
+	srcMAC      string
+	srcPort     int
+	dstZone     string
+	dstNetID    string
+	dstNetName  string
+	dstIP       string
+	dstMAC      string
+	proto       string
+	port        int
+	ipFamily    string // "ipv4" | "ipv6"
+	state       string // "new" | "established"
 }
 
 // policyPermit keeps a rule name paired with the groups it positively matched.
@@ -920,7 +921,7 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 		if act == "ALLOW" {
 			var groups []string
 			if !pol.Source.NegateTarget {
-				groups = pol.Source.GroupNames
+				groups = matchingSourceGroups(pol.Source, q.srcIP, q.srcMAC, q.ipFamily)
 			}
 			return policyDecision{
 				permits:  []policyPermit{{name: pol.Name, sourceGroups: groups}},
@@ -979,11 +980,17 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 		i = j
 	}
 
-	// Default UniFi Zone-Based Firewall disposition when controller policies were
-	// confirmed retrieved and no explicit rule matched.
+	return gatewayDefault(q)
+}
+
+// gatewayDefault supplies the same implicit matrix disposition to packet and boundary evaluation.
+func gatewayDefault(q pathQuery) policyDecision {
 	srcZ := strings.ToLower(strings.TrimSpace(q.srcZone))
 	dstZ := strings.ToLower(strings.TrimSpace(q.dstZone))
 	if srcZ == dstZ {
+		if srcZ == "hotspot" || srcZ == "dmz" || srcZ == "external" || q.srcIsolated {
+			return policyDecision{action: "deny", ruleName: fmt.Sprintf("Zone Default (Intra-Zone %s Isolated)", q.srcZone), reason: "default intra-zone deny for isolated zone or network"}
+		}
 		return policyDecision{action: "allow", ruleName: "Zone Default (Intra-Zone)", reason: "default intra-zone allow"}
 	}
 	if srcZ == "internal" {
@@ -1070,7 +1077,12 @@ func (o *Oracle) evaluateSwitchACLs(switchMAC string, q pathQuery) policyDecisio
 		if strings.EqualFold(acl.Action, "ALLOW") {
 			return policyDecision{action: "allow", permits: []policyPermit{{name: acl.Name}}, ruleID: acl.ID, ruleName: acl.Name, reason: "matched switch ACL ALLOW"}
 		}
-		return policyDecision{action: "deny", ruleID: acl.ID, ruleName: acl.Name, reason: "matched switch ACL BLOCK"}
+		switch strings.ToUpper(acl.Action) {
+		case "DROP", "BLOCK", "REJECT":
+			return policyDecision{action: "deny", ruleID: acl.ID, ruleName: acl.Name, reason: "matched switch ACL " + acl.Action}
+		default:
+			return policyDecision{action: "unknown", ruleID: acl.ID, ruleName: acl.Name, missingInput: "unsupported switch ACL action"}
+		}
 	}
 	// An unverified built-in block can change the default for this VLAN even
 	// when the custom ACL table is complete.
@@ -1525,6 +1537,25 @@ func (o *Oracle) workflowCell(srcNet, dstNet unifi.Network, q pathQuery, host, f
 		})
 }
 
+// matchingSourceGroups attributes a permit only to groups containing the source.
+// A match against a union alone cannot identify which group authorized the packet.
+func matchingSourceGroups(ep unifi.PolicyEndpoint, ip, mac, family string) []string {
+	if len(ep.GroupMembers) == 0 {
+		return ep.GroupNames
+	}
+	var matched []string
+	for _, name := range ep.GroupNames {
+		for _, member := range ep.GroupMembers[name] {
+			if len(ep.IPs) > 0 && ipMatchesSelectorTri(ip, member, family) == matchYes ||
+				len(ep.IPs) == 0 && mac != "" && strings.EqualFold(config.CanonicalMAC(member), mac) {
+				matched = append(matched, name)
+				break
+			}
+		}
+	}
+	return matched
+}
+
 // workflowSource checks the declared rule's source even when an earlier rule
 // blocked the packet. Only a block inside that source scope breaks the workflow.
 func (o *Oracle) workflowSource(ap config.ApprovedPath, c IsolationCell, netID string) bool {
@@ -1536,7 +1567,7 @@ func (o *Oracle) workflowSource(ap config.ApprovedPath, c IsolationCell, netID s
 			return false
 		}
 		if ap.SourceGroup != "" {
-			if !containsFold(ep.GroupNames, ap.SourceGroup) || (ap.PolicyName != "" && ep.NegateTarget) {
+			if !containsFold(matchingSourceGroups(ep, c.SourceIP, c.SourceMAC, c.IPFamily), ap.SourceGroup) || (ap.PolicyName != "" && ep.NegateTarget) {
 				return false
 			}
 			ep.NegateTarget = false
@@ -3060,9 +3091,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 	prefDst, _ := netip.ParseAddr(strings.TrimSpace(dstIPSample))
 	prefDst = prefDst.Unmap()
 
-	defaultAllows := useSwitch ||
-		strings.EqualFold(strings.TrimSpace(srcZone), strings.TrimSpace(dstZone)) ||
-		strings.EqualFold(strings.TrimSpace(srcZone), "internal")
+	defaultAllows := useSwitch || gatewayDefault(pathQuery{srcZone: srcZone, dstZone: dstZone, srcIsolated: srcNet.IsolationEnabled}).action == "allow"
 
 	// The solver always treats allowRules/defaultAllows as counterexample
 	// candidates to expected. When verifying expected == "allow", invert the
@@ -3517,7 +3546,15 @@ func (o *Oracle) sampleApprovedMAC(paths []config.ApprovedPath) string {
 		}
 		for _, p := range o.sortedPolicies {
 			if len(p.Source.MACs) > 0 && containsFold(p.Source.GroupNames, ap.SourceGroup) {
-				return p.Source.MACs[0]
+				// All selected IP groups share the policy's additional MAC binding.
+				if len(p.Source.IPs) > 0 {
+					return p.Source.MACs[0]
+				}
+				for _, mac := range p.Source.MACs {
+					if containsFold(matchingSourceGroups(p.Source, "", mac, ""), ap.SourceGroup) {
+						return mac
+					}
+				}
 			}
 		}
 	}

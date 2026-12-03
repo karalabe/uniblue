@@ -911,7 +911,7 @@ func TestExposureBenignRulesIgnoreWANPortAndFullRangeSeverity(t *testing.T) {
 			},
 		},
 	}
-	fwFindings := auditFirewallPolicies(snap)
+	fwFindings := auditFirewallPolicies(snap, nil)
 	if len(fwFindings) != 2 {
 		t.Fatalf("expected 2 WAN firewall findings, got %+v", fwFindings)
 	}
@@ -995,7 +995,7 @@ func TestProtocolNegationInICMPv6CheckAndFirewallAudit(t *testing.T) {
 			},
 		},
 	}
-	auditFindings := auditFirewallPolicies(snapAudit)
+	auditFindings := auditFirewallPolicies(snapAudit, nil)
 	if len(auditFindings) != 1 || auditFindings[0].CheckID != "UB-UNIFI-FW-WAN-LAN" {
 		t.Fatalf("expected ALLOW not-udp after BLOCK udp not to be shadowed, got %+v", auditFindings)
 	}

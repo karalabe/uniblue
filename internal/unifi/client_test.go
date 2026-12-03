@@ -3141,3 +3141,46 @@ func TestRedundantGatewayWANSlots(t *testing.T) {
 		slices.Reverse(devices)
 	}
 }
+
+// TestOptionalPolicyFeedAvailability distinguishes unsupported endpoints from unreadable tables.
+func TestOptionalPolicyFeedAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		status      int
+		body        string
+		wantMissing int
+		wantCounts  [5]int
+	}{
+		{404, "", 0, [5]int{}}, {405, "", 0, [5]int{}}, {501, "", 0, [5]int{}},
+		{401, "", 0, [5]int{3, 2, 4, 5, 6}}, {403, "", 0, [5]int{3, 2, 4, 5, 6}},
+		{503, "", 4, [5]int{3, 2, 4, 5, 6}}, {200, `{"unexpected":[]}`, 4, [5]int{3, 2, 4, 5, 6}},
+		{200, `[]`, 0, [5]int{}},
+		{200, `[{"enabled":true,"action":"BLOCK"},null,{"origin":{"type":"user"},"enabled":true,"action":{"type":"new"}},{"enabled":false},{"enabled":null,"action":"BLOCK"},{"action":"BLOCK"},7]`, 0, [5]int{6, 5, 6, 6, 6}},
+	} {
+		for _, mode := range []string{controllerIntegrationV1, "classic"} {
+			t.Run(fmt.Sprintf("%d-%s-%s", tc.status, mode, tc.body), func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					if strings.HasSuffix(r.URL.Path, "/firewallrule") && strings.HasPrefix(tc.body, "[") {
+						fmt.Fprintf(w, `{"data":%s}`, tc.body)
+					} else {
+						fmt.Fprint(w, tc.body)
+					}
+				}))
+				defer srv.Close()
+				c, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.controllerType = mode
+				vis := new(SiteVisibility)
+				c.startPolicyInventory(t.Context()).apply(vis)
+				prev := &SiteVisibility{ActiveTrafficRules: 3, ActiveTrafficAllowRules: 2, ActiveTrafficRoutes: 4, ActiveObjectPolicies: 5, ActiveLegacyFirewallRules: 6}
+				vis.preservePolicyCounts(prev)
+				got := [5]int{vis.ActiveTrafficRules, vis.ActiveTrafficAllowRules, vis.ActiveTrafficRoutes, vis.ActiveObjectPolicies, vis.ActiveLegacyFirewallRules}
+				if got != tc.wantCounts || len(vis.MissingFeeds) != tc.wantMissing {
+					t.Fatalf("counts %v, missing %v", got, vis.MissingFeeds)
+				}
+			})
+		}
+	}
+}

@@ -689,6 +689,7 @@ func (c *Controller) FetchSnapshot(ctx context.Context) (*Snapshot, error) {
 		return nil, ctx.Err()
 	}
 	if err == nil {
+		SyncGuestAccessPolicies(snap)
 		// Refresh local addresses alongside inventory so DHCP changes reach every report consumer.
 		addrs, _ := net.InterfaceAddrs()
 		snap.ScannerIPs = localScannerIPs(addrs)
@@ -885,6 +886,9 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 		return nil, fmt.Errorf("fetch unifi integration snapshot: %w", err)
 	}
 
+	// Start optional inventory after the core requests have had the controller connections.
+	engines := c.startPolicyInventory(ctx)
+
 	// Build firewall zone lookup maps (zoneID -> name and networkID -> zone)
 	// so every network and firewall policy carries resolved human-readable zone names.
 	zones := make([]FirewallZone, 0, len(zr.items))
@@ -931,6 +935,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			}
 		}
 		n := Network{
+			Disabled:              rn.Enabled != nil && !*rn.Enabled,
 			ID:                    rn.ID,
 			Name:                  rn.Name,
 			Purpose:               purpose,
@@ -993,7 +998,6 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	// Index rest/user friendly names by fixed_ip so active hosts with ephemeral
 	// MACs (e.g. Docker macvlan containers) or static BMCs retain UniFi aliases.
 	userNameByFixedIP := fixedAliases(telem.knownUsers)
-	applyGuestRestrictions(policies, telem.guest)
 	for i := range policies {
 		normalizeNetworkRefs(&policies[i].Source, netIDs)
 		normalizeNetworkRefs(&policies[i].Destination, netIDs)
@@ -1239,6 +1243,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	snap.applyWANInterfaces(ldr.items, legacyNets, wans.items)
 	snap.applyNAT(<-natCh, groups, netIDs, legacyNets, ln.err, gr.err)
 	applyGlobalSwitchACLs(snap, telem.globalSwitch, netIDs, devMACByID)
+	engines.apply(snap.Visibility)
 	return snap, nil
 }
 
@@ -1417,6 +1422,9 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 		return nil, fmt.Errorf("fetch unifi snapshot: %w", err)
 	}
 
+	// Start optional inventory after the core requests have had the controller connections.
+	engines := c.startPolicyInventory(ctx)
+
 	// Build lookup maps from networkconf so each active client carries both its
 	// friendly VLAN name and numeric VLAN tag even when stat/sta omits one.
 	networks := make([]Network, 0, len(nr.items))
@@ -1440,6 +1448,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			dhcpEnd = strings.TrimSpace(rn.DHCPDStop)
 		}
 		n := Network{
+			Disabled:              rn.Enabled != nil && !*rn.Enabled,
 			ID:                    rn.ID,
 			Name:                  rn.Name,
 			Purpose:               strings.ToLower(strings.TrimSpace(rn.Purpose)),
@@ -1584,11 +1593,12 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			MissingFeeds:             missingFeeds,
 		},
 	}
-	groups, groupsErr := feeds.apply(snap, nr.items, devIDs, telem.guest)
+	groups, groupsErr := feeds.apply(snap, nr.items, devIDs)
 	applyGlobalSwitchACLs(snap, telem.globalSwitch, netIDs, devIDs)
 	snap.applyWANInterfaces(dr.items, nr.items, nil)
 	snap.applyNAT(<-natCh, groups, netIDs, nr.items, nr.err, groupsErr)
 	snap.PortForwards = convertPortForwards(fr.items, groups)
+	engines.apply(snap.Visibility)
 	return snap, nil
 }
 
@@ -2446,7 +2456,7 @@ func convertIntegrationPolicies(raw []integrationFirewallPolicy, zoneNames map[s
 		if rp.Index != nil {
 			idx = *rp.Index
 		}
-		if rp.IPSecFilter != "" {
+		if rp.IPSecFilter != "" && !strings.EqualFold(rp.IPSecFilter, "NONE") {
 			unsupported = "ipsecFilter"
 		}
 		if rp.IPProtocolScope != nil && rp.IPProtocolScope.ProtocolFilter != nil {
@@ -2458,7 +2468,7 @@ func convertIntegrationPolicies(raw []integrationFirewallPolicy, zoneNames map[s
 				unsupported = "protocol.typenameFilter"
 			}
 		}
-		if !slices.Contains([]string{"ALLOW", "BLOCK", "DROP", "REJECT"}, strings.ToUpper(rp.Action.Type)) {
+		if !supportedPolicyAction(strings.ToUpper(rp.Action.Type)) {
 			unsupported = "action.type"
 		}
 		var states []string
@@ -2514,24 +2524,15 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 		if rr.Index != nil {
 			idx = *rr.Index
 		}
-		source := convertACLEndpoint(rr.SourceFilter)
-		destination := convertACLEndpoint(rr.DestinationFilter)
+		source := convertACLEndpoint(rr.SourceFilter, rr.Type)
+		destination := convertACLEndpoint(rr.DestinationFilter, rr.Type)
 		ipVer := strings.ToLower(rr.Type)
 		if rr.Type == "MAC" {
 			ipVer = "both"
 		}
-		proto := "all"
-		for _, p := range rr.ProtocolFilter {
-			switch strings.ToLower(p) {
-			case "tcp", "udp":
-				if proto == "all" {
-					proto = strings.ToLower(p)
-				} else if proto != strings.ToLower(p) {
-					proto = "tcp_udp"
-				}
-			default:
-				source.UnsupportedSelector = "acl.protocolFilter"
-			}
+		proto, ok := integrationACLProtocol(rr.ProtocolFilter, rr.Type)
+		if !ok {
+			source.UnsupportedSelector = "acl.protocolFilter"
 		}
 		var devMACs []string
 		if rr.EnforcingDeviceFilter != nil {
@@ -2574,10 +2575,8 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 			source.UnsupportedSelector = "acl.id"
 		case rr.Type != "IPV4" && rr.Type != "IPV6" && rr.Type != "MAC":
 			source.UnsupportedSelector = "acl.type"
-		case rr.Action != "ALLOW" && rr.Action != "BLOCK":
+		case !supportedPolicyAction(rr.Action):
 			source.UnsupportedSelector = "acl.action"
-		case rr.Type == "MAC" && len(rr.ProtocolFilter) > 0:
-			source.UnsupportedSelector = "acl.protocolFilter"
 		}
 		out = append(out, SwitchACL{
 			RuleType:    rr.Type,
@@ -2597,11 +2596,59 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 	return out
 }
 
+// integrationACLProtocol reduces the union of named protocols to one evaluator selector.
+func integrationACLProtocol(filters []string, class string) (string, bool) {
+	if len(filters) == 0 {
+		return "all", true
+	}
+	if class == "MAC" {
+		return "", false
+	}
+	var all, tcp, udp, icmp, icmpv6 bool
+	for _, filter := range filters {
+		switch strings.ToLower(filter) {
+		case "all", "any":
+			all = true
+		case "tcp":
+			tcp = true
+		case "udp":
+			udp = true
+		case "tcp_and_udp", "tcp_udp":
+			tcp, udp = true, true
+		case "icmp":
+			icmp = true
+		case "icmpv6":
+			if class != "IPV6" {
+				return "", false
+			}
+			icmpv6 = true
+		default:
+			return "", false
+		}
+	}
+	switch {
+	case all:
+		return "all", true
+	case (icmp || icmpv6) && (tcp || udp) || icmp && icmpv6:
+		return "", false
+	case icmp:
+		return "icmp", true
+	case icmpv6:
+		return "icmpv6", true
+	case tcp && udp:
+		return "tcp_udp", true
+	case tcp:
+		return "tcp", true
+	default:
+		return "udp", true
+	}
+}
+
 // convertACLEndpoint normalizes one Integration v1 switch ACL endpoint filter
 // into a PolicyEndpoint, marking UnsupportedSelector whenever the controller
 // uses an unrecognized filter type, empty port filter, non-exact MAC prefix
 // mask, negated compound target+port selector, or malformed address/MAC.
-func convertACLEndpoint(ep *integrationACLEndpoint) PolicyEndpoint {
+func convertACLEndpoint(ep *integrationACLEndpoint, class string) PolicyEndpoint {
 	out := PolicyEndpoint{
 		AnyTarget: true,
 		AnyPort:   true,
@@ -2648,18 +2695,29 @@ func convertACLEndpoint(ep *integrationACLEndpoint) PolicyEndpoint {
 		}
 		switch kind {
 		case "PORT_NUMBER_RANGE", "PORT_RANGE":
+			var start int
 			end := item.End
-			if item.Stop != 0 {
-				if end != 0 && end != item.Stop {
-					out.UnsupportedSelector = "conflicting ACL port range"
+			if len(item.Stop) > 0 {
+				var stop int
+				if json.Unmarshal(item.Stop, &stop) != nil || (stop != 0 && end != 0 && end != stop) {
+					out.UnsupportedSelector = "invalid ACL port range"
 					continue
 				}
-				end = item.Stop
+				if stop != 0 {
+					end = stop
+				}
 			}
-			if item.Start < 1 || end < item.Start || end > 65535 {
+			if json.Unmarshal(item.Start, &start) != nil || start < 1 || end < start || end > 65535 {
 				out.UnsupportedSelector = "invalid ACL port range"
 			} else {
-				out.PortRanges = append(out.PortRanges, PortRange{item.Start, end})
+				out.PortRanges = append(out.PortRanges, PortRange{start, end})
+			}
+		case "IP_ADDRESS_RANGE", "IP_RANGE":
+			var start, stop string
+			if json.Unmarshal(item.Start, &start) != nil || json.Unmarshal(item.Stop, &stop) != nil || !validIPSelector(start+"-"+stop) {
+				out.UnsupportedSelector = "invalid ACL address range"
+			} else {
+				out.IPs = append(out.IPs, start+"-"+stop)
 			}
 		case "PORT", "PORTS", "PORT_NUMBER":
 			p, err := strconv.Atoi(val)
@@ -2719,7 +2777,7 @@ func convertACLEndpoint(ep *integrationACLEndpoint) PolicyEndpoint {
 		if len(out.NetworkIDs) == 0 || len(out.IPs)+len(out.MACs) > 0 {
 			out.UnsupportedSelector = "mismatched ACL NETWORKS selector"
 		}
-	case "IP_ADDRESSES_OR_SUBNETS", "IP_ADDRESSES":
+	case "IP_ADDRESSES_OR_SUBNETS", "IP_ADDRESSES", "IP_ADDRESS_RANGE", "IP_RANGE":
 		if len(out.IPs) == 0 || len(out.NetworkIDs)+len(out.MACs) > 0 {
 			out.UnsupportedSelector = "mismatched ACL IP selector"
 		}
@@ -2742,10 +2800,8 @@ func convertACLEndpoint(ep *integrationACLEndpoint) PolicyEndpoint {
 		}
 	}
 	for _, ip := range out.IPs {
-		if _, err := netip.ParseAddr(ip); err != nil {
-			if _, err := netip.ParsePrefix(ip); err != nil {
-				out.UnsupportedSelector = "invalid switch ACL address"
-			}
+		if !validACLIPSelector(ip, class) {
+			out.UnsupportedSelector = "invalid switch ACL address"
 		}
 	}
 	for _, m := range out.MACs {
@@ -3083,6 +3139,9 @@ func (c *Controller) enrichIntegrationNetworks(ctx context.Context, siteBase str
 					n.IPv4Configuration = detail.IPv4Configuration
 				}
 				n.collectedIPv6 = detail.ipv6Prefixes()
+				if detail.Enabled != nil {
+					n.Enabled = detail.Enabled
+				}
 				n.IsolationEnabled = n.IsolationEnabled || detail.IsolationEnabled
 				if detail.InternetAccessEnabled != nil {
 					n.InternetAccessEnabled = detail.InternetAccessEnabled
@@ -3142,6 +3201,9 @@ func (c *Controller) enrichIntegrationNetworks(ctx context.Context, siteBase str
 			continue
 		}
 		items[i].upnpLanEnabled = rn.lanUPnP()
+		if items[i].Enabled == nil {
+			items[i].Enabled = rn.Enabled
+		}
 		if extractIntegrationSubnet(items[i]) == "" && rn.IPSubnet != "" {
 			items[i].Subnet = rn.IPSubnet
 		}

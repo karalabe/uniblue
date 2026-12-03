@@ -169,6 +169,11 @@ func (t targets) findingIDs(f checks.Finding) []string {
 	host := clientID(f.Client)
 	port := strconv.Itoa(f.Port)
 	switch strings.ToUpper(f.CheckID) {
+	case "UB-UNIFI-GUEST-PREAUTH-BROAD":
+		if strings.HasPrefix(f.Property, "guest-preauth:") {
+			return []string{"act:" + f.Property}
+		}
+		return nil
 	case "UB-UNIFI-WIFI-OPEN", "UB-UNIFI-WIFI-WEAK-CIPHER":
 		if id, ok := strings.CutPrefix(f.Property, "wlan:"); ok && id != "" {
 			kind := "open"

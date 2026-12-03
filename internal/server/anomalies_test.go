@@ -18,10 +18,12 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
-// TestGlobalSwitchSettingsDrift detects each isolation setting change while
+// TestSecuritySettingsDrift detects guest access and switch setting changes while
 // a missing or malformed settings row cannot establish a new drift baseline.
-func TestGlobalSwitchSettingsDrift(t *testing.T) {
+func TestSecuritySettingsDrift(t *testing.T) {
 	for _, settings := range []unifi.SiteSecuritySettings{
+		{GuestPortalEnabled: true}, {GuestPortalAuth: "password"}, {GuestPortalHasAltAuth: true},
+		{GuestPreAuthSubnets: []string{"192.0.2.1"}}, {GuestPreAuthDomains: []string{"portal.example"}},
 		{Dot1XEnabled: new(true)},
 		{Dot1XEnabled: new(false)},
 		{Dot1XFallbackNetworkID: "voice"},

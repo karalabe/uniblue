@@ -640,6 +640,7 @@ type watchSession struct {
 	prevState         *risk.State
 	lastSnap          *unifi.Snapshot
 	lastNATOK         time.Time
+	lastPolicyOK      time.Time
 	stateLoaded       bool
 	pendingWebhookID  string
 	pendingWebhookKey string
@@ -788,7 +789,9 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 // adoptTelemetry applies the last clean observations before probing or scoring.
 // A failed webhook can delay the alert baseline independently of this inventory.
 func (w *watchSession) adoptTelemetry(snap *unifi.Snapshot) {
-	w.lastNATOK = snap.PreserveUnavailableNATForInterval(w.lastSnap, w.lastNATOK, time.Now(), w.cfg.Scan.Interval)
+	now := time.Now()
+	w.lastNATOK = snap.PreserveUnavailableNATForInterval(w.lastSnap, w.lastNATOK, now, w.cfg.Scan.Interval)
+	w.lastPolicyOK = snap.PreserveUnavailableGatewayPoliciesForInterval(w.lastSnap, w.lastPolicyOK, now, w.cfg.Scan.Interval)
 	preserveUnavailableWatchTelemetry(w.lastSnap, snap)
 	w.lastSnap = cloneWatchTelemetrySnapshot(snap)
 }
@@ -800,11 +803,7 @@ func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 		return
 	}
 	nextSnap.PreserveUnavailableUPnP(prevSnap)
-	if !nextSnap.Visibility.SettingsAvailable && nextSnap.SecuritySettings == nil && prevSnap.SecuritySettings != nil {
-		cp := *prevSnap.SecuritySettings
-		nextSnap.SecuritySettings = &cp
-		unifi.SyncGlobalSwitchACLs(nextSnap)
-	}
+	nextSnap.PreserveUnavailablePolicySettings(prevSnap)
 	if !nextSnap.Visibility.WLANsAvailable && len(nextSnap.WLANs) == 0 && len(prevSnap.WLANs) > 0 {
 		nextSnap.WLANs = append([]unifi.WLANConfig(nil), prevSnap.WLANs...)
 	}
@@ -847,7 +846,7 @@ func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 }
 
 // cloneWatchTelemetrySnapshot copies only the controller telemetry fields
-// (SecuritySettings, Networks, NATRules, WLANs, and Devices with Ports) needed by
+// (visibility, settings, networks, policies, zones, NAT rules, WLANs and ports) needed by
 // preserveUnavailableWatchTelemetry so subsequent cycles can fall back cleanly
 // without retaining client slices. It clones the Devices slice and each
 // device's Ports slice, while nested slices inside each copied SwitchPort
@@ -857,13 +856,22 @@ func cloneWatchTelemetrySnapshot(snap *unifi.Snapshot) *unifi.Snapshot {
 		return nil
 	}
 	cp := &unifi.Snapshot{
-		Site:     snap.Site,
-		Networks: slices.Clone(snap.Networks),
-		NATRules: slices.Clone(snap.NATRules),
+		Site:             snap.Site,
+		Networks:         slices.Clone(snap.Networks),
+		NATRules:         slices.Clone(snap.NATRules),
+		Zones:            slices.Clone(snap.Zones),
+		FirewallPolicies: slices.Clone(snap.FirewallPolicies),
+	}
+	if snap.Visibility != nil {
+		visibility := *snap.Visibility
+		cp.Visibility = &visibility
 	}
 	if snap.SecuritySettings != nil {
 		sec := *snap.SecuritySettings
 		sec.HoneypotIPs = append([]string(nil), snap.SecuritySettings.HoneypotIPs...)
+		sec.GuestPreAuthSubnets = slices.Clone(sec.GuestPreAuthSubnets)
+		sec.GuestPreAuthDomains = slices.Clone(sec.GuestPreAuthDomains)
+		sec.GuestRestrictedSubnets = slices.Clone(sec.GuestRestrictedSubnets)
 		cp.SecuritySettings = &sec
 	}
 	if len(snap.WLANs) > 0 {

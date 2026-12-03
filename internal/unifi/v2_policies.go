@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"reflect"
@@ -241,6 +242,32 @@ type v2Endpoint struct {
 	PortGroup string `json:"port_group_id"`
 	// OppositePorts inverts the port constraint independently of the target.
 	OppositePorts bool `json:"match_opposite_ports"`
+	// Regions limits the target by geographic region.
+	Regions json.RawMessage `json:"regions"`
+	// Domains restricts the target to named domains.
+	Domains json.RawMessage `json:"domains"`
+	// WebDomains restricts the target to web domains.
+	WebDomains json.RawMessage `json:"web_domains"`
+	// Apps selects controller-defined applications.
+	Apps json.RawMessage `json:"apps"`
+	// AppIDs identifies applications selected by ID.
+	AppIDs json.RawMessage `json:"app_ids"`
+	// AppCategoryIDs identifies selected application categories.
+	AppCategoryIDs json.RawMessage `json:"app_category_ids"`
+	// IPGroups lists address group references.
+	IPGroups []string `json:"ip_group_ids"`
+	// PortGroups lists port group references.
+	PortGroups []string `json:"port_group_ids"`
+	// MACGroups lists MAC group references.
+	MACGroups []string `json:"mac_group_ids"`
+	// OppositeMACs inverts a hardware address selector.
+	OppositeMACs bool `json:"match_opposite_macs"`
+	// OppositeClientMACs inverts a client hardware address selector.
+	OppositeClientMACs bool `json:"match_opposite_client_macs"`
+	// IPv6IID restricts the IPv6 interface identifier.
+	IPv6IID json.RawMessage `json:"ipv6_iid"`
+	// InterfaceID restricts the network interface.
+	InterfaceID json.RawMessage `json:"interface_id"`
 }
 
 // v2ACL is the Network application's policy-table schema. Missing required
@@ -292,6 +319,14 @@ type v2ACL struct {
 	Source *v2ACLEndpoint `json:"traffic_source"`
 	// Destination restricts the receiving endpoint.
 	Destination *v2ACLEndpoint `json:"traffic_destination"`
+	// Logging enables logging for a match.
+	Logging bool `json:"logging"`
+	// IPv6Protocol selects the IPv6 protocol on newer controllers.
+	IPv6Protocol string `json:"ipv6_acl_protocol"`
+	// NetworkIDs lists networks covered by a MAC ACL.
+	NetworkIDs []string `json:"mac_acl_network_ids"`
+	// EnforceOnAllSwitches distinguishes global scope from selected enforcers.
+	EnforceOnAllSwitches *bool `json:"enforce_on_all_switches"`
 }
 
 // v2ACLEndpoint carries the type-specific selector and optional transport ports.
@@ -345,8 +380,9 @@ func checkWireFields(raw json.RawMessage, typ reflect.Type, path string) error {
 				delete(fields, name)
 			}
 		}
-		for key := range fields {
-			return fmt.Errorf("%s.%s: unknown field", path, key)
+		if len(fields) > 0 {
+			// A stable reason keeps the same unknown predicates quiet across polls.
+			return fmt.Errorf("%s.%s: unknown field", path, slices.Sorted(maps.Keys(fields))[0])
 		}
 	case reflect.Slice:
 		var items []json.RawMessage
@@ -442,6 +478,15 @@ func validIPSelector(v string) bool {
 	return ok && e1 == nil && e2 == nil && a.BitLen() == b.BitLen() && a.Compare(b) <= 0
 }
 
+// validACLIPSelector checks both the selector bounds and the parent ACL's address family.
+func validACLIPSelector(value, class string) bool {
+	if !validIPSelector(value) {
+		return false
+	}
+	ipv6 := strings.Contains(value, ":")
+	return class == "IPV6" && ipv6 || class == "IPV4" && !ipv6
+}
+
 // canonicalMAC requires a six-byte address usable by the inventory.
 func canonicalMAC(v string) string {
 	m, err := net.ParseMAC(v)
@@ -472,10 +517,79 @@ func (r firewallGroup) addresses() ([]string, bool) {
 	return r.Members, true
 }
 
+// referenceIDs accepts either spelling, but a singular reference must agree with the plural list.
+func referenceIDs(single string, ids []string) ([]string, bool) {
+	if single == "" {
+		return ids, true
+	}
+	if len(ids) == 0 {
+		return []string{single}, true
+	}
+	return ids, slices.Contains(ids, single)
+}
+
+// activeJSON recognizes unused editor fields even when their wire type changes.
+// Any populated value represents a predicate whose semantics are unknown.
+func activeJSON(raw json.RawMessage) bool {
+	value := bytes.TrimSpace(raw)
+	switch string(value) {
+	case "", "null", "false", `""`:
+		return false
+	}
+	if value[0] == '[' || value[0] == '{' {
+		return len(bytes.TrimSpace(value[1:len(value)-1])) != 0
+	}
+	return true
+}
+
+// members resolves the entire union before exposing any of it to policy evaluation.
+func (g groupIndex) members(ids []string, kind string) (values []string, names []string, named map[string][]string) {
+	for _, id := range ids {
+		group := g.lookup(id)
+		members := group.Members
+		if kind == "address-group" {
+			members, _ = group.addresses()
+		} else if group.Type != kind {
+			return nil, nil, nil
+		}
+		if len(members) == 0 {
+			return nil, nil, nil
+		}
+		values = append(values, members...)
+		if group.Name != "" && kind != "port-group" {
+			names = append(names, group.Name)
+			if len(ids) > 1 {
+				if named == nil {
+					named = make(map[string][]string)
+				}
+				named[group.Name] = append(named[group.Name], members...)
+			}
+		}
+	}
+	return values, names, named
+}
+
 // policyEndpoint resolves object references before passing constraints to the evaluator.
 func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, groups groupIndex) PolicyEndpoint {
 	z := zones[e.Zone]
 	out := PolicyEndpoint{ZoneID: z.ID, ZoneName: z.Name, AnyTarget: true, AnyPort: true, NegatePort: e.OppositePorts}
+	ipIDs, ipOK := referenceIDs(e.IPGroup, e.IPGroups)
+	macIDs, macOK := referenceIDs(e.MACGroup, e.MACGroups)
+	portIDs, portOK := referenceIDs(e.PortGroup, e.PortGroups)
+	netIDs, netOK := referenceIDs(e.NetworkID, e.NetworkIDs)
+	switch {
+	case !ipOK:
+		out.UnsupportedSelector = "conflicting ip_group_id"
+	case !macOK:
+		out.UnsupportedSelector = "conflicting mac_group_id"
+	case !portOK:
+		out.UnsupportedSelector = "conflicting port_group_id"
+	case !netOK:
+		out.UnsupportedSelector = "conflicting network_id"
+	}
+	if out.UnsupportedSelector != "" {
+		return out
+	}
 	if z.ID == "" {
 		out.UnsupportedSelector = "zone_id"
 	}
@@ -491,11 +605,7 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		case "SPECIFIC":
 			out.IPs = e.IPs
 		case "OBJECT":
-			group := groups.lookup(e.IPGroup)
-			out.IPs, _ = group.addresses()
-			if group.Name != "" && len(out.IPs) != 0 {
-				out.GroupNames = []string{group.Name}
-			}
+			out.IPs, out.GroupNames, out.GroupMembers = groups.members(ipIDs, "address-group")
 		default:
 			out.UnsupportedSelector = "matching_target_type"
 		}
@@ -506,27 +616,14 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		if e.Subtype != "" && e.Subtype != "SPECIFIC" {
 			out.UnsupportedSelector = "matching_target_type"
 		}
-		ids := e.NetworkIDs
-		if e.NetworkID != "" {
-			if len(ids) > 0 && !slices.Contains(ids, e.NetworkID) {
-				out.UnsupportedSelector = "conflicting network_id"
-			}
-			ids = append(slices.Clone(ids), e.NetworkID)
-		}
-		out.NetworkIDs, _ = nets.resolveIDs(ids)
+		out.NetworkIDs, _ = nets.resolveIDs(netIDs)
 		if len(out.NetworkIDs) == 0 {
 			out.UnsupportedSelector = "network_ids"
 		}
 		out.NegateTarget = e.OppositeNetworks
 	case "CLIENT", "MAC":
 		if e.Subtype == "OBJECT" {
-			group := groups.lookup(e.MACGroup)
-			if group.Type == "mac-group" {
-				out.MACs = slices.Clone(group.Members)
-				if group.Name != "" {
-					out.GroupNames = []string{group.Name}
-				}
-			}
+			out.MACs, out.GroupNames, out.GroupMembers = groups.members(macIDs, "mac-group")
 		} else if e.Target == "CLIENT" {
 			out.MACs = slices.Clone(e.ClientMACs)
 		} else {
@@ -571,10 +668,7 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 	case "SPECIFIC":
 		specs = []string{e.Port}
 	case "OBJECT":
-		g := groups.lookup(e.PortGroup)
-		if g.Type == "port-group" {
-			specs = g.Members
-		}
+		specs, _, _ = groups.members(portIDs, "port-group")
 	default:
 		out.UnsupportedSelector = "port_matching_type"
 	}
@@ -593,14 +687,48 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 			out.PortRanges = append(out.PortRanges, r...)
 		}
 	}
+	// These predicates can constrain even a target labeled ANY by the editor.
+	switch {
+	case len(e.IPGroups) > 0 && (e.Target != "IP" || e.Subtype != "OBJECT"):
+		out.UnsupportedSelector = "ip_group_ids"
+	case len(e.MACGroups) > 0 && ((e.Target != "MAC" && e.Target != "CLIENT") || e.Subtype != "OBJECT"):
+		out.UnsupportedSelector = "mac_group_ids"
+	case len(e.PortGroups) > 0 && e.PortType != "OBJECT":
+		out.UnsupportedSelector = "port_group_ids"
+	case activeJSON(e.Regions):
+		out.UnsupportedSelector = "regions"
+	case activeJSON(e.Domains):
+		out.UnsupportedSelector = "domains"
+	case activeJSON(e.WebDomains):
+		out.UnsupportedSelector = "web_domains"
+	case activeJSON(e.Apps):
+		out.UnsupportedSelector = "apps"
+	case activeJSON(e.AppIDs):
+		out.UnsupportedSelector = "app_ids"
+	case activeJSON(e.AppCategoryIDs):
+		out.UnsupportedSelector = "app_category_ids"
+	case e.OppositeMACs:
+		out.UnsupportedSelector = "match_opposite_macs"
+	case e.OppositeClientMACs:
+		out.UnsupportedSelector = "match_opposite_client_macs"
+	case activeJSON(e.IPv6IID):
+		out.UnsupportedSelector = "ipv6_iid"
+	case activeJSON(e.InterfaceID):
+		out.UnsupportedSelector = "interface_id"
+	}
 	return out
+}
+
+// supportedPolicyAction lists the verdicts shared by gateway policies and switch ACLs.
+func supportedPolicyAction(action string) bool {
+	return action == "ALLOW" || action == "BLOCK" || action == "DROP" || action == "REJECT"
 }
 
 // policy normalizes state mode before consulting state values. Some response-only
 // rules omit the redundant explicit state array.
 func (w v2Policy) policy(zones map[string]FirewallZone, nets aliases, groups groupIndex) FirewallPolicy {
 	p := FirewallPolicy{ID: w.ID, Name: w.Name, Enabled: true, Action: w.Action, Origin: "USER_DEFINED", Protocol: strings.ToLower(w.Protocol), ProtocolNegated: w.OppositeProtocol, IPVersion: strings.ToLower(w.Family), LoggingEnabled: w.Logging, MatchReturnTraffic: w.Action == "ALLOW" && w.Return, Source: w.Source.policyEndpoint(zones, nets, groups), Destination: w.Destination.policyEndpoint(zones, nets, groups)}
-	if w.Predefined != nil && *w.Predefined {
+	if (w.Predefined != nil && *w.Predefined) || strings.EqualFold(w.OriginType, "SYSTEM_DEFINED") {
 		p.Origin = "SYSTEM_DEFINED"
 	}
 	if w.Enabled != nil {
@@ -609,7 +737,7 @@ func (w v2Policy) policy(zones map[string]FirewallZone, nets aliases, groups gro
 	if w.Index != nil {
 		p.Index = *w.Index
 	}
-	if w.Action != "ALLOW" && w.Action != "BLOCK" && w.Action != "REJECT" {
+	if !supportedPolicyAction(w.Action) {
 		p.UnsupportedReason = "action"
 	}
 	switch p.IPVersion {
@@ -697,9 +825,7 @@ func (w *v2ACLEndpoint) aclEndpoint(class, path string, nets aliases) PolicyEndp
 			p.UnsupportedSelector = path + ".ips_or_subnets"
 		}
 		for _, v := range w.IPs {
-			ip, _, _ := strings.Cut(v, "/")
-			addr, err := netip.ParseAddr(ip)
-			if err != nil || !validIPSelector(v) || (class == "IPV4") != addr.Is4() {
+			if !validACLIPSelector(v, class) {
 				p.UnsupportedSelector = path + ".ips_or_subnets"
 			}
 		}
@@ -744,7 +870,7 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 	if w.ID == "" {
 		a.Source.UnsupportedSelector = "acl._id"
 	}
-	if w.Action != "ALLOW" && w.Action != "BLOCK" {
+	if !supportedPolicyAction(w.Action) {
 		a.Source.UnsupportedSelector = "acl.action"
 	}
 	switch w.Type {
@@ -754,19 +880,33 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 	default:
 		a.Source.UnsupportedSelector = "acl.type"
 	}
-	switch w.Protocol {
-	case "ALL":
+	protocol := strings.ToUpper(w.Protocol)
+	if w.Type == "IPV6" {
+		protocol = strings.ToUpper(firstNonEmpty(w.IPv6Protocol, w.Protocol))
+	}
+	switch protocol {
 	case "":
 		if w.Type == "IPV4" {
 			a.Source.UnsupportedSelector = "acl.ip_acl_protocol"
 		}
-	case "TCP", "UDP", "TCP_AND_UDP":
-		if w.Type != "IPV4" {
+	case "ALL", "TCP", "UDP", "TCP_AND_UDP", "ICMP", "ICMPV6":
+		a.Protocol = strings.ToLower(strings.ReplaceAll(protocol, "_AND_", "_"))
+		if w.Type == "MAC" && protocol != "ALL" || w.Type == "IPV4" && protocol == "ICMPV6" {
 			a.Source.UnsupportedSelector = "acl.ip_acl_protocol"
 		}
-		a.Protocol = strings.ToLower(strings.ReplaceAll(w.Protocol, "_AND_", "_"))
 	default:
 		a.Source.UnsupportedSelector = "acl.ip_acl_protocol"
+	}
+	if w.IPv6Protocol != "" && !strings.EqualFold(w.IPv6Protocol, "ALL") && w.Type != "IPV6" {
+		a.Source.UnsupportedSelector = "acl.ipv6_acl_protocol"
+	}
+	if w.EnforceOnAllSwitches != nil {
+		if *w.EnforceOnAllSwitches {
+			// The editor can retain specific enforcers after switching to all devices.
+			w.Enforcers = nil
+		} else if len(w.Enforcers) == 0 {
+			a.Source.UnsupportedSelector = "acl.specific_enforcers"
+		}
 	}
 	for _, id := range w.Enforcers {
 		m := firstNonEmpty(devices[id], devices[canonicalMAC(id)])
@@ -776,69 +916,113 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 		}
 		a.DeviceMACs = append(a.DeviceMACs, m)
 	}
-	if w.NetworkID != "" {
-		if id := nets[w.NetworkID]; id != "" && w.Type == "MAC" {
-			a.NetworkIDs = []string{id}
-		} else {
+	if ids, agree := referenceIDs(w.NetworkID, w.NetworkIDs); !agree {
+		a.Source.UnsupportedSelector = "conflicting mac_acl_network_id"
+	} else if len(ids) > 0 {
+		var ok bool
+		a.NetworkIDs, ok = nets.resolveIDs(ids)
+		if !ok || w.Type != "MAC" {
 			a.Source.UnsupportedSelector = "acl.mac_acl_network_id"
 		}
 	}
 	return a
 }
 
-// guestRestrictions retains invalid explicit settings as an uncertainty rather
-// than widening or narrowing a built-in block by dropping individual entries.
-type guestRestrictions struct {
-	ips     []string
-	invalid bool
-}
-
-// readGuestRestrictions reads only configured post-authorization subnets.
-func readGuestRestrictions(rows []map[string]any) guestRestrictions {
-	var g guestRestrictions
-	for _, r := range rows {
-		if r["key"] != "guest_access" {
+// readGuestAccess retains only the settings used to audit portal access and resolve
+// implicit policy targets. The controller may include credentials in other fields.
+func readGuestAccess(s *SiteSecuritySettings, row map[string]any) {
+	s.GuestAccessPresent = true
+	s.GuestPortalEnabled = mapBool(row, "portal_enabled")
+	s.GuestPortalAuth = mapString(row, "auth")
+	for _, key := range []string{"voucher_enabled", "payment_enabled", "radius_enabled", "facebook_enabled", "password_enabled"} {
+		s.GuestPortalHasAltAuth = s.GuestPortalHasAltAuth || mapBool(row, key)
+	}
+	for key, raw := range row {
+		prefix, suffix, ok := strings.Cut(key, "_subnet_")
+		if !ok {
 			continue
 		}
-		for k, v := range r {
-			suffix, ok := strings.CutPrefix(k, "restricted_subnet_")
-			if !ok {
-				continue
-			}
-			if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
-				continue
-			}
-			ip, ok := v.(string)
-			if !ok || !validIPSelector(ip) {
-				g.invalid = true
+		if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
+			continue
+		}
+		value, isString := raw.(string)
+		value = strings.TrimSpace(value)
+		if raw == nil || isString && value == "" {
+			continue
+		}
+		switch prefix {
+		case "restricted":
+			if validIPSelector(value) {
+				s.GuestRestrictedSubnets = append(s.GuestRestrictedSubnets, value)
 			} else {
-				g.ips = append(g.ips, ip)
+				s.GuestRestrictionsInvalid = true
+			}
+		case "allowed":
+			_, addrErr := netip.ParseAddr(value)
+			_, prefixErr := netip.ParsePrefix(value)
+			switch {
+			case addrErr == nil || prefixErr == nil:
+				s.GuestPreAuthSubnets = append(s.GuestPreAuthSubnets, value)
+			case value == "" || strings.ContainsAny(value, "/: \t\n"):
+				s.GuestPreAuthInvalid = true
+			default:
+				s.GuestPreAuthDomains = append(s.GuestPreAuthDomains, value)
 			}
 		}
 	}
-	slices.Sort(g.ips)
-	return g
+	s.GuestPreAuthSubnets = sortedNonempty(s.GuestPreAuthSubnets)
+	s.GuestPreAuthDomains = sortedNonempty(s.GuestPreAuthDomains)
+	s.GuestRestrictedSubnets = sortedNonempty(s.GuestRestrictedSubnets)
 }
 
-// applyGuestRestrictions narrows UniFi's built-in SYSTEM_DEFINED IPv4 BLOCK
-// rule "Post-Authorization Restrictions" (Hotspot -> External) from AnyTarget
-// to the site's guest_access restricted_subnet_* CIDRs (defaulting to RFC 1918
-// ranges when omitted), or sets UnsupportedReason if any entry is invalid,
-// because both controller APIs omit this implicit destination target.
-func applyGuestRestrictions(policies []FirewallPolicy, g guestRestrictions) {
-	for i := range policies {
-		p := &policies[i]
-		if p.Origin != "SYSTEM_DEFINED" || p.Action != "BLOCK" || p.IPVersion != "ipv4" || !strings.EqualFold(p.Name, "Post-Authorization Restrictions") || !strings.EqualFold(p.Source.ZoneName, "Hotspot") || !strings.EqualFold(p.Destination.ZoneName, "External") || !p.Destination.AnyTarget || p.Destination.NegateTarget || p.Destination.UnsupportedSelector != "" {
+// SyncGuestAccessPolicies rebuilds the implicit destinations on UniFi's built-in
+// guest policies, including when watch mode restores settings after collection.
+func SyncGuestAccessPolicies(snap *Snapshot) {
+	if snap == nil {
+		return
+	}
+	s := snap.SecuritySettings
+	// Snapshots can share a policy slice until one of them resolves its settings.
+	snap.FirewallPolicies = slices.Clone(snap.FirewallPolicies)
+	for i := range snap.FirewallPolicies {
+		p := &snap.FirewallPolicies[i]
+		if p.Origin != "SYSTEM_DEFINED" || !strings.EqualFold(p.Source.ZoneName, "Hotspot") || p.Destination.NegateTarget || p.Destination.UnsupportedSelector != "" {
 			continue
 		}
-		if g.invalid {
-			p.UnsupportedReason = "invalid guest_access restricted subnet"
+		pre := p.Action == "ALLOW" && strings.EqualFold(p.Name, "Pre-Authorization Allowances")
+		post := p.Action == "BLOCK" && p.IPVersion == "ipv4" && strings.EqualFold(p.Name, "Post-Authorization Restrictions") && strings.EqualFold(p.Destination.ZoneName, "External")
+		if !pre && !post {
 			continue
 		}
-		p.Destination.AnyTarget = false
-		p.Destination.IPs = g.ips
-		if len(g.ips) == 0 {
-			p.Destination.IPs = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+		if p.GuestRuleEnabled == nil {
+			if !p.Destination.AnyTarget || p.UnsupportedReason != "" {
+				continue
+			}
+			p.GuestRuleEnabled = new(p.Enabled)
+		}
+		p.Enabled, p.UnsupportedReason = *p.GuestRuleEnabled, ""
+		p.Destination.AnyTarget, p.Destination.IPs = true, nil
+		switch {
+		case post:
+			if s != nil && s.GuestRestrictionsInvalid {
+				p.UnsupportedReason = "invalid guest_access restricted subnet"
+				continue
+			}
+			p.Destination.AnyTarget = false
+			if s != nil && len(s.GuestRestrictedSubnets) > 0 {
+				p.Destination.IPs = slices.Clone(s.GuestRestrictedSubnets)
+			} else {
+				p.Destination.IPs = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+			}
+		case s == nil || !s.GuestAccessPresent:
+			p.UnsupportedReason = "guest_access settings unavailable"
+		case s.GuestPreAuthInvalid || len(s.GuestPreAuthDomains) > 0:
+			p.UnsupportedReason = "guest_access pre-authorization allowances contain domain or invalid entries"
+		case len(s.GuestPreAuthSubnets) > 0:
+			p.Destination.AnyTarget = false
+			p.Destination.IPs = slices.Clone(s.GuestPreAuthSubnets)
+		default:
+			p.Enabled = false
 		}
 	}
 }

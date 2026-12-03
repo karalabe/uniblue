@@ -679,19 +679,18 @@ func TestEngineBaselinePreservationFirstForwardDetectionAndConcurrency(t *testin
 		t.Fatalf("state.json corrupted after concurrent recomputes: %v", err)
 	}
 
-	// firewallPolicySignature skips SYSTEM_DEFINED, sorts deterministically,
-	// and captures MACs/NegatePort/UnsupportedSelector.
+	// Both operator and built-in rules contribute to drift independently of response order.
 	pA := unifi.FirewallPolicy{ID: "a", Name: "A", Enabled: true, Origin: "USER_DEFINED", Source: unifi.PolicyEndpoint{MACs: []string{"02:00:00:00:00:01"}}}
 	pB := unifi.FirewallPolicy{ID: "b", Name: "B", Enabled: true, Origin: "USER_DEFINED", Destination: unifi.PolicyEndpoint{NegatePort: true}}
 	pSys := unifi.FirewallPolicy{ID: "s", Name: "Sys", Enabled: true, Origin: "SYSTEM_DEFINED"}
 	sig1 := firewallPolicySignature([]unifi.FirewallPolicy{pA, pB, pSys})
-	sig2 := firewallPolicySignature([]unifi.FirewallPolicy{pB, pA})
+	sig2 := firewallPolicySignature([]unifi.FirewallPolicy{pSys, pB, pA})
 	if sig1 != sig2 {
-		t.Fatalf("expected order-independent USER_DEFINED signature, got %q vs %q", sig1, sig2)
+		t.Fatalf("expected order-independent policy signature, got %q vs %q", sig1, sig2)
 	}
 	pA2 := pA
 	pA2.Source.MACs = []string{"02:00:00:00:00:02"}
-	if firewallPolicySignature([]unifi.FirewallPolicy{pA2, pB}) == sig1 {
+	if firewallPolicySignature([]unifi.FirewallPolicy{pA2, pB, pSys}) == sig1 {
 		t.Fatal("expected MAC filter edit to change firewallPolicySignature")
 	}
 }
@@ -3348,5 +3347,199 @@ func TestNetworkEnrichmentOutage(t *testing.T) {
 	}
 	if got := risk.NewOracle(next, config.NetworkConfig{}).ListenerWAN(cl, cl.IP, "udp", 53); got != "deny" {
 		t.Fatal(got)
+	}
+}
+
+// TestGuestPolicyAndInventoryPolls follows outages, explicit removal, and a built-in rule edit through watch adoption.
+func TestGuestPolicyAndInventoryPolls(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre := unifi.FirewallPolicy{ID: "pre", Name: "Pre-Authorization Allowances", Origin: "SYSTEM_DEFINED", Enabled: true, Action: "ALLOW",
+		Source: unifi.PolicyEndpoint{ZoneName: "Hotspot", AnyPort: true, AnyTarget: true}, Destination: unifi.PolicyEndpoint{ZoneName: "External", AnyPort: true, AnyTarget: true}}
+	post := pre
+	post.ID, post.Name, post.Action, post.IPVersion = "post", "Post-Authorization Restrictions", "BLOCK", "ipv4"
+	fresh := func() *unifi.Snapshot {
+		return &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true},
+			FirewallPolicies: []unifi.FirewallPolicy{pre, post}}
+	}
+	initial := fresh()
+	initial.Visibility.SettingsAvailable = true
+	initial.SecuritySettings = &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPreAuthSubnets: []string{"192.0.2.1"}, GuestRestrictedSubnets: []string{"198.51.100.0/24"}}
+	initial.Visibility.ActiveTrafficRules, initial.Visibility.ActiveTrafficAllowRules = 3, 1
+	initial.Visibility.ActiveTrafficRoutes, initial.Visibility.ActiveObjectPolicies, initial.Visibility.ActiveLegacyFirewallRules = 2, 4, 5
+	unifi.SyncGuestAccessPolicies(initial)
+	now := time.Now()
+	e.adoptSnapshotLocked(initial, now)
+	e.anomalies.Seed(initial, nil, now)
+	e.lastPolicySig, e.policySigInit = firewallPolicySignature(initial.FirewallPolicies), true
+	e.recomputeAndPublish(t.Context(), false, nil)
+	for range 2 {
+		outage := fresh()
+		outage.Visibility.MissingFeeds = []string{"trafficrules (HTTP 503)", "object-oriented-network-configs (HTTP 503)", "firewallrule (HTTP 503)"}
+		unifi.SyncGuestAccessPolicies(outage)
+		e.applySnapshotDelta(t.Context(), outage, now)
+		state := e.Snapshot()
+		v := state.View.Visibility
+		if v.ActiveTrafficRules != 3 || v.ActiveTrafficAllowRules != 1 || v.ActiveTrafficRoutes != 0 || v.ActiveObjectPolicies != 4 || v.ActiveLegacyFirewallRules != 5 {
+			t.Fatal(v)
+		}
+		if len(outage.FirewallPolicies) != 2 || firewallPolicySignature(outage.FirewallPolicies) != firewallPolicySignature(initial.FirewallPolicies) {
+			t.Fatal(outage.FirewallPolicies)
+		}
+		for _, title := range []string{"UniFi Traffic Rules: 3 active", "Object-Oriented Network policies: 4 active", "Legacy firewall rules: 5 active"} {
+			if !slices.ContainsFunc(state.Report.PostureNotes, func(n risk.PostureNote) bool { return n.Title == title }) {
+				t.Error("missing note", title)
+			}
+		}
+		if slices.ContainsFunc(state.Events, func(ev LiveEvent) bool { return ev.Type == "policy_changed" || ev.Type == "config_drift" }) {
+			t.Fatal(state.Events)
+		}
+	}
+	recovered := fresh()
+	recovered.SecuritySettings = initial.SecuritySettings
+	recovered.Visibility.SettingsAvailable = true
+	unifi.SyncGuestAccessPolicies(recovered)
+	e.applySnapshotDelta(t.Context(), recovered, now)
+	if state := e.Snapshot(); state.View.Visibility.ActiveTrafficRules != 0 || slices.ContainsFunc(state.Report.PostureNotes, func(n risk.PostureNote) bool { return strings.HasPrefix(n.Title, "UniFi Traffic Rules:") }) {
+		t.Fatal(state.View.Visibility, state.Report.PostureNotes)
+	}
+	edited := fresh()
+	edited.Visibility.SettingsAvailable = true
+	edited.SecuritySettings = initial.SecuritySettings
+	edited.FirewallPolicies[0].Enabled = false
+	unifi.SyncGuestAccessPolicies(edited)
+	before := e.Snapshot().UpdatedAt
+	e.applySnapshotDelta(t.Context(), edited, now)
+	state := e.Snapshot()
+	if !state.UpdatedAt.After(before) || !slices.ContainsFunc(state.Events, func(ev LiveEvent) bool { return ev.Type == "policy_changed" }) {
+		t.Fatal(state.UpdatedAt, state.Events)
+	}
+}
+
+// TestGatewayPolicyOutage follows the published findings and alert baseline through missed polls and recovery.
+func TestGatewayPolicyOutage(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	var deliveries atomic.Int32
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deliveries.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer webhook.Close()
+	cfg.Notify.WebhookURL = webhook.URL
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := func(zone string) unifi.PolicyEndpoint {
+		return unifi.PolicyEndpoint{ZoneName: zone, AnyTarget: true, AnyPort: true}
+	}
+	fresh := func() *unifi.Snapshot {
+		return &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
+			Networks: []unifi.Network{{ID: "tools", Name: "Tools", ZoneID: "z", ZoneName: "Workshop", Purpose: "corporate", Subnet: "192.0.2.1/24"},
+				{ID: "office", Name: "Office", ZoneName: "Internal", Subnet: "198.51.100.1/24"}},
+			Zones:   []unifi.FirewallZone{{ID: "z", Name: "Workshop", NetworkIDs: []string{"tools"}}},
+			Clients: []unifi.Client{{MAC: "02:00:00:00:00:01", IP: "192.0.2.10", NetworkID: "tools", NetworkName: "Tools"}},
+			FirewallPolicies: []unifi.FirewallPolicy{
+				{ID: "seg", Action: "BLOCK", Enabled: true, Source: endpoint("Workshop"), Destination: endpoint("Internal")},
+				{ID: "wan", Name: "Inbound", Action: "ALLOW", Enabled: true, Index: 1, Source: endpoint("External"), Destination: endpoint("Gateway")},
+			}}
+	}
+	now := time.Now()
+	initial := fresh()
+	e.adoptSnapshotLocked(initial, now)
+	e.updateFirewallPolicyBaseline(initial)
+	e.updateForwardBaseline(initial)
+	e.anomalies.Seed(initial, nil, now)
+	e.recomputeAndPublish(t.Context(), true, nil)
+	published := func() map[string]checks.Severity {
+		result := make(map[string]checks.Severity)
+		for _, f := range e.Snapshot().Report.Findings {
+			result[risk.StateFindingKey(f)] = f.EffectiveSeverity
+		}
+		return result
+	}
+	baseline := published()
+	if !slices.ContainsFunc(e.Snapshot().Report.Findings, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-FW-WAN-GW" }) {
+		t.Fatal("baseline lacks WAN policy finding")
+	}
+	for i, feed := range []string{"firewall-zones", "firewall-policies", ""} {
+		s := fresh()
+		if feed != "" {
+			s.Visibility.GatewayPoliciesAvailable = false
+			s.Visibility.MissingFeeds = []string{feed + " (HTTP 503)"}
+			s.FirewallPolicies = nil
+			if feed == "firewall-zones" {
+				s.Zones = nil
+				s.Networks[0].ZoneID, s.Networks[0].ZoneName = "", ""
+			}
+		}
+		before := e.Snapshot().UpdatedAt
+		at := now.Add(time.Duration(i+1) * time.Minute)
+		e.applySnapshotDelta(t.Context(), s, at)
+		if !e.Snapshot().UpdatedAt.Equal(before) || !s.Visibility.GatewayPoliciesAvailable || len(s.Zones) != 1 ||
+			!risk.IsolatedZones(s)["workshop"] || risk.IsClientOnTrustedVLAN(s, s.Clients[0], cfg.Network) {
+			t.Fatalf("poll %d changed coverage or tier: %+v, %+v", i, s.Visibility, s.Networks)
+		}
+		if feed != "" && e.lastPolicyOK != now {
+			t.Fatalf("failed poll renewed baseline: %v", e.lastPolicyOK)
+		}
+		// An unrelated host rescan can publish results while the feed is down.
+		e.recomputeAndPublish(t.Context(), false, nil)
+		if !reflect.DeepEqual(published(), baseline) || slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool {
+			return ev.Type == "finding_new" || ev.Type == "policy_changed"
+		}) {
+			t.Fatalf("poll %d changed findings or events: %+v", i, e.Snapshot().Events)
+		}
+	}
+	e.webhookMu.Lock()
+	queued := e.webhookSeq != 0 || len(e.coalescedEvents) != 0
+	e.webhookMu.Unlock()
+	if queued || deliveries.Load() != 0 {
+		t.Fatal("unchanged findings or policies generated a webhook")
+	}
+	// The first poll at the deadline must publish the coverage loss even without legacy rules.
+	e.notifier = nil
+	expired := fresh()
+	expired.Visibility.GatewayPoliciesAvailable = false
+	expired.Visibility.MissingFeeds = []string{"firewall-policies (HTTP 503)"}
+	expired.FirewallPolicies = nil
+	e.applySnapshotDelta(t.Context(), expired, e.lastPolicyOK.Add(15*time.Minute))
+	if expired.Visibility.GatewayPoliciesAvailable || e.Snapshot().View.Visibility.GatewayPoliciesAvailable {
+		t.Fatal("expired policy inventory remains available")
+	}
+}
+
+// TestFirewallDriftSignature checks which edits should notify independently of port forwards and guest settings.
+func TestFirewallDriftSignature(t *testing.T) {
+	base := unifi.FirewallPolicy{Name: "User rule", Enabled: true, Origin: "USER_DEFINED",
+		Source: unifi.PolicyEndpoint{IPs: []string{"192.0.2.1", "192.0.2.2"}, GroupNames: []string{"First", "Second"}}}
+	sig := firewallPolicySignature([]unifi.FirewallPolicy{base})
+	companion := unifi.FirewallPolicy{Name: "Allow Port Forward Web", Origin: "SYSTEM_DEFINED", Enabled: true}
+	base.LoggingEnabled, base.Source.GroupNames, base.Source.GroupMembers = true, []string{"Renamed", "Other"}, map[string][]string{"Renamed": {"192.0.2.1"}, "Other": {"192.0.2.2"}}
+	if firewallPolicySignature([]unifi.FirewallPolicy{base, companion}) != sig {
+		t.Fatal("logging, group labels or an automatic forward changed policy drift")
+	}
+	companion.Origin = "USER_DEFINED"
+	if firewallPolicySignature([]unifi.FirewallPolicy{base, companion}) == sig {
+		t.Fatal("user-defined rule omitted")
+	}
+	s := &unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{{Name: "Pre-Authorization Allowances", Origin: "SYSTEM_DEFINED", Action: "ALLOW", Enabled: true,
+		Source: unifi.PolicyEndpoint{ZoneName: "Hotspot"}, Destination: unifi.PolicyEndpoint{AnyTarget: true}}}}
+	unifi.SyncGuestAccessPolicies(s)
+	e := &Engine{}
+	e.updateFirewallPolicyBaseline(s)
+	for _, values := range [][]string{nil, {"192.0.2.1"}, {"198.51.100.0/24"}} {
+		s.SecuritySettings = &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPreAuthSubnets: values}
+		unifi.SyncGuestAccessPolicies(s)
+		if ev := e.updateFirewallPolicyBaseline(s); ev != nil {
+			t.Fatal(ev)
+		}
 	}
 }

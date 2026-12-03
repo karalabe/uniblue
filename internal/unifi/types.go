@@ -116,13 +116,13 @@ type SwitchACL struct {
 	// Index records the rule priority order within its hardware ACL class (lower evaluates first).
 	Index int `json:"index" yaml:"index"`
 
-	// Action is the rule verdict ("ALLOW" or "BLOCK").
+	// Action is the rule verdict ("ALLOW", "BLOCK", "DROP", or "REJECT").
 	Action string `json:"action" yaml:"action"`
 
 	// IPVersion records the matched address family ("ipv4", "ipv6", or "both").
 	IPVersion string `json:"ip_version,omitempty" yaml:"ip_version,omitempty"`
 
-	// Protocol is the matched transport protocol ("all", "tcp", "udp", or "tcp_udp").
+	// Protocol is the matched IP protocol ("all", "tcp", "udp", "tcp_udp", "icmp", or "icmpv6").
 	Protocol string `json:"protocol,omitempty" yaml:"protocol,omitempty"`
 
 	// Source constrains the initiating MAC, IP, network, or port selector.
@@ -149,13 +149,26 @@ type SwitchACLCoverage struct {
 
 // SiteVisibility tracks per-site telemetry completeness across controller feeds.
 type SiteVisibility struct {
+	// deniedPolicyFeeds records optional tables whose last known counts should survive a role restriction.
+	deniedPolicyFeeds []string
+	// ActiveTrafficRules counts enabled user Traffic Rules.
+	ActiveTrafficRules int `json:"active_traffic_rules,omitempty" yaml:"active_traffic_rules,omitempty"`
+	// ActiveTrafficAllowRules counts Traffic Rules that can permit traffic.
+	ActiveTrafficAllowRules int `json:"active_traffic_allow_rules,omitempty" yaml:"active_traffic_allow_rules,omitempty"`
+	// ActiveTrafficRoutes counts enabled policy-based routes.
+	ActiveTrafficRoutes int `json:"active_traffic_routes,omitempty" yaml:"active_traffic_routes,omitempty"`
+	// ActiveObjectPolicies counts enabled Object-Oriented Network policies.
+	ActiveObjectPolicies int `json:"active_object_policies,omitempty" yaml:"active_object_policies,omitempty"`
+	// ActiveLegacyFirewallRules counts enabled user-defined legacy firewall rules.
+	ActiveLegacyFirewallRules int `json:"active_legacy_firewall_rules,omitempty" yaml:"active_legacy_firewall_rules,omitempty"`
+
 	// ControllerVersion records the reported UniFi Network controller version, if known.
 	ControllerVersion string `json:"controller_version,omitempty" yaml:"controller_version,omitempty"`
 
 	// APIMode records the active controller API flavor ("integration-v1", "unifi-os", or "classic").
 	APIMode string `json:"api_mode,omitempty" yaml:"api_mode,omitempty"`
 
-	// GatewayPoliciesAvailable reports whether both firewall zones and policies were retrieved cleanly.
+	// GatewayPoliciesAvailable reports whether a complete zone and policy observation is available within the grace window.
 	GatewayPoliciesAvailable bool `json:"gateway_policies_available" yaml:"gateway_policies_available"`
 
 	// SwitchACLsAvailable reports whether switch ACL visibility was obtained from
@@ -1048,6 +1061,25 @@ type L3IsolationRule struct {
 // SiteSecuritySettings summarizes non-secret controller, gateway and switch
 // security settings collected from /rest/setting.
 type SiteSecuritySettings struct {
+	// GuestAccessPresent records receipt of the guest_access settings section.
+	GuestAccessPresent bool `json:"guest_access_present,omitempty"`
+	// GuestPortalEnabled reports whether the captive portal is enabled.
+	GuestPortalEnabled bool `json:"guest_portal_enabled,omitempty"`
+	// GuestPortalAuth names the primary captive portal authentication mode.
+	GuestPortalAuth string `json:"guest_portal_auth,omitempty"`
+	// GuestPortalHasAltAuth reports whether an alternative portal authentication method is enabled.
+	GuestPortalHasAltAuth bool `json:"guest_portal_has_alt_auth,omitempty"`
+	// GuestPreAuthSubnets lists addresses and subnets reachable before portal authorization.
+	GuestPreAuthSubnets []string `json:"guest_pre_auth_subnets,omitempty"`
+	// GuestPreAuthDomains lists domain allowances that cannot be evaluated as IP selectors.
+	GuestPreAuthDomains []string `json:"guest_pre_auth_domains,omitempty"`
+	// GuestPreAuthInvalid marks an unreadable pre-authorization allowance.
+	GuestPreAuthInvalid bool `json:"guest_pre_auth_invalid,omitempty"`
+	// GuestRestrictedSubnets lists post-authorization destination restrictions.
+	GuestRestrictedSubnets []string `json:"guest_restricted_subnets,omitempty"`
+	// GuestRestrictionsInvalid marks an unreadable post-authorization restriction.
+	GuestRestrictionsInvalid bool `json:"guest_restrictions_invalid,omitempty"`
+
 	// UPnPWANInterface identifies the internet interface used for automatic mappings.
 	UPnPWANInterface string `json:"upnp_wan_interface,omitempty"`
 	// Dot1XEnabled reports whether the site enforces port authentication. Nil means the setting was unavailable.
@@ -1250,6 +1282,8 @@ type ControllerLogEvent struct {
 // Network describes a UniFi LAN or VLAN segment along with its structural
 // isolation and firewall-zone placement reported by the controller.
 type Network struct {
+	// Disabled reports whether the controller explicitly disabled this network.
+	Disabled bool `json:"disabled,omitempty"`
 	// UPnPLanEnabled reports whether clients on this network can request mappings. Nil means unknown.
 	UPnPLanEnabled *bool `json:"upnp_lan_enabled,omitempty"`
 	// RouterUnresolved reports a switch-managed network whose router is missing from inventory.
@@ -1386,6 +1420,9 @@ type FirewallZone struct {
 // FirewallPolicy represents a single UniFi Zone-Based Firewall rule governing
 // traffic between a source and destination zone.
 type FirewallPolicy struct {
+	// GuestRuleEnabled preserves the controller enable flag while guest settings supply the effective rule.
+	GuestRuleEnabled *bool `json:"guest_rule_enabled,omitempty"`
+
 	// ID is the unique rule identifier on the console.
 	ID string `json:"id"`
 
@@ -1395,7 +1432,7 @@ type FirewallPolicy struct {
 	// Enabled reports whether the firewall policy is actively enforced.
 	Enabled bool `json:"enabled"`
 
-	// Action is the rule verdict ("ALLOW", "BLOCK", or "REJECT").
+	// Action is the rule verdict ("ALLOW", "BLOCK", "DROP", or "REJECT").
 	Action string `json:"action"`
 
 	// Origin distinguishes built-in rules ("SYSTEM_DEFINED") from operator rules ("USER_DEFINED").
@@ -1440,6 +1477,11 @@ type FirewallPolicy struct {
 	LoggingEnabled bool `json:"logging_enabled,omitempty"`
 }
 
+// IsAutoPortForward identifies the companion firewall rule managed by a port forward.
+func (p FirewallPolicy) IsAutoPortForward() bool {
+	return strings.EqualFold(p.Origin, "SYSTEM_DEFINED") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.Name)), "allow port forward")
+}
+
 // PortRange represents an inclusive TCP/UDP port range [Start, End] in 1..65535.
 type PortRange struct {
 	// Start is the inclusive lower port bound (1..65535).
@@ -1463,6 +1505,9 @@ type PolicyEndpoint struct {
 
 	// GroupNames identifies the named address or MAC groups resolved on this endpoint.
 	GroupNames []string `json:"group_names,omitempty" yaml:"group_names,omitempty"`
+
+	// GroupMembers retains individual source scopes when a rule selects multiple groups.
+	GroupMembers map[string][]string `json:"group_members,omitempty" yaml:"group_members,omitempty"`
 
 	// NetworkIDs holds explicit UniFi network IDs or names matched by this endpoint.
 	NetworkIDs []string `json:"network_ids,omitempty" yaml:"network_ids,omitempty"`
@@ -2079,6 +2124,8 @@ type rawPortConf struct {
 
 // rawNetwork maps the wire fields returned by /api/s/<site>/rest/networkconf.
 type rawNetwork struct {
+	// Enabled distinguishes disabled networks from firmware that omits the switch.
+	Enabled *bool `json:"enabled"`
 	// UPnPLanEnabled is omitted on newer LANs with automatic mapping disabled.
 	UPnPLanEnabled *bool `json:"upnp_lan_enabled"`
 	// WANNetworkGroup associates the WAN configuration with a physical uplink.
@@ -2274,6 +2321,8 @@ type integrationDeviceDetail struct {
 
 // integrationNetwork maps a network/VLAN entry returned by GET /integration/v1/sites/{id}/networks.
 type integrationNetwork struct {
+	// Enabled distinguishes disabled networks from firmware that omits the switch.
+	Enabled *bool `json:"enabled"`
 	// upnpLanEnabled comes exclusively from a matching legacy configuration.
 	upnpLanEnabled *bool
 	// collectedIPv6 holds the prefixes gathered from list, detail, and legacy records.
@@ -2475,7 +2524,7 @@ type integrationACLRule struct {
 	Name                  string                  `json:"name"`
 	Enabled               *bool                   `json:"enabled"`
 	Index                 *int                    `json:"index"`
-	Action                string                  `json:"action"` // "ALLOW" | "BLOCK"
+	Action                string                  `json:"action"` // "ALLOW" | "BLOCK" | "DROP" | "REJECT"
 	ProtocolFilter        []string                `json:"protocolFilter"`
 	NetworkIDFilter       string                  `json:"networkIdFilter"`
 	NetworkIDs            []string                `json:"networkIds"`
@@ -2504,11 +2553,11 @@ type integrationACLEndpoint struct {
 	Ports                []int    `json:"ports"`
 	PortFilter           []int    `json:"portFilter"`
 	Items                []struct {
-		Type  string     `json:"type"`
-		Value flexString `json:"value"`
-		Start int        `json:"start"`
-		Stop  int        `json:"stop"`
-		End   int        `json:"end"`
+		Type  string          `json:"type"`
+		Value flexString      `json:"value"`
+		Start json.RawMessage `json:"start"`
+		Stop  json.RawMessage `json:"stop"`
+		End   int             `json:"end"`
 	} `json:"items"`
 }
 

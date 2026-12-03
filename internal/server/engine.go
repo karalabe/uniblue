@@ -496,6 +496,7 @@ type Engine struct {
 	lastCompleteVPN   *unifi.SystemHealth
 	lastCompleteVPNAt time.Time
 	lastNATOK         time.Time
+	lastPolicyOK      time.Time
 	deltaGen          uint64
 	profilesByMAC     map[string]probe.HostProfile
 	findingsByMAC     map[string][]checks.Finding
@@ -659,10 +660,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
 	e.adoptSnapshotLocked(snap, time.Now())
 	e.updateForwardBaseline(snap)
-	if snap.Visibility == nil || snap.Visibility.GatewayPoliciesAvailable {
-		e.lastPolicySig = firewallPolicySignature(snap.FirewallPolicies)
-		e.policySigInit = true
-	}
+	e.updateFirewallPolicyBaseline(snap)
 	e.lastPorts = initPorts
 	e.anomalies.Seed(snap, e.lastPorts, time.Now().UTC())
 	e.mu.Unlock()
@@ -1222,16 +1220,7 @@ func (e *Engine) pollDelta(ctx context.Context) {
 // (even while UniFi still caches them), publishing the refreshed StateSnapshot
 // before broadcasting SSE events, and returning any hosts queued for rescanning.
 func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, now time.Time) []hostScanTask {
-	// Carry forward unavailable telemetry before computing port states so
-	// snapshotPortStates and offline-wired filtering see last-known port profiles.
-	e.mu.RLock()
-	prevSnapHint := e.snap
-	e.mu.RUnlock()
-	preserveUnavailablePortProfiles(prevSnapHint, snap)
-
 	netCfg, _ := e.effectiveNetworkConfig(snap)
-	currPorts := snapshotPortStates(snap, netCfg)
-	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 
 	var toScan []hostScanTask
 	queuedScan := make(map[string]struct{})
@@ -1252,9 +1241,11 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 
 	e.mu.Lock()
 	prevSnap := e.snap
-	// Re-apply telemetry preservation under the write lock in case e.snap was
-	// updated by a full scan between the hint read above and acquiring e.mu.
+	// An 802.1X fallback VLAN's tier depends on its gateway policy. Resolve port
+	// locks and live client attachments from the same observation as the report.
 	e.adoptSnapshotLocked(snap, now)
+	currPorts := snapshotPortStates(snap, netCfg)
+	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 	prevClients := make(map[string]unifi.Client)
 	if prevSnap != nil {
 		for _, cl := range prevSnap.Clients {
@@ -1354,12 +1345,10 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		}
 	}
 
-	// Detect WAN port-forward or user firewall policy changes only when the
+	// Detect WAN port-forward or firewall policy changes only when the
 	// respective feed was actually retrieved (so temporary feed denials never
 	// emit false policy_changed alerts when the feed disappears and returns).
 	fwdEvents := e.updateForwardBaseline(snap)
-	polOK := snap.Visibility == nil || snap.Visibility.GatewayPoliciesAvailable
-	polSig := firewallPolicySignature(snap.FirewallPolicies)
 	if len(fwdEvents) > 0 {
 		changed = true
 		pendingEvents = append(pendingEvents, fwdEvents...)
@@ -1376,13 +1365,9 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 			}
 		}
 	}
-	if polOK && e.policySigInit && polSig != e.lastPolicySig {
+	if event := e.updateFirewallPolicyBaseline(snap); event != nil {
 		changed = true
-		pendingEvents = append(pendingEvents, LiveEvent{
-			Type:     "policy_changed",
-			Severity: "high",
-			Summary:  "UniFi firewall policies changed; re-auditing zone rules",
-		})
+		pendingEvents = append(pendingEvents, *event)
 	}
 
 	// Detect live physical switch port link & security configuration changes.
@@ -1521,14 +1506,16 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		hasSettings := snap.Visibility == nil || snap.Visibility.SettingsAvailable
 		hadNAT := prevSnap.Visibility == nil || prevSnap.Visibility.NATRulesAvailable
 		hasNAT := snap.Visibility == nil || snap.Visibility.NATRulesAvailable
-		changed = hadNAT != hasNAT || wanScopeChanged(prevSnap, snap) || hadSettings != hasSettings || vpnTelemetryChanged(prevSnap, snap) ||
+		// Publish a real feed outage once its cached observation expires, and clear
+		// that coverage gap on recovery even if the rules themselves did not change.
+		missingPolicyFeed := func(v *unifi.SiteVisibility) bool {
+			return v != nil && !v.GatewayPoliciesAvailable && slices.ContainsFunc(v.MissingFeeds, unifi.IsGatewayPolicyFeed)
+		}
+		changed = missingPolicyFeed(prevSnap.Visibility) != missingPolicyFeed(snap.Visibility) ||
+			policyInventoryChanged(prevSnap.Visibility, snap.Visibility) || hadNAT != hasNAT || wanScopeChanged(prevSnap, snap) || hadSettings != hasSettings || vpnTelemetryChanged(prevSnap, snap) ||
 			risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
 	}
 	e.deltaGen++
-	if polOK {
-		e.lastPolicySig = polSig
-		e.policySigInit = true
-	}
 	e.lastPorts = currPorts
 	if !changed {
 		e.current.ScannerIPs = snap.ScannerIPs
@@ -2087,11 +2074,14 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	if adopted {
 		// No live delta arrived while the full scan ran; preserve any telemetry
 		// feeds that transiently failed and adopt the full snapshot cleanly.
+		missingPolicies := snap.Visibility != nil && !snap.Visibility.GatewayPoliciesAvailable
 		e.adoptSnapshotLocked(snap, time.Now())
+		if missingPolicies && snap.Visibility.GatewayPoliciesAvailable {
+			currPorts = snapshotPortStates(snap, netCfg)
+		}
 		scanExtraEvents = append(scanExtraEvents, e.updateForwardBaseline(snap)...)
-		if snap.Visibility == nil || snap.Visibility.GatewayPoliciesAvailable {
-			e.lastPolicySig = firewallPolicySignature(snap.FirewallPolicies)
-			e.policySigInit = true
+		if event := e.updateFirewallPolicyBaseline(snap); event != nil {
+			scanExtraEvents = append(scanExtraEvents, *event)
 		}
 		e.lastPorts = currPorts
 	}
@@ -3531,10 +3521,11 @@ func vpnTelemetryChanged(prev, next *unifi.Snapshot) bool {
 	return false
 }
 
-// adoptSnapshotLocked retains complete NAT and VPN observations during short
+// adoptSnapshotLocked retains complete firewall, NAT and VPN observations during short
 // outages. The caller holds e.mu so a concurrent scan cannot replace the baseline.
 func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) {
 	e.lastNATOK = next.PreserveUnavailableNAT(e.snap, e.lastNATOK, now)
+	e.lastPolicyOK = next.PreserveUnavailableGatewayPolicies(e.snap, e.lastPolicyOK, now)
 	preserveUnavailableTelemetry(e.snap, next)
 	if vpnDetailAvailable(next) {
 		e.lastCompleteVPN = next.Health
@@ -3568,11 +3559,7 @@ func preserveUnavailableTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 		return
 	}
 	nextSnap.PreserveUnavailableUPnP(prevSnap)
-	if !nextSnap.Visibility.SettingsAvailable && nextSnap.SecuritySettings == nil && prevSnap.SecuritySettings != nil {
-		cp := *prevSnap.SecuritySettings
-		nextSnap.SecuritySettings = &cp
-		unifi.SyncGlobalSwitchACLs(nextSnap)
-	}
+	nextSnap.PreserveUnavailablePolicySettings(prevSnap)
 	if !nextSnap.Visibility.WLANsAvailable {
 		nextSnap.WLANs = slices.Clone(prevSnap.WLANs)
 	}
@@ -4047,26 +4034,54 @@ func clientSkipReason(cl unifi.Client, excluded map[string]struct{}, allowedSubn
 	return "Public or out-of-subnet IP address (active probing skipped)"
 }
 
-// firewallPolicySignature builds a deterministic digest string over all
-// non-system-defined firewall policies so delta polls detect user policy edits.
+// updateFirewallPolicyBaseline compares successful observations from both full scans and polls.
+func (e *Engine) updateFirewallPolicyBaseline(s *unifi.Snapshot) *LiveEvent {
+	if s.Visibility != nil && !s.Visibility.GatewayPoliciesAvailable {
+		return nil
+	}
+	sig := firewallPolicySignature(s.FirewallPolicies)
+	changed := e.policySigInit && sig != e.lastPolicySig
+	e.lastPolicySig, e.policySigInit = sig, true
+	if changed {
+		return &LiveEvent{Type: "policy_changed", Severity: "high", Summary: "UniFi firewall policies changed; re-auditing zone rules"}
+	}
+	return nil
+}
+
+// firewallPolicySignature includes built-in rules because operators can edit or disable them.
+// Compare controller settings before guest allowances narrow the effective rule.
 func firewallPolicySignature(pols []unifi.FirewallPolicy) string {
 	parts := make([]string, 0, len(pols))
 	for _, p := range pols {
-		if strings.EqualFold(strings.TrimSpace(p.Origin), "SYSTEM_DEFINED") {
+		if p.IsAutoPortForward() {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf(
-			"%d|%s|%s|%s|%v|%s|%s|%s|%v|%v|%v|%s|%s|%s(%v,%v,%v,%v,%v,%v,%v,%v,%v,%s)->%s(%v,%v,%v,%v,%v,%v,%v,%v,%v,%s)",
-			p.Index, p.Origin, p.ID, p.Name, p.Enabled, p.Action, p.IPVersion, p.Protocol, p.ProtocolNegated,
-			p.ConnectionStates, p.MatchReturnTraffic, p.Schedule, p.UnsupportedReason,
-			p.Source.ZoneName, p.Source.IPs, p.Source.NetworkIDs, p.Source.MACs, p.Source.Ports, p.Source.PortRanges,
-			p.Source.AnyTarget, p.Source.AnyPort, p.Source.NegateTarget, p.Source.NegatePort, p.Source.UnsupportedSelector,
-			p.Destination.ZoneName, p.Destination.IPs, p.Destination.NetworkIDs, p.Destination.MACs, p.Destination.Ports, p.Destination.PortRanges,
-			p.Destination.AnyTarget, p.Destination.AnyPort, p.Destination.NegateTarget, p.Destination.NegatePort, p.Destination.UnsupportedSelector,
-		))
+		p.LoggingEnabled = false
+		p.Source.GroupNames, p.Destination.GroupNames = nil, nil
+		p.Source.GroupMembers, p.Destination.GroupMembers = nil, nil
+		if p.GuestRuleEnabled != nil {
+			p.Enabled, p.GuestRuleEnabled = *p.GuestRuleEnabled, nil
+			p.Destination.AnyTarget, p.Destination.IPs, p.UnsupportedReason = true, nil, ""
+		}
+		record, _ := json.Marshal(p)
+		parts = append(parts, string(record))
 	}
 	sort.Strings(parts)
-	return strings.Join(parts, ";")
+	return strings.Join(parts, "\n")
+}
+
+// policyInventoryChanged detects edits that change posture notes or gateway coverage.
+func policyInventoryChanged(prev, next *unifi.SiteVisibility) bool {
+	if prev == nil {
+		prev = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
+	}
+	if next == nil {
+		next = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
+	}
+	return prev.ActiveTrafficRules != next.ActiveTrafficRules || prev.ActiveTrafficAllowRules != next.ActiveTrafficAllowRules ||
+		prev.ActiveTrafficRoutes != next.ActiveTrafficRoutes || prev.ActiveObjectPolicies != next.ActiveObjectPolicies ||
+		prev.ActiveLegacyFirewallRules != next.ActiveLegacyFirewallRules ||
+		(prev.ActiveLegacyFirewallRules > 0 || next.ActiveLegacyFirewallRules > 0) && prev.GatewayPoliciesAvailable != next.GatewayPoliciesAvailable
 }
 
 func portKey(mac string, portIdx int) string {

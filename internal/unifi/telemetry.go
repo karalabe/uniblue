@@ -227,7 +227,6 @@ type siteTelemetry struct {
 	apGroups     []rawAPGroup
 	rogueAPs     []rawRogueAP
 	settings     *SiteSecuritySettings
-	guest        guestRestrictions
 	globalSwitch *rawGlobalSwitch
 	settingsOK   bool
 	health       *SystemHealth
@@ -293,7 +292,6 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 	if len(s.items) > 0 && s.err == nil {
 		t.settingsOK = true
 		t.settings = parseSecuritySettings(s.items)
-		t.guest = readGuestRestrictions(s.items)
 		var err error
 		t.globalSwitch, err = readGlobalSwitch(s.items)
 		if err != nil {
@@ -671,6 +669,8 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 	for _, m := range items {
 		key, _ := m["key"].(string)
 		switch strings.ToLower(key) {
+		case "guest_access":
+			readGuestAccess(s, m)
 		case "mgmt":
 			s.SSHEnabled = mapBool(m, "x_ssh_enabled")
 			s.SSHPasswordAuth, s.SSHPasswordAuthKnown = m["x_ssh_auth_password_enabled"].(bool)

@@ -2178,7 +2178,7 @@ func BuildPresentationModel(
 		missingPF := !vis.PortForwardsAvailable && len(snap.PortForwards) == 0
 		for _, mf := range vis.MissingFeeds {
 			low := strings.ToLower(mf)
-			if strings.Contains(low, "firewall") {
+			if unifi.IsGatewayPolicyFeed(low) {
 				missingFW = true
 			}
 			if strings.Contains(low, "port-forward") || strings.Contains(low, "port_forward") {

@@ -506,8 +506,8 @@ func AnalyzePosture(snap *unifi.Snapshot, findings []checks.Finding, netCfg conf
 
 // auditFirewallPolicies evaluates UniFi Zone-Based Firewall policies generically
 // to catch high-risk user-defined ALLOW rules (such as WAN-to-Gateway access,
-// broad WAN-to-LAN allows, or unrestricted isolated-zone-to-Internal leaks).
-func auditFirewallPolicies(snap *unifi.Snapshot) []checks.Finding {
+// broad WAN-to-LAN allows, or unrestricted access from isolated zones into trusted zones).
+func auditFirewallPolicies(snap *unifi.Snapshot, trustedSet map[string]struct{}, mgmtVLANs ...string) []checks.Finding {
 	if snap == nil || len(snap.FirewallPolicies) == 0 || (snap.Visibility != nil && !snap.Visibility.GatewayPoliciesAvailable) {
 		return nil
 	}
@@ -516,6 +516,14 @@ func auditFirewallPolicies(snap *unifi.Snapshot) []checks.Finding {
 	// shadowed BLOCK policies) so broad ALLOW rules defeating custom-zone
 	// isolation are still flagged as isolation leaks.
 	isoZones := intendedIsolatedZoneSet(snap)
+	trustedZones := map[string]bool{"internal": true}
+	management := toLowerSet(mgmtVLANs)
+	for _, n := range snap.Networks {
+		zone := strings.ToLower(strings.TrimSpace(n.ZoneName))
+		if zone != "" && zone != "external" && zone != "gateway" && !isoZones[zone] && (networkInTier(n, trustedSet) || networkInTier(n, management)) {
+			trustedZones[zone] = true
+		}
+	}
 	gwName, _, gwIP := findGatewayIdentity(snap)
 
 	// Sort policies by Index so we can detect when an earlier broad BLOCK/REJECT
@@ -657,16 +665,16 @@ func auditFirewallPolicies(snap *unifi.Snapshot) []checks.Finding {
 				},
 			})
 
-		case isoZones[srcZone] && dstZone == "internal":
+		case isoZones[srcZone] && trustedZones[dstZone] && srcZone != dstZone:
 			// Allow pinpoint pinholes (explicit destination IP + explicit port),
-			// but flag broad zone-to-Internal ALLOW rules (including 1-65535 ranges)
+			// but flag broad ALLOW rules into trusted zones (including 1-65535 ranges)
 			// that defeat isolation.
 			if !pol.Destination.AnyTarget && !pol.Destination.CoversAllPorts() {
 				continue
 			}
 			findings = append(findings, checks.Finding{
 				CheckID:           "UB-UNIFI-FW-ISO-LEAK",
-				Title:             fmt.Sprintf("Broad Isolated-to-Internal Firewall Policy (%s)", pol.Name),
+				Title:             fmt.Sprintf("Broad Firewall Policy on %s (%s)", zonePath, pol.Name),
 				Category:          "firewall-policy",
 				BaseSeverity:      checks.SeverityHigh,
 				EffectiveSeverity: checks.SeverityHigh,

@@ -266,10 +266,6 @@ func (b *builder) buildRuleScopeIndex() ruleScopeIndex {
 	return idx
 }
 
-func isAutoPortForwardPolicy(p unifi.FirewallPolicy) bool {
-	return strings.EqualFold(p.Origin, "SYSTEM_DEFINED") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.Name)), "allow port forward")
-}
-
 // isAutoPortForwardCell reports whether c was decided by UniFi's auto-generated
 // "Allow Port Forward" policy. When a rule ID is present, matching strictly by
 // ID avoids mistaking a user-defined rule that shares the same name.
@@ -277,11 +273,11 @@ func (b *builder) isAutoPortForwardCell(c risk.IsolationCell) bool {
 	for _, p := range b.Snapshot.FirewallPolicies {
 		if c.DecisiveRuleID != "" {
 			if p.ID == c.DecisiveRuleID {
-				return isAutoPortForwardPolicy(p)
+				return p.IsAutoPortForward()
 			}
 			continue
 		}
-		if c.DecisiveRuleName != "" && p.Name == c.DecisiveRuleName && isAutoPortForwardPolicy(p) {
+		if c.DecisiveRuleName != "" && p.Name == c.DecisiveRuleName && p.IsAutoPortForward() {
 			return true
 		}
 	}
@@ -328,7 +324,7 @@ func (b *builder) addPolicySockets(a attachment) {
 	dstNet := b.network(a.client.NetworkID, a.client.NetworkName)
 	dstMAC := canonicalMAC(a.client.MAC)
 	for _, p := range b.Snapshot.FirewallPolicies {
-		if !p.Enabled || !strings.EqualFold(p.Action, "allow") || isAutoPortForwardPolicy(p) {
+		if !p.Enabled || !strings.EqualFold(p.Action, "allow") || p.IsAutoPortForward() {
 			continue
 		}
 		if p.Source.ZoneName != "" && !strings.EqualFold(p.Source.ZoneName, "External") {
@@ -917,6 +913,10 @@ func (b *builder) missing(from fact, c risk.IsolationCell, host string) {
 		code = "switch-acls"
 		title = "Check switch ACL rules for " + label
 		reason = "Switch ACL data is missing, so UniBlue cannot verify which traffic this switch blocks."
+	case strings.HasPrefix(why, "active policies outside zone-based firewall evaluation:"):
+		code, key = "other-gateway-policies", "site"
+		title = "Review active Traffic Rules or Object-Oriented Network policies"
+		reason = c.MissingInput + ". " + c.RecommendedFix
 	case strings.Contains(why, "polic") || strings.Contains(why, "firewall"):
 		code = "firewall"
 		key = "site"

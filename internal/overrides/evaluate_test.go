@@ -657,3 +657,19 @@ func TestWirelessFindingOverride(t *testing.T) {
 		}
 	}
 }
+
+// TestGuestPreAuthTargets keeps allowances independently addressable, including the IPv6 default route.
+func TestGuestPreAuthTargets(t *testing.T) {
+	for _, target := range []string{"192.0.2.1", "192.0.2.0/24", "::/0", "2001:db8::1"} {
+		property := "guest-preauth:" + target
+		f := checks.Finding{CheckID: "UB-UNIFI-GUEST-PREAUTH-BROAD", Property: property}
+		if id := FindingActionID(f, nil); id != "act:"+property {
+			t.Errorf("%s: %q", target, id)
+		}
+	}
+	for _, target := range []string{"*", "portal.example", "192.0.2.1/48", ""} {
+		if config.ValidRiskActionID("act:guest-preauth:" + target) {
+			t.Error("accepted invalid subnet", target)
+		}
+	}
+}

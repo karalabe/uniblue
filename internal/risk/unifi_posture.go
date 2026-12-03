@@ -8,7 +8,9 @@ package risk
 
 import (
 	"fmt"
+	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -99,6 +101,21 @@ func AnalyzeUniFiPosture(
 
 	var findings []checks.Finding
 	var notes []PostureNote
+
+	if v := snap.Visibility; v != nil {
+		for _, engine := range []struct {
+			name  string
+			count int
+		}{
+			{"UniFi Traffic Rules", v.ActiveTrafficRules}, {"UniFi Traffic Routes", v.ActiveTrafficRoutes},
+			{"Object-Oriented Network policies", v.ActiveObjectPolicies}, {"Legacy firewall rules", v.ActiveLegacyFirewallRules},
+		} {
+			if engine.count > 0 {
+				notes = append(notes, PostureNote{Severity: checks.SeverityInfo, Title: fmt.Sprintf("%s: %d active", engine.name, engine.count),
+					Detail: "This policy engine is configured separately from the Zone-Based Firewall."})
+			}
+		}
+	}
 
 	gw := primaryGatewayDevice(snap)
 
@@ -368,6 +385,27 @@ func AnalyzeUniFiPosture(
 	// 3. Audit UniFi Site/Gateway Security Controls (SSH, UPnP, IDS/IPS, Honeypot, DoH, Teleport).
 	if s := snap.SecuritySettings; s != nil {
 		gateway := unifi.Client{MAC: gw.MAC, IP: gw.IP, Name: gw.Name}
+		if s.GuestPortalEnabled && (s.GuestPortalAuth == "" || strings.EqualFold(s.GuestPortalAuth, "none")) && !s.GuestPortalHasAltAuth {
+			notes = append(notes, PostureNote{Severity: checks.SeverityLow, Title: "Guest captive portal is enabled with no authentication",
+				Detail: "Guests can complete the portal without presenting credentials."})
+		}
+		if s.GuestPortalEnabled || slices.ContainsFunc(snap.WLANs, func(w unifi.WLANConfig) bool { return w.Enabled && w.IsGuest }) ||
+			slices.ContainsFunc(snap.Networks, func(n unifi.Network) bool {
+				return !n.Disabled && (strings.EqualFold(n.Purpose, "guest") || strings.EqualFold(n.ZoneName, "Hotspot"))
+			}) {
+			management := toLowerSet(mgmtVLANs)
+			for _, subnet := range s.GuestPreAuthSubnets {
+				severity, reason := guestAllowanceScope(subnet, snap.Networks, trustedSet, management)
+				if reason != "" {
+					findings = append(findings, checks.Finding{
+						CheckID: "UB-UNIFI-GUEST-PREAUTH-BROAD", Title: "Broad guest pre-authorization allowance (" + subnet + ")",
+						Category: "unifi-config", Property: "guest-preauth:" + subnet, BaseSeverity: severity, EffectiveSeverity: severity, Client: gateway,
+						Evidence:    fmt.Sprintf("Before portal authorization, the allowance for %s covers %s.", subnet, reason),
+						Remediation: checks.Remediation{Summary: "In Guest Access, limit pre-authorization allowances to the hosts needed to sign in."},
+					})
+				}
+			}
+		}
 		if s.PortAuthenticationEnabled() && s.Dot1XFallbackNetworkID != "" {
 			n := configuredNetwork(snap, s.Dot1XFallbackNetworkID, s.Dot1XFallbackNetworkName)
 			if networkInTier(n, trustedSet) {
@@ -551,6 +589,39 @@ func AnalyzeUniFiPosture(
 	}
 
 	return summary, findings, notes
+}
+
+// guestAllowanceScope identifies destinations exposed before a guest completes the portal.
+func guestAllowanceScope(subnet string, networks []unifi.Network, trusted, management map[string]struct{}) (checks.Severity, string) {
+	p, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		addr, err := netip.ParseAddr(subnet)
+		if err != nil {
+			return 0, ""
+		}
+		p = netip.PrefixFrom(addr, addr.BitLen())
+	}
+	if p.Bits() == 0 {
+		return checks.SeverityHigh, "the default route"
+	}
+	for _, n := range networks {
+		if networkInTier(n, trusted) || networkInTier(n, management) {
+			for _, prefix := range n.Prefixes() {
+				if p.Overlaps(prefix) {
+					return checks.SeverityHigh, fmt.Sprintf("addresses on trusted or management VLAN %q (%s)", n.Name, prefix.Masked())
+				}
+			}
+		}
+	}
+	for _, private := range []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"), netip.MustParsePrefix("192.168.0.0/16")} {
+		if p.Bits() <= 16 && p.Overlaps(private) {
+			return checks.SeverityMedium, "a broad range of private addresses in " + private.String()
+		}
+	}
+	if ula := netip.MustParsePrefix("fc00::/7"); p.Bits() <= ula.Bits() && p.Overlaps(ula) {
+		return checks.SeverityMedium, "the IPv6 unique local address block " + ula.String()
+	}
+	return 0, ""
 }
 
 // primaryGatewayDevice locates the site's primary UniFi gateway from

@@ -533,7 +533,7 @@ func TestProtocolCoversNegatedCompositeDoesNotShadowWANAllow(t *testing.T) {
 		},
 	}
 
-	fwFindings := auditFirewallPolicies(snap)
+	fwFindings := auditFirewallPolicies(snap, nil)
 	if len(fwFindings) != 1 || fwFindings[0].CheckID != "UB-UNIFI-FW-WAN-LAN" || fwFindings[0].EffectiveSeverity != checks.SeverityCritical {
 		t.Fatalf("expected CRITICAL UB-UNIFI-FW-WAN-LAN when BLOCK NOT tcp precedes ALLOW tcp_udp, got %+v", fwFindings)
 	}

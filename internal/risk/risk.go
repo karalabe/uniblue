@@ -520,8 +520,8 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 	})
 
 	// Audit Zone-Based Firewall policies generically for overly permissive
-	// WAN-to-Gateway, WAN-to-LAN, or isolated-zone-to-Internal ALLOW rules.
-	scored = append(scored, auditFirewallPolicies(snap)...)
+	// WAN-to-Gateway, WAN-to-LAN, or isolated-to-trusted ALLOW rules.
+	scored = append(scored, auditFirewallPolicies(snap, trustedSet, netCfg.IsolationPolicy.ManagementVLANs...)...)
 
 	// Analyze physical switch/gateway/In-Wall AP port allocations and external
 	// cable perimeter security (including LLDP parent feeder ports).

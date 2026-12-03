@@ -253,6 +253,24 @@ func TestMissingEnforcementAndVersionEvidence(t *testing.T) {
 	}
 }
 
+// TestUnmodeledGatewayVerify identifies the active LAN policy engine in the verification action.
+func TestUnmodeledGatewayVerify(t *testing.T) {
+	sensor, storage := client("sensor", "192.0.2.5", "iot"), client("files", "198.51.100.5", "storage")
+	for _, v := range []unifi.SiteVisibility{{ActiveTrafficAllowRules: 1}, {ActiveObjectPolicies: 1}} {
+		v.GatewayPoliciesAvailable, v.PortForwardsAvailable, v.NATRulesAvailable = true, true, true
+		s := &unifi.Snapshot{Networks: []unifi.Network{network("iot"), network("storage")}, Clients: []unifi.Client{sensor, storage}, Visibility: &v}
+		in := Input{Snapshot: s, NetCfg: config.NetworkConfig{IsolationPolicy: config.IsolationIntent{IoTVLANs: []string{"iot"}}}}
+		observed(&in, storage, 443, checks.GrantRead)
+		r := Evaluate(in)
+		x := exposure(t, r, AssumeBreach, "files", "network access")
+		a := action(t, r, "act:verify:other-gateway-policies:site")
+		if x.State != "unknown" || x.Lane != LaneVerify || !strings.Contains(a.Title, "Review active Traffic Rules") ||
+			!strings.Contains(a.Reason, "outside Zone-Based Firewall evaluation") || strings.Contains(a.Reason, "data is missing") {
+			t.Fatal(x, a)
+		}
+	}
+}
+
 // TestCloudPolicyAndObservation distinguishes hosts on the same VLAN with different rules or vendor traffic.
 func TestCloudPolicyAndObservation(t *testing.T) {
 	a := client("local", "192.0.2.1", "iot")

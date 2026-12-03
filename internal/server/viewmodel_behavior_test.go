@@ -407,6 +407,18 @@ func TestMissingWANTelemetryEmitsUnknownCoverageFlow(t *testing.T) {
 	}
 }
 
+// TestWANPolicyFeedNames keeps optional inventory errors out of WAN coverage.
+func TestWANPolicyFeedNames(t *testing.T) {
+	for _, name := range []string{"firewallrule", "trafficrules", "trafficroutes", "object-oriented-network-configs", "firewall-groups", "firewall-policies", "firewall-zones", "gateway-policies"} {
+		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, MissingFeeds: []string{name + " (HTTP 503)"}}}
+		pm := BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+		got := slices.ContainsFunc(pm.WANFlows, func(f WANFlow) bool { return f.Kind == "coverage" && f.Label == "Missing telemetry: firewall policies" })
+		if want := name == "firewall-policies" || name == "firewall-zones" || name == "gateway-policies"; got != want {
+			t.Errorf("%s: %+v", name, pm.WANFlows)
+		}
+	}
+}
+
 // TestWidePortRangeForwardMarksServiceWAN verifies that a port-range forward
 // wider than 64 ports marks matching open TCP ports as "wan" and adds a concise
 // UDP range chip when no concrete UDP service inside a wide UDP forward was observed.
@@ -2036,6 +2048,8 @@ for (const [w, label, tone] of [
 assert.match(humanReason({ref:"UB-UNIFI-WIFI-WEAK-CIPHER"}, {}).fix, /Disable WPA1 and TKIP/);
 assert.ok(isIndividualOverrideActionID("act:wan-pf:dnat:office"));
 assert.ok(wanPublication({kind:"dnat"}));
+assert.ok(isIndividualOverrideActionID("act:guest-preauth:::/0"));
+assert.equal(humanReason({ref:"UB-UNIFI-GUEST-PREAUTH-BROAD", evidence:"Allows the default route."}, {}).why, "Allows the default route.");
 assert.ok(isIndividualOverrideActionID("act:wifi-security:open:office"));
 assert.ok(isIndividualOverrideActionID("act:wifi-security:weak-cipher:office"));
 assert.equal(humanReason({ref:"UB-UNIFI-WIFI-OPEN", evidence:"Anyone in range can join."}, {}).why, "Anyone in range can join.");`)

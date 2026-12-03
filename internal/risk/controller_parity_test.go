@@ -30,9 +30,10 @@ func TestControllerPolicyParity(t *testing.T) {
 				"stat/sta": `[
 					{"mac":"02:00:00:00:01:01","ip":"198.51.100.11","network_id":"oid-lan","is_wired":true,"sw_mac":"` + mac + `","sw_port":1},
 					{"mac":"02:00:00:00:01:02","ip":"198.51.100.12","network_id":"oid-lan","is_wired":true,"sw_mac":"` + mac + `","sw_port":2}]`,
-				"rest/portforward": "[]", "rest/firewallgroup": "[]",
+				"rest/firewallrule": `[{"enabled":true,"action":"drop"},{"enabled":true,"predefined":true},{"enabled":true,"origin_type":"SYSTEM_DEFINED"},{"enabled":false}]`,
+				"rest/portforward":  "[]", "rest/firewallgroup": "[]",
 				"stat/device":      `[{"_id":"oid-sw","external_id":"dev-sw","device_id":"device-local","mac":"` + mac + `","type":"usw","name":"Switch","port_table":[{"port_idx":1,"forward":"all"},{"port_idx":2,"forward":"all"}],"switch_caps":{"max_global_acls":8,"max_custom_ip_acls":8,"max_l3_intf":4}}]`,
-				"rest/setting":     `[{"key":"global_switch","acl_device_isolation":["oid-iot","oid-lan"],"acl_l3_isolation":[{"source_network":"oid-iot","destination_networks":["oid-lan"]}]}]`,
+				"rest/setting":     `[{"key":"guest_access","allowed_subnet_12":"198.51.100.8","portal_enabled":true,"auth":"none"},{"key":"global_switch","acl_device_isolation":["oid-iot","oid-lan"],"acl_l3_isolation":[{"source_network":"oid-iot","destination_networks":["oid-lan"]}]}]`,
 				"rest/networkconf": `[{"_id":"oid-iot","external_id":"net-iot","name":"IoT","purpose":"corporate","ip_subnet":"192.0.2.1/24","network_isolation_enabled":true,"gateway_type":"` + router + `","gateway_device":"device-local","firewall_zone_id":"oid-z1"},{"_id":"oid-lan","external_id":"net-lan","name":"LAN","purpose":"corporate","ip_subnet":"198.51.100.1/24","firewall_zone_id":"oid-z2"}]`,
 			}
 			v1 := map[string]string{
@@ -42,17 +43,21 @@ func TestControllerPolicyParity(t *testing.T) {
 				"devices":                `[{"id":"dev-sw","macAddress":"` + mac + `","model":"USW","name":"Switch"}]`,
 				"networks":               `[{"id":"net-iot","name":"IoT","zoneId":"z1","management":"GATEWAY"},{"id":"net-lan","name":"LAN","zoneId":"z2","management":"GATEWAY"}]`,
 				"traffic-matching-lists": "[]",
-				"firewall/zones":         `[{"id":"z1","name":"IoT","networkIds":["net-iot"]},{"id":"z2","name":"Internal","networkIds":["net-lan"]}]`,
-				"firewall/policies":      `[{"id":"policy","name":"Transit","index":0,"action":{"type":"ALLOW"},"enabled":true,"ipProtocolScope":{"ipVersion":"IPV4"},"source":{"zoneId":"z1"},"destination":{"zoneId":"z2"}}]`,
-				"acl-rules":              `[{"id":"acl","name":"Transit ACL","enabled":true,"index":0,"type":"IPV4","action":"ALLOW","enforcingDeviceFilter":{"type":"DEVICES","deviceIds":["dev-sw"]},"sourceFilter":{"type":"NETWORKS","networkIds":["net-iot"]},"destinationFilter":{"type":"NETWORKS","networkIds":["net-lan"]}}]`,
+				"firewall/zones":         `[{"id":"z1","name":"IoT","networkIds":["net-iot"]},{"id":"z2","name":"Internal","networkIds":["net-lan"]},{"id":"z3","name":"Hotspot"}]`,
+				"firewall/policies": `[{"id":"policy","ipsecFilter":"NONE","name":"Transit","index":0,"action":{"type":"ALLOW"},"enabled":true,"ipProtocolScope":{"ipVersion":"IPV4"},"source":{"zoneId":"z1"},"destination":{"zoneId":"z2"}},
+					{"id":"guest","metadata":{"origin":"SYSTEM_DEFINED"},"name":"Pre-Authorization Allowances","index":1,"action":{"type":"ALLOW"},"enabled":true,"source":{"zoneId":"z3"},"destination":{"zoneId":"z2"}}]`,
+				"acl-rules": `[{"id":"acl","name":"Transit ACL","enabled":true,"index":0,"type":"IPV4","action":"ALLOW","enforcingDeviceFilter":{"type":"DEVICES","deviceIds":["dev-sw"]},"sourceFilter":{"type":"NETWORKS","networkIds":["net-iot"]},"destinationFilter":{"type":"NETWORKS","networkIds":["net-lan"]}}]`,
 			}
 			if router == "switch" {
 				v1["networks"] = strings.Replace(v1["networks"], `"management":"GATEWAY"`, `"management":"SWITCH","deviceId":"dev-sw"`, 1)
 			}
 			v2 := map[string]string{
-				"firewall/zone":     `[{"_id":"oid-z1","external_id":"z1","name":"IoT","network_ids":["oid-iot"]},{"_id":"oid-z2","external_id":"z2","name":"Internal","network_ids":["oid-lan"]}]`,
-				"firewall-policies": `[{"_id":"oid-policy","name":"Transit","enabled":true,"index":0,"predefined":false,"action":"ALLOW","ip_version":"IPV4","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z1","matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}}]`,
-				"acl-rules":         `[{"_id":"oid-acl","name":"Transit ACL","enabled":true,"acl_index":0,"type":"IPV4","action":"ALLOW","ip_acl_protocol":"ALL","specific_enforcers":["` + mac + `"],"traffic_source":{"type":"NETWORK","network_ids":["oid-iot"]},"traffic_destination":{"type":"NETWORK","network_ids":["oid-lan"]}}]`,
+				"trafficrules":  `[{"enabled":true,"action":"ALLOW"},{"enabled":true},{"enabled":true,"action":"BLOCK"},{"enabled":true,"predefined":true},{"enabled":false}]`,
+				"trafficroutes": `[{"enabled":false},{"enabled":true}]`, "object-oriented-network-configs": `[{"enabled":true,"action":{"type":"policy"},"origin":{"type":"object"}}]`,
+				"firewall/zone": `[{"_id":"oid-z1","external_id":"z1","name":"IoT","network_ids":["oid-iot"]},{"_id":"oid-z2","external_id":"z2","name":"Internal","network_ids":["oid-lan"]},{"_id":"oid-z3","name":"Hotspot"}]`,
+				"firewall-policies": `[{"_id":"oid-policy","name":"Transit","enabled":true,"index":0,"predefined":false,"action":"ALLOW","ip_version":"IPV4","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z1","regions":[],"apps":null,"matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}},
+					{"_id":"oid-guest","name":"Pre-Authorization Allowances","enabled":true,"index":1,"predefined":true,"action":"ALLOW","ip_version":"ALL","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z3","matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}}]`,
+				"acl-rules": `[{"_id":"oid-acl","name":"Transit ACL","enabled":true,"acl_index":0,"type":"IPV4","action":"ALLOW","ip_acl_protocol":"ALL","specific_enforcers":["` + mac + `"],"traffic_source":{"type":"NETWORK","network_ids":["oid-iot"]},"traffic_destination":{"type":"NETWORK","network_ids":["oid-lan"]}}]`,
 			}
 			const v1root = "/proxy/network/integration/v1/sites"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,7 +94,7 @@ func TestControllerPolicyParity(t *testing.T) {
 					return
 				}
 				if data, ok := v2[strings.TrimPrefix(path, "/proxy/network/v2/api/site/lab/")]; ok {
-					if _, e := r.Cookie("session"); e != nil || r.Header.Get("X-CSRF-Token") != "test" {
+					if _, e := r.Cookie("session"); r.Header.Get("X-API-Key") == "" && (e != nil || r.Header.Get("X-CSRF-Token") != "test") {
 						t.Error("missing cookie or CSRF")
 					}
 					fmt.Fprint(w, data)
@@ -111,8 +116,21 @@ func TestControllerPolicyParity(t *testing.T) {
 				if err != nil {
 					t.Fatal(mode, err)
 				}
-				if !s.Visibility.GatewayPoliciesAvailable || s.SwitchACLCoverage.Status != "complete" || len(s.FirewallPolicies) != 1 || len(s.SwitchACLs) != 4 || s.FirewallPolicies[0].Index != 0 || s.Networks[0].ZoneName != "IoT" {
+				if !s.Visibility.GatewayPoliciesAvailable || s.SwitchACLCoverage.Status != "complete" || len(s.FirewallPolicies) != 2 || len(s.SwitchACLs) != 4 || s.FirewallPolicies[0].Index != 0 || s.Networks[0].ZoneName != "IoT" {
 					t.Fatalf("%s incomplete snapshot: %+v", mode, s.Visibility)
+				}
+				v := s.Visibility
+				if v.ActiveTrafficRules != 3 || v.ActiveTrafficAllowRules != 2 || v.ActiveTrafficRoutes != 1 || v.ActiveObjectPolicies != 1 || v.ActiveLegacyFirewallRules != 1 {
+					t.Fatalf("%s policy feed counts: %+v", mode, v)
+				}
+				if g := s.SecuritySettings; g == nil || !g.GuestPortalEnabled || !g.GuestAccessPresent || len(g.GuestPreAuthSubnets) != 1 {
+					t.Fatalf("%s guest settings: %+v", mode, g)
+				}
+				for _, ip := range []string{"198.51.100.8", "198.51.100.9"} {
+					dec := evaluateGatewayPolicies(s.FirewallPolicies, pathQuery{srcZone: "Hotspot", dstZone: "Internal", dstIP: ip, ipFamily: "ipv4", state: "new"})
+					if (ip == "198.51.100.8" && dec.action != "allow") || (ip == "198.51.100.9" && dec.action != "deny") {
+						t.Fatalf("%s guest access to %s: %+v", mode, ip, dec)
+					}
 				}
 				if mode == "key" {
 					n := s.Networks[0]
@@ -297,14 +315,14 @@ func TestACLClassAndCompoundTargets(t *testing.T) {
 	extSrc := unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true}
 	gwDst := unifi.PolicyEndpoint{ZoneName: "Gateway", AnyTarget: true, AnyPort: true}
 	respOnly := unifi.FirewallPolicy{ID: "r1", Name: "Allow Return", Enabled: true, Index: 1, Action: "ALLOW", Origin: "USER_DEFINED", ConnectionStates: []string{"established", "related"}, Source: extSrc, Destination: gwDst}
-	if fs := auditFirewallPolicies(&unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{respOnly}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}); len(fs) != 0 {
+	if fs := auditFirewallPolicies(&unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{respOnly}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}, nil); len(fs) != 0 {
 		t.Fatalf("expected RESPOND_ONLY rule to emit no WAN-GW finding, got %+v", fs)
 	}
 	partialAllow := unifi.FirewallPolicy{ID: "r2", Name: "IPsec SSH", Enabled: true, Index: 2, Action: "ALLOW", Origin: "USER_DEFINED", UnsupportedReason: "ipsecFilter", Source: extSrc, Destination: gwDst}
-	if fs := auditFirewallPolicies(&unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{partialAllow}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: false}}); len(fs) != 0 {
+	if fs := auditFirewallPolicies(&unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{partialAllow}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: false}}, nil); len(fs) != 0 {
 		t.Fatalf("expected unavailable policy feed to emit no audit finding, got %+v", fs)
 	}
-	if fs := auditFirewallPolicies(&unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{partialAllow}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}); len(fs) != 1 || fs[0].EffectiveSeverity != checks.SeverityHigh {
+	if fs := auditFirewallPolicies(&unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{partialAllow}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}, nil); len(fs) != 1 || fs[0].EffectiveSeverity != checks.SeverityHigh {
 		t.Fatalf("expected partially evaluated WAN-GW ALLOW to remain audited at high severity, got %+v", fs)
 	}
 
@@ -315,5 +333,153 @@ func TestACLClassAndCompoundTargets(t *testing.T) {
 	)
 	if scored.EffectiveSeverity != checks.SeverityHigh {
 		t.Fatalf("expected unresolved WAN forward to bump medium -> high, got %s (%v)", scored.EffectiveSeverity, scored.RiskReasons)
+	}
+}
+
+// TestRoutedPolicyDefaults exercises both ends of a routed path and explicit rule precedence.
+func TestRoutedPolicyDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		zone                     string
+		srcIsolated, dstIsolated bool
+		want                     IsolationVerdict
+	}{
+		{"Internal", false, false, IsolationViolation}, {"VPN", false, false, IsolationViolation},
+		{"Internal", false, true, IsolationViolation}, {"Internal", true, false, IsolationBlockedOK}, {"VPN", false, true, IsolationViolation},
+		{"Hotspot", false, false, IsolationBlockedOK}, {"DMZ", false, false, IsolationBlockedOK}, {"External", false, false, IsolationBlockedOK},
+	} {
+		src := unifi.Network{ID: "a", Name: "A", ZoneName: tc.zone, IsolationEnabled: tc.srcIsolated}
+		dst := unifi.Network{ID: "b", Name: "B", ZoneName: tc.zone, IsolationEnabled: tc.dstIsolated}
+		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+		q := pathQuery{srcZone: tc.zone, dstZone: tc.zone, ipFamily: "ipv4", proto: "tcp", port: 443, state: "new"}
+		cell := newPolicyOracle(s).routedCell(src, dst, q, "", "service", "deny")
+		if cell.Verdict != tc.want || (tc.want == IsolationBlockedOK && !strings.Contains(cell.DecisiveRuleName, tc.zone+" Isolated")) {
+			t.Fatal(tc, cell)
+		}
+		anyEP := unifi.PolicyEndpoint{ZoneName: tc.zone, AnyTarget: true, AnyPort: true}
+		for _, action := range []string{"ALLOW", "BLOCK", "DROP", "REJECT"} {
+			s.FirewallPolicies = []unifi.FirewallPolicy{{ID: "explicit", Action: action, Enabled: true, Source: anyEP, Destination: anyEP}}
+			s.SwitchACLs = []unifi.SwitchACL{{ID: "switch", Action: action, Enabled: true, Source: anyEP, Destination: anyEP}}
+			o := newPolicyOracle(s)
+			cell = o.routedCell(src, dst, q, "", "service", "deny")
+			acl := o.evaluateSwitchACLs("", q)
+			if cell.DecisiveRuleID != "explicit" || (cell.Verdict == IsolationViolation) != (action == "ALLOW") || acl.ruleID != "switch" || acl.action != cell.Effective {
+				t.Fatal(tc, action, cell, acl)
+			}
+		}
+	}
+}
+
+// TestGatewayPolicyEngineCoverage keeps modeled permits and independent switch blocks decisive.
+func TestGatewayPolicyEngineCoverage(t *testing.T) {
+	src := unifi.Network{ID: "guest", Name: "Guests", ZoneName: "Hotspot", Subnet: "192.0.2.1/24"}
+	dst := unifi.Network{ID: "office", Name: "Office", ZoneName: "Internal", Subnet: "198.51.100.1/24"}
+	q := pathQuery{srcNetID: src.ID, srcZone: src.ZoneName, dstNetID: dst.ID, dstZone: dst.ZoneName, ipFamily: "ipv4", proto: "tcp", port: 443, state: "new"}
+	anyEP := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+	for _, tc := range []struct {
+		vis     unifi.SiteVisibility
+		missing string
+	}{
+		{unifi.SiteVisibility{GatewayPoliciesAvailable: true}, ""},
+		{unifi.SiteVisibility{GatewayPoliciesAvailable: true, ActiveTrafficRules: 2, ActiveTrafficRoutes: 1, ActiveLegacyFirewallRules: 3}, ""},
+		{unifi.SiteVisibility{GatewayPoliciesAvailable: true, ActiveTrafficRules: 2, ActiveTrafficAllowRules: 1}, "Traffic Rules"},
+		{unifi.SiteVisibility{GatewayPoliciesAvailable: true, ActiveObjectPolicies: 1}, "Object-Oriented Network"},
+		{unifi.SiteVisibility{ActiveLegacyFirewallRules: 2, ActiveTrafficAllowRules: 1}, "legacy firewall"},
+	} {
+		tc.vis.SwitchACLsAvailable = true
+		s := &unifi.Snapshot{Networks: []unifi.Network{src, dst}, Visibility: &tc.vis, SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
+			SwitchACLs: []unifi.SwitchACL{{ID: "switch", Action: "DROP", Enabled: true, RuleType: "IPV4", Source: anyEP, Destination: anyEP}}}
+		o := NewOracle(s, config.NetworkConfig{})
+		got := o.routedCell(src, dst, q, "", "service", "deny")
+		if (tc.missing == "" && got.Verdict != IsolationBlockedOK) || (tc.missing != "" && (got.Verdict != IsolationUnknown || !strings.Contains(got.MissingInput, tc.missing))) {
+			t.Fatal(tc, got)
+		}
+		wan := unifi.Network{ZoneName: "External"}
+		ingress := q
+		ingress.srcZone, ingress.srcNetID = wan.ZoneName, ""
+		incoming := o.routedCell(wan, dst, ingress, "", "service", "deny")
+		if tc.vis.GatewayPoliciesAvailable {
+			if incoming.Verdict != IsolationBlockedOK {
+				t.Fatal("WAN ingress", tc, incoming)
+			}
+			if tc.missing != "" && (!strings.Contains(got.RecommendedFix, tc.missing) || strings.Contains(got.RecommendedFix, "read access")) {
+				t.Fatal("LAN verification", got)
+			}
+		} else if incoming.Verdict != IsolationUnknown || !strings.Contains(incoming.MissingInput, "telemetry is unavailable") ||
+			!strings.Contains(incoming.MissingInput, "legacy firewall") || !strings.Contains(incoming.RecommendedFix, "read access") {
+			t.Fatal("WAN telemetry", incoming)
+		}
+		viaSwitch := src
+		viaSwitch.RouterDeviceMAC = "02:00:00:00:00:01"
+		if cell := o.routedCell(viaSwitch, dst, q, "", "service", "deny"); cell.Verdict != IsolationBlockedOK || cell.DecisiveRuleID != "switch" {
+			t.Fatal(tc, cell)
+		}
+		srcNoWAN := src
+		srcNoWAN.InternetAccessEnabled = new(false)
+		axis, cells, _, _ := (containmentEvaluator{Oracle: o}).evaluateInternetEgress(srcNoWAN, "iot", true)
+		if len(cells) == 0 || (axis.State == "unknown") != (tc.missing != "") || !strings.Contains(cells[0].MissingInput, tc.missing) {
+			t.Fatal(tc, axis, cells)
+		}
+		s.FirewallPolicies = []unifi.FirewallPolicy{{ID: "permit", Action: "ALLOW", Enabled: true, Source: anyEP, Destination: anyEP}}
+		if cell := newPolicyOracle(s).routedCell(src, dst, q, "", "service", "deny"); tc.vis.GatewayPoliciesAvailable && cell.Verdict != IsolationViolation {
+			t.Fatal(tc, cell)
+		}
+	}
+}
+
+// TestCustomTrustedZoneLeaks checks named zones, management VLAN tags and excluded zone types.
+func TestCustomTrustedZoneLeaks(t *testing.T) {
+	for _, tc := range []struct {
+		dst                 string
+		trusted, mgmt, want bool
+	}{
+		{"Internal", false, false, true}, {"Office", true, false, true}, {"Admin", false, true, true}, {"Other", false, false, false},
+		{"External", true, false, false}, {"Gateway", true, false, false}, {"DMZ", true, true, false}, {"Hotspot", true, true, false},
+	} {
+		s := &unifi.Snapshot{Networks: []unifi.Network{{Name: "Operations", VLAN: "42", ZoneName: tc.dst}}, FirewallPolicies: []unifi.FirewallPolicy{{ID: "p", Name: "Permit", Enabled: true, Action: "ALLOW",
+			Source: unifi.PolicyEndpoint{ZoneName: "Hotspot", AnyPort: true, AnyTarget: true}, Destination: unifi.PolicyEndpoint{ZoneName: tc.dst, AnyPort: true, AnyTarget: true}}}}
+		var trusted map[string]struct{}
+		var mgmt []string
+		if tc.trusted {
+			trusted = toLowerSet([]string{"Operations"})
+		}
+		if tc.mgmt {
+			mgmt = []string{"42"}
+		}
+		f := auditFirewallPolicies(s, trusted, mgmt...)
+		path := "Hotspot -> " + tc.dst
+		if (len(f) > 0) != tc.want || tc.want && (f[0].CheckID != "UB-UNIFI-FW-ISO-LEAK" || !strings.Contains(f[0].Title, path) || !strings.Contains(f[0].Evidence, path)) {
+			t.Fatal(tc, f)
+		}
+	}
+}
+
+// TestNamedGroupUnionApproval ensures a source cannot borrow a sibling group's approval.
+func TestNamedGroupUnionApproval(t *testing.T) {
+	p := unifi.FirewallPolicy{ID: "p", Name: "Permit", Enabled: true, Action: "ALLOW", Source: unifi.PolicyEndpoint{AnyPort: true,
+		IPs: []string{"192.0.2.1", "192.0.2.2"}, GroupNames: []string{"Admins", "Other"}, GroupMembers: map[string][]string{"Admins": {"192.0.2.1"}, "Other": {"192.0.2.2"}}},
+		Destination: unifi.PolicyEndpoint{AnyPort: true, AnyTarget: true}}
+	for _, ip := range p.Source.IPs {
+		var cell IsolationCell
+		applyDecisionToCell(&cell, evaluateGatewayPolicies([]unifi.FirewallPolicy{p}, pathQuery{srcIP: ip, ipFamily: "ipv4"}))
+		if cell.Effective != "allow" || cell.MatchesApprovedSource(config.ApprovedPath{SourceGroup: "Admins"}) != (ip == "192.0.2.1") {
+			t.Fatal(ip, cell)
+		}
+	}
+}
+
+// TestSampleApprovedMAC checks that an IP group union shares its MAC binding,
+// while a union of MAC groups can only supply a member of the approved group.
+func TestSampleApprovedMAC(t *testing.T) {
+	const first, second = "02:00:00:00:00:01", "02:00:00:00:00:02"
+	for _, ep := range []unifi.PolicyEndpoint{
+		{IPs: []string{"192.0.2.1", "192.0.2.2"}, MACs: []string{second}, GroupNames: []string{"Other", "Admins"},
+			GroupMembers: map[string][]string{"Other": {"192.0.2.1"}, "Admins": {"192.0.2.2"}}},
+		{MACs: []string{first, second}, GroupNames: []string{"Other", "Admins"},
+			GroupMembers: map[string][]string{"Other": {first}, "Admins": {second}}},
+	} {
+		o := Oracle{sortedPolicies: []unifi.FirewallPolicy{{Source: ep}}}
+		if got := o.sampleApprovedMAC([]config.ApprovedPath{{SourceGroup: "Admins"}}); got != second {
+			t.Fatalf("sample MAC = %q, want %q", got, second)
+		}
 	}
 }

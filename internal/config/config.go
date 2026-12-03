@@ -846,10 +846,14 @@ func ValidRiskActionID(id string) bool {
 	}
 	rest, ok := strings.CutPrefix(id, "act:")
 	kind, target, _ := strings.Cut(rest, ":")
-	if !ok || target == "" || target[0] == ' ' || target[0] == ':' {
+	if !ok || target == "" || target[0] == ' ' || (target[0] == ':' && kind != "guest-preauth") {
 		return false
 	}
 	switch kind {
+	case "guest-preauth":
+		_, prefixErr := netip.ParsePrefix(target)
+		_, addrErr := netip.ParseAddr(target)
+		return prefixErr == nil || addrErr == nil
 	case "switch-config":
 		return target == "dot1x-fallback" || target == "stp"
 	case "wan-pf", "gateway-local", "gateway-routed", "wifi-security":

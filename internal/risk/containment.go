@@ -1348,7 +1348,10 @@ func (e containmentEvaluator) evaluateInternetEgress(
 				action: "deny",
 				reason: "Allow Internet Access is disabled on the network",
 			})
-			cells = append(cells, c)
+			cells = append(cells, e.gatewayCoverage(c))
+		}
+		if cells[0].Verdict == IsolationUnknown {
+			return ContainmentAxis{State: "unknown", Detail: cells[0].MissingInput}, cells, nil, nil
 		}
 		return ContainmentAxis{
 			State:     "blocked",

@@ -2363,6 +2363,11 @@ function humanReason(r, ent) {
       why: "This SSID accepts older encryption that weakens wireless confidentiality.",
       fix: r.remediation || "Disable WPA1 and TKIP. Select WPA2-AES (CCMP) or WPA2/WPA3 Transition with AES."
     },
+    "UB-UNIFI-GUEST-PREAUTH-BROAD": {
+      title: r.title || "Broad guest pre-authorization allowance",
+      why: r.evidence || "Guests can reach this address range before completing the portal.",
+      fix: r.remediation || "Limit pre-authorization allowances to the hosts needed to sign in."
+    },
     "UB-UNIFI-WIFI-OPEN": {
       title: r.title || "Open or WEP Wi-Fi network",
       why: r.evidence || "Nearby devices can join this SSID without secure authentication.",
@@ -4942,7 +4947,7 @@ function overrideStatusText(ov) {
 }
 
 function isIndividualOverrideActionID(id) {
-  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|wifi-security|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags|port-stp|port-mac):.+/.test(id)
+  return /^act:(check|check-service|service|wan-pf|wan-service|gateway-local|gateway-routed|wifi-security|guest-preauth|proxy-route|published-tunnel|dynamic-mapping|patch|patch-product|port-ext|port-tags|port-stp|port-mac):.+/.test(id)
     || id === "act:switch-config:dot1x-fallback" || id === "act:switch-config:stp";
 }
 

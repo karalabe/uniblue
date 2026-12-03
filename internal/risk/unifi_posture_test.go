@@ -426,3 +426,62 @@ func TestUPnPVLANPosture(t *testing.T) {
 		}
 	}
 }
+
+// TestGuestPreAuthScope checks host and subnet overlap and the priority of specific VLAN evidence.
+func TestGuestPreAuthScope(t *testing.T) {
+	s := &unifi.Snapshot{Networks: []unifi.Network{
+		{Name: "Office", ID: "office", Subnet: "10.2.0.1/24"}, {Name: "Management", VLAN: "42", IPv6Subnet: "2001:db8:42::1/64"},
+	}, SecuritySettings: &unifi.SiteSecuritySettings{GuestPortalEnabled: true, GuestPortalAuth: "NoNe",
+		GuestPreAuthSubnets: []string{"0.0.0.0/0", "::/0", "10.0.0.0/8", "10.2.0.3", "10.80.0.0/16", "172.19.0.0/16", "10.88.0.0/17", "fc00::/7", "fd00::/64", "172.16.0.0/12", "192.168.0.0/15", "2001:db8:42::2", "192.0.2.0/28"}}}
+	want := map[string]checks.Severity{"0.0.0.0/0": checks.SeverityHigh, "::/0": checks.SeverityHigh, "10.0.0.0/8": checks.SeverityHigh,
+		"10.2.0.3": checks.SeverityHigh, "10.80.0.0/16": checks.SeverityMedium, "172.19.0.0/16": checks.SeverityMedium, "fc00::/7": checks.SeverityMedium, "172.16.0.0/12": checks.SeverityMedium, "192.168.0.0/15": checks.SeverityMedium, "2001:db8:42::2": checks.SeverityHigh}
+	_, fs, notes := AnalyzeUniFiPosture(s, toLowerSet([]string{"office"}), nil, "42")
+	for _, f := range fs {
+		if f.CheckID != "UB-UNIFI-GUEST-PREAUTH-BROAD" {
+			continue
+		}
+		subnet, ok := strings.CutPrefix(f.Property, "guest-preauth:")
+		if !ok || f.EffectiveSeverity != want[subnet] || !strings.Contains(f.Evidence, subnet) || f.Remediation.Summary == "" {
+			t.Fatal(f)
+		}
+		delete(want, subnet)
+	}
+	if len(want) != 0 {
+		t.Fatal("missing findings", want)
+	}
+	portalNote := func(n PostureNote) bool {
+		return n.Title == "Guest captive portal is enabled with no authentication" && n.Severity == checks.SeverityLow
+	}
+	if !slices.ContainsFunc(notes, portalNote) {
+		t.Fatal(notes)
+	}
+	for _, settings := range []unifi.SiteSecuritySettings{{GuestPortalEnabled: true, GuestPortalHasAltAuth: true}, {GuestPortalEnabled: true, GuestPortalAuth: "password"}, {}} {
+		s.SecuritySettings = &settings
+		_, _, notes = AnalyzeUniFiPosture(s, nil, nil)
+		if slices.ContainsFunc(notes, portalNote) {
+			t.Fatal(settings, notes)
+		}
+	}
+}
+
+// TestGuestAllowancesRequireActiveGuestAccess checks dormant portal settings across network and SSID changes.
+func TestGuestAllowancesRequireActiveGuestAccess(t *testing.T) {
+	for _, tc := range []struct {
+		network unifi.Network
+		wlan    unifi.WLANConfig
+		want    bool
+	}{
+		{unifi.Network{ZoneName: "Internal"}, unifi.WLANConfig{Enabled: true}, false},
+		{unifi.Network{Disabled: true, Purpose: "guest"}, unifi.WLANConfig{IsGuest: true}, false},
+		{unifi.Network{Purpose: "guest"}, unifi.WLANConfig{}, true},
+		{unifi.Network{ZoneName: "Hotspot"}, unifi.WLANConfig{}, true},
+		{unifi.Network{}, unifi.WLANConfig{Enabled: true, IsGuest: true}, true},
+	} {
+		s := &unifi.Snapshot{Networks: []unifi.Network{tc.network}, WLANs: []unifi.WLANConfig{tc.wlan},
+			SecuritySettings: &unifi.SiteSecuritySettings{GuestPreAuthSubnets: []string{"::/0"}}}
+		_, findings, _ := AnalyzeUniFiPosture(s, nil, nil)
+		if got := slices.ContainsFunc(findings, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-GUEST-PREAUTH-BROAD" }); got != tc.want {
+			t.Fatal(tc, findings)
+		}
+	}
+}
