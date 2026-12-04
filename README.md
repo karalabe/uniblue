@@ -58,6 +58,7 @@ export UNIBLUE_UNIFI_API_KEY="your-local-api-key"
 
 # Option B: Classic Cloud Key or local view-only account
 # In UniFi Network -> Settings -> Admins & Users -> add a Local-Only View-Only admin
+# export UNIBLUE_UNIFI_USERNAME="your-local-readonly-username"
 # export UNIBLUE_UNIFI_PASSWORD="your-local-readonly-password"
 
 # 3. Start the live web dashboard at http://127.0.0.1:8080
@@ -196,15 +197,16 @@ UniBlue can run with a `config.yaml` or purely from environment variables. In Do
 | `UNIBLUE_UNIFI_PASSWORD` | Fallback | Local view-only UniFi password (when not using an API key) |
 | `UNIBLUE_UNIFI_SITE` | Optional | UniFi site name or ID (default: `default`) |
 | `UNIBLUE_UNIFI_REQUEST_DELAY` | Optional | Delay between UniFi API requests (e.g., `750ms` for Site Manager rate limits; default: `0`) |
-| `UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY` | Optional | Skip TLS certificate verification (`true` by default for local consoles with private IPs or LAN hostnames; `false` for public hosts like `api.ui.com`) |
-| `UNIBLUE_API_TOKEN` | Recommended | Protects `/api/v1/*` with Bearer auth for agents and a login cookie for browsers |
+| `UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY` | Optional | Set `true` to disable TLS verification (`false` by default). UniBlue verifies the controller certificate. A local console can instead use a first-use public key pin in `<state>.tls-pin`; see `config.example.yaml` |
+| `UNIBLUE_API_TOKEN` | Optional | Sets the dashboard token. If unset, UniBlue generates one in `<state>.api-token` for non-loopback listeners or when allowed hosts or trusted proxies are configured |
 | `UNIBLUE_ALLOWED_HOSTS` | Optional | Comma-separated reverse-proxy hostnames allowed past DNS-rebinding checks |
+| `UNIBLUE_TRUSTED_PROXIES` | Optional | Comma-separated proxy IP addresses or CIDR ranges trusted for `X-Forwarded-For`. Each trusted proxy must overwrite this header with the client address |
 | `UNIBLUE_WEBHOOK_URL` | Optional | Outbound alert webhook URL (Hermes, ntfy, Discord, Slack, or custom) |
 | `UNIBLUE_WEBHOOK_SECRET` | Optional | Standard Webhooks signing secret (raw secret or padded `whsec_<base64>`) |
 | `UNIBLUE_WEBHOOK_FORMAT` | Optional | Payload format: `json` (default), `ntfy`, `discord`, or `slack` |
 | `UNIBLUE_WEBHOOK_MIN_SEVERITY` | Optional | Minimum severity to push: `info`, `low`, `medium` (default), `high`, or `critical` |
 
-> On non-loopback listeners (such as `-listen 0.0.0.0:8080`), literal IPs, `localhost`, single-label hostnames, and local suffixes (`.local`, `.lan`, `.home`, `.internal`, `.home.arpa`) are accepted automatically without setting `UNIBLUE_ALLOWED_HOSTS`. On the default loopback listener (`-listen 127.0.0.1:8080`), only loopback `Host` headers are accepted automatically, so set `UNIBLUE_ALLOWED_HOSTS` when proxying a custom hostname from Caddy or nginx on the same host. Generate a strong random `UNIBLUE_API_TOKEN` (for example `openssl rand -hex 32`); failed token logins are rate-limited per client address (5 failed attempts within 15 minutes triggers a 15-minute lockout, doubling up to 1 hour), while valid browser sessions remain usable and persist alongside `state.json`.
+> On non-loopback listeners (such as `-listen 0.0.0.0:8080`), literal IPs, `localhost`, single-label hostnames, and local suffixes (`.local`, `.lan`, `.home`, `.internal`, `.home.arpa`) are accepted automatically without setting `UNIBLUE_ALLOWED_HOSTS`. On the default loopback listener (`-listen 127.0.0.1:8080`), only loopback `Host` headers are accepted automatically, so set `UNIBLUE_ALLOWED_HOSTS` when proxying a custom hostname from Caddy or nginx on the same host. A listener without a token refuses requests with `Forwarded`, `X-Forwarded-*` or `X-Real-IP` headers. Configure a token for any reverse proxy, even if it sends no forwarding headers. Set `UNIBLUE_API_TOKEN` to a strong random token or use the generated token in the file named in the startup log. With the scratch Docker image, copy that file out with `docker cp CONTAINER:/path/from/startup/log ./dashboard.api-token` and read the local copy privately. Keep the state directory somewhere other users cannot replace or remove its files. Failed token logins are rate-limited per client address (5 failed attempts within 15 minutes triggers a 15-minute lockout, doubling up to 1 hour), while valid browser sessions remain usable and persist alongside `state.json`.
 
 Common `uniblue serve` flags:
 
@@ -231,11 +233,11 @@ The dashboard saves edits atomically to `<state>.overrides.json` with mode `0o60
 Running UniBlue 24/7 pairs naturally with an AI agent (such as Hermes) so you get notified of changes in real time, discuss findings in chat (Telegram, Slack, Discord), and verify fixes automatically:
 
 - **Signed push alerts:** Set `UNIBLUE_WEBHOOK_URL` (`format: "json"`) and `UNIBLUE_WEBHOOK_SECRET`. Each POST uses Standard Webhooks v1 headers (`webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64 HMAC-SHA256>`), with durable retries keeping the same `webhook-id` and fresh timestamps. Agents do not need to poll `/api/v1/state`.
-- **On-demand inspection & verification:** Give your agent `UNIBLUE_API_TOKEN` (`Authorization: Bearer <token>`) to check `GET /api/v1/health`, query focused endpoints (`findings`, `cves`, `hosts`, `isolation`, `blast`, `events`), stream `GET /api/v1/events/stream`, and trigger rescans via `POST /api/v1/hosts/{id}/scan` after you approve a fix.
+- **On-demand inspection & verification:** Give your agent `UNIBLUE_API_TOKEN` (`Authorization: Bearer <token>`) to check `GET /api/v1/health`, query focused endpoints (`findings`, `cves`, `hosts`, `isolation`, `blast`, `events`), stream `GET /api/v1/events/stream`, and trigger rescans via `POST /api/v1/hosts/{id}/scan` after you approve a fix. The same token can edit local overrides, including false positives and probe opt-outs. It does not grant write access to the UniFi controller.
 
 ### HTTP API (`/api/v1`)
 
-All `/api/v1/*` endpoints return JSON (except the SSE stream) and share one error envelope (`{"error": "<code>", "message": "<detail>"}`). When `UNIBLUE_API_TOKEN` is set, every route except `/api/v1/session` requires `Authorization: Bearer <token>` or a session cookie.
+All `/api/v1/*` endpoints return JSON (except the SSE stream) and share one error envelope (`{"error": "<code>", "message": "<detail>"}`). When a token is configured or generated, every route except `/api/v1/session` requires `Authorization: Bearer <token>` or a session cookie.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -293,7 +295,7 @@ Keeping UniBlue separate from your AI agent container or process is strongly rec
 
 - **Blast-radius and credential isolation:** UniBlue needs a UniFi API key and L3 reachability across your VLANs (IoT, servers, cameras, BMCs). An LLM agent has shell, web, and chat access and a much larger prompt-injection surface; co-locating them exposes your UniFi credentials and internal VLANs to the agent.
 - **Independent 24/7 uptime:** When you restart your agent, break a skill, or hit an LLM outage, a separate UniBlue container, VM, or appliance keeps monitoring your network and sending fallback alerts uninterrupted.
-- **Clean read/write boundary:** Keep UniBlue strictly read-only on its own IP, expose only its narrow HTTP/webhook interface to your agent, and keep any remediation writes explicitly human-approved on the agent side.
+- **Narrow controller boundary:** Keep UniBlue read-only toward UniFi on its own IP and keep controller changes human-approved on the agent side. Note that `UNIBLUE_API_TOKEN` also authorizes local override edits in UniBlue.
 
 ## Controller compatibility
 
@@ -302,7 +304,7 @@ UniBlue automatically detects how to talk to your UniFi console:
 - **UniFi Network Integration API v1** (`X-API-Key`, recommended with 2FA): `/proxy/network/integration/v1/...` (with Integration Wi-Fi broadcast and device-detail fallbacks when the API key cannot read the legacy endpoints)
 - **UniFi OS** (UDM, UDR, UDW, UCG, UX/UX7, EFG, modern Cloud Keys): `/api/auth/login` + `/proxy/network/...`
 - **Classic Network Controller** (older Cloud Key / standalone Network App): `/api/login` + `/api/s/<site>/...`
-- **UniFi Site Manager API** (cloud bridge for consoles without local API keys, such as UDR7): set `unifi.url` to `https://api.ui.com/v1/connector/consoles/<console-id>` (find `<console-id>` via `GET https://api.ui.com/v1/hosts` with header `X-API-Key: <cloud-key>`, created at `https://unifi.ui.com/settings/api-keys`) and pass that key via `UNIBLUE_UNIFI_API_KEY`. TLS certificate verification is enforced automatically for public hosts; set `unifi.request_delay` (e.g., `750ms`) and a slower `-poll` interval (e.g., `-poll 60s`) to stay within Site Manager rate limits.
+- **UniFi Site Manager API** (cloud bridge for consoles without local API keys, such as UDR7): set `unifi.url` to `https://api.ui.com/v1/connector/consoles/<console-id>` (find `<console-id>` via `GET https://api.ui.com/v1/hosts` with header `X-API-Key: <cloud-key>`, created at `https://unifi.ui.com/settings/api-keys`) and pass that key via `UNIBLUE_UNIFI_API_KEY`. By default, public hosts require CA and hostname verification against system roots (or `unifi.ca_file`) without key pinning. Set `unifi.request_delay` (e.g., `750ms`) and a slower `-poll` interval (e.g., `-poll 60s`) to stay within Site Manager rate limits.
 
 Standalone UXG and USG gateways are supported through the console or Network App that manages them. Wired and wirelessly meshed UniFi APs (including UX/UX7 adopted as APs), UNVR/ENVR appliances, and third-party gateway deployments (switches and APs without a UniFi gateway) are supported. Ubiquiti's separate **AmpliFi** consumer line (HD, Instant, Alien) is not supported, as it does not run the UniFi Network API.
 
