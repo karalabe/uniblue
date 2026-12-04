@@ -269,15 +269,14 @@ func (b *builder) socket(host, ip, proto string, port int) (socket, bool) {
 	return s, true
 }
 
-// grantLevel maps a check grant to its graph edge difficulty: assumed,
-// conditional, or prerequisite-gated grants are moderate; direct control,
-// pivot, and configure effects are trivial; all other direct effects are low.
+// grantLevel rates assumed, conditional and prerequisite-gated grants as moderate.
+// Direct control and pivot are trivial. Other direct effects, including configure, are low.
 func grantLevel(g checks.GrantSpec) uint8 {
 	if g.Basis == checks.BasisAssumed || g.Basis == checks.BasisConditional || g.Requires != "" {
 		return moderate
 	}
 	switch g.Effect {
-	case checks.GrantControl, checks.GrantPivot, checks.GrantConfigure:
+	case checks.GrantControl, checks.GrantPivot:
 		return trivial
 	default:
 		return low
@@ -538,7 +537,9 @@ func (b *builder) services() {
 			}
 			for _, effect := range trait.AnonGrants {
 				basis := checks.BasisConditional
-				if trait.AuthModel == classify.AuthNone || svc.AnonymousAccess {
+				// Unauthenticated access implies every grant but control and pivot, since neither
+				// protocol identity nor an anonymous reply proves operations like Modbus writes
+				if effect != checks.GrantControl && effect != checks.GrantPivot && (trait.AuthModel == classify.AuthNone || svc.AnonymousAccess) {
 					basis = checks.BasisImplied
 				}
 				a := b.action("act:service:"+host+":"+serviceName(s.proto, s.port), fmt.Sprintf("Limit who can use %s on %s", svc.Protocol, b.assets[host].name), "Restricting this service to devices that need it limits who can use its built-in access.", LaneReduceExposure, 1)
@@ -600,20 +601,22 @@ func family(ip string) string {
 	return "ipv4"
 }
 
+// remoteAdvisory reports whether an advisory targets a listener over the network. A KEV
+// entry without a published attack vector counts as remote.
+func remoteAdvisory(m cve.Match) bool {
+	r := m.Record
+	return !m.ClientOnly && (r.AttackVector == "N" || r.AttackVector == "" && r.KEV)
+}
+
 // cve binds network-reachable CVEs to observed endpoints. Distribution-backport
 // ambiguity stays in Verify even for KEV entries; local-only CVEs are ignored.
 func (b *builder) cve(m cve.Match, bundles serviceBundles) {
-	if m.ClientOnly {
+	if !remoteAdvisory(m) {
 		return
 	}
 	ip := address(m.Product.HostIP)
 	hosts := b.byIP[ip]
 	r := m.Record
-	// Ignore local, adjacent, and physical CVEs; keep KEV entries that have no
-	// published CVSS vector yet so known-exploited advisories are not dropped.
-	if r.AttackVector != "N" && !(r.AttackVector == "" && r.KEV) {
-		return
-	}
 	if m.Confidence == cve.ConfidencePotential && (r.KEV || r.Severity >= checks.SeverityCritical) && len(hosts) == 1 {
 		host := hosts[0]
 		label := m.Product.Label

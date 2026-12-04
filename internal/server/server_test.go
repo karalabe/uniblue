@@ -1059,10 +1059,16 @@ func TestHostBlastAPI(t *testing.T) {
 		sim.DirectReach != 4 || sim.CascadedReach != 1 || !slices.ContainsFunc(sim.Paths, func(p blast.HostBlastPath) bool {
 		return p.Hop == 2 && p.FromName == "Rack Server iDRAC" && p.Target.Name == "Rack Virtualization Server"
 	}) {
-		t.Fatal("missing demo proxy management cascade or snapshot metadata")
+		t.Fatalf("demo proxy: entry %s, direct %d, cascaded %d", sim.Host.EntryExposure, sim.DirectReach, sim.CascadedReach)
+	}
+	if !slices.ContainsFunc(sim.Paths, func(p blast.HostBlastPath) bool {
+		return p.Hop == 1 && p.Target.Name == "Ubuntu Lab & AI Host" && p.Tier == "likely" &&
+			slices.Contains(p.CutIDs, "act:patch:CVE-2024-6387:"+p.Target.ID)
+	}) {
+		t.Fatal("missing conditional sshd path from the proxy to the lab host")
 	}
 	if p, w := get(proxy+"?mode=proven").Simulation, get(proxy+"?mode=worst").Simulation; p.Mode != blast.ModeProven ||
-		w.Mode != blast.ModeWorstCase || p.TotalReach >= sim.TotalReach || w.TotalReach <= sim.TotalReach {
+		w.Mode != blast.ModeWorstCase || p.TotalReach != 0 || w.TotalReach <= sim.TotalReach {
 		t.Fatalf("unexpected reach across modes: proven %d, realistic %d, worst %d", p.TotalReach, sim.TotalReach, w.TotalReach)
 	}
 	cuts := []string{"act:vlan-ingress:net-home", "act:check:NERVA-SMB-V1-ENABLED:02:11:22:00:10:12:tcp/445"}

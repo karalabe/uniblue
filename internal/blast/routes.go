@@ -425,17 +425,24 @@ func isGatewayPolicyKind(kind string) bool {
 	return kind == "gateway-routed" || kind == "gateway-local"
 }
 
-// allGatewayAllows peels away each winning gateway firewall policy so later
-// rules that independently permit the same traffic become parallel graph edges.
-func (b *builder) allGatewayAllows(query func(*risk.Oracle) []risk.IsolationCell, skipAutoPF func(risk.IsolationCell) bool) []risk.IsolationCell {
+// ingressPaths returns the non-gateway paths among cells, the result of query on the full
+// policy set, and every distinct gateway decision except allows that skipAutoPF matches.
+// It peels each winning gateway policy so later rules that independently permit the same
+// traffic become parallel graph edges.
+func (b *builder) ingressPaths(cells []risk.IsolationCell, query func(*risk.Oracle) []risk.IsolationCell, skipAutoPF func(risk.IsolationCell) bool) []risk.IsolationCell {
 	var out []risk.IsolationCell
 	excluded := map[string]bool{}
 	seen := map[string]bool{}
 	for step := 0; step <= len(b.Snapshot.FirewallPolicies); step++ {
-		cells := query(b.Oracle.WithoutPolicies(excluded))
+		if step > 0 {
+			cells = query(b.Oracle.WithoutPolicies(excluded))
+		}
 		progressed := false
 		for _, c := range cells {
 			if !isGatewayPolicyKind(c.PathKind) {
+				if step == 0 {
+					out = append(out, c)
+				}
 				continue
 			}
 			if c.Effective != "allow" {
@@ -541,6 +548,8 @@ func (b *builder) routes() {
 	if natUnknown != "" && len(b.clients) == 0 {
 		b.missing(root(Internet), risk.IsolationCell{PathKind: "dnat", MissingInput: natUnknown}, "")
 	}
+	// Track possible ingress per host so every attachment counts, even one without a listener
+	possibleIngress := map[string]bool{}
 	for _, a := range b.clients {
 		cl := a.client
 		b.addPolicySockets(a)
@@ -550,6 +559,7 @@ func (b *builder) routes() {
 		}
 		reason := natUnknown
 		if len(unresolvedTargets) != 0 && slices.ContainsFunc(cl.AllIPs(), func(ip string) bool { return unresolvedTargets[address(ip)] }) {
+			possibleIngress[a.host] = true
 			reason = "custom NAT destination unresolved"
 		}
 		if reason != "" {
@@ -567,21 +577,25 @@ func (b *builder) routes() {
 			}
 		}
 		for _, fam := range b.Oracle.Families(cl) {
-			// Skip UniFi's auto-generated "Allow Port Forward" policy only when
-			// port-forward telemetry is available and an enabled forward targets
-			// DestIP, so the concrete forward owns the exposure without double credit.
-			skipAuto := func(c risk.IsolationCell) bool {
-				return b.isAutoPortForwardCell(c) && (visibility == nil || visibility.PortForwardsAvailable) && b.hasEnabledPortForwardFor(c.DestIP)
-			}
-			for _, c := range b.allGatewayAllows(func(o *risk.Oracle) []risk.IsolationCell {
-				return o.InternetPolicy(cl, fam)
-			}, skipAuto) {
+			query := func(o *risk.Oracle) []risk.IsolationCell { return o.InternetPolicy(cl, fam) }
+			// InternetPolicy returns only allowed or unresolved paths, so each one is possible ingress
+			for _, c := range b.ingressPaths(query(b.Oracle), query, nil) {
+				if c.Effective == "allow" && b.isExpectedGatewayRule(c) {
+					// Built-in VPN listeners admit ingress, but control traffic such as DHCPv6 does not
+					if !gatewayControlTraffic(c.DecisiveRuleName) {
+						possibleIngress[a.host] = true
+					}
+					continue
+				}
+				possibleIngress[a.host] = true
 				if c.Effective == "unknown" {
 					b.missing(root(Internet), c, a.host)
 					b.link(root(Internet), fact{permission, a.host, "network access"}, unknown, 0, 0)
 				}
-				if c.Effective == "allow" {
-					if b.isExpectedGatewayRule(c) {
+				if c.Effective == "allow" && isGatewayPolicyKind(c.PathKind) {
+					// Credit an enabled forward rather than its auto-generated allow policy, unless
+					// port-forward telemetry is missing
+					if b.isAutoPortForwardCell(c) && (visibility == nil || visibility.PortForwardsAvailable) && b.hasEnabledPortForwardFor(c.DestIP) {
 						continue
 					}
 					// b.socket returns false for broad/all-ports allows (c.Port == 0),
@@ -618,7 +632,16 @@ func (b *builder) routes() {
 	}
 	groups := map[fact][]publication{}
 	for _, a := range b.clients {
-		b.internet(a, byHost[a.host], groups, upnpUnknown(a.client) || natUnknown != "")
+		if b.internet(a, byHost[a.host], groups, upnpUnknown(a.client) || natUnknown != "") {
+			possibleIngress[a.host] = true
+		}
+	}
+	if visibility != nil && visibility.GatewayPoliciesAvailable && visibility.PortForwardsAvailable {
+		for _, host := range sortedKeys(byHost) {
+			if !possibleIngress[host] {
+				b.link(root(Internet), fact{blocked, host, "network access"}, trivial, 0, 0)
+			}
+		}
 	}
 	b.linkPublications(groups)
 
@@ -850,7 +873,14 @@ func owns(cl unifi.Client, ip string) bool {
 // inter-VLAN rules it also returns the source display name and destination key/name.
 func (b *builder) boundary(pos risk.Position, dstID string, c risk.IsolationCell) (cut int, srcName, dstKey, dstName string) {
 	id, from, dk, to := b.boundaryID(pos, dstID, c)
+	if id == "" {
+		return 0, "", "", ""
+	}
 	switch c.PathKind {
+	case "switch-routed":
+		if dk == "" {
+			return b.action(id, "Restrict switch routing from "+from+" to "+to, "Add an ACL on the routing switch to limit traffic between these networks.", LaneReduceExposure, 2), "", "", ""
+		}
 	case "same-ap-cross-ssid":
 		return b.action(id, "Separate SSIDs sharing "+from, c.RecommendedFix, LaneReduceExposure, 2), "", "", ""
 	case "same-ap-wifi":
@@ -875,7 +905,14 @@ func (b *builder) boundaryID(pos risk.Position, dstID string, c risk.IsolationCe
 	src, dst := b.network(pos.NetworkID, cmp.Or(c.SourceNetwork, pos.NetworkName)), b.network(dstID, c.DestNetwork)
 	from, to = cmp.Or(src.Name, c.SourceNetwork, "the source network"), cmp.Or(dst.Name, c.DestNetwork, "the destination network")
 	key := cmp.Or(networkKey(src), from)
+	if dstID == risk.GatewayNetworkID && (!strings.EqualFold(c.Transport, "tcp") || !slices.Contains(gatewayManagementPorts, c.Port)) {
+		return "", from, "", to
+	}
 	switch c.PathKind {
+	case "switch-routed":
+		if c.RouteOwnerCount == 1 {
+			return "act:switch-acl:" + key + "->" + cmp.Or(networkKey(dst), to), from, "", to
+		}
 	case "same-ap-cross-ssid":
 		return "act:l2-peers:" + key + ":cross-ssid", from, "", to
 	case "same-ap-wifi":
@@ -977,10 +1014,11 @@ type publication struct {
 	outcomeLevel uint8
 }
 
-// internet adds every independent WAN route for a host's sockets, peeling away
-// shadowing gateway-routed policies and deduplicating UniFi's auto-generated
-// "Allow Port Forward" companion policy only when the port forward is active.
-func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]publication, ingressUnknown bool) {
+// internet adds every independent WAN route for the attachment's sockets, peeling away
+// shadowing gateway-routed policies and skipping UniFi's auto-generated "Allow Port
+// Forward" policy when a port forward publishes the socket. It reports whether ingress
+// is possible on this attachment.
+func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]publication, ingressUnknown bool) bool {
 	anyIngress := false
 	for _, s := range sockets {
 		if !owns(a.client, s.ip) {
@@ -991,6 +1029,7 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 			b.link(root(Internet), fact{consequence, a.host, "public access to " + serviceName(s.proto, s.port)}, unknown, 0, 0)
 		}
 		if len(b.byIP[s.ip]) > 1 {
+			anyIngress = true
 			b.verify(root(Internet), "duplicate-ip", s.ip, "Check duplicate IP address "+s.ip, "More than one device in the inventory reports this IP address, so UniBlue cannot tell which device receives forwarded traffic.", b.byIP[s.ip]...)
 			b.link(root(Internet), s.fact(), unknown, 0, 0)
 			b.link(root(Internet), fact{consequence, a.host, "public access to " + serviceName(s.proto, s.port)}, unknown, 0, 0)
@@ -999,28 +1038,16 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 		}
 		dst := pin(a.client, s.ip)
 		fam := family(s.ip)
-		// Keep non-gateway publications (port forwards, proxies, tunnels, UPnP)
-		// separate from gateway firewall policies because only firewall policies
-		// can be iteratively peeled via WithoutPolicies.
-		rawCells := b.Oracle.Internet(dst, s.proto, s.port, fam)
+		query := func(o *risk.Oracle) []risk.IsolationCell { return o.Internet(dst, s.proto, s.port, fam) }
+		rawCells := query(b.Oracle)
 		hasPortForward := slices.ContainsFunc(rawCells, func(c risk.IsolationCell) bool {
 			return c.PathKind == "port-forward" && c.Effective == "allow" && (c.DestIP == "" || address(c.DestIP) == s.ip)
 		})
-		var cells []risk.IsolationCell
-		for _, c := range rawCells {
-			if !isGatewayPolicyKind(c.PathKind) {
-				cells = append(cells, c)
-			}
-		}
 		var skipAuto func(risk.IsolationCell) bool
 		if hasPortForward {
 			skipAuto = b.isAutoPortForwardCell
 		}
-		cells = append(cells, b.allGatewayAllows(func(o *risk.Oracle) []risk.IsolationCell {
-			return o.Internet(dst, s.proto, s.port, fam)
-		}, skipAuto)...)
-
-		for _, c := range cells {
+		for _, c := range b.ingressPaths(rawCells, query, skipAuto) {
 			if c.DestIP != "" && address(c.DestIP) != s.ip {
 				continue
 			}
@@ -1160,11 +1187,7 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 			groups[k] = append(groups[k], publication{label: entryLabel, s: s, entry: entry, level: level, action: act, expected: expected, outcomeLevel: outcomeLevel})
 		}
 	}
-	// Emit a positive "contained" boundary only when all WAN telemetry (gateway
-	// policies, port forwards, and UPnP lease state) is complete and no ingress exists.
-	if !anyIngress && !ingressUnknown && len(sockets) > 0 && b.Snapshot.Visibility != nil && b.Snapshot.Visibility.GatewayPoliciesAvailable && b.Snapshot.Visibility.PortForwardsAvailable {
-		b.link(root(Internet), fact{blocked, a.host, "network access"}, trivial, 0, 0)
-	}
+	return anyIngress || ingressUnknown
 }
 
 // linkPublications adds a service-wide bundle cut whenever multiple distinct
@@ -1263,7 +1286,7 @@ func (b *builder) scope(s socket, c risk.IsolationCell) (Entry, uint8) {
 	}
 	if isGatewayPolicyKind(c.PathKind) {
 		for _, p := range b.Snapshot.FirewallPolicies {
-			if p.ID == c.DecisiveRuleID && p.Name == c.DecisiveRuleName && !p.Source.AnyTarget && (len(p.Source.IPs) > 0 || len(p.Source.MACs) > 0) {
+			if p.ID == c.DecisiveRuleID && p.Name == c.DecisiveRuleName && risk.WANSourceRestricted(p.Source, c.IPFamily) {
 				return InternetSource, trivial
 			}
 		}

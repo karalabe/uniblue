@@ -71,6 +71,8 @@ type IsolationCell struct {
 	Enforcer string `json:"enforcer"`
 	// EnforcerMACs identifies the enforcing devices by their canonical hardware addresses.
 	EnforcerMACs []string `json:"enforcer_macs,omitempty"`
+	// RouteOwnerCount counts the devices that route the path, including any with an unknown MAC.
+	RouteOwnerCount int `json:"-"`
 	// Expected records whether site intent requires "allow" or "deny".
 	Expected string `json:"expected"`
 	// Effective records the configured outcome as "allow", "deny", or "unknown".
@@ -389,6 +391,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 						PathKind:         ippsCell.PathKind,
 						Enforcer:         ippsCell.Enforcer + " + CUPS /admin",
 						EnforcerMACs:     ippsCell.EnforcerMACs,
+						RouteOwnerCount:  ippsCell.RouteOwnerCount,
 						Expected:         "deny",
 						Effective:        "allow",
 						Verdict:          IsolationViolation,
@@ -2759,6 +2762,9 @@ type peerEndpoints struct {
 	concrete bool
 	src      unifi.Client
 	dst      unifi.Client
+	// configuredSource tests routed services from global addresses in the source network's
+	// prefixes, paired with the source MAC, instead of the source's recorded addresses.
+	configuredSource bool
 }
 
 // peerAddresses extracts every IP address of client c matching fam ("ipv4" or

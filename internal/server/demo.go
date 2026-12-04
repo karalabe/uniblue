@@ -687,9 +687,9 @@ func buildDemoDataset(now time.Time) (
 		{
 			Client:    clBMC,
 			OpenPorts: []int{22, 443},
-			SSHBanner: "SSH-2.0-OpenSSH_7.4p1",
+			SSHBanner: "SSH-2.0-OpenSSH_8.7p1",
 			Services: []probe.Service{
-				{Port: 22, Transport: "tcp", Protocol: "ssh", State: probe.ServiceStateObservedProtocol, Version: "OpenSSH_7.4p1"},
+				{Port: 22, Transport: "tcp", Protocol: "ssh", State: probe.ServiceStateObservedProtocol, Version: "OpenSSH_8.7p1"},
 				{Port: 443, Transport: "tcp", Protocol: "https", State: probe.ServiceStateObservedProtocol, TLS: true, Title: "Dell iDRAC9 Management"},
 				{Port: 623, Transport: "udp", Protocol: "ipmi", State: probe.ServiceStateObservedProtocol},
 			},
@@ -913,7 +913,7 @@ func buildDemoDataset(now time.Time) (
 	// and the counterfactual action queue derive from the exact same matches.
 	prodBMCSSH := cve.Product{
 		Label: "OpenSSH", Vendors: []string{"openbsd"}, Products: []string{"openssh"},
-		Version: "7.4p1", Source: "ssh-banner", HighConfidence: true,
+		Version: "8.7p1", Source: "ssh-banner", HighConfidence: true,
 		Ports:    []cve.EndpointPort{{Transport: "tcp", Port: 22}},
 		HostName: clBMC.Name, HostIP: clBMC.IP, VLAN: clBMC.NetworkName,
 	}
@@ -923,31 +923,40 @@ func buildDemoDataset(now time.Time) (
 		Ports:    []cve.EndpointPort{{Transport: "tcp", Port: 22}},
 		HostName: clLab.Name, HostIP: clLab.IP, VLAN: clLab.NetworkName,
 	}
+	regreSSHion := cve.Record{ID: "CVE-2024-6387", Severity: checks.SeverityHigh, CVSS: 8.1,
+		CVSSVector: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H", AttackVector: "N", PrivilegesRequired: "N", UserInteraction: "N",
+		Description: "OpenSSH regreSSHion signal handler race condition"}
 	demoCVEMatches := []cve.Match{
 		{
 			Confidence: cve.ConfidenceExact, Product: prodBMCSSH,
-			MatchedCPE: cve.CPEMatch{Vendor: "openbsd", Product: "openssh", EndExcl: "9.8p1"},
-			Record:     cve.Record{ID: "CVE-2024-6387", Severity: checks.SeverityCritical, CVSS: 9.8, AttackVector: "N", KEV: true, Description: "OpenSSH regreSSHion signal handler race condition"},
+			MatchedCPE: cve.CPEMatch{Vendor: "openbsd", Product: "openssh", StartIncl: "8.5p1", EndExcl: "9.8p1"},
+			Record:     regreSSHion,
 		},
 		{
 			Confidence: cve.ConfidencePotential, ClientOnly: true, Product: prodBMCSSH,
 			MatchedCPE: cve.CPEMatch{Vendor: "openbsd", Product: "openssh", EndExcl: "9.3p2", NeedsContext: true},
-			Record:     cve.Record{ID: "CVE-2023-38408", Severity: checks.SeverityHigh, CVSS: 8.8, AttackVector: "N", Description: "OpenSSH forwarded ssh-agent PKCS#11 remote code execution"},
+			Record: cve.Record{ID: "CVE-2023-38408", Severity: checks.SeverityCritical, CVSS: 9.8,
+				CVSSVector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", AttackVector: "N", PrivilegesRequired: "N", UserInteraction: "N",
+				Description: "OpenSSH forwarded ssh-agent PKCS#11 remote code execution"},
 		},
 		{
 			Confidence: cve.ConfidenceExact, Product: prodBMCSSH,
 			MatchedCPE: cve.CPEMatch{Vendor: "openbsd", Product: "openssh", EndExcl: "8.8p1"},
-			Record:     cve.Record{ID: "CVE-2021-41617", Severity: checks.SeverityHigh, CVSS: 7.0, AttackVector: "N", PrivilegesRequired: "L", Description: "OpenSSH AuthorizedKeysCommand supplemental groups privilege escalation"},
+			Record: cve.Record{ID: "CVE-2021-41617", Severity: checks.SeverityHigh, CVSS: 7.0,
+				CVSSVector: "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:H", AttackVector: "L", PrivilegesRequired: "L", UserInteraction: "N",
+				Description: "OpenSSH AuthorizedKeysCommand supplemental groups privilege escalation"},
 		},
 		{
 			Confidence: cve.ConfidenceExact, Product: prodLabSSH,
-			MatchedCPE: cve.CPEMatch{Vendor: "openbsd", Product: "openssh", EndExcl: "9.8p1"},
-			Record:     cve.Record{ID: "CVE-2024-6387", Severity: checks.SeverityCritical, CVSS: 9.8, AttackVector: "N", KEV: true, Description: "OpenSSH regreSSHion signal handler race condition"},
+			MatchedCPE: cve.CPEMatch{Vendor: "openbsd", Product: "openssh", StartIncl: "8.5p1", EndExcl: "9.8p1"},
+			Record:     regreSSHion,
 		},
 		{
 			Confidence: cve.ConfidenceExact, Product: prodLabSSH,
 			MatchedCPE: cve.CPEMatch{Vendor: "openbsd", Product: "openssh", EndExcl: "9.6p1"},
-			Record:     cve.Record{ID: "CVE-2023-48795", Severity: checks.SeverityHigh, CVSS: 7.4, AttackVector: "N", Description: "SSH Terrapin prefix truncation attack"},
+			Record: cve.Record{ID: "CVE-2023-48795", Severity: checks.SeverityMedium, CVSS: 5.9,
+				CVSSVector: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:N", AttackVector: "N", PrivilegesRequired: "N", UserInteraction: "N",
+				Description: "SSH Terrapin prefix truncation attack"},
 		},
 	}
 

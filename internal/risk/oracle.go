@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"math/big"
 	"net/netip"
 	"slices"
 	"sort"
@@ -210,23 +211,42 @@ func PositionForClient(cl unifi.Client) Position {
 		SwitchMAC: cl.SwitchMAC, SwitchPort: cl.SwitchPort, APMAC: cl.APMAC, SSID: cl.ESSID, IsWired: cl.IsWired}
 }
 
+// peers returns concrete endpoints for a connection from the position's attachment to dst.
+func (p Position) peers(dst unifi.Client) peerEndpoints {
+	return peerEndpoints{concrete: true, dst: dst, src: unifi.Client{
+		NetworkID: p.NetworkID, NetworkName: p.NetworkName, MAC: p.MAC, IP: p.IP,
+		SwitchMAC: p.SwitchMAC, SwitchPort: p.SwitchPort, IsWired: p.IsWired, APMAC: p.APMAC, ESSID: p.SSID,
+	}}
+}
+
 // Service evaluates a new connection from src to a single destination service.
 // Effective reports configured policy reachability, while Verdict evaluates it
 // against a deny expectation.
 func (o *Oracle) Service(src Position, dst unifi.Client, proto string, port int, fam string) IsolationCell {
-	return o.reach(src, dst, strings.ToLower(strings.TrimSpace(proto)), port, strings.ToLower(fam), nil)
+	return o.reach(src.Zone, src.peers(dst), strings.ToLower(strings.TrimSpace(proto)), port, strings.ToLower(fam), nil)
+}
+
+// ConfiguredSourceService evaluates a routed service for a source with no recorded
+// address in fam. It tests global addresses in the source network's prefixes with the
+// source MAC, so an allow covers an address the source could hold rather than an
+// observed route. It reports a deny when no such address exists and unknown for
+// same-network services.
+func (o *Oracle) ConfiguredSourceService(src Position, dst unifi.Client, proto string, port int, fam string) IsolationCell {
+	peers := src.peers(dst)
+	peers.configuredSource = true
+	return o.reach(src.Zone, peers, strings.ToLower(strings.TrimSpace(proto)), port, strings.ToLower(fam), nil)
 }
 
 // AnyPort searches for any permitted new connection across all protocols and
 // ports, recording a concrete witness port when a service-scoped rule matches.
 func (o *Oracle) AnyPort(src Position, dst unifi.Client, fam string) IsolationCell {
-	return o.reach(src, dst, "", 0, strings.ToLower(fam), nil)
+	return o.reach(src.Zone, src.peers(dst), "", 0, strings.ToLower(fam), nil)
 }
 
 // Transit searches for a general network opening, accepting the built-in DNS
 // exception while still evaluating every independent packet class.
 func (o *Oracle) Transit(src Position, dst unifi.Client, fam string) IsolationCell {
-	return o.reach(src, dst, "", 0, strings.ToLower(fam), o.builtinDNS)
+	return o.reach(src.Zone, src.peers(dst), "", 0, strings.ToLower(fam), o.builtinDNS)
 }
 
 // InternetEgress searches public destinations for a permitted connection from
@@ -655,6 +675,70 @@ func (o *Oracle) InternetPolicy(dst unifi.Client, fam string) []IsolationCell {
 	return o.firewallIngress(o.network(dst.NetworkID, dst.NetworkName), dst, "", 0, fam)
 }
 
+// WANSourceRestricted reports whether a WAN rule's source selects fewer addresses than
+// it leaves out, within all of IPv4 or the global IPv6 unicast range. A MAC selector
+// restricts unless negated. Any-source, network-only, unparseable, and negated
+// compound selectors do not establish a restriction.
+func WANSourceRestricted(src unifi.PolicyEndpoint, fam string) bool {
+	if src.AnyTarget || src.UnsupportedSelector != "" || src.NegateTarget && src.HasCompoundTarget() {
+		return false
+	}
+	for _, mac := range src.MACs {
+		if _, ok := config.ParseCanonicalMAC(mac); !ok {
+			return false
+		}
+	}
+	if len(src.IPs) == 0 {
+		return len(src.MACs) != 0 && !src.NegateTarget
+	}
+	domain := netip.MustParsePrefix("0.0.0.0/0")
+	if fam == "ipv6" {
+		domain = netip.MustParsePrefix("2000::/3")
+	}
+	last := lastAddrOfPrefix(domain)
+	var spans []ipInterval
+	for _, s := range src.IPs {
+		iv, ok := parseSelectorInterval(s, fam)
+		if !ok {
+			if selectorFamilyTri(s) == "" {
+				return false
+			}
+			continue
+		}
+		if iv.hi.Less(domain.Addr()) || last.Less(iv.lo) {
+			continue
+		}
+		if iv.lo.Less(domain.Addr()) {
+			iv.lo = domain.Addr()
+		}
+		if last.Less(iv.hi) {
+			iv.hi = last
+		}
+		spans = append(spans, iv)
+	}
+	if len(src.MACs) != 0 {
+		return !src.NegateTarget
+	}
+	slices.SortFunc(spans, func(a, b ipInterval) int { return a.lo.Compare(b.lo) })
+	var count, size, low big.Int
+	one := big.NewInt(1)
+	next := domain.Addr()
+	for _, iv := range spans {
+		if !next.IsValid() || iv.hi.Less(next) {
+			continue
+		}
+		if iv.lo.Less(next) {
+			iv.lo = next
+		}
+		size.SetBytes(iv.hi.AsSlice()).Sub(&size, low.SetBytes(iv.lo.AsSlice()))
+		count.Add(&count, &size).Add(&count, one)
+		next = iv.hi.Next()
+	}
+	half := size.Lsh(one, uint(domain.Addr().BitLen()-domain.Bits()-1))
+	cmp := count.Cmp(half)
+	return !src.NegateTarget && cmp < 0 || src.NegateTarget && cmp > 0
+}
+
 // isNonRoutableIP reports addresses that cannot cross an L3 router or WAN gateway.
 func isNonRoutableIP(raw string) bool {
 	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
@@ -838,29 +922,33 @@ func (o *Oracle) hydrateClient(cl unifi.Client, fam string) unifi.Client {
 
 // reach hydrates source and destination identities from inventory before
 // dispatching to either the same-VLAN L2 peer solver or the routed solver.
-func (o *Oracle) reach(src Position, dst unifi.Client, proto string, port int, fam string, approve func(IsolationCell) bool) IsolationCell {
-	a := o.hydrateClient(unifi.Client{
-		NetworkID: src.NetworkID, NetworkName: src.NetworkName, MAC: src.MAC, IP: src.IP,
-		SwitchMAC: src.SwitchMAC, SwitchPort: src.SwitchPort, IsWired: src.IsWired, APMAC: src.APMAC, ESSID: src.SSID,
-	}, fam)
-	dst = o.hydrateClient(dst, fam)
+func (o *Oracle) reach(srcZone string, peers peerEndpoints, proto string, port int, fam string, approve func(IsolationCell) bool) IsolationCell {
+	a, dst := o.hydrateClient(peers.src, fam), o.hydrateClient(peers.dst, fam)
+	peers.src, peers.dst = a, dst
 	srcNet, dstNet := o.network(a.NetworkID, a.NetworkName), o.network(dst.NetworkID, dst.NetworkName)
 	srcNet.ID, dstNet.ID = firstNonEmptyStr(srcNet.ID, a.NetworkID), firstNonEmptyStr(dstNet.ID, dst.NetworkID)
-	peers := peerEndpoints{src: a, dst: dst, concrete: true}
 	same := srcNet.Name != "" && strings.EqualFold(srcNet.Name, dstNet.Name)
 	if srcNet.ID != "" && dstNet.ID != "" {
 		same = srcNet.ID == dstNet.ID
 	}
+	if peers.configuredSource {
+		if same {
+			return IsolationCell{IPFamily: fam, Effective: "unknown", Verdict: IsolationUnknown, MissingInput: "The client address is missing"}
+		}
+		peers.src.IP, peers.src.IPv6 = "", nil
+	}
 	if !same {
-		srcZone := firstNonEmptyStr(src.Zone, srcNet.ZoneName)
+		srcZone = firstNonEmptyStr(srcZone, srcNet.ZoneName)
 		if srcNet.IsThirdPartyGateway() || dstNet.IsThirdPartyGateway() {
-			q := pathQuery{srcZone: srcZone, dstZone: dstNet.ZoneName, srcIP: a.IP, dstIP: dst.IP, proto: proto, port: port, ipFamily: fam}
+			q := pathQuery{srcZone: srcZone, dstZone: dstNet.ZoneName, srcIP: peers.src.IP, dstIP: dst.IP, proto: proto, port: port, ipFamily: fam}
 			return o.routedCell(srcNet, dstNet, q, dst.DisplayName(), "transit", "deny")
 		}
 		if strings.EqualFold(srcZone, "External") || isWANNetwork(srcNet) {
 			srcZone = firstNonEmptyStr(srcZone, "External")
 			srcNet.ZoneName = srcZone
-			srcNet.Subnet, srcNet.IPv6Subnet, srcNet.IPv6Subnets = "0.0.0.0/0", "2000::/3", nil
+			if !peers.configuredSource {
+				srcNet.Subnet, srcNet.IPv6Subnet, srcNet.IPv6Subnets = "0.0.0.0/0", "2000::/3", nil
+			}
 		}
 		var nonRoutable bool
 		if peers.src, nonRoutable = routableClient(peers.src, fam); nonRoutable {
@@ -870,6 +958,9 @@ func (o *Oracle) reach(src Position, dst unifi.Client, proto string, port int, f
 			return o.nonRoutableCell(srcNet, dstNet, srcZone, dstNet.ZoneName, dst, proto, port, fam)
 		}
 		cell := o.endpointPath(srcNet, dstNet, srcZone, dstNet.ZoneName, peers, proto, port, fam, approve)
+		if peers.configuredSource {
+			cell.SourceIP = ""
+		}
 		cell.DestHost = dst.DisplayName()
 		if proto == "" {
 			cell.DestFunction = "any-port"
@@ -882,7 +973,7 @@ func (o *Oracle) reach(src Position, dst unifi.Client, proto string, port int, f
 	if ips := peerAddresses(a, fam); len(ips) == 1 {
 		cell.SourceIP = ips[0]
 	}
-	cell.SourceZone = firstNonEmptyStr(src.Zone, srcNet.ZoneName, srcNet.Name)
+	cell.SourceZone = firstNonEmptyStr(srcZone, srcNet.ZoneName, srcNet.Name)
 	cell.DestZone = firstNonEmptyStr(dstNet.ZoneName, dstNet.Name)
 	cell.DestHost = dst.DisplayName()
 	if ips := peerAddresses(dst, fam); cell.DestIP == "" && len(ips) > 0 {
@@ -1045,8 +1136,21 @@ func (o *Oracle) servicePaths(srcNet, dstNet unifi.Network, srcZone, dstZone str
 		srcIPs, srcMACs := peerAddresses(peers.src, fam), []string{peers.src.MAC}
 		if len(srcIPs) == 0 {
 			srcIPs = []string{""}
-			if peers.src.IP == "" && peers.src.MAC == "" {
+			if peers.configuredSource || (peers.src.IP == "" && peers.src.MAC == "") {
 				srcIPs, srcMACs = o.sourceRepresentatives(srcNet, dstNet, q, sampleNetworkIPForFamily(srcNet, o.snap, fam), approvals...)
+			}
+			if peers.configuredSource {
+				// Test only global addresses in the source prefixes, paired with the source MAC
+				prefixes := networkPrefixesForFamily(srcNet, fam)
+				srcIPs = slices.DeleteFunc(srcIPs, func(raw string) bool {
+					ip, _ := netip.ParseAddr(raw)
+					return !ip.IsGlobalUnicast() || !slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
+				})
+				if len(srcIPs) == 0 {
+					yield(o.nonRoutableCell(srcNet, dstNet, srcZone, dstZone, peers.dst, proto, port, fam))
+					return
+				}
+				srcMACs = []string{peers.src.MAC}
 			}
 		}
 		dstIPs := peerAddresses(peers.dst, fam)
@@ -1501,6 +1605,7 @@ func (o *Oracle) routedCell(srcNet, dstNet unifi.Network, q pathQuery, destHost,
 		applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: "Switch routing owner could not be resolved"})
 		return cell
 	}
+	cell.RouteOwnerCount = len(path)
 	var result IsolationCell
 	var macs []string
 	for _, owner := range path {

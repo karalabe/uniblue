@@ -1510,6 +1510,7 @@ func TestSystemWireGuardGatewayRule(t *testing.T) {
 
 // TestGatewayControlTraffic keeps built-in gateway services out of the action
 // queue while preserving an independent user publication on the same gateway.
+// Built-in control traffic leaves the gateway contained, and a built-in VPN does not.
 func TestGatewayControlTraffic(t *testing.T) {
 	gw := unifi.Device{Type: "udm", MAC: "02:00:00:00:00:01", IP: "2001:db8::1"}
 	s := &unifi.Snapshot{Devices: []unifi.Device{gw}}
@@ -1524,10 +1525,17 @@ func TestGatewayControlTraffic(t *testing.T) {
 	s.FirewallPolicies = []unifi.FirewallPolicy{
 		rule("Allow DHCPv6", "SYSTEM_DEFINED", "udp", 547),
 		rule("Allow Neighbor Solicitations", "SYSTEM_DEFINED", "icmpv6", 0),
-		rule("Allow Return Traffic", "SYSTEM_DEFINED", "all", 0),
-		rule("Secure Shell", "USER_DEFINED", "all", 0),
 	}
+	s.Visibility = &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true}
 	in := Input{Snapshot: s, Assets: map[string]classify.AssetProfile{gw.MAC: {Tier: classify.TierCrown}}}
+	if x := exposure(t, Evaluate(in), Internet, gw.MAC, "network access"); x.State != "contained" {
+		t.Fatalf("gateway with only IPv6 control traffic: %+v", x)
+	}
+	s.FirewallPolicies = append(s.FirewallPolicies, rule("Allow WireGuard VPN", "SYSTEM_DEFINED", "udp", 51820))
+	if slices.ContainsFunc(Evaluate(in).Exposures, func(x Exposure) bool { return x.Entry == Internet && x.Asset == gw.MAC && x.State == "contained" }) {
+		t.Fatal("published VPN reported as contained")
+	}
+	s.FirewallPolicies = append(s.FirewallPolicies, rule("Allow Return Traffic", "SYSTEM_DEFINED", "all", 0), rule("Secure Shell", "USER_DEFINED", "all", 0))
 	r := Evaluate(in)
 	for _, a := range r.Actions {
 		if strings.HasPrefix(a.ID, "act:gateway-local:Allow ") {
@@ -1561,52 +1569,78 @@ func routedSimulation() (Input, unifi.Client, unifi.Client) {
 	return in, src, dst
 }
 
-// TestSimulationProtocolGrants keeps confirmed protocol access tied to its service remedy.
+// TestSimulationProtocolGrants keeps a remedy for each recognized protocol. Protocol
+// identity and an anonymous reply leave control conditional, and a configure grant rates
+// as low difficulty and adds no simulated route.
 func TestSimulationProtocolGrants(t *testing.T) {
 	in, src, dst := routedSimulation()
+	in.Assets = map[string]classify.AssetProfile{dst.ID: {Tier: classify.TierCrown}}
 	in.Profiles = []probe.HostProfile{{Client: dst, ProbeIP: dst.IP, Services: []probe.Service{
-		{Protocol: "modbus", Port: 502, State: probe.ServiceStateObservedProtocol},
+		{Protocol: "modbus", Port: 502, State: probe.ServiceStateObservedProtocol, AnonymousAccess: true},
 		{Protocol: "upnp", Port: 1900, Transport: "udp", State: probe.ServiceStateObservedProtocol},
 	}}}
 	r := Evaluate(in)
-	for label, id := range map[string]string{
-		"Unauthenticated control - tcp/502":    "act:service:service:tcp/502",
-		"Unauthenticated configure - udp/1900": "act:service:service:udp/1900",
-	} {
-		action(t, r, id)
-		if !slices.ContainsFunc(r.Simulation.Edges, func(e SimEdge) bool {
-			return e.From == src.ID && e.To == dst.ID && e.Tier == "takeover" && e.Label == label && slices.Contains(e.CutIDs, id)
-		}) {
-			t.Errorf("missing confirmed route for %s: %+v", id, r.Simulation.Edges)
+	action(t, r, "act:service:service:udp/1900")
+	if x := exposure(t, r, TrustedLAN, dst.ID, "configure"); x.State != "exposed" || x.Difficulty != DifficultyLow || x.Priority != P3 || x.Lane != LaneReduceExposure {
+		t.Errorf("UPnP configuration access: %+v", x)
+	}
+	if x := exposure(t, r, TrustedLAN, dst.ID, "control"); x.State != "needs-verification" {
+		t.Errorf("protocol identity and an anonymous reply give control state %q", x.State)
+	}
+	id := "act:service:service:tcp/502"
+	action(t, r, id)
+	var routes []SimEdge
+	for _, e := range r.Simulation.Edges {
+		if e.From == src.ID && e.To == dst.ID {
+			routes = append(routes, e)
 		}
+	}
+	if len(routes) != 1 || routes[0].Tier != "likely" || routes[0].Label != "Conditional control - tcp/502" || !slices.Contains(routes[0].CutIDs, id) {
+		t.Errorf("want only a conditional control route for %s, got %+v", id, routes)
 	}
 }
 
-// TestSimulationCVEImpact distinguishes availability findings, confirmed control, and
-// vulnerabilities that still require credentials or interaction on the same socket.
+// TestSimulationCVEImpact keeps the patch for every version-matched advisory. Each one adds
+// a likely control path, cut by individual and bundled patches, unless its vector rates
+// integrity impact as none or low.
 func TestSimulationCVEImpact(t *testing.T) {
 	in, src, dst := routedSimulation()
 	for _, r := range []cve.Record{
 		{ID: "CVE-dos", CVSSVector: "CVSS:3.1/AV:N/C:N/I:N/A:H"},
 		{ID: "CVE-dos-trailing", CVSSVector: "CVSS:3.1/AV:N/A:H/C:N/I:N"},
 		{ID: "CVE-dos-v4", CVSSVector: "CVSS:4.0/AV:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N"},
+		{ID: "CVE-disclosure", CVSSVector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"},
+		{ID: "CVE-low-integrity", CVSSVector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N"},
+		{ID: "CVE-subsequent", CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:H/SI:H/SA:H"},
+		{ID: "CVE-low-v4", CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:L/VA:N/SC:H/SI:H/SA:H"},
+		{ID: "CVE-dos-v2", CVSSVector: "(AV:N/AC:L/Au:N/C:N/I:N/A:C)"},
+		{ID: "CVE-no-vector", KEV: true},
 		{ID: "CVE-control", CVSSVector: "CVSS:3.1/AV:N/C:N/I:H/A:H"},
-		{ID: "CVE-admin", PrivilegesRequired: "H"}, {ID: "CVE-click", UserInteraction: "R"},
+		{ID: "CVE-control-v4", CVSSVector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:H/VA:N/SC:N/SI:N/SA:N"},
+		{ID: "CVE-admin", PrivilegesRequired: "H", CVSSVector: "CVSS:3.1/AV:N/PR:H/UI:N/C:H/I:H/A:H"},
+		{ID: "CVE-click", UserInteraction: "R", CVSSVector: "CVSS:3.1/AV:N/PR:N/UI:R/C:H/I:H/A:H"},
 		{ID: "CVE-single-auth", CVSSVector: "(AV:N/AC:L/Au:S/C:C/I:C/A:C)", KEV: true},
 		{ID: "CVE-multiple-auth", CVSSVector: "AV:N/AC:L/Au:M/C:P/I:P/A:P"},
 		{ID: "CVE-no-auth", CVSSVector: "AV:N/AC:L/Au:N/C:C/I:C/A:C"},
 	} {
-		r.Severity, r.AttackVector = checks.SeverityHigh, "N"
+		r.Severity = checks.SeverityHigh
+		if r.CVSSVector != "" {
+			r.AttackVector = "N"
+		}
 		in.CVEMatches = append(in.CVEMatches, cve.Match{Confidence: cve.ConfidenceExact, Record: r,
-			Product: cve.Product{HostIP: dst.IP, Label: "Web service", Ports: []cve.EndpointPort{{Transport: "tcp", Port: 8000}}}})
+			Product: cve.Product{HostIP: dst.IP, Label: "Web service", Version: "1.0", Ports: []cve.EndpointPort{{Transport: "tcp", Port: 8000}}}})
 	}
-	want := map[string]string{"CVE-control": "takeover", "CVE-admin": "likely", "CVE-click": "likely",
-		"CVE-single-auth": "likely", "CVE-multiple-auth": "likely", "CVE-no-auth": "takeover"}
-	for _, e := range Evaluate(in).Simulation.Edges {
+	report := Evaluate(in)
+	for _, m := range in.CVEMatches {
+		action(t, report, "act:patch:"+m.Record.ID+":service")
+	}
+	want := map[string]string{"CVE-control": "likely", "CVE-control-v4": "likely", "CVE-admin": "likely", "CVE-click": "likely",
+		"CVE-single-auth": "likely", "CVE-multiple-auth": "likely", "CVE-no-auth": "likely", "CVE-no-vector": "likely"}
+	for _, e := range report.Simulation.Edges {
 		if e.From != src.ID || e.To != dst.ID {
 			continue
 		}
-		id := strings.TrimSuffix(e.Label, " - tcp/8000")
+		id := strings.TrimSuffix(e.Label, " (version matched, control unproven) - tcp/8000")
 		if e.Tier != want[id] || !slices.Contains(e.CutIDs, "act:patch:"+id+":service") ||
 			!slices.Contains(e.CutIDs, "act:patch-product:web-service:service") {
 			t.Errorf("unexpected CVE path or missing patch: %+v", e)
@@ -1615,6 +1649,12 @@ func TestSimulationCVEImpact(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatal("missing CVE paths", want)
+	}
+	for mode, reach := range map[SimulationMode]int{ModeProven: 0, ModeRealistic: 1, ModeWorstCase: 1} {
+		sim, ok := report.Simulation.SimulateHost(src.ID, mode, nil)
+		if !ok || sim.TotalReach != reach {
+			t.Errorf("%s reaches %d hosts, want %d", mode, sim.TotalReach, reach)
+		}
 	}
 }
 
@@ -1625,7 +1665,7 @@ func TestSSHClientAdvisories(t *testing.T) {
 	for _, version := range []string{"8.9p1", ""} {
 		ssh.Version = version
 		in.CVEMatches = []cve.Match{{Product: ssh, ClientOnly: true, Confidence: cve.ConfidencePotential,
-			Record: cve.Record{ID: "CVE-2023-38408", Severity: checks.SeverityCritical, AttackVector: "N"}}}
+			Record: cve.Record{ID: "CVE-2023-38408", Severity: checks.SeverityCritical, AttackVector: "N", CVSSVector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}}}
 		r := Evaluate(in)
 		for _, e := range r.Simulation.Edges {
 			if e.From == src.ID && e.To == dst.ID && strings.Contains(e.Label, "CVE") {
@@ -1640,9 +1680,9 @@ func TestSSHClientAdvisories(t *testing.T) {
 	}
 	ssh.Version = "8.9p1"
 	in.CVEMatches = append(in.CVEMatches, cve.Match{Product: ssh, Confidence: cve.ConfidenceExact,
-		Record: cve.Record{ID: "CVE-2024-6387", Severity: checks.SeverityCritical, AttackVector: "N"}})
+		Record: cve.Record{ID: "CVE-2024-6387", Severity: checks.SeverityHigh, AttackVector: "N", CVSSVector: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"}})
 	if !slices.ContainsFunc(Evaluate(in).Simulation.Edges, func(e SimEdge) bool {
-		return e.From == src.ID && e.To == dst.ID && e.Tier == "takeover" && e.Label == "CVE-2024-6387 - tcp/22"
+		return e.From == src.ID && e.To == dst.ID && e.Tier == "likely" && e.Label == "CVE-2024-6387 (version matched, control unproven) - tcp/22"
 	}) {
 		t.Fatal("missing inbound edge for the sshd advisory")
 	}
@@ -1786,9 +1826,10 @@ func TestSimulationPotentialCVEs(t *testing.T) {
 	}}
 	in.Snapshot.PortForwards = []unifi.PortForward{{ID: "printer", Enabled: true, Proto: "tcp", FwdIP: dst.IP, FwdPort: "9100", DstPort: "9100"}}
 	appliance := cve.Product{Label: "HP LaserJet M453", Source: "hostname", HostIP: dst.IP}
+	const vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 	for i := range 7 {
 		in.CVEMatches = append(in.CVEMatches, cve.Match{Product: appliance, Confidence: cve.ConfidencePotential,
-			Record: cve.Record{ID: "CVE-printer-" + strconv.Itoa(i), AttackVector: "N", Severity: checks.SeverityCritical}})
+			Record: cve.Record{ID: "CVE-printer-" + strconv.Itoa(i), AttackVector: "N", Severity: checks.SeverityCritical, CVSSVector: vector}})
 	}
 	web := client("web", "198.51.100.2", "lan")
 	in.Snapshot.Clients = append(in.Snapshot.Clients, web)
@@ -1805,14 +1846,14 @@ func TestSimulationPotentialCVEs(t *testing.T) {
 	} {
 		in.CVEMatches = append(in.CVEMatches, cve.Match{Confidence: tc.confidence,
 			Product: cve.Product{Label: "OpenSSH", HostIP: web.IP, Version: tc.version, Ports: []cve.EndpointPort{{Port: tc.port}}},
-			Record:  cve.Record{ID: "CVE-ssh", AttackVector: "N", Severity: checks.SeverityCritical}})
+			Record:  cve.Record{ID: "CVE-ssh", AttackVector: "N", Severity: checks.SeverityCritical, CVSSVector: "AV:N/AC:L/Au:N/C:C/I:C/A:C"}})
 	}
 	in.CVEMatches = append(in.CVEMatches, cve.Match{Confidence: cve.ConfidencePotential,
 		Product: cve.Product{Label: "Ollama", Source: "hostname", HostIP: web.IP},
-		Record:  cve.Record{ID: "CVE-ollama", AttackVector: "N", Severity: checks.SeverityCritical}})
+		Record:  cve.Record{ID: "CVE-ollama", AttackVector: "N", Severity: checks.SeverityCritical, CVSSVector: vector}})
 	for _, r := range []cve.Record{
-		{ID: "CVE-local", KEV: true, AttackVector: "L"},
-		{ID: "CVE-high", Severity: checks.SeverityHigh, AttackVector: "N"},
+		{ID: "CVE-local", KEV: true, AttackVector: "L", CVSSVector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"},
+		{ID: "CVE-high", Severity: checks.SeverityHigh, AttackVector: "N", CVSSVector: vector},
 		{ID: "CVE-dos", KEV: true, AttackVector: "N", CVSSVector: "CVSS:3.1/AV:N/C:N/I:N/A:H"},
 		{ID: "CVE-unspecified", Severity: checks.SeverityCritical},
 	} {
@@ -1831,7 +1872,7 @@ func TestSimulationPotentialCVEs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hp.OpenPorts = tc.open
 			in.Profiles = []probe.HostProfile{hp}
-			want := []string{"Potential known-exploited CVEs (Nginx) - tcp/9443", "Potential critical CVEs (OpenSSH) - tcp/2222"}
+			want := []string{"Potential known-exploited CVEs (Nginx) - tcp/9443", "Potential critical CVEs (OpenSSH) (upstream version matched, patch status and control unproven) - tcp/2222"}
 			for _, port := range tc.want {
 				want = append(want, "Potential critical CVEs (HP LaserJet M453) - tcp/"+strconv.Itoa(port))
 			}
@@ -1895,7 +1936,7 @@ func TestWorkstationHostnameCVE(t *testing.T) {
 	in.Snapshot.Clients[1] = dst
 	in.CVEMatches = []cve.Match{{Confidence: cve.ConfidencePotential,
 		Product: cve.Product{Label: "Home Assistant", Source: "hostname", HostIP: dst.IP},
-		Record:  cve.Record{ID: "CVE-example", AttackVector: "N", Severity: checks.SeverityCritical}}}
+		Record:  cve.Record{ID: "CVE-example", AttackVector: "N", Severity: checks.SeverityCritical, CVSSVector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}}}
 	for _, port := range []int{22, 443} {
 		in.Profiles = []probe.HostProfile{{Client: dst, ProbeIP: dst.IP, OpenPorts: []int{port}}}
 		if role := classify.ClientRoles(in.Snapshot, in.Profiles)[dst.ID]; role.Category != classify.CategoryPersonal {
@@ -1929,20 +1970,20 @@ func TestSimulationIPv6Listeners(t *testing.T) {
 		{Label: "Nginx", HostIP: second, Ports: []cve.EndpointPort{{Port: 9443}}},
 	} {
 		in.CVEMatches = append(in.CVEMatches, cve.Match{Product: p, Confidence: cve.ConfidencePotential,
-			Record: cve.Record{ID: "CVE-example", AttackVector: "N", Severity: checks.SeverityCritical}})
+			Record: cve.Record{ID: "CVE-example", AttackVector: "N", Severity: checks.SeverityCritical, CVSSVector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}})
 	}
 	for _, tc := range []struct {
 		ip   string
 		want []string
 	}{
 		{first, []string{"Potential critical CVEs (HP LaserJet M453) - tcp/443"}},
-		{second, []string{"Unauthenticated control - tcp/502", "Potential critical CVEs (Nginx) - tcp/9443"}},
+		{second, []string{"Conditional control - tcp/502", "Potential critical CVEs (Nginx) - tcp/9443"}},
 	} {
 		allow := &in.Snapshot.FirewallPolicies[0]
 		allow.IPVersion, allow.Destination.AnyTarget, allow.Destination.IPs = "ipv6", false, []string{tc.ip}
 		var got []string
 		for _, e := range Evaluate(in).Simulation.Edges {
-			if e.From == src.ID && e.To == dst.ID && (e.Tier == "worst" || e.Tier == "takeover") {
+			if e.From == src.ID && e.To == dst.ID && (e.Tier == "worst" || e.Tier == "likely" || e.Tier == "takeover") {
 				got = append(got, e.Label)
 			}
 		}
@@ -2059,7 +2100,7 @@ func TestSimulateHost(t *testing.T) {
 			[]string{"admin-login", "auth", "conditional-rule", "egress", "isolate", "managed", "patch", "second", "unknown-rule", "verify", "wan"}},
 		{ModeRealistic, []string{"patch", "verify"}, 2, 1, 0, []string{"b", "a", "server"}, []string{"b", "server"}, []string{"conditional"},
 			[]string{"auth", "conditional-rule", "egress", "managed", "patch", "second", "verify", "wan"}},
-		{ModeRealistic, []string{"patch", "auth", "patch"}, 0, 0, 0, nil, nil, []string{"b"},
+		{ModeRealistic, []string{"patch", "auth", "patch"}, 0, 0, 0, nil, nil, []string{"b", "server", "unseen"},
 			[]string{"auth", "conditional-rule", "egress", "managed", "patch", "second", "verify", "wan"}},
 	} {
 		t.Run(string(tc.mode)+"/"+strings.Join(tc.cuts, "+"), func(t *testing.T) {
@@ -2629,6 +2670,56 @@ func TestStrictSSHRemedy(t *testing.T) {
 	}
 }
 
+// TestWANRuleAudience distinguishes a WAN rule that selects a narrow set of sources from
+// one that selects a broad set, either directly or by negation, counting overlaps once.
+// MAC selectors are narrow, and any unparseable selector makes the rule broad.
+func TestWANRuleAudience(t *testing.T) {
+	cl := client("storage", "192.0.2.20", "lan")
+	rule := allow("External", "lan")
+	rule.Protocol, rule.IPVersion = "tcp", "ipv4"
+	rule.Source.AnyTarget = false
+	rule.Destination.AnyPort, rule.Destination.Ports = false, []int{443}
+	for _, tc := range []struct {
+		ips, macs []string
+		negate    bool
+		entry     Entry
+	}{
+		{[]string{"203.0.113.5"}, nil, false, InternetSource},
+		{[]string{"203.0.113.5"}, nil, true, Internet},
+		{[]string{"203.0.113.5", "unresolved"}, nil, false, Internet},
+		{[]string{"203.0.113.5", "2001:db8::1"}, nil, false, InternetSource},
+		{nil, []string{"02:00:00:00:00:01"}, false, InternetSource},
+		{nil, []string{"02:00:00:00:00:01", "unresolved"}, false, Internet},
+		{[]string{"203.0.113.5", "unresolved"}, []string{"02:00:00:00:00:01"}, false, Internet},
+		{[]string{"0.0.0.0-203.0.113.4", "203.0.113.6-255.255.255.255"}, nil, true, InternetSource},
+		{[]string{"0.0.0.0/2", "0.0.0.0/2", "0.0.0.0/3"}, nil, true, Internet},
+	} {
+		rule.Source.IPs, rule.Source.MACs, rule.Source.NegateTarget = tc.ips, tc.macs, tc.negate
+		in := Input{Snapshot: &unifi.Snapshot{Networks: []unifi.Network{network("lan")}, Clients: []unifi.Client{cl}, FirewallPolicies: []unifi.FirewallPolicy{rule}}}
+		observed(&in, cl, 443, checks.GrantControl)
+		r := Evaluate(in)
+		if !slices.ContainsFunc(r.Exposures, func(x Exposure) bool {
+			return x.Entry == tc.entry && x.Asset == cl.ID && x.Consequence == "control" && x.State == "exposed"
+		}) {
+			t.Errorf("IPs %v MACs %v negated %v: missing %v exposure", tc.ips, tc.macs, tc.negate, tc.entry)
+		}
+	}
+}
+
+// TestPublishedHostAttachments keeps a host with a port forward on one attachment from
+// being reported as contained through another attachment without a listener.
+func TestPublishedHostAttachments(t *testing.T) {
+	cl := client("vpn", "192.0.2.90", "lan")
+	s := &unifi.Snapshot{Networks: []unifi.Network{network("lan"), network("mgmt")}, Clients: []unifi.Client{cl, client("vpn", "198.51.100.90", "mgmt")},
+		PortForwards: []unifi.PortForward{{ID: "wg", Name: "WireGuard VPN", Enabled: true, Proto: "udp", DstPort: "51820", FwdIP: cl.IP, FwdPort: "51820", Src: "any"}},
+		Visibility:   &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true}}
+	for _, x := range Evaluate(Input{Snapshot: s}).Exposures {
+		if x.Entry == Internet && x.Asset == cl.ID && x.State == "contained" {
+			t.Errorf("published VPN: %+v", x)
+		}
+	}
+}
+
 // TestGatewayManagementBundle preserves approved DNS for all sources of a gateway cut.
 func TestGatewayManagementBundle(t *testing.T) {
 	gw := unifi.Device{MAC: "02:00:00:00:00:01", IP: "192.0.2.1", Type: "udm"}
@@ -2637,16 +2728,27 @@ func TestGatewayManagementBundle(t *testing.T) {
 	s := &unifi.Snapshot{Devices: []unifi.Device{gw}, Networks: []unifi.Network{lan, iot}, WLANs: []unifi.WLANConfig{{Enabled: true, Security: "open", NetworkID: lan.ID, Name: "wifi"}}, FirewallPolicies: []unifi.FirewallPolicy{allow("Internal", "Gateway"), allow("IoT", "Gateway")}}
 	in := Input{Snapshot: s, NetCfg: config.NetworkConfig{IsolationPolicy: config.IsolationIntent{IoTVLANs: []string{"IoT"}, ApprovedPaths: []config.ApprovedPath{
 		{Name: "DNS", DestZone: "Gateway", Transport: "udp", Port: 53}, {Name: "Admin", DestZone: "Gateway", Transport: "tcp", Port: 443},
+		{Name: "All TCP", DestZone: "Gateway", Transport: "tcp"},
 	}}}}
 	vlan := network("user-vlan")
 	vlan.Name = "Gateway"
 	s.Networks = append(s.Networks, vlan)
 	s.Clients = append(s.Clients, client("storage", "198.51.100.2", vlan.ID))
 	s.FirewallPolicies = append(s.FirewallPolicies, allow("Internal", vlan.ZoneName), allow("IoT", vlan.ZoneName))
+	src := client("camera", "198.51.100.8", iot.ID)
+	s.Clients = append(s.Clients, src)
+	observed(&in, unifi.Client{ID: gw.MAC, MAC: gw.MAC, IP: gw.IP}, 53, checks.GrantControl)
+	in.Findings[len(in.Findings)-1].Transport = "udp"
 	r := Evaluate(in)
+	mgmt := "act:vlan-egress:" + iot.ID + "->" + risk.GatewayNetworkID
+	if !slices.ContainsFunc(r.Simulation.Edges, func(e SimEdge) bool {
+		return e.From == src.ID && e.To == gw.MAC && strings.Contains(e.Label, "udp/53") && !slices.Contains(e.CutIDs, mgmt) && !slices.Contains(e.CutIDs, "act:vlan-ingress:"+risk.GatewayNetworkID)
+	}) {
+		t.Fatalf("gateway DNS must survive the management restriction: %+v", r.Simulation.Edges)
+	}
 	for _, id := range []string{"act:vlan-egress:Default->" + risk.GatewayNetworkID, "act:vlan-ingress:" + risk.GatewayNetworkID} {
 		a := action(t, r, id)
-		if !strings.Contains(a.Title, "Gateway management") || !slices.Equal(a.BreaksApproved, []string{"Admin"}) {
+		if !strings.Contains(a.Title, "Gateway management") || !slices.Equal(a.BreaksApproved, []string{"Admin", "All TCP"}) {
 			t.Fatal(a)
 		}
 	}
@@ -2672,18 +2774,37 @@ func TestBundleCutsHighProfileEvidence(t *testing.T) {
 	}
 }
 
-// TestSwitchRoutingLabel identifies the inter-VLAN hop for a reachable management service.
+// TestSwitchRoutingLabel identifies the inter-VLAN hop for a reachable management service
+// and credits its switch ACL. Once the gateway also routes the path, the gateway rule takes
+// the credit, even when the gateway MAC is unknown.
 func TestSwitchRoutingLabel(t *testing.T) {
 	const sw = "02:00:00:00:00:02"
 	a, b := network("a"), network("b")
 	a.RouterDeviceMAC, b.RouterDeviceMAC = sw, sw
 	src, dst := client("source", "192.0.2.2", "a"), client("target", "198.51.100.2", "b")
 	in := Input{Snapshot: &unifi.Snapshot{Clients: []unifi.Client{src, dst}, Networks: []unifi.Network{a, b}, Devices: []unifi.Device{{MAC: sw, Type: "usw"}}, SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"}, Visibility: &unifi.SiteVisibility{SwitchACLsAvailable: true}}, Profiles: []probe.HostProfile{{Client: dst, ProbeIP: dst.IP, OpenPorts: []int{22}}}}
+	in.NetCfg.IsolationPolicy.IoTVLANs = []string{"a"}
 	r := Evaluate(in)
 	if !slices.ContainsFunc(r.Simulation.Edges, func(e SimEdge) bool {
-		return e.From == src.ID && e.To == dst.ID && e.Via == "Switch routing from a to b"
+		return e.From == src.ID && e.To == dst.ID && e.Via == "Switch routing from a to b" && slices.Contains(e.CutIDs, "act:switch-acl:a->b") && !slices.Contains(e.CutIDs, "act:vlan-egress:a->b")
 	}) {
 		t.Fatal(r.Simulation.Edges)
+	}
+	in.Snapshot.Networks[1].RouterDeviceMAC = ""
+	in.Snapshot.Devices = append(in.Snapshot.Devices, unifi.Device{Type: "udm"})
+	in.Snapshot.Visibility.GatewayPoliciesAvailable = true
+	in.Snapshot.FirewallPolicies = []unifi.FirewallPolicy{allow("a", "b")}
+	any := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+	in.Snapshot.SwitchACLs = []unifi.SwitchACL{{ID: "permit", Enabled: true, Action: "ALLOW", Source: any, Destination: any}}
+	for _, mac := range []string{"02:00:00:00:00:01", ""} {
+		in.Snapshot.Devices[1].MAC = mac
+		r = Evaluate(in)
+		if !slices.ContainsFunc(r.Simulation.Edges, func(e SimEdge) bool {
+			return e.From == src.ID && e.To == dst.ID && slices.Contains(e.CutIDs, "act:vlan-egress:a->b") && !slices.Contains(e.CutIDs, "act:switch-acl:a->b")
+		}) {
+			t.Fatalf("mixed route with gateway MAC %q: %+v", mac, r.Simulation.Edges)
+		}
+		action(t, r, "act:vlan-egress:a->b")
 	}
 }
 
@@ -3289,5 +3410,250 @@ func TestCustomNATAndLeaseScope(t *testing.T) {
 		if x := exposure(t, r, Internet, cl.ID, "network access"); x.State != "unknown" {
 			t.Fatal(x)
 		}
+	}
+}
+
+// TestDownstreamContainmentUnknown extends uncertainty past an unverified route only when
+// the route carries a possible control grant that the mode permits. Uncertain targets
+// never count as reached or threatened, and cutting the route clears them.
+func TestDownstreamContainmentUnknown(t *testing.T) {
+	s := Simulation{Nodes: []SimNode{{ID: "root"}, {ID: "middle"}, {ID: "storage", Tier: "crown"}, {ID: "leaf"}},
+		Edges: []SimEdge{{From: "root", To: "middle", CutIDs: []string{"boundary"}},
+			{From: "middle", To: "storage", Tier: "takeover"}, {From: "storage", To: "middle", Tier: "takeover"},
+			{From: "storage", To: "leaf", Tier: "takeover"}}}
+	for _, tc := range []struct {
+		tier        string
+		mode        SimulationMode
+		unknown, l2 int
+	}{
+		{"unknown-takeover", ModeProven, 3, 0}, {"unknown-likely", ModeRealistic, 3, 0}, {"unknown-likely", ModeProven, 0, 0},
+		{"unknown-worst", ModeWorstCase, 3, 0}, {"unknown-worst", ModeRealistic, 0, 0},
+		{"unknown", ModeWorstCase, 1, 0}, {"l2", ModeWorstCase, 0, 1},
+	} {
+		s.Edges[0].Tier = tc.tier
+		got, _ := s.SimulateHost("root", tc.mode, nil)
+		if got.TotalReach != tc.l2 || got.L2Exposed != tc.l2 || len(got.Paths) != tc.l2 || len(got.CriticalThreatened) != 0 || len(got.UnknownTargets) != tc.unknown {
+			t.Errorf("%s/%s: got %d reached, %d L2, %d critical and %d uncertain", tc.tier, tc.mode, got.TotalReach, got.L2Exposed, len(got.CriticalThreatened), len(got.UnknownTargets))
+		}
+		cut, _ := s.SimulateHost("root", tc.mode, []string{"boundary"})
+		if cut.TotalReach != 0 || len(cut.UnknownTargets) != 0 {
+			t.Errorf("cut %s: got %d reached and %d uncertain", tc.tier, cut.TotalReach, len(cut.UnknownTargets))
+		}
+	}
+}
+
+// TestSourceAddressUncertainty leaves an IPv6 path unverified when policy allows the
+// source network's IPv6 prefix but the source has no recorded IPv6 address. A recorded
+// address makes the same path reachable.
+func TestSourceAddressUncertainty(t *testing.T) {
+	in, src, dst := routedSimulation()
+	in.Snapshot.Networks[0].IPv6Subnet = "2001:db8:1::/64"
+	in.Snapshot.Networks[1].IPv6Subnet = "2001:db8:2::/64"
+	dst.IPv6 = []string{"2001:db8:2::2"}
+	in.Snapshot.Clients[1] = dst
+	block4 := allow("guest", "lan")
+	block4.ID, block4.Action, block4.IPVersion = "block4", "BLOCK", "ipv4"
+	allow6 := allow("guest", "lan")
+	allow6.ID, allow6.IPVersion = "allow6", "ipv6"
+	in.Snapshot.FirewallPolicies = []unifi.FirewallPolicy{block4, allow6}
+	observed(&in, dst, 8000, checks.GrantControl)
+	in.Findings[0].ObservedIPs = []string{dst.IPv6[0]}
+	for _, tc := range []struct {
+		ip, action          string
+		worstUnknown, reach int
+	}{
+		{"", "ALLOW", 1, 0}, {"2001:db8:1::1", "ALLOW", 0, 1}, {"", "BLOCK", 0, 0},
+	} {
+		in.Snapshot.Clients[0].IPv6 = nil
+		if tc.ip != "" {
+			in.Snapshot.Clients[0].IPv6 = []string{tc.ip}
+		}
+		in.Snapshot.FirewallPolicies[1].Action = tc.action
+		s := Evaluate(in).Simulation
+		if tc.worstUnknown == 1 && !slices.ContainsFunc(s.Edges, func(e SimEdge) bool {
+			return e.From == src.ID && e.To == dst.ID && e.Tier == "unknown-worst" && slices.Contains(e.CutIDs, "act:check:control-service:service:8000")
+		}) {
+			t.Errorf("missing source-address evidence: %v", s.Edges)
+		}
+		for _, mode := range []SimulationMode{ModeProven, ModeRealistic, ModeWorstCase} {
+			got, _ := s.SimulateHost(src.ID, mode, nil)
+			want := 0
+			if mode == ModeWorstCase {
+				want = tc.worstUnknown
+			}
+			if got.TotalReach != tc.reach || len(got.UnknownTargets) != want {
+				t.Errorf("%s source %q policy %s: got %d reached and %d unknown", mode, tc.ip, tc.action, got.TotalReach, len(got.UnknownTargets))
+			}
+		}
+	}
+}
+
+// TestUnverifiedWANEntry marks a host's entry as WAN unverified while ingress telemetry
+// is missing, without adding a WAN route. The mark applies to local entry and to a known
+// WAN route, and it survives cutting that route.
+func TestUnverifiedWANEntry(t *testing.T) {
+	in, _, dst := routedSimulation()
+	in.Snapshot.Visibility = &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true}
+	observed(&in, dst, 8000, checks.GrantControl)
+	for _, complete := range []bool{false, true} {
+		in.Snapshot.Visibility.PortForwardsAvailable = complete
+		s := Evaluate(in).Simulation
+		host, _ := s.SimulateHost(dst.ID, ModeProven, nil)
+		entry := "Local LAN (WAN unverified)"
+		if complete {
+			entry = "Local LAN"
+		}
+		if host.Host.WANEntryUnknown == complete || host.Host.LocalExposure != "Local LAN" || host.Host.EntryExposure != entry || slices.ContainsFunc(s.Edges, func(e SimEdge) bool { return e.Tier == "wan" && e.To == dst.ID }) {
+			t.Errorf("complete=%t: node=%+v edges=%v", complete, host.Host, s.Edges)
+		}
+	}
+	// Missing NAT telemetry keeps the mark on a port-forwarded host before and after the cut
+	in.Snapshot.Visibility.NATRulesAvailable = false
+	in.Snapshot.PortForwards = []unifi.PortForward{{ID: "web", Enabled: true, Proto: "tcp", DstPort: "8000", FwdIP: dst.IP, FwdPort: "8000"}}
+	s := Evaluate(in).Simulation
+	before, _ := s.SimulateHost(dst.ID, ModeRealistic, nil)
+	after, _ := s.SimulateHost(dst.ID, ModeRealistic, []string{"act:wan-pf:web"})
+	if !before.Host.WANEntryUnknown || before.Host.EntryExposure != "WAN TCP/8000 (WAN unverified)" || !after.Host.WANEntryUnknown || after.Host.EntryExposure != "Local LAN (WAN unverified)" {
+		t.Errorf("known route and telemetry gap: before=%+v after=%+v", before.Host, after.Host)
+	}
+}
+
+// TestQuietAttachmentIngress decides containment of a multi-homed host from every
+// attachment, including one without a listener.
+func TestQuietAttachmentIngress(t *testing.T) {
+	quiet := client("dual", "192.0.2.10", "aux")
+	busy := client("dual", "198.51.100.10", "lan")
+	quiet.MAC, busy.MAC = "02:00:00:00:00:10", "02:00:00:00:00:10"
+	for _, want := range []string{"unknown", "exposed", "contained"} {
+		t.Run(want, func(t *testing.T) {
+			aux := network("aux")
+			policy := allow("External", "aux")
+			switch want {
+			case "unknown":
+				aux.Purpose = "vlan-only"
+			case "contained":
+				policy.Action = "BLOCK"
+			}
+			in := Input{Snapshot: &unifi.Snapshot{Clients: []unifi.Client{quiet, busy}, Networks: []unifi.Network{aux, network("lan")},
+				FirewallPolicies: []unifi.FirewallPolicy{policy}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true}},
+				Profiles: []probe.HostProfile{{Client: busy, ProbeIP: busy.IP, OpenPorts: []int{8000}}}}
+			r := Evaluate(in)
+			host, ok := r.Simulation.SimulateHost(quiet.MAC, ModeProven, nil)
+			wan := slices.ContainsFunc(r.Simulation.Edges, func(e SimEdge) bool { return e.To == quiet.MAC && e.Tier == "wan" })
+			if !ok || host.Host.LocalExposure != "Local LAN" || host.Host.WANEntryUnknown != (want == "unknown") || wan != (want == "exposed") {
+				t.Errorf("entry=%q unverified=%t WAN edge=%t", host.Host.EntryExposure, host.Host.WANEntryUnknown, wan)
+			}
+			if want == "unknown" && host.Host.EntryExposure != "Local LAN (WAN unverified)" {
+				t.Errorf("entry label = %q", host.Host.EntryExposure)
+			}
+			if !slices.ContainsFunc(r.Exposures, func(x Exposure) bool {
+				return x.Entry == Internet && x.Asset == quiet.MAC && x.State == want && (want == "exposed" || x.Consequence == "network access")
+			}) {
+				t.Errorf("missing %s WAN exposure: %v", want, r.Exposures)
+			}
+			for _, x := range r.Exposures {
+				if x.Entry == Internet && x.Asset == quiet.MAC && x.State == "contained" && want != "contained" {
+					t.Errorf("conflicting containment: %+v", x)
+				}
+			}
+		})
+	}
+}
+
+// TestUncertainWorstCaseListeners marks a managed host uncertain only in Worst-Case mode
+// and only when the unverified route to its manager ends at a pivot or worst-case
+// listener. Neither host counts as reached or threatened.
+func TestUncertainWorstCaseListeners(t *testing.T) {
+	for _, kind := range []string{"pivot", "worst", "quiet"} {
+		t.Run(kind, func(t *testing.T) {
+			in, src, dst := routedSimulation()
+			leaf := client("managed", "203.0.113.8", "storage")
+			in.Snapshot.Clients = append(in.Snapshot.Clients, leaf)
+			in.Snapshot.Networks = append(in.Snapshot.Networks, network("storage"))
+			in.Assets = map[string]classify.AssetProfile{dst.ID: {Manages: []string{leaf.ID}}, leaf.ID: {Tier: classify.TierCrown}}
+			in.Snapshot.FirewallPolicies[0].UnsupportedReason = "Source selector unresolved"
+			switch kind {
+			case "pivot":
+				in.Profiles = []probe.HostProfile{{Client: dst, ProbeIP: dst.IP, OpenPorts: []int{22}}}
+			case "worst":
+				in.CVEMatches = []cve.Match{{Confidence: cve.ConfidencePotential,
+					Product: cve.Product{HostIP: dst.IP, Label: "Service", Ports: []cve.EndpointPort{{Port: 8000}}},
+					Record: cve.Record{ID: "CVE-example", AttackVector: "N", Severity: checks.SeverityCritical,
+						CVSSVector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N"}}}
+			}
+			s := Evaluate(in).Simulation
+			qualified := slices.ContainsFunc(s.Edges, func(e SimEdge) bool { return e.From == src.ID && e.To == dst.ID && e.Tier == "unknown-worst" })
+			if qualified != (kind != "quiet") {
+				t.Errorf("qualified uncertain listener = %t", qualified)
+			}
+			for _, mode := range []SimulationMode{ModeProven, ModeRealistic, ModeWorstCase} {
+				r, _ := s.SimulateHost(src.ID, mode, nil)
+				middle := slices.ContainsFunc(r.UnknownTargets, func(n SimNode) bool { return n.ID == dst.ID })
+				downstream := slices.ContainsFunc(r.UnknownTargets, func(n SimNode) bool { return n.ID == leaf.ID })
+				if middle != (mode == ModeWorstCase) || downstream != (mode == ModeWorstCase && kind != "quiet") || r.TotalReach != 0 || len(r.CriticalThreatened) != 0 {
+					t.Errorf("%s: uncertain listener=%t downstream=%t reached=%d critical=%d", mode, middle, downstream, r.TotalReach, len(r.CriticalThreatened))
+				}
+			}
+		})
+	}
+}
+
+// TestLinkLocalSourcePolicy denies routed traffic from a recorded link-local IPv6 source.
+// The path stays possible in Worst-Case mode when policy allows the source MAC with some
+// address in the source network's prefix.
+func TestLinkLocalSourcePolicy(t *testing.T) {
+	const mac = "02:00:00:00:00:01"
+	for _, tc := range []struct {
+		name, mac, ip, action string
+		possible              bool
+	}{
+		{"allow", "", "", "ALLOW", true}, {"deny", "", "", "BLOCK", false},
+		{"own MAC", mac, "", "ALLOW", true}, {"other MAC", "02:00:00:00:00:02", "", "ALLOW", false},
+		{"blocked MAC", mac, "", "BLOCK", false}, {"other MAC blocked", "02:00:00:00:00:02", "", "BLOCK", true},
+		{"configured address", "", "2001:db8:1::42", "ALLOW", true}, {"off subnet", "", "2001:db8:7::42", "ALLOW", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, _, dst := routedSimulation()
+			src := &in.Snapshot.Clients[0]
+			src.MAC, src.IPv6 = mac, []string{"fe80::1"}
+			in.Snapshot.Networks[0].IPv6Subnet = "2001:db8:1::/64"
+			in.Snapshot.Networks[1].IPv6Subnet = "2001:db8:2::/64"
+			dst.IPv6 = []string{"2001:db8:2::2"}
+			in.Snapshot.Clients[1] = dst
+			policy := &in.Snapshot.FirewallPolicies[0]
+			policy.IPVersion, policy.Action = "ipv6", tc.action
+			if tc.mac != "" {
+				policy.Source.AnyTarget, policy.Source.MACs = false, []string{tc.mac}
+			}
+			if tc.ip != "" {
+				policy.Source.AnyTarget, policy.Source.IPs = false, []string{tc.ip}
+			}
+			if tc.action == "BLOCK" {
+				fallback := allow("guest", "lan")
+				fallback.ID, fallback.IPVersion, fallback.Index = "fallback", "ipv6", policy.Index+1
+				in.Snapshot.FirewallPolicies = append(in.Snapshot.FirewallPolicies, fallback)
+			}
+			observed(&in, dst, 8000, checks.GrantControl)
+			in.Findings[0].ObservedIPs = dst.IPv6
+			in.Oracle = risk.NewOracle(in.Snapshot, in.NetCfg)
+			pos := risk.PositionForClient(*src)
+			pos.IP = src.IPv6[0]
+			if cell := in.Oracle.Service(pos, dst, "tcp", 8000, "ipv6"); cell.Effective != "deny" {
+				t.Errorf("recorded link-local source gives %q", cell.Effective)
+			}
+			s := Evaluate(in).Simulation
+			if tc.possible && !slices.ContainsFunc(s.Edges, func(e SimEdge) bool {
+				return e.From == mac && e.To == dst.ID && e.Tier == "unknown-worst" && slices.Contains(e.CutIDs, "act:check:control-service:service:8000")
+			}) {
+				t.Error("missing unverified source-address edge")
+			}
+			for _, mode := range []SimulationMode{ModeProven, ModeRealistic, ModeWorstCase} {
+				r, ok := s.SimulateHost(mac, mode, nil)
+				possible := slices.ContainsFunc(r.UnknownTargets, func(n SimNode) bool { return n.ID == dst.ID })
+				if !ok || r.TotalReach != 0 || possible != (mode == ModeWorstCase && tc.possible) {
+					t.Errorf("%s: reached=%d uncertain=%t", mode, r.TotalReach, possible)
+				}
+			}
+		})
 	}
 }

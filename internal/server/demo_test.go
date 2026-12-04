@@ -80,8 +80,8 @@ func TestNewDemoEngineBuildsCompletePresentationModel(t *testing.T) {
 	}
 	lanes := map[string]int{}
 	priorities := 0
-	var topProxy, topKEV, hasDemoKEV bool
-	isDemoKEV := func(id string) bool { return strings.Contains(id, "CVE-2024-6387") }
+	var topProxy, topPatch, hasDemoPatch bool
+	isDemoPatch := func(id string) bool { return strings.Contains(id, "CVE-2024-6387") }
 	for _, a := range snap.View.Blast.Actions {
 		if strings.Contains(a.ID, "UB-UNIFI-") {
 			t.Fatalf("synthetic controller posture finding leaked into blast action queue: %+v", a)
@@ -90,7 +90,7 @@ func TestNewDemoEngineBuildsCompletePresentationModel(t *testing.T) {
 		if priorities < 5 && a.HighestTierReduced != "" && a.Lane != "verify" {
 			priorities++
 			topProxy = topProxy || a.ID == "act:wan-pf:pf-https"
-			topKEV = topKEV || isDemoKEV(a.ID) || slices.ContainsFunc(a.BundledActions, isDemoKEV)
+			topPatch = topPatch || isDemoPatch(a.ID) || slices.ContainsFunc(a.BundledActions, isDemoPatch)
 			if a.Reason == "" || !slices.ContainsFunc(a.AffectedAssets, func(id string) bool { return drawers[id] }) {
 				t.Errorf("Checkup priority %q needs a reason and a device drawer", a.Title)
 			}
@@ -98,21 +98,21 @@ func TestNewDemoEngineBuildsCompletePresentationModel(t *testing.T) {
 		if a.ID == "act:wan-pf:pf-https" && (a.HighProfile || a.HighestTierReduced != blast.P3) {
 			t.Fatalf("unexpected proxy priority: %+v", a)
 		}
-		if isDemoKEV(a.ID) {
-			hasDemoKEV = true
+		if isDemoPatch(a.ID) {
+			hasDemoPatch = true
 		}
 	}
 	if priorities != 5 {
 		t.Errorf("demo Checkup shows %d top priorities, want 5", priorities)
 	}
-	if !topProxy || !topKEV {
-		t.Errorf("demo top five include HTTPS forward=%t, CVE-2024-6387=%t", topProxy, topKEV)
+	if !topProxy || !topPatch {
+		t.Errorf("demo top five include HTTPS forward=%t, CVE-2024-6387=%t", topProxy, topPatch)
 	}
 	if lanes["fix-now"] == 0 || lanes["reduce-exposure"] == 0 {
 		t.Fatalf("expected fix-now and reduce-exposure demo actions, got lanes=%+v", lanes)
 	}
-	if !hasDemoKEV {
-		t.Fatalf("expected demo CVE-2024-6387 KEV patch action derived from shared demo CVE matches, got %+v", snap.View.Blast.Actions)
+	if !hasDemoPatch {
+		t.Fatalf("missing CVE-2024-6387 patch in demo actions: %+v", snap.View.Blast.Actions)
 	}
 	if len(snap.View.InfraBlast) < 2 {
 		t.Fatalf("expected per-device infrastructure what-if reports in demo view, got %d", len(snap.View.InfraBlast))

@@ -42,14 +42,26 @@ type SimNode struct {
 	// EntryExposure is the display label for the highest-exposure entry path
 	// (for example, "WAN TCP/443", "Outdoor cable", or "Local LAN").
 	EntryExposure string `json:"entry_exposure"`
-	// LocalExposure describes entry after all public routes are closed.
+	// LocalExposure describes entry from the local network independently of public ingress.
 	LocalExposure string `json:"local_exposure"`
+	// WANEntryUnknown marks public ingress that the inventory cannot resolve, apart
+	// from any known WAN route.
+	WANEntryUnknown bool `json:"wan_entry_unknown,omitempty"`
 	// InternetState summarizes observed cloud use or outbound policy.
 	InternetState string `json:"internet_state"`
 	// EgressCutIDs lists the VLAN controls needed to close every allowed internet path.
 	EgressCutIDs []string `json:"egress_cut_ids,omitempty"`
 	// IsDevice identifies adopted infrastructure.
 	IsDevice bool `json:"is_device,omitempty"`
+}
+
+// setEntryExposure labels entry by the surviving WAN route, falling back to local entry,
+// and marks it WAN unverified when public ingress is unresolved.
+func (n *SimNode) setEntryExposure(wan string) {
+	n.EntryExposure = cmp.Or(wan, n.LocalExposure)
+	if n.WANEntryUnknown {
+		n.EntryExposure += " (WAN unverified)"
+	}
 }
 
 // SimEdge describes a potential route between assets.
@@ -65,8 +77,9 @@ type SimEdge struct {
 	// To identifies the destination asset.
 	To string `json:"to"`
 	// Tier classifies the edge evidence: "wan", "takeover", "likely", "pivot", "worst",
-	// "l2", "unknown", "unknown-takeover", or "unknown-likely". Unknown variants
-	// preserve the underlying evidence tier for mode-specific traversal.
+	// "l2", "unknown", "unknown-takeover", "unknown-likely", or "unknown-worst". A qualified
+	// unknown tier marks an unverified route to a possible control grant, and modes permit
+	// it like its qualifier.
 	Tier string `json:"tier"`
 	// Label describes the service or permission on this route.
 	Label string `json:"label"`
@@ -179,7 +192,7 @@ func (m SimulationMode) permits(tier string) bool {
 		return true
 	case "likely", "unknown-likely":
 		return m == ModeRealistic || m == ModeWorstCase
-	case "pivot", "worst", "l2", "unknown":
+	case "pivot", "worst", "l2", "unknown", "unknown-worst":
 		return m == ModeWorstCase
 	}
 	return false
@@ -189,6 +202,8 @@ func (m SimulationMode) permits(tier string) bool {
 type hostRoute struct {
 	edge    *SimEdge
 	unknown bool
+	// unknownControl marks an unverified route whose listener could grant control.
+	unknownControl bool
 }
 
 // hostGraph indexes the bounded map by inventory position so equally short paths
@@ -210,6 +225,7 @@ func (s *Simulation) hostGraph(indices map[string]int, mode SimulationMode, cuts
 		route := &rows[from][to]
 		if strings.HasPrefix(e.Tier, "unknown") {
 			route.unknown = true
+			route.unknownControl = route.unknownControl || e.Tier != "unknown"
 		} else if route.edge == nil || rank[e.Tier] < rank[route.edge.Tier] ||
 			e.Tier == route.edge.Tier && e.OverrideState == "" && route.edge.OverrideState != "" {
 			route.edge = e
@@ -260,12 +276,22 @@ func (s *Simulation) SimulateHost(hostID string, mode SimulationMode, appliedCut
 	queue, via := cascadingPeers(rows, root)
 	order := slices.Clone(queue[1:])
 	unknown := make([]bool, len(rows))
-	// Only cascading peers expose neighbors. Finish their traversal before assigning
-	// L2 edges, since a longer takeover path takes precedence over local proximity.
-	for _, from := range queue {
-		for to, route := range rows[from] {
-			unknown[to] = unknown[to] || route.unknown
-			if to != root && via[to] == nil && route.edge != nil && route.edge.Tier == "l2" {
+	// Only reached peers expose L2 neighbors. Possible control past an unknown route
+	// marks further targets uncertain without adding them to the reached paths or counts.
+	possible := slices.Clone(queue)
+	queued := make([]bool, len(rows))
+	for _, i := range queue {
+		queued[i] = true
+	}
+	for head := 0; head < len(possible); head++ {
+		hypothetical := head >= len(queue)
+		for to, route := range rows[possible[head]] {
+			unknown[to] = unknown[to] || route.unknown || hypothetical && route.edge != nil
+			if !queued[to] && (route.unknownControl || hypothetical && route.edge != nil && route.edge.Tier != "l2") {
+				queued[to] = true
+				possible = append(possible, to)
+			}
+			if !hypothetical && to != root && via[to] == nil && route.edge != nil && route.edge.Tier == "l2" {
 				via[to] = route.edge
 				order = append(order, to)
 			}
@@ -300,7 +326,7 @@ func (s *Simulation) SimulateHost(hostID string, mode SimulationMode, appliedCut
 	// Project the same surviving entry and egress onto every copy of a host.
 	effectiveNode := func(idx int) SimNode {
 		n := s.Nodes[idx]
-		n.EntryExposure = cmp.Or(wan[n.ID], n.LocalExposure, n.EntryExposure)
+		n.setEntryExposure(wan[n.ID])
 		for _, id := range n.EgressCutIDs {
 			if !cuts[id] {
 				return n
@@ -411,21 +437,19 @@ func conditionalLabel(f checks.Finding, effect string) string {
 }
 
 // simGrant classifies a listener's consequence independently of whether it has a direct fix.
-func (b *builder) simGrant(e edge, disruptionOnly map[string]bool) (tier, label string) {
+func (b *builder) simGrant(e edge, versionMatch bool) (tier, label string) {
 	f := b.facts[e.to]
 	detail := f.detail
 	id := b.actions[e.cut].ID
 	switch {
-	case strings.HasPrefix(id, "act:patch:") && !disruptionOnly[detail]:
-		if e.level >= moderate {
-			return "likely", detail
-		}
-		return "takeover", detail
-	case detail == "control" || detail == "configure" || detail == "pivot":
-		// Exclude "configure" from conditional "likely" edges because changing
-		// settings without host control or pivot does not establish a lateral takeover.
-		if e.finding != 0 && e.level == moderate && detail != "configure" {
+	case strings.HasPrefix(id, "act:patch:") && versionMatch:
+		return "likely", detail + " (version matched, control unproven)"
+	case detail == "control" || detail == "pivot":
+		if e.finding != 0 && e.level == moderate {
 			return "likely", conditionalLabel(b.Findings[e.finding-1], detail)
+		}
+		if strings.HasPrefix(id, "act:service:") && e.level == moderate {
+			return "likely", "Conditional " + detail
 		}
 		if e.level < moderate && (strings.HasPrefix(id, "act:check:") || strings.HasPrefix(id, "act:service:")) {
 			return "takeover", "Unauthenticated " + detail
@@ -446,10 +470,30 @@ func (b *builder) simGrant(e edge, disruptionOnly map[string]bool) (tier, label 
 	return "", ""
 }
 
+// simPatch keys an exact advisory match by listener and CVE ID.
+type simPatch struct {
+	socket
+	id string
+}
+
+// lowIntegrityImpact reports whether a vector rates the integrity impact on the vulnerable
+// system as none or low. CVSS v2 has no low rating, so only I:N counts there, and a
+// missing vector never counts.
+func lowIntegrityImpact(vector string) bool {
+	metrics := strings.Split(strings.Trim(vector, "()"), "/")
+	switch metrics[0] {
+	case "CVSS:3.0", "CVSS:3.1":
+		return slices.Contains(metrics, "I:N") || slices.Contains(metrics, "I:L")
+	case "CVSS:4.0":
+		return slices.Contains(metrics, "VI:N") || slices.Contains(metrics, "VI:L")
+	}
+	return (metrics[0] == "CVSS:2.0" || !strings.HasPrefix(metrics[0], "CVSS:")) && slices.Contains(metrics, "I:N")
+}
+
 // simCVEs binds uncertain remote vulnerabilities to product endpoints. For an appliance
 // identified from inventory, only observed web and device ports can witness reachability.
-// The returned IDs also exclude availability-only CVEs from exact patch edges.
-func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) map[string]bool {
+// It returns exact version matches whose integrity impact does not rule out control.
+func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) map[simPatch]bool {
 	appliancePorts := map[string][]socket{}
 	for s := range observed {
 		hosts := b.byIP[s.ip]
@@ -471,28 +515,10 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 		ids      map[string]bool
 	}
 	witnesses := map[witness]advisories{}
-	disruptionOnly := map[string]bool{}
+	patches := map[simPatch]bool{}
 	for _, m := range b.CVEMatches {
-		if m.ClientOnly {
-			continue
-		}
 		r := m.Record
-		// Filter out availability/DoS-only CVEs using CVSS v3 (C:N and I:N) and
-		// CVSS v4 (VC:N, VI:N, SC:N, SI:N) vector metrics.
-		metrics := strings.Split(strings.Trim(r.CVSSVector, "()"), "/")
-		if (slices.Contains(metrics, "C:N") && slices.Contains(metrics, "I:N")) ||
-			(slices.Contains(metrics, "VC:N") && slices.Contains(metrics, "VI:N") && slices.Contains(metrics, "SC:N") && slices.Contains(metrics, "SI:N")) {
-			disruptionOnly[r.ID] = true
-			continue
-		}
-		// Skip exact matches (handled via graph edges) and unbounded non-KEV entries
-		// against a known version, while retaining bounded platform-gated advisories
-		// and KEVs for Worst-Case analysis.
-		if m.Confidence != cve.ConfidenceVersionAmbiguous &&
-			(m.Confidence != cve.ConfidencePotential || (strings.TrimSpace(m.Product.Version) != "" && !m.MatchedCPE.Bounded() && !r.KEV)) {
-			continue
-		}
-		if (!r.KEV && r.Severity < checks.SeverityCritical) || (r.AttackVector != "N" && !(r.AttackVector == "" && r.KEV)) {
+		if !remoteAdvisory(m) || lowIntegrityImpact(r.CVSSVector) {
 			continue
 		}
 		ip := address(m.Product.HostIP)
@@ -501,6 +527,23 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 			continue
 		}
 		host := hosts[0]
+		if m.Confidence == cve.ConfidenceExact {
+			if strings.TrimSpace(m.Product.Version) != "" {
+				for _, ep := range m.Product.Ports {
+					s := socket{host, ip, strings.ToLower(cmp.Or(ep.Transport, "tcp")), ep.Port}
+					patches[simPatch{s, r.ID}] = true
+				}
+			}
+			continue
+		}
+		// Keep ambiguous matches and potential ones that are unversioned, bounded, or in KEV
+		if m.Confidence != cve.ConfidenceVersionAmbiguous &&
+			(m.Confidence != cve.ConfidencePotential || (strings.TrimSpace(m.Product.Version) != "" && !m.MatchedCPE.Bounded() && !r.KEV)) {
+			continue
+		}
+		if !r.KEV && r.Severity < checks.SeverityCritical {
+			continue
+		}
 		var sockets []socket
 		if len(m.Product.Ports) == 0 {
 			// A software name alone cannot tie a workstation or an unrelated listener to a device CVE.
@@ -540,6 +583,9 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 		if key.product != "" {
 			label += " (" + key.product + ")"
 		}
+		if key.tier == "likely" {
+			label += " (upstream version matched, patch status and control unproven)"
+		}
 		var riskIDs []string
 		if slug := ProductSlug(key.product); slug != "" {
 			riskIDs = append(riskIDs, "act:patch-product:"+slug+":"+key.socket.host)
@@ -552,7 +598,7 @@ func (b *builder) simCVEs(listeners simListenerIndex, observed map[socket]bool) 
 		}
 		listeners.add(key.socket, key.tier, label, false, riskIDs)
 	}
-	return disruptionOnly
+	return patches
 }
 
 // simListeners keeps observed attack paths separate from management services that
@@ -617,7 +663,7 @@ func (b *builder) simListeners() simListenerIndex {
 			}
 		}
 	}
-	disruptionOnly := b.simCVEs(out, observed)
+	patches := b.simCVEs(out, observed)
 	for s := range b.sockets {
 		f := s.fact()
 		for _, kind := range []factKind{endpoint, localEndpoint} {
@@ -630,7 +676,7 @@ func (b *builder) simListeners() simListenerIndex {
 				if b.facts[e.to].kind != consequence {
 					continue
 				}
-				tier, label := b.simGrant(e, disruptionOnly)
+				tier, label := b.simGrant(e, patches[simPatch{s, b.facts[e.to].detail}])
 				if tier == "" {
 					continue
 				}
@@ -703,6 +749,15 @@ func (b *builder) simNodes() []SimNode {
 			wan[e.To] = e.Label
 		}
 	}
+	// Only unknown permissions linked from the internet roots mark WAN entry unverified
+	unknownWAN := map[string]bool{}
+	for _, entry := range []Entry{Internet, InternetSource} {
+		for _, e := range b.edges[b.ids[root(entry)]] {
+			if f := b.facts[e.to]; f.kind == permission && e.level == unknown {
+				unknownWAN[f.asset] = true
+			}
+		}
+	}
 	outdoor := map[string]map[int]bool{}
 	for _, sw := range b.SwitchPorts {
 		ports := map[int]bool{}
@@ -773,8 +828,9 @@ func (b *builder) simNodes() []SimNode {
 		node := SimNode{
 			ID: id, EntityID: entity, Name: cmp.Or(name, id), IP: cl.PrimaryIP(),
 			VLAN: vlan, Zone: n.ZoneName, Role: role, Tier: string(b.assets[id].profile.Tier),
-			EntryExposure: cmp.Or(wan[id], local), LocalExposure: local, InternetState: st, IsDevice: device != nil,
+			LocalExposure: local, WANEntryUnknown: unknownWAN[id], InternetState: st, IsDevice: device != nil,
 		}
+		node.setEntryExposure(wan[id])
 		// When a MAC appears as both a UniFi device and a client, prefer the device entry.
 		if prev, ok := nodes[id]; !ok || node.IsDevice || cmp.Or(cmp.Compare(node.VLAN, prev.VLAN), cmp.Compare(node.IP, prev.IP), cmp.Compare(node.Name, prev.Name)) < 0 {
 			nodes[id] = node
@@ -929,18 +985,10 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 		}
 	}
 	add := func(src attachment, pos risk.Position, dstID string, cell risk.IsolationCell, e SimEdge) {
+		if cell.Effective != "allow" && cell.Effective != "unknown" {
+			return
+		}
 		e.RiskIDs = slices.Clone(e.RiskIDs)
-		if cell.Effective == "unknown" {
-			tier := "unknown"
-			if e.Tier == "takeover" || e.Tier == "likely" {
-				tier = "unknown-" + e.Tier
-			}
-			sim.Edges = append(sim.Edges, SimEdge{From: src.host, To: e.To, Tier: tier, Label: "Reachability unverified", Via: cell.MissingInput, CutIDs: slices.Clone(e.CutIDs), RiskIDs: e.RiskIDs})
-			return
-		}
-		if cell.Effective != "allow" {
-			return
-		}
 		cut, from, dst, to := b.boundaryID(pos, dstID, cell)
 		e.From, e.Via = src.host, cmp.Or(cell.DecisiveRuleName, cell.PathKind+" via "+from+" -> "+to)
 		if cell.PathKind == "same-ap-cross-ssid" {
@@ -954,37 +1002,78 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 			}
 		}
 		e.CutIDs = slices.Clone(e.CutIDs)
-		if actions[cut] != nil {
+		if cell.Effective == "allow" && actions[cut] != nil {
 			e.CutIDs = append(e.CutIDs, cut)
 			if bundle := "act:vlan-ingress:" + dst; dst != "" && actions[bundle] != nil {
 				e.CutIDs = append(e.CutIDs, bundle)
 			}
 		}
+		if cell.Effective == "unknown" || pos.IP == "" {
+			tier := "unknown"
+			switch e.Tier {
+			case "pivot", "worst":
+				tier = "unknown-worst"
+			case "takeover", "likely":
+				tier = "unknown-" + e.Tier
+				if pos.IP == "" {
+					tier = "unknown-worst"
+				}
+			}
+			e.Tier, e.Label, e.Via = tier, "Reachability unverified", cell.MissingInput
+			if pos.IP == "" {
+				e.Via = "No routed " + strings.Replace(cell.IPFamily, "ip", "IP", 1) + " source address recorded"
+				if cell.MissingInput != "" {
+					e.Via += ". " + cell.MissingInput
+				}
+			}
+		}
 		sim.Edges = append(sim.Edges, e)
 	}
+	type sourceAddress struct{ ip, fam string }
 	for _, src := range attachments {
+		network := b.network(src.client.NetworkID, src.client.NetworkName)
+		srcNet := networkKey(network)
+		// A configured family without a routable host address yields only unverified routed paths
+		var sources []sourceAddress
+		for _, raw := range src.client.AllIPs() {
+			if ip := address(raw); ip != "" {
+				sources = append(sources, sourceAddress{ip, family(ip)})
+			}
+		}
+		for _, p := range network.Prefixes() {
+			missing := sourceAddress{fam: family(p.Addr().String())}
+			if !hasRoutableInFamily(src.client, missing.fam) && !slices.Contains(sources, missing) {
+				sources = append(sources, missing)
+			}
+		}
 		for _, dst := range attachments {
 			if src.host == dst.host {
 				continue
 			}
-			srcNet := networkKey(b.network(src.client.NetworkID, src.client.NetworkName))
 			sameNet := srcNet != "" && srcNet == networkKey(b.network(dst.client.NetworkID, dst.client.NetworkName))
-			for _, ip := range src.client.AllIPs() {
+			for _, source := range sources {
+				ip, fam := source.ip, source.fam
+				if sameNet && ip == "" || !sameNet && ip != "" && !isRoutableAddr(ip, fam) {
+					continue
+				}
 				pos := risk.PositionForClient(src.client)
 				pos.IP = ip
-				fam := family(ip)
-				if hasRoutableInFamily(dst.client, fam) {
+				if ip != "" && hasRoutableInFamily(dst.client, fam) {
 					cell := b.Oracle.AnyPort(pos, dst.client, fam)
 					// A routed allow needs a listener to pivot, but missing policy also matters on a quiet peer.
 					if sameNet || cell.Effective == "unknown" {
 						add(src, pos, dst.client.NetworkID, cell, SimEdge{To: dst.host, Tier: "l2", Label: "Same-VLAN peer"})
 					}
 				}
+				servicePolicy := b.Oracle.Service
+				if ip == "" {
+					servicePolicy = b.Oracle.ConfiguredSourceService
+				}
 				for s, services := range listeners[dst.host] {
 					if family(s.ip) != fam || !owns(dst.client, s.ip) {
 						continue
 					}
-					cell := b.Oracle.Service(pos, pin(dst.client, s.ip), s.proto, s.port, fam)
+					cell := servicePolicy(pos, pin(dst.client, s.ip), s.proto, s.port, fam)
 					for _, service := range services {
 						if !service.sameNetwork || sameNet {
 							add(src, pos, dst.client.NetworkID, cell, service.edge)
@@ -1068,6 +1157,6 @@ func (s *Simulation) ApplyRiskDispositions(lookup func(actionID string) (disposi
 	s.Edges = edges
 	s.ExcludedFalsePositiveIDs = sortedKeys(excluded)
 	for i, n := range s.Nodes {
-		s.Nodes[i].EntryExposure = cmp.Or(wan[n.ID], n.LocalExposure)
+		s.Nodes[i].setEntryExposure(wan[n.ID])
 	}
 }
