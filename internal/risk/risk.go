@@ -66,8 +66,11 @@ type Report struct {
 	// UniFiDeviceCount is the total number of UniFi infrastructure devices.
 	UniFiDeviceCount int `json:"unifi_device_count"`
 
-	// CleanUniFiDevices counts UniFi devices running up-to-date firmware.
+	// CleanUniFiDevices counts devices for which the controller explicitly reports no update.
 	CleanUniFiDevices int `json:"clean_unifi_devices"`
+
+	// UnknownFirmwareDevices counts devices for which the controller reports no update status.
+	UnknownFirmwareDevices int `json:"unknown_firmware_devices"`
 
 	// Findings holds all actionable check and posture findings sorted from
 	// highest to lowest effective severity.
@@ -537,12 +540,16 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 	extFindings, extNotes := AnalyzeExtendedNetworkChecks(snap, netCfg)
 	scored = append(scored, extFindings...)
 
-	// Emit a low-severity posture finding for UniFi infrastructure gear running
-	// outdated firmware reported as upgradable by the controller.
-	cleanUniFi := 0
+	// Emit a low-severity finding for each device the controller reports as upgradable. A device
+	// without a reported update status counts as unknown rather than current.
+	var cleanUniFi, unknownFirmware int
 	for _, dev := range snap.Devices {
 		if !dev.Upgradable {
-			cleanUniFi++
+			if dev.FirmwareStatusKnown {
+				cleanUniFi++
+			} else {
+				unknownFirmware++
+			}
 			continue
 		}
 		scored = append(scored, checks.Finding{
@@ -608,18 +615,19 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 	postureNotes = append(postureNotes, extNotes...)
 
 	return Report{
-		GeneratedAt:       time.Now().UTC(),
-		Site:              snap.Site,
-		ClientCount:       len(snap.Clients),
-		CleanClients:      cleanClients,
-		UniFiDeviceCount:  len(snap.Devices),
-		CleanUniFiDevices: cleanUniFi,
-		Findings:          scored,
-		WANSurface:        wanSurface,
-		PostureNotes:      postureNotes,
-		SwitchPorts:       switchPorts,
-		UniFiPosture:      unifiPosture,
-		Isolation:         isoMatrix,
+		GeneratedAt:            time.Now().UTC(),
+		Site:                   snap.Site,
+		ClientCount:            len(snap.Clients),
+		CleanClients:           cleanClients,
+		UniFiDeviceCount:       len(snap.Devices),
+		CleanUniFiDevices:      cleanUniFi,
+		UnknownFirmwareDevices: unknownFirmware,
+		Findings:               scored,
+		WANSurface:             wanSurface,
+		PostureNotes:           postureNotes,
+		SwitchPorts:            switchPorts,
+		UniFiPosture:           unifiPosture,
+		Isolation:              isoMatrix,
 	}
 }
 

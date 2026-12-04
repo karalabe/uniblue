@@ -460,6 +460,29 @@ func TestRunCheckTestOUIResolutionIPGuardAndHints(t *testing.T) {
 	}
 }
 
+// TestPrintReportFirmwareCoverage checks that the CLI marks infrastructure OK only when every
+// device reports current firmware, and counts updates apart from unknown status.
+func TestPrintReportFirmwareCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name, line            string
+		total, clean, unknown int
+	}{
+		{"empty", "UniFi Infrastructure: no devices reported", 0, 0, 0},
+		{"current", "[OK] UniFi Infrastructure: 1/1 device(s) up to date", 1, 1, 0},
+		{"unknown", "UniFi Infrastructure: 0/1 device(s) up to date, 0 with an update available, 1 with unknown status", 1, 0, 1},
+		{"mixed", "UniFi Infrastructure: 1/3 device(s) up to date, 1 with an update available, 1 with unknown status", 3, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := risk.Report{UniFiDeviceCount: tc.total, CleanUniFiDevices: tc.clean, UnknownFirmwareDevices: tc.unknown}
+			var out bytes.Buffer
+			printReport(&out, &unifi.Snapshot{}, report, nil, nil, nil, nil, true)
+			if !strings.Contains(out.String(), "\n  - "+tc.line+"\n") {
+				t.Errorf("missing %q in report:\n%s", tc.line, out.String())
+			}
+		})
+	}
+}
+
 // TestPrintReportCleanProbedExcludesSkippedHostFindings verifies that
 // printReport counts clean probed hosts directly from profiles so a finding on
 // a skipped/excluded host (such as a WAN port forward to an excluded NAS) does

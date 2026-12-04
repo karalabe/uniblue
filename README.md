@@ -109,6 +109,7 @@ UniBlue inspects every switch, gateway, and In-Wall AP port, including link stat
 
 UniBlue audits your controller's wireless, WAN, VPN, and site-wide security controls alongside host findings:
 
+- **Firmware status:** In `scan -json`, `report.clean_unifi_devices` counts devices the controller reports as current. Subtract both that count and `report.unknown_firmware_devices` from `report.unifi_device_count` to count devices with a reported update.
 - **Wi-Fi security, PPSK & per-AP scoping:** Audits Open, WEP, WPA1/TKIP, OWE, WPA3, and Enterprise SSIDs, resolves multi-VLAN Private Pre-Shared Keys (PPSK) without ever storing passphrases, and maps per-AP broadcast scopes (AP groups and radio VAP tables) to catch cross-SSID Layer-2 leaks on shared VLANs while keeping offline or upgrading APs stable.
 - **Port forwards, custom DNAT & dual-WAN:** Evaluates both classic port forwards and UniFi custom DNAT/1:1 NAT rules across single- and dual-WAN gateways (WAN1/WAN2), checking CGNAT and tracking IP changes per WAN interface.
 - **Site settings & VPN hygiene:** Audits per-VLAN UPnP (graded by UPnP Secure Mode), community-based SNMPv1/v2c (without storing community strings), device SSH password auth, weak L2TP VPN ciphers, IDS/IPS network coverage (and whether UniBlue's scanner IP is on the UniFi IDS/IPS allow list), Honeypot VLAN coverage, DHCP Guard trusted servers, and cross-VLAN mDNS bridging.

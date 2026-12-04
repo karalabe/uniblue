@@ -96,6 +96,9 @@ func TestFetchSnapshotUniFiOS(t *testing.T) {
 	if p := snap.Devices[0].Ports[0]; p.TrustedPortMAC != "00:00:5e:00:53:ab" || p.TrustedPortStatus != "trusted" || !p.DeviceLocked() {
 		t.Fatalf("missing UniFi device lock in session snapshot: %+v", p)
 	}
+	if !snap.Devices[0].FirmwareStatusKnown || !snap.Devices[0].Upgradable || snap.Devices[1].FirmwareStatusKnown {
+		t.Errorf("unexpected firmware status for session devices: %+v", snap.Devices)
+	}
 	if got := snap.Networks[0].DHCPGuardServers; !slices.Equal(got, []string{"192.0.2.2", "192.0.2.3"}) {
 		t.Fatalf("trusted DHCP servers = %v", got)
 	}
@@ -219,7 +222,21 @@ func TestFetchSnapshotIntegrationV1(t *testing.T) {
 		if !checkKey(w, r) {
 			return
 		}
-		_, _ = w.Write([]byte(`{"offset":0,"limit":200,"count":1,"totalCount":1,"data":[{"id":"d1","macAddress":"11:22:33:44:55:66","ipAddress":"192.168.1.1","name":"UDM-Pro","model":"UDMPro","state":"ONLINE","firmwareVersion":"4.1.13","firmwareUpdatable":true}]}`))
+		io.WriteString(w, `{"count":5,"totalCount":5,"data":[
+			{"id":"d1","macAddress":"11:22:33:44:55:66","ipAddress":"192.168.1.1","name":"UDM-Pro","model":"UDMPro","state":"ONLINE","firmwareVersion":"4.1.13","firmwareUpdatable":true},
+			{"id":"d2","macAddress":"02:00:00:00:00:02","firmwareUpdatable":false},
+			{"id":"d3","macAddress":"02:00:00:00:00:03"},
+			{"id":"d4","macAddress":"02:00:00:00:00:04","firmwareVersion":"7.1.26","firmwareUpdatable":null},
+			{"id":"d5","macAddress":"02:00:00:00:00:05","firmwareVersion":"7.1.26"}]}`)
+	})
+	mux.HandleFunc("/proxy/network/api/s/default/stat/device", func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"data":[{"mac":"11:22:33:44:55:66","version":"4.0.6","upgradable":false},
+			{"mac":"02:00:00:00:00:02","version":"7.1.25","upgradable":true},
+			{"mac":"02:00:00:00:00:03","upgradable":false},
+			{"mac":"02:00:00:00:00:04","version":"7.1.25","upgradable":true}]}`)
+	})
+	mux.HandleFunc("/proxy/network/integration/v1/sites/site-uuid-1/devices/", func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected device detail request: %s", r.URL.Path)
 	})
 	mux.HandleFunc("/proxy/network/integration/v1/sites/site-uuid-1/networks", func(w http.ResponseWriter, r *http.Request) {
 		if !checkKey(w, r) {
@@ -278,8 +295,17 @@ func TestFetchSnapshotIntegrationV1(t *testing.T) {
 	if cl := snap.Clients[2]; cl.NetworkID != "n1" || cl.VLAN != "1" {
 		t.Fatalf("legacy-only client with a network name: %+v", cl)
 	}
-	if len(snap.Devices) != 1 || !snap.Devices[0].Upgradable {
+	if len(snap.Devices) != 5 {
 		t.Fatalf("unexpected devices: %+v", snap.Devices)
+	}
+	for i, want := range []struct {
+		version           string
+		known, upgradable bool
+	}{{"4.1.13", true, true}, {"7.1.25", true, false}, {"", true, false}, {"7.1.26", true, true}, {"7.1.26", false, false}} {
+		dev := snap.Devices[i]
+		if dev.Version != want.version || dev.Upgradable != want.upgradable || dev.FirmwareStatusKnown != want.known {
+			t.Errorf("device %s firmware = (%q, known %t, upgradable %t), want %+v", dev.ID, dev.Version, dev.FirmwareStatusKnown, dev.Upgradable, want)
+		}
 	}
 }
 

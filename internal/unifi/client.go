@@ -1132,18 +1132,20 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	devices := make([]Device, 0, len(dr.items))
 	for _, rd := range dr.items {
 		mac := strings.ToLower(strings.TrimSpace(rd.MACAddress))
+		upgradable := rd.FirmwareUpdatable
 		dev := Device{
-			ID:         strings.TrimSpace(rd.ID),
-			MAC:        mac,
-			IP:         strings.TrimSpace(rd.IPAddress),
-			Name:       strings.TrimSpace(rd.Name),
-			Model:      rd.Model,
-			Type:       deviceType(rd.Type, rd.Model),
-			State:      normalizeDeviceState(rd.State),
-			Version:    rd.FirmwareVersion,
-			Upgradable: rd.FirmwareUpdatable,
+			ID:      strings.TrimSpace(rd.ID),
+			MAC:     mac,
+			IP:      strings.TrimSpace(rd.IPAddress),
+			Name:    strings.TrimSpace(rd.Name),
+			Model:   rd.Model,
+			Type:    deviceType(rd.Type, rd.Model),
+			State:   normalizeDeviceState(rd.State),
+			Version: rd.FirmwareVersion,
 		}
 		if ld, ok := legacyDevByMAC[config.CanonicalMAC(mac)]; ok {
+			dev.Version = firstNonEmpty(dev.Version, ld.Version)
+			upgradable = cmp.Or(upgradable, ld.Upgradable)
 			applySwitchCaps(&dev, ld.SwitchCaps)
 			dev.ID = firstNonEmpty(dev.ID, ld.ExternalID, ld.ID, ld.DeviceID)
 			dev.Adopted = ld.Adopted
@@ -1163,6 +1165,9 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			applyDeviceVAPs(&dev, ld)
 		} else if ldr.err != nil && isOptionalEndpointUnsupported(ldr.err) {
 			c.applyIntegrationDeviceDetail(ctx, siteBase, &dev, devMACByID)
+		}
+		if upgradable != nil {
+			dev.FirmwareStatusKnown, dev.Upgradable = true, *upgradable
 		}
 		devices = append(devices, dev)
 	}
@@ -1513,17 +1518,19 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 	devices := make([]Device, 0, len(dr.items))
 	for _, rd := range dr.items {
 		dev := Device{
-			ID:         firstNonEmpty(rd.ExternalID, rd.ID, rd.DeviceID),
-			MAC:        strings.ToLower(strings.TrimSpace(rd.MAC)),
-			IP:         strings.TrimSpace(rd.IP),
-			Name:       strings.TrimSpace(rd.Name),
-			Model:      rd.Model,
-			Type:       deviceType(rd.Type, rd.Model),
-			State:      rd.deviceState(),
-			Adopted:    rd.Adopted,
-			Version:    rd.Version,
-			Upgradable: rd.Upgradable,
-			Ports:      convertSwitchPorts(rd, netByID, portConfByID, defaultNetName),
+			ID:      firstNonEmpty(rd.ExternalID, rd.ID, rd.DeviceID),
+			MAC:     strings.ToLower(strings.TrimSpace(rd.MAC)),
+			IP:      strings.TrimSpace(rd.IP),
+			Name:    strings.TrimSpace(rd.Name),
+			Model:   rd.Model,
+			Type:    deviceType(rd.Type, rd.Model),
+			State:   rd.deviceState(),
+			Adopted: rd.Adopted,
+			Version: rd.Version,
+			Ports:   convertSwitchPorts(rd, netByID, portConfByID, defaultNetName),
+		}
+		if rd.Upgradable != nil {
+			dev.FirmwareStatusKnown, dev.Upgradable = true, *rd.Upgradable
 		}
 		applyDeviceVAPs(&dev, rd)
 		applySwitchCaps(&dev, rd.SwitchCaps)

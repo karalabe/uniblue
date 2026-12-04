@@ -620,6 +620,8 @@ type Device struct {
 
 	// Upgradable reports whether the controller knows of a newer firmware release.
 	Upgradable bool `json:"upgradable"`
+	// FirmwareStatusKnown reports whether the controller supplied its update status.
+	FirmwareStatusKnown bool `json:"firmware_status_known,omitempty"`
 
 	// SupportsGlobalACLs reports hardware support for the built-in switch ACLs.
 	// A nil value means the controller omitted switch capabilities.
@@ -2129,14 +2131,15 @@ type rawDevice struct {
 	// ExternalID is the integration inventory identifier.
 	ExternalID string `json:"external_id"`
 	// DeviceID is an alternate controller device reference.
-	DeviceID   string `json:"device_id"`
-	MAC        string `json:"mac"`
-	IP         string `json:"ip"`
-	Name       string `json:"name"`
-	Model      string `json:"model"`
-	Type       string `json:"type"`
-	Version    string `json:"version"`
-	Upgradable bool   `json:"upgradable"`
+	DeviceID string `json:"device_id"`
+	MAC      string `json:"mac"`
+	IP       string `json:"ip"`
+	Name     string `json:"name"`
+	Model    string `json:"model"`
+	Type     string `json:"type"`
+	Version  string `json:"version"`
+	// Upgradable distinguishes an explicit false from an unreported update status.
+	Upgradable *bool `json:"upgradable"`
 	Uplink     *struct {
 		// Type identifies the reported uplink medium.
 		Type             string `json:"type"`
@@ -2470,14 +2473,15 @@ type integrationDevice struct {
 	// Type identifies the adopted role when the controller includes it in the device list.
 	Type string `json:"type"`
 
-	ID                string `json:"id"`
-	MACAddress        string `json:"macAddress"`
-	IPAddress         string `json:"ipAddress"`
-	Name              string `json:"name"`
-	Model             string `json:"model"`
-	State             string `json:"state"`
-	FirmwareVersion   string `json:"firmwareVersion"`
-	FirmwareUpdatable bool   `json:"firmwareUpdatable"`
+	ID              string `json:"id"`
+	MACAddress      string `json:"macAddress"`
+	IPAddress       string `json:"ipAddress"`
+	Name            string `json:"name"`
+	Model           string `json:"model"`
+	State           string `json:"state"`
+	FirmwareVersion string `json:"firmwareVersion"`
+	// FirmwareUpdatable is nil when the controller omits the update status.
+	FirmwareUpdatable *bool `json:"firmwareUpdatable"`
 }
 
 // wifiNetworkRef identifies either a specific VLAN or the site's native network.

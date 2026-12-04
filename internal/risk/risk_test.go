@@ -22,6 +22,27 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
+// TestFirmwareCoverage checks that a device without a reported update status counts as unknown
+// rather than current, and that only an upgradable device gets a finding.
+func TestFirmwareCoverage(t *testing.T) {
+	snap := &unifi.Snapshot{Devices: []unifi.Device{
+		{Name: "Current", FirmwareStatusKnown: true},
+		{Name: "Update", FirmwareStatusKnown: true, Upgradable: true},
+		{Name: "Unknown", Version: "7.1.26"},
+		{Name: "Offline", State: "offline"},
+	}}
+	report := Evaluate(snap, nil, config.NetworkConfig{})
+	var updates []string
+	for _, f := range report.Findings {
+		if f.CheckID == "UB-UNIFI-FIRMWARE" {
+			updates = append(updates, f.Client.Name)
+		}
+	}
+	if report.UniFiDeviceCount != 4 || report.CleanUniFiDevices != 1 || report.UnknownFirmwareDevices != 2 || !slices.Equal(updates, []string{"Update"}) {
+		t.Errorf("firmware: %d/%d clean, %d unknown, update findings for %v", report.CleanUniFiDevices, report.UniFiDeviceCount, report.UnknownFirmwareDevices, updates)
+	}
+}
+
 // TestEvaluateBlastRadiusScoring checks that only a matching WAN forward raises the
 // severity of a service finding.
 func TestEvaluateBlastRadiusScoring(t *testing.T) {

@@ -1817,7 +1817,15 @@ func printReport(w io.Writer, snap *unifi.Snapshot, report risk.Report, blastRep
 	for _, f := range firmwareFindings {
 		fmt.Fprintf(w, "  - [LOW] %s: %s\n", f.Title, f.Evidence)
 	}
-	fmt.Fprintf(w, "  - [OK] UniFi Infrastructure: %d/%d device(s) up to date\n", report.CleanUniFiDevices, report.UniFiDeviceCount)
+	clean, total, unknown := report.CleanUniFiDevices, report.UniFiDeviceCount, report.UnknownFirmwareDevices
+	switch {
+	case total == 0:
+		fmt.Fprintln(w, "  - UniFi Infrastructure: no devices reported")
+	case clean == total:
+		fmt.Fprintf(w, "  - [OK] UniFi Infrastructure: %d/%d device(s) up to date\n", clean, total)
+	default:
+		fmt.Fprintf(w, "  - UniFi Infrastructure: %d/%d device(s) up to date, %d with an update available, %d with unknown status\n", clean, total, total-clean-unknown, unknown)
+	}
 	probedCount := len(profiles)
 	skippedCount := report.ClientCount - probedCount
 	if skippedCount < 0 {
