@@ -222,6 +222,18 @@ func TestBenignForwardCoverage(t *testing.T) {
 	}
 }
 
+// TestUntranslatedForwardFinding reports the effective backend port in both descriptions.
+func TestUntranslatedForwardFinding(t *testing.T) {
+	pf := unifi.PortForward{Enabled: true, Proto: "tcp", DstPort: "3389", FwdIP: "192.0.2.7"}
+	r := Evaluate(&unifi.Snapshot{PortForwards: []unifi.PortForward{pf}}, nil, config.NetworkConfig{})
+	for _, f := range r.Findings {
+		if f.CheckID == "UB-UNIFI-PORTFWD" && strings.Contains(f.Title, "192.0.2.7:3389") && strings.Contains(f.Evidence, "192.0.2.7:3389") {
+			return
+		}
+	}
+	t.Fatalf("no finding names the backend socket: %+v", r.Findings)
+}
+
 // TestStructuralZoneIsolationAndFlatTopology verifies zone-based isolation
 // resolution without relying on VLAN names, plus flat-topology posture reporting.
 func TestStructuralZoneIsolationAndFlatTopology(t *testing.T) {

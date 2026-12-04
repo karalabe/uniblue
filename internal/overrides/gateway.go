@@ -185,28 +185,15 @@ func gatewayIPRanges(selectors []string, negate bool, all [2]netip.Addr) ([][2]n
 	if len(selectors) == 0 {
 		return [][2]netip.Addr{all}, true
 	}
-	var ranges [][2]netip.Addr
-	for _, s := range selectors {
-		r, ok := risk.IPSelectorBounds(s)
-		if !ok {
-			return nil, false
-		}
-		if r[0].Is4() == all[0].Is4() {
-			ranges = append(ranges, r)
-		}
+	merged, ok := unifi.IPSelectorRanges(selectors)
+	if !ok {
+		return nil, false
 	}
-	slices.SortFunc(ranges, func(a, b [2]netip.Addr) int { return a[0].Compare(b[0]) })
-	merged := ranges[:0]
-	for _, r := range ranges {
-		if n := len(merged); n > 0 && (!merged[n-1][1].Less(r[0]) || merged[n-1][1].Next() == r[0]) {
-			if merged[n-1][1].Less(r[1]) {
-				merged[n-1][1] = r[1]
-			}
-		} else {
-			merged = append(merged, r)
-		}
-	}
+	merged = slices.DeleteFunc(merged, func(r [2]netip.Addr) bool { return r[0].Is4() != all[0].Is4() })
 	if !negate {
+		if len(merged) == 0 {
+			return nil, true
+		}
 		return merged, true
 	}
 	var allowed [][2]netip.Addr

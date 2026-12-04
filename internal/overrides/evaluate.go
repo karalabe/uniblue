@@ -218,8 +218,8 @@ func coversTarget(base, cur string) bool {
 	bh, bs := splitTarget(base)
 	ch, cs := splitTarget(cur)
 	if bh != ch {
-		a, aOK := risk.IPSelectorBounds(bh)
-		b, bOK := risk.IPSelectorBounds(ch)
+		a, aOK := unifi.IPSelectorBounds(bh)
+		b, bOK := unifi.IPSelectorBounds(ch)
 		if !aOK || !bOK || !containsIPRange(a, b) {
 			return false
 		}

@@ -2322,6 +2322,13 @@ func convertPortForwards(raw []rawPortForward, groups groupIndex) []PortForward 
 			default:
 				unknown = true
 			}
+		} else if src != "" && !strings.EqualFold(src, "any") {
+			for part := range strings.SplitSeq(src, ",") {
+				if !validIPSelector(strings.TrimPrefix(strings.TrimSpace(part), "!")) {
+					unknown = true
+					break
+				}
+			}
 		}
 		if unknown {
 			src = "unresolved"

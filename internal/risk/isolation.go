@@ -2289,26 +2289,6 @@ type ipInterval struct {
 	hi netip.Addr
 }
 
-// IPSelectorBounds returns the inclusive bounds of a controller address, prefix, or range. An
-// IPv4-mapped prefix reports IPv4 bounds, and one shorter than /96 is rejected.
-func IPSelectorBounds(selector string) ([2]netip.Addr, bool) {
-	if prefix, err := netip.ParsePrefix(strings.TrimSpace(selector)); err == nil {
-		if prefix.Addr().Is4In6() {
-			if prefix.Bits() < 96 {
-				return [2]netip.Addr{}, false
-			}
-			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
-		}
-		return [2]netip.Addr{prefix.Masked().Addr(), lastAddrOfPrefix(prefix)}, true
-	}
-	for _, family := range []string{"ipv4", "ipv6"} {
-		if iv, ok := parseSelectorInterval(selector, family); ok {
-			return [2]netip.Addr{iv.lo, iv.hi}, true
-		}
-	}
-	return [2]netip.Addr{}, false
-}
-
 // parseSelectorInterval parses a single IP, CIDR prefix, or "start-end" IP
 // range of family fam ("ipv4" or "ipv6") into a closed netip.Addr interval.
 func parseSelectorInterval(sel, fam string) (ipInterval, bool) {

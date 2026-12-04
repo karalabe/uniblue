@@ -361,7 +361,7 @@ func (s *Snapshot) PortHintsByIP() map[string][]int {
 		if pf.Proto != "" && strings.EqualFold(pf.Proto, "udp") {
 			continue
 		}
-		for _, p := range expandPortSpec(pf.FwdPort, maxHintRange) {
+		for _, p := range pf.ExpandFwdPorts(maxHintRange) {
 			add(pf.FwdIP, p)
 		}
 	}
@@ -1919,7 +1919,15 @@ func (p PortForward) ExposesPort(port int) bool {
 	if !p.Enabled || p.TargetUnknown || port <= 0 || port > 65535 {
 		return false
 	}
-	return p.AllPorts || portMatchesSpec(p.FwdPort, port)
+	return p.AllPorts || portMatchesSpec(p.backendPorts(), port)
+}
+
+// backendPorts returns the translated port selector, or the WAN selector if ports are unchanged.
+func (p PortForward) backendPorts() string {
+	if backend := strings.TrimSpace(p.FwdPort); backend != "" {
+		return backend
+	}
+	return strings.TrimSpace(p.DstPort)
 }
 
 // SingleBackendPort returns the translated listener when both sides specify a single port.
@@ -1927,11 +1935,7 @@ func (p PortForward) SingleBackendPort() (int, bool) {
 	if p.AllPorts || p.TargetUnknown {
 		return 0, false
 	}
-	backend := strings.TrimSpace(p.FwdPort)
-	if backend == "" {
-		backend = strings.TrimSpace(p.DstPort)
-	}
-	port, err := strconv.Atoi(backend)
+	port, err := strconv.Atoi(p.backendPorts())
 	if err != nil || port < 1 || port > 65535 {
 		return 0, false
 	}
@@ -1951,11 +1955,7 @@ func (p PortForward) OnlyBackendPort(ports ...int) bool {
 	if p.AllPorts || p.TargetUnknown {
 		return false
 	}
-	spec := strings.TrimSpace(p.FwdPort)
-	if spec == "" {
-		spec = p.DstPort
-	}
-	return onlyListedPorts(spec, ports)
+	return onlyListedPorts(p.backendPorts(), ports)
 }
 
 // OnlyPorts reports whether the WAN and backend port lists both stay within ports.
@@ -2018,29 +2018,82 @@ func (p PortForward) ExposesEndpoint(port int, transport string) bool {
 	return p.MatchesTransport(transport)
 }
 
-// IsSourceRestricted reports whether this port forward narrows allowed WAN
-// sources away from the open internet ("any", "0.0.0.0/0", "::/0").
+// IPSelectorBounds returns the inclusive bounds of a controller address, prefix, or range. An
+// IPv4-mapped prefix reports IPv4 bounds, and one shorter than /96 is rejected.
+func IPSelectorBounds(selector string) ([2]netip.Addr, bool) {
+	s := strings.TrimSpace(selector)
+	if p, err := netip.ParsePrefix(s); err == nil {
+		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				return [2]netip.Addr{}, false
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		lo := p.Masked().Addr()
+		upper := lo.AsSlice()
+		for bit := p.Bits(); bit < lo.BitLen(); bit++ {
+			upper[bit/8] |= 1 << (7 - bit%8)
+		}
+		hi, _ := netip.AddrFromSlice(upper)
+		return [2]netip.Addr{lo, hi}, true
+	}
+	first, last, ranged := strings.Cut(s, "-")
+	lo, err := netip.ParseAddr(strings.TrimSpace(first))
+	if err != nil {
+		return [2]netip.Addr{}, false
+	}
+	lo = lo.Unmap()
+	if !ranged {
+		return [2]netip.Addr{lo, lo}, true
+	}
+	hi, err := netip.ParseAddr(strings.TrimSpace(last))
+	hi = hi.Unmap()
+	return [2]netip.Addr{lo, hi}, err == nil && hi.BitLen() == lo.BitLen() && !hi.Less(lo)
+}
+
+// IPSelectorRanges returns the disjoint address ranges covered by a union of selectors.
+func IPSelectorRanges(selectors []string) ([][2]netip.Addr, bool) {
+	var ranges [][2]netip.Addr
+	for _, selector := range selectors {
+		r, ok := IPSelectorBounds(selector)
+		if !ok {
+			return nil, false
+		}
+		ranges = append(ranges, r)
+	}
+	slices.SortFunc(ranges, func(a, b [2]netip.Addr) int { return a[0].Compare(b[0]) })
+	merged := ranges[:0]
+	for _, r := range ranges {
+		if n := len(merged); n > 0 && (!merged[n-1][1].Less(r[0]) || merged[n-1][1].Next() == r[0]) {
+			if merged[n-1][1].Less(r[1]) {
+				merged[n-1][1] = r[1]
+			}
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged, true
+}
+
+// IsSourceRestricted reports a positive WAN allowlist with a gap in each address family.
 func (p PortForward) IsSourceRestricted() bool {
 	if p.SourceUnknown {
 		return false
 	}
-	s := strings.ToLower(strings.TrimSpace(p.Src))
-	for _, part := range strings.Split(s, ",") {
-		switch strings.TrimSpace(part) {
-		case "", "any", "0.0.0.0/0", "::/0":
-			return false
-		}
-	}
-	return true
+	ranges, ok := IPSelectorRanges(strings.Split(p.Src, ","))
+	return ok && !slices.ContainsFunc(ranges, func(r [2]netip.Addr) bool { return r[0].IsUnspecified() && !r[1].Next().IsValid() })
 }
 
-// ExpandFwdPorts expands the rule's translated internal destination port spec
-// into concrete port numbers (skipping ranges wider than maxRange).
+// ExpandFwdPorts expands translated or unchanged backend ports, skipping ranges wider
+// than maxRange. An unresolved destination has no known backend ports.
 func (p PortForward) ExpandFwdPorts(maxRange int) []int {
+	if p.TargetUnknown {
+		return nil
+	}
 	if maxRange <= 0 {
 		maxRange = 64
 	}
-	return expandPortSpec(p.FwdPort, maxRange)
+	return expandPortSpec(p.backendPorts(), maxRange)
 }
 
 // ExpandDstPorts expands the rule's external WAN port spec into concrete port

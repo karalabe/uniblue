@@ -3940,6 +3940,50 @@ func TestStationAndVPNInventory(t *testing.T) {
 	}
 }
 
+// TestClassicForwardScope checks source coverage and untranslated service ports.
+func TestClassicForwardScope(t *testing.T) {
+	for _, tc := range []struct {
+		src                 string
+		restricted, unknown bool
+	}{
+		{"any", false, false}, {"", false, false}, {"192.0.2.1/0", false, false},
+		{"2001:db8::3/0", false, false}, {"0.0.0.0-255.255.255.255", false, false},
+		{"192.0.2.1-192.0.2.9", true, false}, {"!203.0.113.8", false, false},
+		{"128.0.0.0/1,0.0.0.0/1", false, false}, {"8000::/1,::/1", false, false},
+		{"0.0.0.0-127.255.255.254,128.0.0.0/1", true, false},
+		{"192.0.2.3,198.51.100.0/24", true, false}, {"not-an-ip", false, true},
+		{"::ffff:192.0.2.1-2001:db8::1", false, true},
+	} {
+		p := convertPortForwards([]rawPortForward{{Enabled: true, Src: tc.src, Proto: "tcp", DstPort: "443"}}, groupIndex{})[0]
+		if p.IsSourceRestricted() != tc.restricted || p.SourceUnknown != tc.unknown {
+			t.Errorf("source %q: restricted %t, unknown %t", tc.src, p.IsSourceRestricted(), p.SourceUnknown)
+		}
+	}
+	for _, limiter := range []*bool{nil, new(true)} {
+		for _, tc := range []struct {
+			src     string
+			unknown bool
+		}{{"192.0.2.1 - 192.0.2.9", false}, {"::ffff:192.0.2.1/80", true}} {
+			p := convertPortForwards([]rawPortForward{{Src: tc.src, SrcLimitingEnabled: limiter}}, groupIndex{})[0]
+			if p.SourceUnknown != tc.unknown {
+				t.Errorf("modern=%t source=%s unknown=%t", limiter != nil, tc.src, p.SourceUnknown)
+			}
+		}
+	}
+	p := PortForward{Enabled: true, Proto: "tcp", DstPort: "443", FwdIP: "192.0.2.7"}
+	s := &Snapshot{PortForwards: []PortForward{p}}
+	if ports := s.PortHintsByIP()[p.FwdIP]; !slices.Equal(ports, []int{443}) {
+		t.Errorf("untranslated HTTPS hints: %v", ports)
+	}
+	if n, ok := p.SingleBackendPort(); !ok || n != 443 || !p.ExposesEndpoint(443, "tcp") || !slices.Equal(p.ExpandFwdPorts(1), []int{443}) {
+		t.Error("untranslated HTTPS forward does not match its backend")
+	}
+	p.TargetUnknown = true
+	if p.ExposesEndpoint(443, "tcp") || len(p.ExpandFwdPorts(1)) != 0 {
+		t.Error("unresolved forward identifies a listener")
+	}
+}
+
 // TestThirdPartyGatewayManagement recognizes legacy and Integration network assignments.
 func TestThirdPartyGatewayManagement(t *testing.T) {
 	for _, raw := range []string{"VLAN-ONLY", "Third-Party", "Third_Party", "THIRD_PARTY_GATEWAY", "Unmanaged"} {

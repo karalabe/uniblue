@@ -466,16 +466,8 @@ func indexGroups(groups []firewallGroup) groupIndex {
 
 // validIPSelector accepts exact addresses, CIDRs, or inclusive same-family ranges.
 func validIPSelector(v string) bool {
-	if _, err := netip.ParseAddr(v); err == nil {
-		return true
-	}
-	if _, err := netip.ParsePrefix(v); err == nil {
-		return true
-	}
-	start, stop, ok := strings.Cut(v, "-")
-	a, e1 := netip.ParseAddr(start)
-	b, e2 := netip.ParseAddr(stop)
-	return ok && e1 == nil && e2 == nil && a.BitLen() == b.BitLen() && a.Compare(b) <= 0
+	_, ok := IPSelectorBounds(v)
+	return ok
 }
 
 // validACLIPSelector checks both the selector bounds and the parent ACL's address family.

@@ -47,7 +47,7 @@ func FindingExpired(confirmed, now time.Time) bool {
 const transientPatchActionGrace = 2 * time.Hour
 
 // CurrentScoringVersion identifies the baseline for finding scores and ranked action identities.
-const CurrentScoringVersion = 5
+const CurrentScoringVersion = 6
 
 // Report holds the complete risk-scored output of a single UniBlue scan.
 type Report struct {
@@ -562,6 +562,7 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 		if expanded := pf.ExpandFwdPorts(1); len(expanded) > 0 {
 			fwdPort = expanded[0]
 		}
+		pf.FwdPort = firstNonEmptyStr(pf.FwdPort, pf.DstPort)
 		evidence := fmt.Sprintf("%s rule %q forwards %s WAN:%s to %s:%s (src=%s)", pf.Label(), pf.Name, pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort, fallbackAny(pf.Src))
 		if pf.SrcPort != "" {
 			evidence += " with remote source port " + pf.SrcPort
@@ -1778,7 +1779,7 @@ func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]s
 // SinglePolicyHost returns the one address selected by a positive IP target, if any.
 func SinglePolicyHost(ep unifi.PolicyEndpoint) string {
 	if !ep.AnyTarget && !ep.NegateTarget && len(ep.IPs) == 1 {
-		if r, ok := IPSelectorBounds(ep.IPs[0]); ok && r[0] == r[1] {
+		if r, ok := unifi.IPSelectorBounds(ep.IPs[0]); ok && r[0] == r[1] {
 			return r[0].String()
 		}
 	}
@@ -1791,11 +1792,8 @@ func (s wanService) targetsIP(ip string, owners map[string]string) bool {
 	return s.host == ip || s.host == owners[ip]
 }
 
-// matchesForward reports whether an enabled port forward exposes s's transport
-// and port on s's backend host, falling back to DstPort when FwdPort is omitted
-// for untranslated forwards.
+// matchesForward reports whether a forward publishes the service's socket and backend host.
 func (s wanService) matchesForward(pf unifi.PortForward, owners map[string]string) bool {
-	pf.FwdPort = firstNonEmptyStr(pf.FwdPort, pf.DstPort)
 	return pf.ExposesEndpoint(s.port, s.proto) && s.targetsIP(pf.FwdIP, owners)
 }
 

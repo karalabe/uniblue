@@ -531,7 +531,6 @@ func (o *Oracle) Internet(dst unifi.Client, proto string, port int, fam string) 
 			}
 			continue
 		}
-		f.FwdPort = firstNonEmptyStr(f.FwdPort, f.DstPort)
 		if !slices.Contains(routableIPs, canonicalIsolationIP(f.FwdIP)) || !matchesIPFamily(f.IPVersion, fam) || !f.ExposesEndpoint(port, proto) {
 			continue
 		}
