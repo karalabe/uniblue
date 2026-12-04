@@ -3508,6 +3508,32 @@ func TestRedundantGatewayWANSlots(t *testing.T) {
 	}
 }
 
+// TestPendingGatewayWANSlots keeps the uplinks of pending and unadopted gateways out
+// of the site WAN address and slot table.
+func TestPendingGatewayWANSlots(t *testing.T) {
+	main := rawDevice{Type: "udm", WAN1: &rawWANPort{Up: true, IP: "198.51.100.2"}}
+	spare := rawDevice{Type: "uxg", MAC: "02:00:00:00:00:02", WAN1: &rawWANPort{Up: true, IP: "100.64.0.5"}, WAN2: &rawWANPort{Up: true, IP: "100.64.0.6"}}
+	for _, tc := range []struct {
+		state   *int
+		adopted *bool
+		devices []Device
+	}{
+		{new(2), nil, nil}, {nil, new(false), nil},
+		{nil, nil, []Device{{MAC: spare.MAC, State: "pending"}}},
+	} {
+		spare.State, spare.Adopted = tc.state, tc.adopted
+		rows := []rawDevice{main, spare}
+		for range 2 {
+			s := &Snapshot{Devices: tc.devices}
+			s.applyWANInterfaces(rows, nil, nil)
+			if s.Health == nil || len(s.Health.WANInterfaces) != 1 || s.Health.WANIP != "198.51.100.2" {
+				t.Errorf("unexpected site uplinks: %+v", s.Health)
+			}
+			slices.Reverse(rows)
+		}
+	}
+}
+
 // TestOptionalPolicyFeedAvailability distinguishes unsupported endpoints from unreadable tables.
 func TestOptionalPolicyFeedAvailability(t *testing.T) {
 	for _, tc := range []struct {
@@ -3566,6 +3592,19 @@ func TestSiteSecuritySettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		return parseSecuritySettings(rows)
+	}
+	for _, tc := range []struct {
+		row            string
+		enabled, known bool
+	}{
+		{`{"key":"usg","upnp_secure_mode":true}`, false, false},
+		{`{"key":"usg","upnp_enabled":false}`, false, true},
+		{`{"key":"usg","upnp_enabled":true}`, true, true},
+	} {
+		s := decode("[" + tc.row + "]")
+		if s.UPnPEnabledKnown != tc.known || s.UPnPEnabled != tc.enabled {
+			t.Fatalf("%s: enabled=%t known=%t", tc.row, s.UPnPEnabled, s.UPnPEnabledKnown)
+		}
 	}
 	s := decode(`[{"key":"snmp","enabled":true,"enabledV3":true,"community":" PrIvAtE "},
 		{"key":"connectivity","enabled":true},{"key":"element_adopt","enabled":true},

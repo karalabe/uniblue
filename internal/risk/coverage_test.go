@@ -43,6 +43,32 @@ func protocolRule(action, proto string, negated bool, index int) unifi.FirewallP
 	}
 }
 
+// TestGatewayDeviceDestination applies Gateway zone rules only to an adopted router,
+// and LAN rules to a pending or unadopted spare.
+func TestGatewayDeviceDestination(t *testing.T) {
+	s, cfg := coverageSite()
+	s.Networks[1].IPv6Subnet = "fd00::1/64"
+	allow, block := protocolRule("ALLOW", "tcp", false, 1), protocolRule("BLOCK", "tcp", false, 2)
+	block.Destination.ZoneName = "Gateway"
+	s.FirewallPolicies = []unifi.FirewallPolicy{allow, block}
+	o := risk.NewOracle(s, cfg)
+	for _, d := range []unifi.Device{
+		{Type: "uxg", State: "pending", IP: "192.0.2.77"},
+		{Type: "udm", Adopted: new(false), IP: "192.0.2.78"},
+		{Type: "udm", IP: "192.0.2.1"},
+	} {
+		host := o.DeviceClient(d)
+		cell := o.Service(risk.Position{NetworkID: "g", IP: "198.51.100.2"}, host, "tcp", 22, "ipv4")
+		if d.IP == "192.0.2.1" {
+			if cell.DestZone != "Gateway" || cell.Verdict != risk.IsolationBlockedOK || cell.DecisiveRuleName != block.Name {
+				t.Errorf("adopted gateway: %+v", cell)
+			}
+		} else if cell.DestZone != "Internal" || cell.Verdict != risk.IsolationViolation || cell.DecisiveRuleName != allow.Name || len(host.IPv6) != 0 {
+			t.Errorf("spare %s: zone %s, %s via %q, IPv6 %v", d.IP, cell.DestZone, cell.Verdict, cell.DecisiveRuleName, host.IPv6)
+		}
+	}
+}
+
 func coverageCell(t *testing.T, snap *unifi.Snapshot, cfg config.NetworkConfig, fn string) risk.IsolationCell {
 	t.Helper()
 	m, _, _ := risk.EvaluateIsolation(snap, nil, cfg)

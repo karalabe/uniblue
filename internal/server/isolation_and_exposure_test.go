@@ -319,11 +319,16 @@ func TestBMCRedfishGuestIPv4DeniedIPv6Allowed(t *testing.T) {
 		t.Fatalf("expected IPv4 blocked-ok (%v) and IPv6 violation (%v), cells=%+v", v4Blocked, v6Violation, report.Isolation.Cells)
 	}
 
-	// 2b. Verify an IPv6 rule scoped to a different IPv6 address does not match this BMC.
+	// A permit for another address on the management LAN is transit, not BMC access
 	snap.FirewallPolicies[1].Destination.IPs = []string{"2001:db8:90::99"}
 	repOther, pmOther := runFullPipelineForTest(t, snap, profiles, netCfg, []*checks.Check{redfishCheck})
-	if repOther.Isolation.ViolationCount != 0 || len(pmOther.Queue) != 0 {
-		t.Fatalf("IPv6 rule for unrelated address must not trigger BMC violation, got iso=%+v queue=%+v", repOther.Isolation, pmOther.Queue)
+	if repOther.Isolation.ViolationCount != 1 || len(pmOther.Queue) != 1 || pmOther.Queue[0].ReasonRef != "UB-UNIFI-ISO-TRUSTED-TRANSIT" {
+		t.Fatalf("expected only the management transit violation, got %d violations and queue %+v", repOther.Isolation.ViolationCount, pmOther.Queue)
+	}
+	for _, cell := range repOther.Isolation.Cells {
+		if cell.Verdict == risk.IsolationViolation && (cell.DestFunction != "trusted-lan-transit" || cell.DestIP != "2001:db8:90::99") {
+			t.Fatalf("unexpected permit outside the management transit socket: %+v", cell)
+		}
 	}
 
 	// 3. Counterexample: disabling the IPv6 leak leaves the isolated Redfish BMC as clean inventory with an empty queue.

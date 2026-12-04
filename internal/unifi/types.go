@@ -1349,6 +1349,9 @@ type SiteSecuritySettings struct {
 	// UPnPEnabled reports whether gateway UPnP automatic port forwarding is enabled.
 	UPnPEnabled bool `json:"upnp_enabled"`
 
+	// UPnPEnabledKnown distinguishes an explicit gateway UPnP setting from missing telemetry.
+	UPnPEnabledKnown bool `json:"upnp_enabled_known,omitempty"`
+
 	// UPnPNATPMPEnabled reports whether NAT-PMP support is enabled alongside UPnP.
 	UPnPNATPMPEnabled bool `json:"upnp_nat_pmp_enabled"`
 
@@ -1375,6 +1378,12 @@ type SiteSecuritySettings struct {
 
 	// TeleportEnabled reports whether UniFi Teleport remote-access VPN is enabled.
 	TeleportEnabled bool `json:"teleport_enabled"`
+}
+
+// ReportsUPnP reports whether the settings state the gateway UPnP mode. Snapshots
+// that predate UPnPEnabledKnown count only when UPnP is enabled.
+func (s *SiteSecuritySettings) ReportsUPnP() bool {
+	return s != nil && (s.UPnPEnabledKnown || s.UPnPEnabled)
 }
 
 // GuestAccessExpired reports whether guest access policies have outlived their settings grace window.

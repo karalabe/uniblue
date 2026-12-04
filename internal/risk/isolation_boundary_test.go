@@ -807,7 +807,7 @@ func TestSubnetlessNetworkExcludedRealClientsNoSyntheticViolation(t *testing.T) 
 
 // TestTransitBoundaryProbePerformanceManyDenyPorts verifies that evaluating
 // 25 multi-port BLOCK policies (16 ports each) plus 25 source-scoped any-port
-// ALLOW policies across 3x3 dual-stack networks completes well under 100ms
+// ALLOW policies across six dual-stack networks completes within 100ms
 // without sacrificing violation accuracy.
 func TestTransitBoundaryProbePerformanceManyDenyPorts(t *testing.T) {
 	networks := []unifi.Network{
@@ -879,7 +879,7 @@ func TestTransitBoundaryProbePerformanceManyDenyPorts(t *testing.T) {
 	mat, _, _ := EvaluateIsolation(snap, nil, netCfg)
 	elapsed := time.Since(start)
 	if elapsed >= 100*time.Millisecond {
-		t.Fatalf("EvaluateIsolation took %v on 25x16 BLOCK + 25 ALLOW across 3x3 dual-stack networks, want < 100ms", elapsed)
+		t.Fatalf("EvaluateIsolation took %v on 25x16 BLOCK + 25 ALLOW across six dual-stack networks, want < 100ms", elapsed)
 	}
 	transitCount := 0
 	for _, c := range mat.Cells {
@@ -890,8 +890,8 @@ func TestTransitBoundaryProbePerformanceManyDenyPorts(t *testing.T) {
 			}
 		}
 	}
-	if transitCount != 18 {
-		t.Fatalf("expected 18 transit cells (3x3 dual-stack), got %d", transitCount)
+	if transitCount != 30 {
+		t.Fatalf("expected 30 transit cells (3 sources to 5 other networks, dual-stack), got %d", transitCount)
 	}
 }
 
@@ -1644,15 +1644,16 @@ func TestOracleInternet(t *testing.T) {
 			{ID: "hot", Name: "Guest", ZoneName: "Hotspot", Subnet: "198.51.100.0/24", RouterDeviceMAC: "02:00:00:00:00:aa", InternetAccessEnabled: &inetOn},
 			{ID: "wan1", Name: "Primary", ZoneName: "External", Purpose: "wan", Subnet: "8.8.8.0/24"},
 		},
-		Devices:          s.Devices,
-		FirewallPolicies: []unifi.FirewallPolicy{blockDNS, allowExt},
-		Visibility:       &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
+		Devices:           s.Devices,
+		FirewallPolicies:  []unifi.FirewallPolicy{blockDNS, allowExt},
+		Visibility:        &unifi.SiteVisibility{SwitchACLsAvailable: true, GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true},
+		SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
 	}
 	eo := NewOracle(extSnap, config.NetworkConfig{})
 	if got := eo.AnyPort(Position{NetworkID: "lan", IP: dst.IP}, unifi.Client{IP: "8.8.8.8", NetworkID: "wan1"}, "ipv4"); got.Effective != "deny" {
 		t.Fatalf("InternetAccessEnabled=false must deny External egress, got %+v", got)
 	}
-	if got := eo.Service(Position{NetworkID: "hot", IP: "198.51.100.10"}, unifi.Client{IP: "8.8.8.8", NetworkID: "wan1"}, "tcp", 443, "ipv4"); got.Effective != "allow" || !slices.Equal(got.EnforcerMACs, []string{"02:00:00:00:00:bb"}) {
+	if got := eo.Service(Position{NetworkID: "hot", IP: "198.51.100.10"}, unifi.Client{IP: "8.8.8.8", NetworkID: "wan1"}, "tcp", 443, "ipv4"); got.Effective != "allow" || !slices.Equal(got.EnforcerMACs, []string{"02:00:00:00:00:aa", "02:00:00:00:00:bb"}) {
 		t.Fatalf("switch-routed Hotspot External egress must use gateway and InternetAccessEnabled=true, got %+v", got)
 	}
 	// External ingress into a switch-routed VLAN enforces gateway rules across Service and AnyPort,
@@ -1873,6 +1874,38 @@ func TestMixedRoutingPacketPartitions(t *testing.T) {
 	check("deny")
 	s.SwitchACLCoverage.Status = "partial"
 	check("unknown")
+	s.SwitchACLs[0].Destination.Ports = []int{8443}
+	check("unknown")
+
+	s.SwitchACLCoverage.Status = "complete"
+	s.SwitchACLs[0].RuleType = "IPV4"
+	s.SwitchACLs[1].ID, s.SwitchACLs[1].RuleType, s.SwitchACLs[1].Protocol = "sw-block", "IPV4", "tcp"
+	s.Devices[0].SupportsGlobalACLs = new(true)
+	s.Devices[0].Ports = []unifi.SwitchPort{{PortIdx: 1}, {PortIdx: 2}}
+	s.SecuritySettings = &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{"s"}}
+	peer := unifi.Client{NetworkID: "s", IP: "198.51.100.78", IsWired: true, SwitchMAC: s.Devices[0].MAC, SwitchPort: 2}
+	from := Position{NetworkID: "s", IP: "198.51.100.77", IsWired: true, SwitchMAC: peer.SwitchMAC, SwitchPort: 1}
+	for _, gap := range []string{"", "switch isolation settings are no longer current"} {
+		s.SecuritySettings.SwitchIsolationUnavailable = gap
+		unifi.SyncGlobalSwitchACLs(s)
+		o := NewOracle(s, config.NetworkConfig{})
+		for _, c := range []IsolationCell{o.Service(from, peer, "tcp", 8443, "ipv4"), o.Service(from, peer, "tcp", 443, "ipv4"), o.Service(from, peer, "udp", 53, "ipv4")} {
+			if gap == "" && (c.Effective != "deny" || c.DecisiveRuleID != "global-switch:device-isolation:s") ||
+				gap != "" && (c.Effective != "unknown" || !strings.Contains(c.MissingInput, gap)) {
+				t.Errorf("global gap %q: peer packet = %+v", gap, c)
+			}
+		}
+		check("allow")
+	}
+
+	// A TCP and UDP permit leaves other protocols to the unverified built-in rules
+	s.Networks[1].RouterDeviceMAC = peer.SwitchMAC
+	s.SwitchACLs[1].Action, s.SwitchACLs[1].Protocol = "ALLOW", "tcp_udp"
+	o := NewOracle(s, config.NetworkConfig{})
+	c := o.evaluateBoundary(nil, config.IsolationIntent{}, s.Networks[0], s.Networks[1], "Hotspot", "Internal", "ipv4", "allow", nil)
+	if c.Verdict != IsolationUnknown || !strings.Contains(c.MissingInput, s.SecuritySettings.SwitchIsolationUnavailable) {
+		t.Fatalf("unmatched protocol: %+v", c)
+	}
 }
 
 // TestCrossSwitchRouting requires a block on a mandatory endpoint switch or
@@ -2427,6 +2460,37 @@ func workflowBoundarySite(proto string, port int) (*unifi.Snapshot, config.Netwo
 	return &unifi.Snapshot{Networks: []unifi.Network{src, dst}, FirewallPolicies: []unifi.FirewallPolicy{p}},
 		config.NetworkConfig{TrustedVLANs: []string{dst.Name}, IsolatedVLANs: []string{src.Name},
 			IsolationPolicy: config.IsolationIntent{ApprovedPaths: []config.ApprovedPath{ap}}}
+}
+
+// TestApprovedServiceTransport requires the permitted packet to use the workflow's
+// transport, reading an omitted transport as TCP, on routed and peer paths.
+func TestApprovedServiceTransport(t *testing.T) {
+	s, cfg := workflowBoundarySite("udp", 514)
+	o := NewOracle(s, cfg)
+	src := Position{IP: "192.0.2.2", NetworkID: s.Networks[0].ID}
+	dst := unifi.Client{IP: "198.51.100.3", NetworkID: s.Networks[1].ID}
+	ap := cfg.IsolationPolicy.ApprovedPaths[0]
+	ap.Port = 0
+	for _, proto := range []string{"", "tcp", "udp"} {
+		ap.Transport = proto
+		if cell, ok := o.ApprovedService(src, dst, "ipv4", ap); ok != (proto == "udp") || ok && cell.Transport != proto {
+			t.Errorf("%s approval: %t, %+v", proto, ok, cell)
+		}
+	}
+	peers := wiredPeerSite(2)
+	for i, proto := range []string{"tcp", "udp"} {
+		peers.SwitchACLs = append(peers.SwitchACLs, unifi.SwitchACL{ID: proto, Index: i, Name: proto, Enabled: true, Action: "ALLOW", IPVersion: "ipv4", Protocol: proto,
+			Source: unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}, Destination: unifi.PolicyEndpoint{AnyTarget: true, Ports: []int{515 + i}}})
+	}
+	peers.SwitchACLs = append(peers.SwitchACLs, unifi.SwitchACL{ID: "deny", Index: 2, Enabled: true, Action: "BLOCK", IPVersion: "ipv4", Protocol: "all",
+		Source: unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}, Destination: unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}})
+	o = NewOracle(peers, config.NetworkConfig{})
+	for i, proto := range []string{"tcp", "udp"} {
+		c, ok := o.ApprovedService(PositionForClient(peers.Clients[0]), peers.Clients[1], "ipv4", config.ApprovedPath{Transport: proto})
+		if !ok || c.Transport != proto || c.Port != 515+i {
+			t.Errorf("peer %s approval: %t, %+v", proto, ok, c)
+		}
+	}
 }
 
 // workflowBoundaryCell retrieves the IPv4 result for the named workflow or transit boundary.

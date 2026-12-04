@@ -349,7 +349,7 @@ func TestACLClassAndCompoundTargets(t *testing.T) {
 	// Port forward with unresolved source must still bump severity (at least as restricted).
 	scored := scoreFinding(
 		checks.Finding{BaseSeverity: checks.SeverityMedium, Port: 443, Transport: "tcp"},
-		[]unifi.PortForward{{Name: "Web", Enabled: true, Proto: "tcp", DstPort: "443", FwdPort: "443", FwdIP: "192.0.2.10", SourceUnknown: true}}, nil,
+		[]unifi.PortForward{{Name: "Web", Enabled: true, Proto: "tcp", DstPort: "443", FwdPort: "443", FwdIP: "192.0.2.10", SourceUnknown: true}}, newPolicyOracle(&unifi.Snapshot{}),
 	)
 	if scored.EffectiveSeverity != checks.SeverityHigh {
 		t.Fatalf("expected unresolved WAN forward to bump medium -> high, got %s (%v)", scored.EffectiveSeverity, scored.RiskReasons)
@@ -369,8 +369,8 @@ func TestRoutedPolicyDefaults(t *testing.T) {
 	} {
 		src := unifi.Network{ID: "a", Name: "A", ZoneName: tc.zone, IsolationEnabled: tc.srcIsolated}
 		dst := unifi.Network{ID: "b", Name: "B", ZoneName: tc.zone, IsolationEnabled: tc.dstIsolated}
-		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
-		q := pathQuery{srcZone: tc.zone, dstZone: tc.zone, ipFamily: "ipv4", proto: "tcp", port: 443, state: "new"}
+		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, SwitchACLsAvailable: true}}
+		q := pathQuery{srcNetID: src.ID, dstNetID: dst.ID, srcZone: tc.zone, dstZone: tc.zone, ipFamily: "ipv4", proto: "tcp", port: 443, state: "new"}
 		cell := newPolicyOracle(s).routedCell(src, dst, q, "", "service", "deny")
 		if cell.Verdict != tc.want || (tc.want == IsolationBlockedOK && !strings.Contains(cell.DecisiveRuleName, tc.zone+" Isolated")) {
 			t.Fatal(tc, cell)
@@ -403,6 +403,8 @@ func TestGatewayPolicyEngineCoverage(t *testing.T) {
 		{unifi.SiteVisibility{GatewayPoliciesAvailable: true, ActiveTrafficRules: 2, ActiveTrafficRoutes: 1, ActiveLegacyFirewallRules: 3}, ""},
 		{unifi.SiteVisibility{GatewayPoliciesAvailable: true, ActiveTrafficRules: 2, ActiveTrafficAllowRules: 1}, "Traffic Rules"},
 		{unifi.SiteVisibility{GatewayPoliciesAvailable: true, ActiveObjectPolicies: 1}, "Object-Oriented Network"},
+		{unifi.SiteVisibility{GatewayPoliciesAvailable: true, MissingFeeds: []string{"trafficrules (HTTP 503)"}}, "Traffic Rules"},
+		{unifi.SiteVisibility{GatewayPoliciesAvailable: true, DeniedPolicyFeeds: []string{"object-oriented-network-configs"}}, "Object-Oriented Network"},
 		{unifi.SiteVisibility{ActiveLegacyFirewallRules: 2, ActiveTrafficAllowRules: 1}, "legacy firewall"},
 	} {
 		tc.vis.SwitchACLsAvailable = true

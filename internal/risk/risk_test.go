@@ -1422,7 +1422,7 @@ func TestWANServiceActionIdentity(t *testing.T) {
 
 // TestPrivateRecursiveDNS keeps LAN recursion in inventory until a forward publishes it.
 func TestPrivateRecursiveDNS(t *testing.T) {
-	oracle := NewOracle(&unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}, config.NetworkConfig{})
+	oracle := NewOracle(&unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Visibility: &unifi.SiteVisibility{SettingsAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}, config.NetworkConfig{})
 	f := checks.Finding{CheckID: "UB-0010", BaseSeverity: checks.SeverityLow, ClaimKind: checks.ClaimConfirmedPermission, Client: unifi.Client{NetworkID: "lan"}, Port: 53, Transport: "udp", ObservedIPs: []string{"10.0.0.3", "fd00::3"}}
 	if got := scoreFinding(f, nil, oracle); got.EffectiveSeverity != checks.SeverityInfo || !got.IsInventoryOnly() {
 		t.Fatal(got)
@@ -1467,15 +1467,37 @@ func TestResolverWANPaths(t *testing.T) {
 			s.FirewallPolicies = []unifi.FirewallPolicy{{ID: "dns", Enabled: true, Action: "ALLOW", Protocol: "tcp", Source: unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true}, Destination: unifi.PolicyEndpoint{ZoneName: "Internal", AnyTarget: true, Ports: []int{53}}}}
 		}, checks.SeverityCritical},
 		{"unknown leases", func(s *unifi.Snapshot) { s.SecuritySettings = &unifi.SiteSecuritySettings{UPnPEnabled: true} }, checks.SeverityLow},
+		{"missing settings", func(s *unifi.Snapshot) { s.SecuritySettings = nil }, checks.SeverityLow},
 		{"unknown forwards", func(s *unifi.Snapshot) { s.Visibility.PortForwardsAvailable = false }, checks.SeverityLow},
 		{"unknown firewall", func(s *unifi.Snapshot) { s.Visibility.GatewayPoliciesAvailable = false }, checks.SeverityLow},
 	} {
-		s := &unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Clients: []unifi.Client{cl}, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
+		s := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Clients: []unifi.Client{cl}, Visibility: &unifi.SiteVisibility{SettingsAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
 		tc.modify(s)
 		r := Evaluate(s, []checks.Finding{f}, config.NetworkConfig{})
 		i := slices.IndexFunc(r.Findings, func(g checks.Finding) bool { return g.CheckID == f.CheckID })
 		if i < 0 || r.Findings[i].EffectiveSeverity != tc.want || r.Findings[i].IsInventoryOnly() != (tc.want == checks.SeverityInfo) {
 			t.Fatalf("%s: %+v", tc.name, r.Findings)
+		}
+	}
+}
+
+// TestDynamicMappingSeverity raises a finding for an unexpired lease to its observed
+// address, transport, and port, and only one step for a source-restricted lease.
+func TestDynamicMappingSeverity(t *testing.T) {
+	now := time.Now()
+	f := checks.Finding{CheckID: "UB-0001", Port: 23, Transport: "tcp", BaseSeverity: checks.SeverityLow,
+		Client: unifi.Client{IP: "192.0.2.8", IPv6: []string{"2001:db8::8"}}, ObservedIPs: []string{"2001:db8::8"}}
+	for _, tc := range []struct {
+		ip, transport, source string
+		expires               *time.Time
+		want                  checks.Severity
+	}{
+		{"2001:0db8::8", "tcp", "", nil, checks.SeverityCritical}, {"2001:db8::8", "tcp", "2001:db8::20", nil, checks.SeverityMedium},
+		{"192.0.2.8", "tcp", "", nil, checks.SeverityLow}, {"2001:db8::8", "udp", "", nil, checks.SeverityLow}, {"2001:db8::8", "tcp", "", &now, checks.SeverityLow},
+	} {
+		s := &unifi.Snapshot{CollectedAt: now, DynamicMappings: []unifi.DynamicPortMapping{{Protocol: "pcp", Transport: tc.transport, IntPort: 23, ExtPort: 2323, InternalIP: tc.ip, Source: tc.source, ExpiresAt: tc.expires}}}
+		if got := scoreFinding(f, nil, NewOracle(s, config.NetworkConfig{})); got.EffectiveSeverity != tc.want {
+			t.Errorf("%+v: got %s, want %s", tc, got.EffectiveSeverity, tc.want)
 		}
 	}
 }
@@ -1609,9 +1631,9 @@ func TestDNATExposure(t *testing.T) {
 
 // TestListenerWANScope distinguishes unknown custom NAT and dynamic leases from a verified deny.
 func TestListenerWANScope(t *testing.T) {
-	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true},
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true},
 		Networks:         []unifi.Network{{ID: "off", Name: "Off", ZoneName: "Internal", UPnPLanEnabled: new(false)}, {ID: "on", Name: "On", ZoneName: "Internal", UPnPLanEnabled: new(true)}},
-		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true, UPnPSecureMode: true}}
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPSecureMode: true}}
 	cl := unifi.Client{IP: "192.0.2.9"}
 	state := func(net, want string) {
 		t.Helper()
@@ -1621,6 +1643,13 @@ func TestListenerWANScope(t *testing.T) {
 			t.Fatalf("%s: %s, want %s", net, got, want)
 		}
 	}
+	state("on", "unknown")
+	s.PortForwards = []unifi.PortForward{{Enabled: true, Proto: "tcp", DstPort: "22", FwdIP: cl.IP}}
+	state("on", "allow")
+	s.PortForwards = nil
+	s.SecuritySettings.UPnPEnabledKnown = true
+	state("on", "deny")
+	s.SecuritySettings.UPnPEnabled = true
 	state("off", "deny")
 	state("on", "unknown")
 	state("missing", "unknown")
@@ -1648,6 +1677,9 @@ func TestListenerWANScope(t *testing.T) {
 	state("off", "unknown")
 	s.NATRules[0].Exclude = true
 	state("off", "deny")
+	s.Visibility.SettingsAvailable = false
+	s.DynamicMappings = []unifi.DynamicPortMapping{{Transport: "tcp", InternalIP: cl.IP, IntPort: 23, ExtPort: 23}}
+	state("on", "unknown")
 }
 
 // TestPortForwardSourceIdentity keeps object membership changes out of new-forward alerts.

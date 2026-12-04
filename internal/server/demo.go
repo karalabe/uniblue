@@ -654,6 +654,7 @@ func buildDemoDataset(now time.Time) (
 			SSHPasswordAuth:      true,
 			SSHPasswordAuthKnown: true,
 			UPnPEnabled:          false,
+			UPnPEnabledKnown:     true,
 			IPSMode:              "ips",
 			HoneypotEnabled:      true,
 			HoneypotIPs:          []string{"192.168.1.254", "192.168.10.254"},

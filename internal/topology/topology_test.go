@@ -7,6 +7,7 @@
 package topology
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/karalabe/uniblue/internal/classify"
@@ -245,5 +246,72 @@ func TestRecorderAndGatewayInventory(t *testing.T) {
 	m := Build(s, nil, config.NetworkConfig{})
 	if m.Gateway == nil || m.Gateway.Model != "UDR7" || len(m.Infra) != 1 || m.Infra[0].Role != "NVR" || m.Infra[0].IsGateway {
 		t.Fatal(m.Gateway, m.Infra)
+	}
+}
+
+// TestPendingGatewayInventory lists a pending or unadopted router as infrastructure,
+// never as the site gateway, in either device order.
+func TestPendingGatewayInventory(t *testing.T) {
+	for _, spare := range []unifi.Device{{Type: "uxg", State: "pending"}, {Model: "UDM", Adopted: new(false)}} {
+		spare.Name = "Spare"
+		s := &unifi.Snapshot{Devices: []unifi.Device{spare}}
+		if m := Build(s, nil, config.NetworkConfig{}); m.Gateway != nil || len(m.Infra) != 1 || m.Infra[0].Name != spare.Name {
+			t.Errorf("spare alone: gateway=%+v infra=%+v", m.Gateway, m.Infra)
+		}
+		s.Devices = append(s.Devices, unifi.Device{Name: "Main", Model: "UDM SE"})
+		for range 2 {
+			if m := Build(s, nil, config.NetworkConfig{}); m.Gateway == nil || m.Gateway.Name != "Main" || len(m.Infra) != 1 || m.Infra[0].Name != spare.Name {
+				t.Errorf("gateway=%+v infra=%+v", m.Gateway, m.Infra)
+			}
+			slices.Reverse(s.Devices)
+		}
+	}
+}
+
+// TestManagementPlacement accepts a BMC on a network or zone that is declared management
+// or whose name has a management token, and flags it elsewhere.
+func TestManagementPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, zone string
+		want       Placement
+	}{
+		{"Foobar", "Internal", PlacementReview}, {"Lab", "Noob Lab", PlacementReview},
+		{"MGMT_VLAN", "Internal", PlacementOK}, {"Servers", "oob_net", PlacementOK},
+		{"Servers-iDRAC", "Internal", PlacementOK}, {"Servers", "Rack-MGMT", PlacementOK},
+		{"Foobar Lab", "Internal", PlacementOK},
+	} {
+		s := &unifi.Snapshot{
+			Networks: []unifi.Network{{ID: "lan", Name: tc.name, ZoneName: tc.zone}},
+			Clients:  []unifi.Client{{Name: "r740-idrac", IP: "192.0.2.5", NetworkID: "lan"}},
+		}
+		cfg := config.NetworkConfig{IsolationPolicy: config.IsolationIntent{ManagementVLANs: []string{"Foobar Lab"}}}
+		m := Build(s, map[string]classify.Result{"192.0.2.5": {Category: classify.CategoryBMC}}, cfg)
+		if got := m.VLANs[0].Clients[0].Placement; got != tc.want {
+			t.Errorf("%s in %s: got %s, want %s", tc.name, tc.zone, got, tc.want)
+		}
+	}
+}
+
+// TestUnresolvedWANRoutes retains each enabled rule without attributing it to a backend.
+func TestUnresolvedWANRoutes(t *testing.T) {
+	s := &unifi.Snapshot{PortForwards: []unifi.PortForward{
+		{Enabled: true, DstPort: "25565", TargetUnknown: true},
+		{Enabled: true, DstPort: "8443", TargetUnknown: true, FwdIP: "192.0.2.99"},
+		{Enabled: false, DstPort: "80", TargetUnknown: true},
+		{Enabled: true, DstPort: "22", FwdIP: "192.0.2.2"},
+	}}
+	routes := Build(s, nil, config.NetworkConfig{}).WANRoutes
+	want := []WANRoute{
+		{Kind: "port-forward", Label: "Ports 25565 -> unresolved destination", Review: true},
+		{Kind: "port-forward", Label: "Ports 8443 -> unresolved destination", Review: true},
+		{Kind: "port-forward", Label: "Ports 22 -> 192.0.2.2"},
+	}
+	if len(routes) != len(want) {
+		t.Fatalf("routes = %+v, want %+v", routes, want)
+	}
+	for _, r := range want {
+		if !slices.Contains(routes, r) {
+			t.Errorf("missing %+v in %+v", r, routes)
+		}
 	}
 }

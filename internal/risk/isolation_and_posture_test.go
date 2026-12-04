@@ -7,6 +7,7 @@
 package risk
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1069,12 +1070,15 @@ func TestBuiltInDNSTransit(t *testing.T) {
 	other.ID, other.Index, other.Origin = "user", 10, "USER_DEFINED"
 	extra := other
 	extra.Destination.Ports = []int{2222}
+	tied := other
+	tied.Index = dns.Index
 	for _, tc := range []struct {
 		policies  []unifi.FirewallPolicy
 		violation bool
 	}{
 		{[]unifi.FirewallPolicy{dns}, false}, {[]unifi.FirewallPolicy{other}, true},
 		{[]unifi.FirewallPolicy{dns, extra}, true},
+		{[]unifi.FirewallPolicy{dns, tied}, true}, {[]unifi.FirewallPolicy{tied, dns}, true},
 	} {
 		snap.FirewallPolicies = tc.policies
 		matrix, findings, _ := EvaluateIsolation(snap, nil, config.NetworkConfig{TrustedVLANs: []string{"LAN"}})
@@ -1092,5 +1096,216 @@ func TestBuiltInDNSTransit(t *testing.T) {
 		if found != tc.violation || !tc.violation && !approved {
 			t.Fatalf("violation=%t approved=%t, want violation=%t", found, approved, tc.violation)
 		}
+	}
+}
+
+// TestProtectedTransitTargets reports a guest SSH permit into any other LAN, and keeps
+// trusted and management networks out of the untrusted sources.
+func TestProtectedTransitTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cfg      config.NetworkConfig
+		destOnly bool
+	}{
+		{"Office", config.NetworkConfig{}, true},
+		{"Campus", config.NetworkConfig{}, true},
+		{"Mgmt", config.NetworkConfig{}, true},
+		{"Controllers", config.NetworkConfig{IsolationPolicy: config.IsolationIntent{ManagementVLANs: []string{"20"}}}, true},
+		{"Management", config.NetworkConfig{TrustedVLANs: []string{"Management"}}, true},
+		{"Camera Lab", config.NetworkConfig{TrustedVLANs: []string{"20"}}, true},
+		{"Guest Services", config.NetworkConfig{TrustedVLANs: []string{"Guest Services"}}, true},
+		{"Mgmt Lab", config.NetworkConfig{IsolatedVLANs: []string{"20"}}, false},
+		{"Mgmt Cameras", config.NetworkConfig{IsolationPolicy: config.IsolationIntent{CameraVLANs: []string{"20"}}}, false},
+		{"Mgmt Visitors", config.NetworkConfig{IsolationPolicy: config.IsolationIntent{GuestVLANs: []string{"20"}}}, false},
+		{"Door Cams", config.NetworkConfig{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allow := zoneRule(10, "Hotspot", "Internal", "ALLOW", "tcp")
+			allow.Destination = unifi.PolicyEndpoint{ZoneName: "Internal", NetworkIDs: []string{"dst"}, Ports: []int{22}}
+			snap := &unifi.Snapshot{Networks: []unifi.Network{
+				{ID: "guest", Name: "Guest", ZoneName: "Hotspot", Purpose: "guest", Subnet: "192.0.2.1/24"},
+				{ID: "dst", Name: tc.name, VLAN: "20", ZoneName: "Internal", Subnet: "198.51.100.1/24"},
+			}, FirewallPolicies: []unifi.FirewallPolicy{allow}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+			matrix, findings, _ := EvaluateIsolation(snap, nil, tc.cfg)
+			transit := slices.ContainsFunc(matrix.Cells, func(c IsolationCell) bool {
+				return c.SourceNetwork == "Guest" && c.DestNetwork == tc.name && c.DestFunction == "trusted-lan-transit" &&
+					c.Verdict == IsolationViolation && c.Port == 22 && c.DecisiveRuleID == allow.ID
+			})
+			origin := slices.ContainsFunc(matrix.Cells, func(c IsolationCell) bool { return c.SourceNetwork == tc.name && c.DestFunction == "gateway-admin" })
+			severity := checks.SeverityHigh
+			if !tc.destOnly {
+				severity = checks.SeverityMedium
+			}
+			finding := slices.ContainsFunc(findings, func(f checks.Finding) bool {
+				return f.CheckID == "UB-UNIFI-ISO-TRUSTED-TRANSIT" && f.Port == 22 && f.BaseSeverity == severity && f.EffectiveSeverity == severity
+			})
+			open := slices.ContainsFunc(matrix.Containment, func(n NetworkContainment) bool { return n.NetworkName == "Guest" && n.LANEgress.State == "open" })
+			if !transit || !finding || !open || origin == tc.destOnly || slices.ContainsFunc(matrix.Cells, func(c IsolationCell) bool {
+				return c.SourceNetwork == c.DestNetwork && c.DestFunction == "trusted-lan-transit"
+			}) {
+				t.Fatalf("destination only=%t: SSH violation=%t finding=%t guest egress open=%t untrusted origin=%t", tc.destOnly, transit, finding, open, origin)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		zone    string
+		verdict IsolationVerdict
+		axis    string
+	}{
+		{"Workshop", IsolationViolation, "open"},
+		{"Hotspot", IsolationBlockedOK, "blocked"},
+		{"Hotspot", IsolationApproved, "restricted"},
+	} {
+		snap := &unifi.Snapshot{Networks: []unifi.Network{
+			{ID: "s", Name: "Sensors", Subnet: "192.0.2.1/24", ZoneName: tc.zone},
+			{ID: "p", Name: "Plugs", Subnet: "198.51.100.1/24", ZoneName: tc.zone},
+		}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+		if tc.verdict == IsolationApproved {
+			dns := zoneRule(1, tc.zone, tc.zone, "ALLOW", "udp")
+			dns.ID, dns.Name, dns.Origin = "dns", "Allow Public DNS", "SYSTEM_DEFINED"
+			dns.Destination.AnyPort, dns.Destination.Ports = false, []int{53}
+			snap.FirewallPolicies = []unifi.FirewallPolicy{dns}
+		}
+		matrix, findings, _ := EvaluateIsolation(snap, nil, config.NetworkConfig{IsolatedVLANs: []string{"Sensors", "Plugs"}})
+		for i, src := range snap.Networks {
+			dst := snap.Networks[1-i]
+			if !slices.ContainsFunc(matrix.Cells, func(c IsolationCell) bool {
+				return c.SourceNetwork == src.Name && c.DestNetwork == dst.Name && c.DestFunction == "trusted-lan-transit" && c.Verdict == tc.verdict &&
+					(tc.verdict != IsolationApproved || c.Port == 53 && c.DecisiveRuleID == "dns")
+			}) || !slices.ContainsFunc(matrix.Containment, func(n NetworkContainment) bool { return n.NetworkID == src.ID && n.LANEgress.State == tc.axis }) {
+				t.Errorf("%s: want %s transit and %s LAN egress from %s to %s", tc.zone, tc.verdict, tc.axis, src.Name, dst.Name)
+			}
+			idx := slices.IndexFunc(findings, func(f checks.Finding) bool {
+				return f.CheckID == "UB-UNIFI-ISO-TRUSTED-TRANSIT" && f.Client.NetworkName == src.Name
+			})
+			if tc.verdict != IsolationViolation && idx >= 0 || tc.verdict == IsolationViolation && (idx < 0 || findings[idx].EffectiveSeverity != checks.SeverityMedium) {
+				t.Errorf("%s: unexpected transit finding for %s: %+v", tc.zone, src.Name, findings)
+			}
+		}
+	}
+}
+
+// TestGuestPrinterRoutedCells evaluates guest printing and administration from other
+// guest VLANs only, since traffic within the printer's own VLAN never crosses the gateway.
+func TestGuestPrinterRoutedCells(t *testing.T) {
+	printer := unifi.Client{MAC: "02:00:00:00:00:02", IP: "192.0.2.2", NetworkID: "local", NetworkName: "Local Guest"}
+	snap := &unifi.Snapshot{Networks: []unifi.Network{
+		{ID: "local", Name: "Local Guest", Purpose: "guest", ZoneName: "Hotspot", Subnet: "192.0.2.1/24"},
+		{ID: "remote", Name: "Remote Guest", Purpose: "guest", ZoneName: "Hotspot", Subnet: "198.51.100.1/24"},
+	}, Clients: []unifi.Client{printer}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+	cfg := config.NetworkConfig{IsolationPolicy: config.IsolationIntent{ApprovedPaths: []config.ApprovedPath{
+		{Function: "printing", SourceZone: "Hotspot", DestIP: printer.IP, Transport: "tcp", Port: 631},
+	}}}
+	matrix, _, notes := EvaluateIsolation(snap, []checks.Finding{{CheckID: "UB-0040", Client: printer, Port: 631}}, cfg)
+	var remotePorts []int
+	for _, c := range matrix.Cells {
+		if c.DestIP == printer.IP && (c.DestFunction == "ipps-printing" || c.DestFunction == "printer-admin") {
+			if c.SourceNetwork == "Local Guest" {
+				t.Errorf("same-network %s tcp/%d: %s %s", c.DestFunction, c.Port, c.PathKind, c.Verdict)
+			} else if c.SourceNetwork == "Remote Guest" {
+				remotePorts = append(remotePorts, c.Port)
+			}
+		}
+	}
+	slices.Sort(remotePorts)
+	if !slices.Equal(remotePorts, []int{80, 443, 631}) {
+		t.Errorf("remote printer ports = %v, want 80, 443 and 631", remotePorts)
+	}
+	for _, note := range notes {
+		if strings.Contains(note.Title, "Approved guest printing path blocked (Local Guest") {
+			t.Error(note.Title)
+		}
+	}
+}
+
+// TestSharedPrinterAdminSocket requires the CUPS observation and the permit to
+// agree on the address, transport and port, including on a multihomed printer.
+func TestSharedPrinterAdminSocket(t *testing.T) {
+	const allowed = "2001:db8:2::5"
+	printer := unifi.Client{IP: "198.51.100.5", IPv6: []string{allowed, "2001:db8:2::6"}, NetworkID: "lan", NetworkName: "Printers"}
+	allow := zoneRule(10, "Hotspot", "Internal", "ALLOW", "tcp")
+	allow.Destination = unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{allowed}, Ports: []int{631}}
+	snap := &unifi.Snapshot{Networks: []unifi.Network{
+		{ID: "guest", Name: "Guest", ZoneName: "Hotspot", Subnet: "192.0.2.1/24", IPv6Subnet: "2001:db8:1::1/64"},
+		{ID: "lan", Name: "Printers", ZoneName: "Internal", Subnet: "198.51.100.1/24", IPv6Subnet: "2001:db8:2::1/64"},
+	}, Clients: []unifi.Client{printer}, FirewallPolicies: []unifi.FirewallPolicy{allow}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+	for _, tc := range []struct {
+		name, proto string
+		ips         []string
+		port        int
+		want        bool
+	}{
+		{"permitted address", "tcp", []string{"2001:0db8:2:0::5"}, 631, true},
+		{"other family", "tcp", []string{printer.IP}, 631, false},
+		{"other alias", "tcp", []string{printer.IPv6[1]}, 631, false},
+		{"other port", "tcp", []string{allowed}, 8631, false},
+		{"other transport", "udp", []string{allowed}, 631, false},
+		{"no observation", "tcp", nil, 631, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			matrix, findings, _ := EvaluateIsolation(snap, []checks.Finding{
+				{CheckID: "UB-0040", Client: printer, Transport: "tcp", Port: 631},
+				{CheckID: "UB-0041", Client: printer, Transport: tc.proto, Port: tc.port, ObservedIPs: tc.ips},
+			}, config.NetworkConfig{})
+			var shared []string
+			for _, c := range matrix.Cells {
+				if c.DestFunction == "printer-admin-shared-ipp" {
+					shared = append(shared, c.DestIP)
+				}
+			}
+			found := slices.ContainsFunc(findings, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-ISO-PRINTER-ADMIN" && f.Port == 631 })
+			if found != tc.want || tc.want && !slices.Equal(shared, []string{allowed}) || !tc.want && len(shared) != 0 {
+				t.Errorf("CUPS admin cells=%v finding=%t; want shared socket=%t", shared, found, tc.want)
+			}
+		})
+	}
+}
+
+// TestOfflineWorkflowPrefixOwnership places an offline workflow destination by its
+// unique longest prefix, and leaves it unresolved on a tie, a WAN prefix, or a
+// network outside the declared destination.
+func TestOfflineWorkflowPrefixOwnership(t *testing.T) {
+	sensors := unifi.Network{ID: "s", Name: "Sensors", ZoneName: "IoT", Subnet: "192.0.2.1/24"}
+	servers := unifi.Network{ID: "srv", Name: "Servers", ZoneName: "Internal", Subnet: "198.51.100.129/25"}
+	lan := unifi.Network{ID: "lan", Name: "Default", ZoneName: "Internal", Subnet: "198.51.100.1/24"}
+	tied := lan
+	tied.Subnet = servers.Subnet
+	vpn := servers
+	vpn.ZoneName, vpn.Purpose = "VPN", "site-vpn"
+	wan := unifi.Network{ID: "wan", Name: "Uplink", ZoneName: "External", Purpose: "wan", Subnet: servers.Subnet}
+	allow := zoneRule(10, "IoT", "Internal", "ALLOW", "tcp")
+	allow.Destination = unifi.PolicyEndpoint{ZoneName: "Internal", NetworkIDs: []string{"srv"}, Ports: []int{9000}}
+	vpnAllow := allow
+	vpnAllow.Destination.ZoneName, vpnAllow.ID = "VPN", "vpn-metrics"
+	for _, tc := range []struct {
+		name          string
+		nets          []unifi.Network
+		zone          string
+		rule, missing string
+	}{
+		{"more specific last", []unifi.Network{lan, servers}, "Internal", allow.ID, ""},
+		{"more specific first", []unifi.Network{servers, lan}, "", allow.ID, ""},
+		{"routed VPN", []unifi.Network{vpn, wan}, "VPN", vpnAllow.ID, ""},
+		{"equal prefixes", []unifi.Network{servers, tied}, "Internal", "", "prefix"},
+		{"no containing prefix", nil, "Internal", "", "prefix"},
+		{"WAN only", []unifi.Network{wan}, "External", "", "prefix"},
+		{"wrong declared network", []unifi.Network{lan, servers}, "Default", "", "outside the configured destination"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ap := config.ApprovedPath{Function: "metrics", SourceZone: "IoT", DestZone: tc.zone, DestIP: "198.51.100.140", Transport: "tcp", Port: 9000}
+			snap := &unifi.Snapshot{Networks: append([]unifi.Network{sensors}, tc.nets...), FirewallPolicies: []unifi.FirewallPolicy{allow, vpnAllow}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+			matrix, _, _ := EvaluateIsolation(snap, nil, config.NetworkConfig{IsolationPolicy: config.IsolationIntent{ApprovedPaths: []config.ApprovedPath{ap}}})
+			for _, c := range matrix.Cells {
+				if c.DestFunction == "metrics" && c.SourceNetwork == "Sensors" && c.DestIP == ap.DestIP {
+					approved := c.Verdict == IsolationApproved && c.DestNetwork == "Servers" && c.DecisiveRuleID == tc.rule
+					unresolved := c.Verdict == IsolationUnknown && c.DestNetwork == "" && c.DecisiveRuleID == "" && strings.Contains(c.MissingInput, tc.missing)
+					if tc.rule != "" && !approved || tc.rule == "" && !unresolved {
+						t.Fatalf("network=%q verdict=%s rule=%q missing=%q", c.DestNetwork, c.Verdict, c.DecisiveRuleName, c.MissingInput)
+					}
+					return
+				}
+			}
+			t.Fatalf("missing metrics cell for %s", ap.DestIP)
+		})
 	}
 }

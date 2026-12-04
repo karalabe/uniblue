@@ -743,6 +743,18 @@ func scoreFinding(f checks.Finding, forwards []unifi.PortForward, oracle *Oracle
 	}
 
 	transport := f.EffectiveTransport()
+	for _, m := range oracle.snap.DynamicMappings {
+		if !oracle.mappingExposes(m, f.EndpointIPs(), transport, f.Port) {
+			continue
+		}
+		if (unifi.PortForward{Src: m.Source}).IsSourceRestricted() {
+			f.EffectiveSeverity = max(f.EffectiveSeverity, f.BaseSeverity.Bump(1))
+			f.RiskReasons = append(f.RiskReasons, fmt.Sprintf("%s maps WAN %s port %d to %s:%d for source %s", m.Protocol, transport, m.ExtPort, m.InternalIP, m.IntPort, m.Source))
+		} else {
+			f.EffectiveSeverity = checks.SeverityCritical
+			f.RiskReasons = append(f.RiskReasons, fmt.Sprintf("%s maps WAN %s port %d to %s:%d for any source", m.Protocol, transport, m.ExtPort, m.InternalIP, m.IntPort))
+		}
+	}
 	// Check WAN exposure across ALL matching forwards (worst severity wins so an
 	// earlier source-restricted forward never hides a later open src=any forward).
 	for _, pf := range forwards {
@@ -2281,8 +2293,8 @@ func (o *Oracle) explicitTransitBlocks(src, dst unifi.Network, fam string, pinho
 	return true
 }
 
-// lookupNetworkByIP resolves an IPv4/IPv6 address to its most specific
-// configured UniFi LAN network using longest-prefix matching.
+// lookupNetworkByIP resolves an address to the network owning its longest matching
+// prefix. WAN, External, and Gateway networks never match, and a tie resolves nothing.
 func lookupNetworkByIP(snap *unifi.Snapshot, rawIP string) (unifi.Network, bool) {
 	if snap == nil {
 		return unifi.Network{}, false
@@ -2292,21 +2304,28 @@ func lookupNetworkByIP(snap *unifi.Snapshot, rawIP string) (unifi.Network, bool)
 		return unifi.Network{}, false
 	}
 	addr = addr.Unmap()
-	var best unifi.Network
-	bestBits := -1
-	for _, n := range snap.Networks {
-		p := strings.ToLower(strings.TrimSpace(n.Purpose))
-		if p == "wan" || p == "wan2" {
+	best, bits := -1, -1
+	for i, n := range snap.Networks {
+		zone := strings.TrimSpace(n.ZoneName)
+		if strings.EqualFold(zone, "External") || strings.EqualFold(zone, "Gateway") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(n.Purpose)), "wan") {
 			continue
 		}
 		for _, pfx := range n.Prefixes() {
-			if pfx.Contains(addr) && pfx.Bits() > bestBits {
-				best = n
-				bestBits = pfx.Bits()
+			if !pfx.Contains(addr) {
+				continue
+			}
+			switch {
+			case pfx.Bits() > bits:
+				best, bits = i, pfx.Bits()
+			case pfx.Bits() == bits && best != i:
+				best = -1
 			}
 		}
 	}
-	return best, bestBits >= 0
+	if best < 0 {
+		return unifi.Network{}, false
+	}
+	return snap.Networks[best], true
 }
 
 // matchesVLAN reports whether a client's resolved network name or numeric VLAN

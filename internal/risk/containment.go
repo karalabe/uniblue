@@ -61,8 +61,8 @@ type NetworkContainment struct {
 	// isolation, AP uplinks, and switch ACLs.
 	Peers ContainmentAxis `json:"peers"`
 
-	// LANEgress summarizes outbound isolation from this network toward trusted LANs
-	// and the gateway management plane.
+	// LANEgress summarizes outbound isolation from this network toward other trusted,
+	// management, and untrusted LANs and toward gateway administration.
 	LANEgress ContainmentAxis `json:"lan_egress"`
 
 	// InternetEgress summarizes outbound reachability from this network to External.
@@ -273,7 +273,7 @@ func dedupeSortedStrings(in []string) []string {
 // recommendations without false alarms on Guest Wi-Fi.
 func (o *Oracle) evaluateNetworkContainment(
 	rawFindings []checks.Finding,
-	untrustedNets, trustedNets []unifi.Network,
+	untrustedNets, trustedNets, protectedNets []unifi.Network,
 	existingCells []IsolationCell,
 ) ([]NetworkContainment, []IsolationCell, []checks.Finding, []PostureNote) {
 	snap, intent := o.snap, o.intent
@@ -285,6 +285,10 @@ func (o *Oracle) evaluateNetworkContainment(
 
 	noInternetSet := toLowerSet(intent.NoInternetVLANs)
 	strictInboundSet := toLowerSet(intent.StrictInboundVLANs)
+	protected := make(map[string]bool, len(protectedNets))
+	for _, n := range protectedNets {
+		protected[n.Name] = true
+	}
 
 	// First pass: classify archetypes and track networks sharing a zone.
 	type netEntry struct {
@@ -365,8 +369,8 @@ func (o *Oracle) evaluateNetworkContainment(
 			continue
 		}
 
-		// Axis 2: LAN Egress (VLAN -> Internal / Gateway).
-		nc.LANEgress = summarizeLANEgressAxis(n.Name, existingCells)
+		// Axis 2: LAN Egress (VLAN -> protected LANs and gateway administration)
+		nc.LANEgress = summarizeLANEgressAxis(n.Name, protected, existingCells)
 
 		// Axis 3: Internet Egress (VLAN -> External).
 		_, explicitNoInet := noInternetSet[nLow]
@@ -1131,7 +1135,7 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 				if single {
 					peers.dst = unifi.Client{}
 				}
-				return o.peerACL(n, peers, a.ref.SwitchMAC, fam, "", 0)
+				return o.peerACL(n, peers, a.ref.SwitchMAC, fam, "", 0, nil)
 			}
 			from, to := o.peerLabel(a), o.peerLabel(b)
 			cell := checkDir(a, b)
@@ -1280,9 +1284,10 @@ evalPairs:
 	return ContainmentAxis{State: state, Detail: strings.Join(details, " "), Violation: allowed}, cells, findings
 }
 
-// summarizeLANEgressAxis rolls up the already-evaluated LAN transit and
-// gateway-admin isolation cells for netName into a single containment axis.
-func summarizeLANEgressAxis(netName string, cells []IsolationCell) ContainmentAxis {
+// summarizeLANEgressAxis rolls up routed paths from netName to protected LANs and
+// to gateway administration. Gateway DNS and DHCP stay out, since isolated networks
+// depend on them.
+func summarizeLANEgressAxis(netName string, protected map[string]bool, cells []IsolationCell) ContainmentAxis {
 	hasViolation, hasUnknown, hasApproved, hasBlocked := false, false, false, false
 	var violRule string
 	for _, c := range cells {
@@ -1292,11 +1297,11 @@ func summarizeLANEgressAxis(netName string, cells []IsolationCell) ContainmentAx
 		if c.PathKind != "gateway-routed" && c.PathKind != "switch-routed" && c.PathKind != "third-party-routed" && c.PathKind != "gateway-local" {
 			continue
 		}
-		if strings.EqualFold(c.DestZone, "External") {
-			continue
-		}
-		// Ignore essential DNS/DHCP gateway dependencies when summarizing egress isolation.
-		if c.DestFunction == "gateway-dns" || c.DestFunction == "gateway-dhcp" {
+		if strings.EqualFold(c.DestZone, "Gateway") {
+			if c.DestFunction != "gateway-admin" {
+				continue
+			}
+		} else if !protected[c.DestNetwork] {
 			continue
 		}
 		switch c.Verdict {
@@ -1315,13 +1320,13 @@ func summarizeLANEgressAxis(netName string, cells []IsolationCell) ContainmentAx
 	}
 	switch {
 	case hasViolation:
-		return ContainmentAxis{State: "open", Violation: true, Detail: fmt.Sprintf("Permitted into LAN/Gateway via %q", violRule)}
+		return ContainmentAxis{State: "open", Violation: true, Detail: fmt.Sprintf("%q permits access to a protected LAN or gateway administration", violRule)}
 	case hasUnknown:
 		return ContainmentAxis{State: "unknown", Detail: "Gateway or switch policy telemetry incomplete"}
 	case hasApproved && hasBlocked:
 		return ContainmentAxis{State: "restricted", Detail: "Blocked by default with approved pinhole(s)"}
 	case hasBlocked:
-		return ContainmentAxis{State: "blocked", Detail: "Blocked from Internal LAN and Gateway admin"}
+		return ContainmentAxis{State: "blocked", Detail: "Blocked from protected LANs and gateway administration"}
 	default:
 		return ContainmentAxis{State: "unknown", Detail: "No LAN egress boundary evaluated"}
 	}
@@ -1397,9 +1402,6 @@ func (e containmentEvaluator) evaluateInternetEgress(
 	// neither a catch-all External rule nor the network toggle was retrieved.
 	policies := e.policiesWithExternalDefault(n)
 
-	// External traffic always traverses the gateway even for switch-routed VLANs.
-	srcNet := n
-	srcNet.RouterDeviceMAC, srcNet.RouterUnresolved = "", false
 	external := unifi.Network{
 		Name:       "Internet",
 		ZoneName:   "External",
@@ -1408,7 +1410,7 @@ func (e containmentEvaluator) evaluateInternetEgress(
 	}
 	paths := make([]containmentBoundary, 0, len(fams))
 	for _, fam := range fams {
-		paths = append(paths, containmentBoundary{src: srcNet, dst: external, fam: fam})
+		paths = append(paths, containmentBoundary{src: n, dst: external, fam: fam})
 	}
 	return e.evaluateRoutedAxis(n, archetype, "internet-egress", true, strict, policies, paths)
 }
@@ -1481,8 +1483,10 @@ func (e containmentEvaluator) evaluateRoutedAxis(
 		// If internet egress has only the synthetic trailing "External default"
 		// rule and its UnsupportedReason is populated (no explicit External
 		// policies matched and the controller omitted InternetAccessEnabled),
-		// emit IsolationUnknown directly rather than running the solver.
-		if isInternet && !n.IsThirdPartyGateway() && len(policies) == 1 && policies[0].UnsupportedReason != "" {
+		// emit IsolationUnknown directly rather than running the solver. A
+		// switch-routed or unresolved network still runs it, since its routing hop
+		// can settle the path first.
+		if isInternet && !n.IsThirdPartyGateway() && n.RouterDeviceMAC == "" && !n.RouterUnresolved && len(policies) == 1 && policies[0].UnsupportedReason != "" {
 			states["unknown"] = true
 			cells = append(cells, IsolationCell{
 				SourceZone:    n.ZoneName,

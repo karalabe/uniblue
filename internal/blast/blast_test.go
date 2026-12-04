@@ -264,8 +264,8 @@ func TestUnmodeledGatewayVerify(t *testing.T) {
 		r := Evaluate(in)
 		x := exposure(t, r, AssumeBreach, "files", "network access")
 		a := action(t, r, "act:verify:other-gateway-policies:site")
-		if x.State != "unknown" || x.Lane != LaneVerify || !strings.Contains(a.Title, "Review active Traffic Rules") ||
-			!strings.Contains(a.Reason, "outside Zone-Based Firewall evaluation") || strings.Contains(a.Reason, "data is missing") {
+		if x.State != "unknown" || x.Lane != LaneVerify || !strings.Contains(a.Title, "Traffic Rules") ||
+			!strings.Contains(a.Reason, "cannot rule out a permit") || strings.Contains(a.Reason, "data is missing") {
 			t.Fatal(x, a)
 		}
 	}
@@ -887,6 +887,21 @@ func TestInfraCompromiseScopes(t *testing.T) {
 	}
 	if r = run("Cloud Key"); r.HostedOn != "Cloud Key" || len(r.Manages) != 3 || !slices.Contains(r.Manages, "Console") {
 		t.Fatal(r)
+	}
+}
+
+// TestControllerHostFallback assigns inferred controller privileges only to an adopted console.
+func TestControllerHostFallback(t *testing.T) {
+	s := &unifi.Snapshot{ControllerType: "integration-v1", Devices: []unifi.Device{
+		{MAC: "02:00:00:00:00:01", Type: "udm", Name: "Spare", State: "pending"},
+		{MAC: "02:00:00:00:00:02", Type: "udm", Name: "Main", IP: "192.0.2.1"},
+		{MAC: "02:00:00:00:00:03", Type: "uck", Name: "Cloud Key", Adopted: new(false)},
+	}}
+	for _, host := range []string{"unifi.home.arpa", "", "192.0.2.1"} {
+		r, err := EvaluateInfraCompromise(Input{Snapshot: s, ControllerHost: host}, "Main")
+		if err != nil || r.HostedOn != "Main" {
+			t.Errorf("controller %q: hosted on %q, err %v", host, r.HostedOn, err)
+		}
 	}
 }
 
@@ -2560,7 +2575,7 @@ func TestDNSListenerScope(t *testing.T) {
 	cl := client("resolver", "10.0.0.53", "lan")
 	for _, proto := range []string{"tcp", "udp"} {
 		hp := probe.HostProfile{Client: cl, Services: []probe.Service{{Protocol: "dns", Port: 53, Transport: proto}}}
-		s := &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("lan")}, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
+		s := &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("lan")}, SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Visibility: &unifi.SiteVisibility{SettingsAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
 		in := Input{Snapshot: s, Profiles: []probe.HostProfile{hp}}
 		has := func() bool {
 			return slices.ContainsFunc(Evaluate(in).Actions, func(a Action) bool { return a.ID == "act:service:resolver:"+proto+"/53" })

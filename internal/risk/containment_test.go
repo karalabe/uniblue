@@ -23,6 +23,80 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
+// TestSwitchRoutedInternetEgress requires the routing switch's ACLs on the Internet
+// path of a switch-routed VLAN, for both the containment axis and single sockets.
+func TestSwitchRoutedInternetEgress(t *testing.T) {
+	const sw = "02:00:00:00:00:02"
+	for _, tc := range []struct{ state, axis, effective string }{
+		{"block", "blocked", "deny"}, {"empty", "open", "allow"},
+		{"unavailable", "unknown", "unknown"}, {"unresolved", "unknown", "unknown"},
+	} {
+		n := unifi.Network{ID: "lan", Name: "Sensors", ZoneName: "Internal", Subnet: "192.0.2.0/24", RouterDeviceMAC: sw, InternetAccessEnabled: new(true)}
+		wan := unifi.Network{ID: "wan", Name: "Internet", ZoneName: "External", Purpose: "wan"}
+		if tc.state == "unresolved" {
+			n.RouterDeviceMAC, n.RouterUnresolved = "", true
+		}
+		s := &unifi.Snapshot{Networks: []unifi.Network{n, wan}, SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
+			Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, SwitchACLsAvailable: tc.state != "unavailable"}}
+		if tc.state == "block" {
+			ep := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+			s.SwitchACLs = []unifi.SwitchACL{{ID: "filter", Enabled: true, Action: "BLOCK", Protocol: "all", RuleType: "IPV4", Source: ep, Destination: ep, DeviceMACs: []string{sw}}}
+		}
+		o := NewOracle(s, config.NetworkConfig{})
+		cl := unifi.Client{IP: "192.0.2.2", NetworkID: n.ID}
+		axis, _, _, _ := (containmentEvaluator{Oracle: o}).evaluateInternetEgress(n, "iot", true)
+		for _, cell := range []IsolationCell{o.InternetEgress(cl, "ipv4"), o.Service(PositionForClient(cl), unifi.Client{IP: "203.0.113.2", NetworkID: wan.ID}, "tcp", 443, "ipv4")} {
+			if cell.Effective != tc.effective || axis.State != tc.axis {
+				t.Errorf("%s: Internet egress %s, path %+v", tc.state, axis.State, cell)
+			}
+		}
+	}
+}
+
+// TestPrinterAdminLANEgress opens guest LAN egress when a permit reaches printer
+// administration on a trusted or an isolated network.
+func TestPrinterAdminLANEgress(t *testing.T) {
+	guest := unifi.Network{ID: "guest", Name: "Guest", Purpose: "guest", ZoneName: "Hotspot", Subnet: "192.0.2.1/24"}
+	office := unifi.Network{ID: "office", Name: "Office", ZoneName: "Internal", Subnet: "198.51.100.1/24"}
+	devices := unifi.Network{ID: "devices", Name: "Devices", ZoneName: "Internal", Subnet: "203.0.113.1/24"}
+	cfg := config.NetworkConfig{TrustedVLANs: []string{office.Name}, IsolatedVLANs: []string{devices.Name}}
+	for _, tc := range []struct {
+		net unifi.Network
+		ip  string
+	}{
+		{devices, "203.0.113.20"},
+		{office, "198.51.100.20"},
+	} {
+		t.Run(tc.net.Name, func(t *testing.T) {
+			printer := unifi.Client{Name: "Printer", NetworkID: tc.net.ID, NetworkName: tc.net.Name, IP: tc.ip}
+			allow := zoneRule(1, "Hotspot", "Internal", "ALLOW", "tcp")
+			allow.Destination = unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{tc.ip}, Ports: []int{443}}
+			snap := &unifi.Snapshot{Networks: []unifi.Network{guest, office, devices}, Clients: []unifi.Client{printer},
+				FirewallPolicies: []unifi.FirewallPolicy{allow}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+			matrix, _, _ := EvaluateIsolation(snap, []checks.Finding{{CheckID: "UB-0040", Client: printer, Port: 631}}, cfg)
+			var admin, transit bool
+			for _, c := range matrix.Cells {
+				if c.SourceNetwork == guest.Name && c.DestIP == tc.ip && c.Port == 443 && c.Verdict == IsolationViolation && c.DecisiveRuleID == allow.ID {
+					admin = admin || c.DestFunction == "printer-admin"
+					transit = transit || c.DestFunction == "trusted-lan-transit"
+				}
+			}
+			if !admin || !transit {
+				t.Fatalf("printer-admin violation=%t protected transit violation=%t, want both", admin, transit)
+			}
+			for _, n := range matrix.Containment {
+				if n.NetworkID == guest.ID {
+					if n.LANEgress.State != "open" || !n.LANEgress.Violation {
+						t.Errorf("guest LAN egress = %+v, want open", n.LANEgress)
+					}
+					return
+				}
+			}
+			t.Fatal("missing guest containment")
+		})
+	}
+}
+
 func TestSmartGuestVsIoTContainmentWithSharedHotspotZone(t *testing.T) {
 	snap := &unifi.Snapshot{
 		Networks: []unifi.Network{
@@ -848,7 +922,7 @@ func TestSwitchIsolationNotes(t *testing.T) {
 	s.Devices[2].SupportsGlobalACLs = nil
 	s.Devices[5].SupportsGlobalACLs = new(true)
 	s.Devices[6].Ports = ports[6:]
-	containment, cells, _, notes := NewOracle(s, config.NetworkConfig{}).evaluateNetworkContainment(nil, nil, nil, nil)
+	containment, cells, _, notes := NewOracle(s, config.NetworkConfig{}).evaluateNetworkContainment(nil, nil, nil, nil, nil)
 	if len(containment) != 2 || len(cells) != 0 {
 		t.Errorf("peer-only policy evaluated unrelated boundaries: %+v", cells)
 	}
@@ -864,7 +938,7 @@ func TestSwitchIsolationNotes(t *testing.T) {
 		t.Errorf("exclusion note: %+v", n)
 	}
 	s.Clients = []unifi.Client{{NetworkID: "a", SwitchMAC: s.Devices[0].MAC, SwitchPort: 12, IsWired: true}}
-	_, _, _, notes = NewOracle(s, config.NetworkConfig{}).evaluateNetworkContainment(nil, nil, nil, nil)
+	_, _, _, notes = NewOracle(s, config.NetworkConfig{}).evaluateNetworkContainment(nil, nil, nil, nil, nil)
 	if len(notes) != 2 || !strings.Contains(notes[0].Detail, "enabled for Cameras,") || strings.Contains(notes[0].Detail, "Guest") {
 		t.Errorf("a Guest violation suppressed another VLAN's limitation: %+v", notes)
 	}

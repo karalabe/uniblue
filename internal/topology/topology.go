@@ -46,10 +46,10 @@ type Model struct {
 	// ControllerType records how UniBlue connected ("integration-v1", "unifi-os", "classic").
 	ControllerType string `json:"controller_type"`
 
-	// Gateway holds the primary UniFi router/gateway device, if present.
+	// Gateway holds the first adopted UniFi router, if present.
 	Gateway *InfraNode `json:"gateway,omitempty"`
 
-	// Infra lists all non-gateway UniFi switches and access points.
+	// Infra lists the other UniFi devices, including pending or unadopted routers.
 	Infra []InfraNode `json:"infra,omitempty"`
 
 	// WANRoutes summarizes active inbound WAN port forwards, VPN listeners, and
@@ -95,7 +95,7 @@ type InfraNode struct {
 	// Role names the function of the device in the site inventory.
 	Role string `json:"role,omitempty"`
 
-	// IsGateway marks the primary router/gateway device.
+	// IsGateway marks router hardware, including a pending router listed in Infra.
 	IsGateway bool `json:"is_gateway,omitempty"`
 }
 
@@ -202,7 +202,7 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 				node.Uplink = d.UplinkName
 			}
 		}
-		if node.IsGateway && m.Gateway == nil {
+		if node.IsGateway && !d.IsUnadopted() && m.Gateway == nil {
 			cp := node
 			m.Gateway = &cp
 		} else {
@@ -437,13 +437,7 @@ func isManagementVLAN(name, zone string, configured []string) bool {
 			return true
 		}
 	}
-	comb := strings.ToLower(name + " " + zone)
-	for _, kw := range []string{"oob", "mgmt", "management", "bmc", "ipmi"} {
-		if strings.Contains(comb, kw) {
-			return true
-		}
-	}
-	return false
+	return risk.IsManagementNetworkName(name) || risk.IsManagementNetworkName(zone)
 }
 
 // policyMatchesNewConn reports whether a policy with explicit connection states
@@ -496,7 +490,15 @@ func buildWANRoutes(snap *unifi.Snapshot) []WANRoute {
 	byIP := make(map[string]*fwdGroup)
 	var ips []string
 	for _, pf := range snap.AllWANForwards() {
-		if !pf.Enabled || pf.TargetUnknown || pf.FwdIP == "" {
+		if !pf.Enabled {
+			continue
+		}
+		if pf.TargetUnknown || pf.FwdIP == "" {
+			label := pf.Label()
+			if pf.DstPort != "" {
+				label = "Ports " + pf.DstPort
+			}
+			routes = append(routes, WANRoute{Kind: "port-forward", Label: label + " -> unresolved destination", Review: true})
 			continue
 		}
 		g, ok := byIP[pf.FwdIP]

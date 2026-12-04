@@ -53,16 +53,18 @@ type InfraReport struct {
 
 func deviceLabel(d unifi.Device) string { return cmp.Or(d.Name, d.Model, d.MAC) }
 
-// controllerHost identifies the physical host running the Network application.
-// It checks in.ControllerHost against adopted device IPs first, then client
-// IPs and hostnames, falling back to a Cloud Key or a non-classic integrated
-// gateway console when no direct address match is found.
+// controllerHost matches the configured address to a console or client. Without a
+// match, it infers an adopted Cloud Key or non-classic integrated gateway console,
+// since a pending or unadopted console does not host this site.
 func controllerHost(in Input) unifi.Device {
 	s := in.Snapshot
 	var console unifi.Device
 	for _, d := range s.Devices {
 		if in.ControllerHost != "" && d.IP == in.ControllerHost && d.HostsNetworkController() {
 			return d
+		}
+		if d.IsUnadopted() {
+			continue
 		}
 		if d.InfraRole() == "Controller" || console.MAC == "" && d.HostsNetworkController() && s.ControllerType != "classic" {
 			console = d

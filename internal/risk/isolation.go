@@ -185,9 +185,13 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 	trustedSet, isolatedSet := vlanTiers(snap, netCfg, o.isolatedZones())
 	intendedIsoZones := intendedIsolatedZoneSet(snap)
 	intent := o.intent
+	declaredTrusted := toLowerSet(netCfg.TrustedVLANs)
+	declaredUntrusted := toLowerSet(slices.Concat(netCfg.IsolatedVLANs, intent.GuestVLANs, intent.CameraVLANs))
+	declaredManagement := toLowerSet(intent.ManagementVLANs)
 
 	var untrustedNets []unifi.Network
 	var trustedNets []unifi.Network
+	var managementNets []unifi.Network
 	var containmentNets []unifi.Network
 	// Always include VLANs explicitly named in containment policy lists even if
 	// they currently reside in the Internal zone without UniFi network isolation.
@@ -205,12 +209,18 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 		if targeted {
 			containmentNets = append(containmentNets, n)
 		}
-		if isManagementNetwork(n, intent) {
+		vlan := unifi.Client{NetworkName: n.Name, VLAN: n.VLAN}
+		untrusted := matchesVLAN(vlan, declaredUntrusted)
+		managementName := IsManagementNetworkName(n.Name) || IsManagementNetworkName(n.ZoneName)
+		if matchesVLAN(vlan, declaredManagement) || (!untrusted && managementName) {
+			managementNets = append(managementNets, n)
 			continue
 		}
-		vlan := unifi.Client{NetworkName: n.Name, VLAN: n.VLAN}
-		if matchesVLAN(vlan, isolatedSet) || isGuestNetwork(n, intent) || isCameraNetwork(n, intent) ||
-			(intendedIsoZones[z] && !matchesVLAN(vlan, trustedSet)) {
+		if !untrusted && !matchesVLAN(vlan, declaredTrusted) {
+			untrusted = matchesVLAN(vlan, isolatedSet) || isGuestNetwork(n, intent) ||
+				hasAnyWordToken(splitIdentityTokens(n.Name), "camera", "cam", "nvr") || (intendedIsoZones[z] && !matchesVLAN(vlan, trustedSet))
+		}
+		if untrusted {
 			untrustedNets = append(untrustedNets, n)
 			if !targeted {
 				containmentNets = append(containmentNets, n)
@@ -325,9 +335,21 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 		prnNet := o.network(prn.NetworkID, prn.NetworkName)
 		prnZone := strings.TrimSpace(prnNet.ZoneName)
 		printPort := printerServicePort(prn, rawFindings, intent)
-		cupsAdminOn631 := hasCUPSAdminFinding(prn, rawFindings)
+		adminIPs := make(map[string]bool)
+		for _, f := range rawFindings {
+			if f.CheckID == "UB-0041" && f.Port == printPort && f.EffectiveTransport() == "tcp" && sameClient(f.Client, prn) {
+				for _, ip := range f.EndpointIPs() {
+					if addr, err := netip.ParseAddr(strings.TrimSpace(ip)); err == nil {
+						adminIPs[addr.Unmap().String()] = true
+					}
+				}
+			}
+		}
 
 		for _, srcNet := range untrustedNets {
+			if srcNet.MatchesIdentity(prn.NetworkID, prn.NetworkName) {
+				continue
+			}
 			if !isGuestNetwork(srcNet, intent) && !strings.EqualFold(srcNet.ZoneName, "hotspot") {
 				continue
 			}
@@ -374,9 +396,8 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 				}
 				addCell(ippsCell)
 
-				// If CUPS exposes unauthenticated /admin on the same 631 printing socket
-				// and guests can reach 631, surface the shared-socket admin violation.
-				if cupsAdminOn631 && ippsCell.Effective == "allow" {
+				// The print rule also exposes CUPS /admin, but only where CUPS served it
+				if adminIPs[prnAddr] && ippsCell.Effective == "allow" {
 					sharedCell := IsolationCell{
 						SourceZone:       srcZone,
 						SourceNetwork:    srcNet.Name,
@@ -498,6 +519,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 			net    unifi.Network
 		}
 		var targets []approvedTarget
+		var missingInput, recommendedFix string
 		if ap.DestIP != "" {
 			dstClient := unifi.Client{IP: ap.DestIP}
 			for _, cl := range snap.Clients {
@@ -507,17 +529,16 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 				}
 			}
 			dstNet := o.network(dstClient.NetworkID, dstClient.NetworkName)
-			if dstNet.Name == "" && ap.DestZone != "" {
-				for _, n := range snap.Networks {
-					if strings.EqualFold(n.ZoneName, ap.DestZone) || strings.EqualFold(n.Name, ap.DestZone) {
-						dstNet = n
-						break
-					}
-				}
+			if dstClient.NetworkID == "" && dstClient.NetworkName == "" {
+				dstNet = o.NetworkForAddress(ap.DestIP)
 			}
-			if dstNet.Name != "" {
-				targets = append(targets, approvedTarget{client: dstClient, net: dstNet})
+			if dstNet.Name == "" {
+				missingInput = fmt.Sprintf("No attachment or unique LAN or VPN prefix identifies the destination network for %s.", ap.DestIP)
+			} else if ap.DestZone != "" && !strings.EqualFold(dstNet.ZoneName, ap.DestZone) && !strings.EqualFold(dstNet.Name, ap.DestZone) {
+				missingInput = fmt.Sprintf("Destination %s belongs to %s, outside the configured destination %q.", ap.DestIP, dstNet.Name, ap.DestZone)
+				dstNet = unifi.Network{}
 			}
+			targets = append(targets, approvedTarget{client: dstClient, net: dstNet})
 		} else if strings.TrimSpace(ap.DestRole) != "" {
 			for _, cl := range snap.Clients {
 				clNet := o.network(cl.NetworkID, cl.NetworkName)
@@ -546,8 +567,12 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 				}
 			}
 		}
-		if missingRole && len(targets) == 0 {
-			targets = append(targets, approvedTarget{})
+		if missingRole {
+			missingInput = fmt.Sprintf("No inventory device matched destination role %q.", ap.DestRole)
+			recommendedFix = "Identify the destination device or supply its address to verify this workflow."
+			if len(targets) == 0 {
+				targets = append(targets, approvedTarget{})
+			}
 		}
 		fams := []string{"ipv4"}
 		switch strings.ToLower(strings.TrimSpace(ap.IPVersion)) {
@@ -576,14 +601,14 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 					if ap.DestIP != "" && dstAddr == "" {
 						continue
 					}
-					if missingRole {
+					if missingInput != "" {
 						addCell(IsolationCell{
 							SourceZone: srcZone, SourceNetwork: srcNet.Name,
-							DestZone: dstZone, DestNetwork: dstNet.Name, DestFunction: funcLabel,
+							DestZone: dstZone, DestNetwork: dstNet.Name, DestIP: dstAddr,
+							DestHost: dstClient.DisplayName(), DestFunction: funcLabel,
 							Transport: proto, Port: ap.Port, IPFamily: fam, Expected: "allow",
 							Effective: "unknown", Verdict: IsolationUnknown,
-							MissingInput:   fmt.Sprintf("No inventory device matched destination role %q.", ap.DestRole),
-							RecommendedFix: "Identify the destination device or supply its address to verify this workflow.",
+							MissingInput: missingInput, RecommendedFix: recommendedFix,
 						})
 						continue
 					}
@@ -627,11 +652,20 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 		}
 	}
 
-	// 3. Evaluate L3 Switch-Routed and Inter-Zone Untrusted -> Trusted Boundaries
-	// (including IPv4/IPv6 parity and switch ACL availability) plus gateway admin and DNS/DHCP.
+	// 3. Evaluate transit from each untrusted network into every other trusted,
+	// management, or untrusted LAN. Management networks stay out of trustedNets,
+	// since LAN inbound checks use those as sources.
+	protectedNets := slices.Concat(trustedNets, managementNets, untrustedNets)
 	for _, srcNet := range untrustedNets {
 		srcZone := strings.TrimSpace(srcNet.ZoneName)
-		for _, dstNet := range trustedNets {
+		for i, dstNet := range protectedNets {
+			if srcNet.MatchesIdentity(dstNet.ID, dstNet.Name) {
+				continue
+			}
+			severity := checks.SeverityHigh
+			if i >= len(trustedNets)+len(managementNets) {
+				severity = checks.SeverityMedium
+			}
 			dstZone := strings.TrimSpace(dstNet.ZoneName)
 			for _, fam := range []string{"ipv4", "ipv6"} {
 				if fam == "ipv6" && !siteHasIPv6Context(snap, srcNet, dstNet, unifi.Client{}, false) {
@@ -642,18 +676,18 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 				)
 				if cell.Verdict == IsolationViolation {
 					cell.RecommendedFix = fmt.Sprintf(
-						"Block or narrow %s rule %q on %s so %s cannot initiate new connections into trusted network %s (preserve established return traffic).",
+						"Block or narrow %s rule %q on %s so %s cannot initiate new connections into protected network %s (preserve established return traffic).",
 						strings.ToUpper(fam), cell.DecisiveRuleName, cell.Enforcer, srcNet.Name, dstNet.Name,
 					)
 					findings = append(findings, checks.Finding{
 						CheckID:           "UB-UNIFI-ISO-TRUSTED-TRANSIT",
-						Title:             fmt.Sprintf("Isolated Network Permitted %s Transit to Trusted LAN (%s -> %s)", strings.ToUpper(fam), srcNet.Name, dstNet.Name),
+						Title:             fmt.Sprintf("Isolated Network Permitted %s Transit to Protected Network (%s -> %s)", strings.ToUpper(fam), srcNet.Name, dstNet.Name),
 						Category:          "isolation-policy",
 						ClaimKind:         checks.ClaimConfiguredAccess,
 						Property:          fmt.Sprintf("isolation-transit-%s-%s-%s", strings.ToLower(srcNet.Name), strings.ToLower(dstNet.Name), fam),
 						Transport:         cell.Transport,
-						BaseSeverity:      checks.SeverityHigh,
-						EffectiveSeverity: checks.SeverityHigh,
+						BaseSeverity:      severity,
+						EffectiveSeverity: severity,
 						Client:            unifi.Client{MAC: "iso:" + srcNet.ID + ":" + dstNet.ID, IP: o.gwIP, Name: fmt.Sprintf("%s -> %s", srcNet.Name, dstNet.Name), NetworkName: srcNet.Name},
 						Port:              cell.Port,
 						Evidence:          fmt.Sprintf("source=%s (%s) -> dest=%s (%s, family=%s, proto=%s/%d, enforcer=%s, decisive_rule=%q)", srcNet.Name, srcZone, dstNet.Name, dstZone, fam, cell.Transport, cell.Port, cell.Enforcer, cell.DecisiveRuleName),
@@ -795,7 +829,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 	// and LAN Inbound) for every isolated or explicitly targeted VLAN.
 	containment, contCells, contFindings, contNotes := o.evaluateNetworkContainment(
 		rawFindings,
-		containmentNets, trustedNets, matrix.Cells,
+		containmentNets, trustedNets, protectedNets, matrix.Cells,
 	)
 	matrix.Containment = containment
 	for _, c := range contCells {
@@ -1005,15 +1039,17 @@ func gatewayDefault(q pathQuery) policyDecision {
 	}
 }
 
-// orderedSwitchACLs orders switch ACLs according to UniFi switch processing
-// precedence (MAC ACLs before IP ACLs, then ascending Index within each class),
-// preserving wire order on ties.
+// orderedSwitchACLs places MAC rules before IP rules. Within each class, custom
+// rules precede built-in isolation and then ascend by index, keeping wire order on ties.
 func orderedSwitchACLs(acls []unifi.SwitchACL) []unifi.SwitchACL {
 	sorted := append([]unifi.SwitchACL(nil), acls...)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		a, b := strings.EqualFold(sorted[i].RuleType, "MAC"), strings.EqualFold(sorted[j].RuleType, "MAC")
 		if a != b {
 			return a
+		}
+		if a, b := unifi.IsGlobalSwitchACL(sorted[i]), unifi.IsGlobalSwitchACL(sorted[j]); a != b {
+			return !a
 		}
 		return sorted[i].Index < sorted[j].Index
 	})
@@ -1046,13 +1082,17 @@ func (o *Oracle) switchEnforcesACL(mac string, acl *unifi.SwitchACL) bool {
 	return len(acl.DeviceMACs) == 0 || mac != "" && slices.Contains(acl.DeviceMACs, mac)
 }
 
-// evaluateSwitchACLs evaluates ordered UniFi switch ACL rules scoped to
-// switchMAC for the directed query q, returning the first matching verdict or
-// the default switch forwarding allow when no rule matches.
+// evaluateSwitchACLs returns the first matching rule among switchMAC's ordered ACLs
+// for the directed query q, or the default switch forwarding. With unverified built-in
+// rules, a same-VLAN packet that reaches an IP rule or the default stays unknown,
+// since an unseen built-in MAC rule could match first.
 func (o *Oracle) evaluateSwitchACLs(switchMAC string, q pathQuery) policyDecision {
 	switchMAC = config.CanonicalMAC(switchMAC)
 	for i := range o.sortedACLs {
 		acl := &o.sortedACLs[i]
+		if o.switchACLStatus != "complete" && q.srcNetID == q.dstNetID && !strings.EqualFold(acl.RuleType, "MAC") {
+			return policyDecision{action: "unknown", missingInput: o.switchACLReason}
+		}
 		if !acl.Enabled || !o.switchEnforcesACL(switchMAC, acl) {
 			continue
 		}
@@ -1088,6 +1128,9 @@ func (o *Oracle) evaluateSwitchACLs(switchMAC string, q pathQuery) policyDecisio
 	}
 	// An unverified built-in block can change the default for this VLAN even
 	// when the custom ACL table is complete.
+	if o.switchACLStatus != "complete" {
+		return policyDecision{action: "unknown", missingInput: o.switchACLReason}
+	}
 	if q.srcNetID == q.dstNetID && o.snap.SecuritySettings.HasDeviceIsolation(q.srcNetID) {
 		dev := o.devicesByMAC[switchMAC]
 		if (dev == nil || dev.SupportsGlobalACLs == nil) && !slices.Contains(o.snap.SecuritySettings.SwitchACLExclusions, switchMAC) {
@@ -1355,15 +1398,6 @@ func printerServicePort(prn unifi.Client, rawFindings []checks.Finding, intent c
 		}
 	}
 	return 631
-}
-
-func hasCUPSAdminFinding(prn unifi.Client, rawFindings []checks.Finding) bool {
-	for _, f := range rawFindings {
-		if sameClient(f.Client, prn) && f.CheckID == "UB-0041" {
-			return true
-		}
-	}
-	return false
 }
 
 // clientHasIP matches a configured host address against every inventory alias.
@@ -2804,12 +2838,10 @@ func (o *Oracle) evaluateBoundary(
 	return o.boundaryWithApproval(rawFindings, intent, srcNet, dstNet, srcZone, dstZone, fam, expected, peers, nil)
 }
 
-// builtinDNS reports whether cell was decided by UniFi's built-in
-// SYSTEM_DEFINED "Allow Public DNS" policy confined strictly to port 53.
-// Verifying the winning rule in o.sortedPolicies ensures a user-created or
-// broader rule with the same name is never exempted.
+// builtinDNS reports whether only UniFi's port-53 DNS rule decided the routed
+// cell. A tie cannot identify that rule as the sole permit.
 func (o *Oracle) builtinDNS(cell IsolationCell) bool {
-	if !strings.EqualFold(cell.DecisiveRuleName, "Allow Public DNS") || cell.Port != 53 || cell.PathKind != "gateway-routed" || !strings.EqualFold(cell.DestZone, "Internal") {
+	if len(cell.permits) != 1 || !strings.EqualFold(cell.DecisiveRuleName, "Allow Public DNS") || cell.Port != 53 || cell.PathKind != "gateway-routed" {
 		return false
 	}
 	found := false
@@ -3036,7 +3068,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 	}
 	path := routingOwners(srcNet, dstNet, srcZone, dstZone)
 	useGateway := slices.Contains(path, gatewayOwner) && o.gwPoliciesAvailable && strings.TrimSpace(srcZone) != "" && strings.TrimSpace(dstZone) != ""
-	useSwitch := len(path) > 0 && path[0] != gatewayOwner && o.switchACLStatus == "complete"
+	useSwitch := len(path) > 0 && path[0] != gatewayOwner && o.customACLsComplete
 	if !useGateway && !useSwitch {
 		return firstCell
 	}
@@ -3115,6 +3147,10 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 	// deny rules and default-deny become the counterexamples searched for.
 	if expected == "allow" {
 		defaultAllows = !defaultAllows
+	}
+	// Unverified built-in rules leave unmatched traffic undecided, so search it either way
+	if useSwitch && o.switchACLStatus != "complete" {
+		defaultAllows = true
 	}
 	incompleteCoverage := false
 	totalRuleEvals := 0
@@ -3957,27 +3993,12 @@ func sampleIPFromSelector(selector, fam string) string {
 	return ""
 }
 
-func isManagementNetwork(n unifi.Network, intent config.IsolationIntent) bool {
-	if containsFold(intent.ManagementVLANs, n.Name) || containsFold(intent.ManagementVLANs, n.VLAN) {
-		return true
-	}
-	return oobVLANPattern.MatchString(n.Name) || oobVLANPattern.MatchString(n.ZoneName)
-}
-
 func isGuestNetwork(n unifi.Network, intent config.IsolationIntent) bool {
 	if containsFold(intent.GuestVLANs, n.Name) || containsFold(intent.GuestVLANs, n.VLAN) {
 		return true
 	}
 	return strings.EqualFold(n.Purpose, "guest") || strings.EqualFold(n.ZoneName, "hotspot") ||
 		strings.Contains(strings.ToLower(n.Name), "guest")
-}
-
-func isCameraNetwork(n unifi.Network, intent config.IsolationIntent) bool {
-	if containsFold(intent.CameraVLANs, n.Name) || containsFold(intent.CameraVLANs, n.VLAN) {
-		return true
-	}
-	low := strings.ToLower(n.Name)
-	return strings.Contains(low, "camera") || strings.Contains(low, "cam") || strings.Contains(low, "nvr")
 }
 
 // ManagementControllers returns deduplicated, IP-sorted out-of-band server

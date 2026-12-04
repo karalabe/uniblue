@@ -34,6 +34,7 @@ type Oracle struct {
 	unmodeledGatewayPolicies string
 	switchACLStatus          string
 	switchACLReason          string
+	customACLsComplete       bool
 	sortedPolicies           []unifi.FirewallPolicy
 	sortedACLs               []unifi.SwitchACL
 	serviceSourcePorts       []int
@@ -147,10 +148,10 @@ func newPolicyOracle(snap *unifi.Snapshot) *Oracle {
 			}
 		}
 		var engines []string
-		if snap.Visibility.ActiveTrafficAllowRules > 0 {
+		if snap.Visibility.ActiveTrafficAllowRules > 0 || snap.Visibility.PolicyInventoryUnavailable("trafficrules") {
 			engines = append(engines, "UniFi Traffic Rules")
 		}
-		if snap.Visibility.ActiveObjectPolicies > 0 {
+		if snap.Visibility.ActiveObjectPolicies > 0 || snap.Visibility.PolicyInventoryUnavailable("object-oriented-network-configs") {
 			engines = append(engines, "Object-Oriented Network policies")
 		}
 		if !o.gwPoliciesAvailable && snap.Visibility.ActiveLegacyFirewallRules > 0 {
@@ -176,6 +177,11 @@ func newPolicyOracle(snap *unifi.Snapshot) *Oracle {
 	if snap.Visibility != nil && !snap.Visibility.SwitchACLsAvailable && o.switchACLStatus == "complete" {
 		o.switchACLStatus = "unavailable"
 		o.switchACLReason = "switch ACL feed unavailable from the controller"
+	}
+	o.customACLsComplete = o.switchACLStatus == "complete"
+	if o.switchACLStatus == "partial" && snap.SwitchACLCoverage.CustomTableComplete && (snap.Visibility == nil || snap.Visibility.SwitchACLsAvailable) {
+		o.customACLsComplete = true
+		o.sortedACLs = slices.DeleteFunc(o.sortedACLs, unifi.IsGlobalSwitchACL)
 	}
 
 	return o
@@ -275,14 +281,6 @@ func (o *Oracle) internetEgress(n unifi.Network, peers peerEndpoints, fam string
 			return o.nonRoutableCell(n, external, n.ZoneName, "External", peers.src, "", 0, fam)
 		}
 	}
-	// Clear RouterDeviceMAC only when no switch ACLs or compromised-enforcer
-	// scenarios apply so L3-switch-routed VLANs evaluate both switch egress ACLs
-	// and gateway rules whenever switch enforcement or compromise scenarios are
-	// in play. Keep RouterUnresolved intact so unresolved routing owners never
-	// appear permitted.
-	if len(o.snap.SwitchACLs) == 0 && len(o.compromised) == 0 {
-		n.RouterDeviceMAC = ""
-	}
 	scoped := *o
 	scoped.sortedPolicies = o.policiesWithExternalDefault(n)
 	if ap != nil {
@@ -339,8 +337,7 @@ func (o *Oracle) sourceMACMayUseNetwork(mac string, n unifi.Network) bool {
 func (o *Oracle) approvedWitness(src, dst unifi.Network, srcZone, fam string, peers peerEndpoints, ap config.ApprovedPath) IsolationCell {
 	intent := config.IsolationIntent{ApprovedPaths: []config.ApprovedPath{ap}}
 	return o.searchBoundary(nil, intent, src, dst, srcZone, dst.ZoneName, fam, "deny", &peers, func(c IsolationCell) IsolationVerdict {
-		if c.MatchesApprovedSource(ap) && (ap.Port == 0 || ap.Port == c.Port) &&
-			matchesProtocol(ap.Transport, c.Transport) && (ap.DestIP == "" || canonicalIsolationIP(ap.DestIP) == c.DestIP) {
+		if c.matchesApprovedPacket(ap) {
 			if dst.ZoneName == "External" && !peers.concrete && c.SourceMAC != "" && !o.sourceMACMayUseNetwork(c.SourceMAC, src) {
 				return IsolationBlockedOK
 			}
@@ -348,6 +345,13 @@ func (o *Oracle) approvedWitness(src, dst unifi.Network, srcZone, fam string, pe
 		}
 		return IsolationBlockedOK
 	})
+}
+
+// matchesApprovedPacket reports whether the permitted packet in c belongs to workflow
+// ap. An omitted workflow transport means TCP, and a permit for all protocols matches.
+func (c IsolationCell) matchesApprovedPacket(ap config.ApprovedPath) bool {
+	return c.MatchesApprovedSource(ap) && (ap.Port == 0 || ap.Port == c.Port) &&
+		(c.Transport == "all" || matchesProtocol(firstNonEmptyStr(ap.Transport, "tcp"), c.Transport)) && (ap.DestIP == "" || canonicalIsolationIP(ap.DestIP) == c.DestIP)
 }
 
 // Families returns the address families modeled for this client and network.
@@ -366,14 +370,14 @@ func (o *Oracle) NetworkForAddress(ip string) unifi.Network {
 	return n
 }
 
-// DeviceClient builds a query destination for UniFi infrastructure devices that
-// do not appear in the client inventory. Gateways use GatewayNetworkID so rules
-// targeting the Gateway zone apply even when the management IP lies in a LAN subnet.
+// DeviceClient locates infrastructure devices by their management address. An adopted
+// router uses the Gateway zone even when its address lies in a LAN subnet, while a
+// pending or unadopted router stays on that LAN, since it enforces no site policy.
 func (o *Oracle) DeviceClient(d unifi.Device) unifi.Client {
 	cl := unifi.Client{ID: d.ID, MAC: d.MAC, IP: d.IP, Name: d.Name, IsWired: true, SwitchMAC: d.UplinkMAC, SwitchPort: d.UplinkPort}
 	n := o.NetworkForAddress(d.IP)
 	cl.NetworkID, cl.NetworkName = n.ID, n.Name
-	if d.IsGateway() {
+	if d.IsGateway() && !d.IsUnadopted() {
 		cl.NetworkID, cl.NetworkName = GatewayNetworkID, "Gateway"
 		// LAN interfaces can accept administration independently of the management IP.
 		for _, ip := range allGatewayIPsForFamily(o.snap, "", "ipv6", unifi.Network{}, nil) {
@@ -417,16 +421,26 @@ func (o *Oracle) ApprovedService(src Position, dst unifi.Client, fam string, ap 
 	} else {
 		c = o.Service(src, dst, firstNonEmptyStr(ap.Transport, "tcp"), ap.Port, fam)
 	}
-	if c.Effective != "allow" || c.MatchesApprovedSource(ap) {
+	if c.Effective != "allow" || c.matchesApprovedPacket(ap) {
 		return c, c.Effective == "allow"
-	}
-	if c.PathKind != "gateway-routed" && c.PathKind != "gateway-local" && c.PathKind != "switch-routed" {
-		return c, false
 	}
 	source := o.hydrateClient(unifi.Client{IP: src.IP, MAC: src.MAC, NetworkID: src.NetworkID, NetworkName: src.NetworkName}, fam)
 	dst = o.hydrateClient(dst, fam)
 	n, d := o.network(source.NetworkID, source.NetworkName), o.network(dst.NetworkID, dst.NetworkName)
-	c = o.approvedWitness(n, d, firstNonEmptyStr(src.Zone, n.ZoneName), fam, peerEndpoints{src: source, dst: dst, concrete: true}, ap)
+	peers := peerEndpoints{src: source, dst: dst, concrete: true}
+	switch c.PathKind {
+	case "gateway-routed", "gateway-local", "switch-routed":
+		c = o.approvedWitness(n, d, firstNonEmptyStr(src.Zone, n.ZoneName), fam, peers, ap)
+	case "wired-same-vlan", "mixed-same-vlan", "cross-ap-wifi":
+		if len(c.EnforcerMACs) != 1 {
+			return c, false
+		}
+		witness := o.peerACL(n, peers, c.EnforcerMACs[0], fam, "", 0, &ap)
+		witness.PathKind, witness.DestFunction = c.PathKind, c.DestFunction
+		c = witness
+	default:
+		return c, false
+	}
 	return c, c.Verdict == IsolationViolation
 }
 
@@ -540,10 +554,7 @@ func (o *Oracle) Internet(dst unifi.Client, proto string, port int, fam string) 
 		cells = append(cells, c)
 	}
 	for _, m := range o.snap.DynamicMappings {
-		if m.ExpiresAt != nil && !o.snap.CollectedAt.IsZero() && !m.ExpiresAt.After(o.snap.CollectedAt) {
-			continue
-		}
-		if m.IntPort != port || !strings.EqualFold(m.Transport, proto) || !slices.Contains(routableIPs, canonicalIsolationIP(m.InternalIP)) {
+		if !o.mappingExposes(m, ips, proto, port) {
 			continue
 		}
 		c := ingress(m.InternalIP, "dynamic-mapping", o.gwName)
@@ -582,10 +593,24 @@ func (o *Oracle) Internet(dst unifi.Client, proto string, port int, fam string) 
 	return cells
 }
 
+// mappingExposes reports whether an unexpired lease forwards to one of the observed
+// addresses on the same transport and port. Loopback, link-local, and multicast
+// lease targets never match.
+func (o *Oracle) mappingExposes(m unifi.DynamicPortMapping, ips []string, proto string, port int) bool {
+	if port == 0 || m.IntPort != port || !strings.EqualFold(m.Transport, proto) ||
+		m.ExpiresAt != nil && !o.snap.CollectedAt.IsZero() && !m.ExpiresAt.After(o.snap.CollectedAt) {
+		return false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(m.InternalIP))
+	return err == nil && addr.Unmap().IsGlobalUnicast() && slices.ContainsFunc(ips, func(ip string) bool {
+		return canonicalIsolationIP(ip) == addr.Unmap().String()
+	})
+}
+
 // ListenerWAN evaluates WAN reachability for the exact observed (ip, proto,
-// port) socket and returns "allow", "deny", or "unknown". Missing port-forward
-// visibility or enabled UPnP without a dynamic lease inventory prevents
-// certifying "deny" and degrades the result to "unknown".
+// port) socket and returns "allow", "deny", or "unknown". A deny requires
+// port-forward visibility, readable UPnP settings, and a lease inventory wherever
+// UPnP applies to the listener's network.
 func (o *Oracle) ListenerWAN(cl unifi.Client, ip, proto string, port int) string {
 	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
 	if err != nil {
@@ -601,7 +626,8 @@ func (o *Oracle) ListenerWAN(cl unifi.Client, ip, proto string, port int) string
 	if o.snap.Visibility == nil && o.snap.PortForwards == nil {
 		state = "unknown"
 	}
-	if len(o.snap.DynamicMappings) == 0 && o.snap.UPnPAppliesToNetwork(o.network(cl.NetworkID, cl.NetworkName)) {
+	settingsUnknown := !o.snap.SecuritySettings.ReportsUPnP() || o.snap.Visibility != nil && !o.snap.Visibility.SettingsAvailable
+	if settingsUnknown || len(o.snap.DynamicMappings) == 0 && o.snap.UPnPAppliesToNetwork(o.network(cl.NetworkID, cl.NetworkName)) {
 		state = "unknown"
 	}
 	for _, cell := range o.Internet(cl, proto, port, fam) {
@@ -1050,7 +1076,6 @@ func (o *Oracle) endpointPath(srcNet, dstNet unifi.Network, srcZone, dstZone str
 		}
 		// External egress always traverses the gateway and falls back to the
 		// network's Allow Internet Access toggle when no explicit rule matches.
-		srcNet.RouterDeviceMAC, srcNet.RouterUnresolved = "", false
 		scoped := *o
 		scoped.sortedPolicies = o.policiesWithExternalDefault(srcNet)
 		eval = &scoped
@@ -1267,7 +1292,7 @@ func (o *Oracle) peerPath(n unifi.Network, peers peerEndpoints, proto string, po
 	path := o.peerLabel(from) + " and " + o.peerLabel(to)
 	cell, _ := o.peerPorts(from.ref, to.ref, path, false)
 	if cell.Effective == "" {
-		cell = o.peerACL(n, peers, from.ref.SwitchMAC, fam, proto, port)
+		cell = o.peerACL(n, peers, from.ref.SwitchMAC, fam, proto, port, nil)
 		unknownPeerPorts(&cell, o.peerPortSettingsKnown(from.ref, to.ref), path)
 	}
 	cell.PathKind, cell.DestFunction = kind, function
@@ -1423,10 +1448,10 @@ func (o *Oracle) peerPorts(a, b checks.SwitchPortRef, path string, single bool) 
 		c.DecisiveReason = "Isolated switch ports: " + path
 		return c, ""
 	}
-	if !sameSwitch || (!single && a == b) || o.switchACLStatus != "complete" {
+	if !sameSwitch || (!single && a == b) || !o.customACLsComplete {
 		c.Verdict, c.Effective = IsolationUnknown, "unknown"
 		c.MissingInput = "Cannot verify the complete switched path for " + path
-		if o.switchACLStatus != "complete" {
+		if !o.customACLsComplete {
 			c.MissingInput += ". Switch ACL unavailable: " + o.switchACLReason
 			return c, "switch ACLs (" + peerLabel(o.switchACLReason) + ")"
 		}
@@ -1456,7 +1481,7 @@ func unknownPeerPorts(cell *IsolationCell, known bool, path string) bool {
 }
 
 // peerACL evaluates the switch that carries a directional peer crossing.
-func (o *Oracle) peerACL(n unifi.Network, peers peerEndpoints, sw, fam, proto string, port int) IsolationCell {
+func (o *Oracle) peerACL(n unifi.Network, peers peerEndpoints, sw, fam, proto string, port int, ap *config.ApprovedPath) IsolationCell {
 	// Same-VLAN L2 peer ACLs run on the resolved access switch even if the
 	// VLAN's L3 router could not be resolved or its firewall zone is External.
 	n.RouterDeviceMAC, n.RouterUnresolved = sw, false
@@ -1469,7 +1494,10 @@ func (o *Oracle) peerACL(n unifi.Network, peers peerEndpoints, sw, fam, proto st
 	fabric := *o
 	fabric.sortedPolicies = nil
 	var cell IsolationCell
-	if proto == "" {
+	if ap != nil {
+		n.ZoneName = zone
+		cell = fabric.approvedWitness(n, n, zone, fam, peers, *ap)
+	} else if proto == "" {
 		cell = fabric.evaluateBoundary(nil, config.IsolationIntent{}, n, n, zone, zone, fam, "deny", &peers)
 	} else {
 		cell = fabric.firstServicePath(n, n, zone, zone, peers, proto, port, fam)
@@ -1644,7 +1672,7 @@ func (o *Oracle) enforcerCell(cell IsolationCell, owner string, q pathQuery) Iso
 		if o.bypass(&cell, owner) {
 			return cell
 		}
-		if o.switchACLStatus != "complete" {
+		if !o.customACLsComplete {
 			applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: fmt.Sprintf("Switch ACL unavailable for L3 switch %s (%s).", name, o.switchACLReason)})
 			cell.RecommendedFix = fmt.Sprintf("Collect switch ACL configuration from %s to verify effective isolation.", name)
 		} else {
@@ -1692,8 +1720,8 @@ func (o *Oracle) gatewayCoverage(cell IsolationCell) IsolationCell {
 		return o.unavailableGatewayCoverage(cell)
 	}
 	if o.unmodeledGatewayPolicies != "" && !strings.EqualFold(cell.SourceZone, "External") {
-		applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: "Active policies outside Zone-Based Firewall evaluation: " + o.unmodeledGatewayPolicies})
-		cell.RecommendedFix = "Review active " + o.unmodeledGatewayPolicies + " for permits that apply to this path."
+		applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: "Zone-Based Firewall rules cannot rule out a permit from " + o.unmodeledGatewayPolicies + "."})
+		cell.RecommendedFix = "Check " + o.unmodeledGatewayPolicies + " for rules that permit this traffic."
 	}
 	return cell
 }
@@ -1740,7 +1768,7 @@ func (o *Oracle) sourceRepresentatives(srcNet, dstNet unifi.Network, q pathQuery
 	}
 	for i := range o.sortedACLs {
 		acl := &o.sortedACLs[i]
-		if o.switchACLStatus == "complete" && acl.Enabled && matchesIPFamily(acl.IPVersion, q.ipFamily) && o.pathEnforcesACL(path, acl) {
+		if o.customACLsComplete && acl.Enabled && matchesIPFamily(acl.IPVersion, q.ipFamily) && o.pathEnforcesACL(path, acl) {
 			collectEndpoint(acl.Source)
 		}
 	}

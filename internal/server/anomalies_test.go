@@ -517,6 +517,15 @@ func TestUplinkRotationAndUPnPDrift(t *testing.T) {
 			t.Fatal(ev)
 		}
 	}
+	for _, poll := range []struct{ enabled, known, drift bool }{
+		{false, true, true}, {false, false, false}, {false, true, false}, {false, false, false}, {true, true, true},
+	} {
+		s.SecuritySettings.UPnPEnabled, s.SecuritySettings.UPnPEnabledKnown = poll.enabled, poll.known
+		ev := a.EvaluateSiteTelemetry(s, nil)
+		if slices.ContainsFunc(ev, func(e LiveEvent) bool { return e.Type == "config_drift" }) != poll.drift {
+			t.Errorf("UPnP enabled=%t known=%t: %+v", poll.enabled, poll.known, ev)
+		}
+	}
 }
 
 // TestDuplicateWANSlots keeps a shadow gateway from reporting an IP rotation on every poll.

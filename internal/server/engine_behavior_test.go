@@ -4274,6 +4274,13 @@ func TestConfigurationPolls(t *testing.T) {
 		poll(denied, true, 0)
 		poll(fresh(), true, 0)
 	}
+	for _, known := range []bool{true, false, true} {
+		s := fresh()
+		s.Visibility.SettingsAvailable = true
+		s.SecuritySettings = &unifi.SiteSecuritySettings{UPnPEnabledKnown: known}
+		poll(s, true, 0)
+	}
+	poll(fresh(), true, 0)
 	detailOutage := fresh()
 	detailOutage.Visibility.MissingFeeds = []string{"network-details (HTTP 503)"}
 	detailOutage.Networks[0].IsolationEnabled = true

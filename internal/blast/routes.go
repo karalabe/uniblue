@@ -950,10 +950,10 @@ func (b *builder) missing(from fact, c risk.IsolationCell, host string) {
 		code = "switch-acls"
 		title = "Check switch ACL rules for " + label
 		reason = "Switch ACL data is missing, so UniBlue cannot verify which traffic this switch blocks."
-	case strings.HasPrefix(why, "active policies outside zone-based firewall evaluation:"):
+	case strings.HasPrefix(why, "zone-based firewall rules cannot rule out a permit from "):
 		code, key = "other-gateway-policies", "site"
-		title = "Review active Traffic Rules or Object-Oriented Network policies"
-		reason = c.MissingInput + ". " + c.RecommendedFix
+		title = "Check Traffic Rules and Object-Oriented Network policies"
+		reason = c.MissingInput + " " + c.RecommendedFix
 	case strings.Contains(why, "polic") || strings.Contains(why, "firewall"):
 		code = "firewall"
 		key = "site"

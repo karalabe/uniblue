@@ -64,6 +64,7 @@ type anomalyTracker struct {
 	lastWANIPs       map[string]string
 	lastWANStatus    string
 	lastSettingsSig  string
+	lastUPnPEnabled  *bool
 	lastWLANSig      string
 	initialized      bool
 }
@@ -128,7 +129,7 @@ func (a *anomalyTracker) Seed(snap *unifi.Snapshot, ports map[string]portLiveSta
 		}
 	}
 	if settingsAvailableForDrift(snap) {
-		a.lastSettingsSig = settingsOnlySignature(snap.SecuritySettings)
+		a.updateSettingsBaseline(snap.SecuritySettings)
 	}
 	if wlansAvailableForDrift(snap) {
 		a.lastWLANSig = wlansOnlySignature(snap.WLANs)
@@ -507,11 +508,7 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 	// transient fetch failure never fires false config_drift alerts.
 	driftDetected := false
 	if settingsAvailableForDrift(snap) {
-		sig := settingsOnlySignature(snap.SecuritySettings)
-		if a.lastSettingsSig != "" && sig != a.lastSettingsSig {
-			driftDetected = true
-		}
-		a.lastSettingsSig = sig
+		driftDetected = a.updateSettingsBaseline(snap.SecuritySettings)
 	}
 	if wlansAvailableForDrift(snap) {
 		sig := wlansOnlySignature(snap.WLANs)
@@ -590,6 +587,20 @@ func wlansAvailableForDrift(snap *unifi.Snapshot) bool {
 	return v == nil || v.WLANsAvailable && !v.NetworkEnrichmentOutage
 }
 
+// updateSettingsBaseline records s and reports whether it differs from the last
+// observation. UPnP compares only across polls that report it, so an omitted flag
+// is not a change.
+func (a *anomalyTracker) updateSettingsBaseline(s *unifi.SiteSecuritySettings) bool {
+	sig := settingsOnlySignature(s)
+	changed := a.lastSettingsSig != "" && sig != a.lastSettingsSig
+	a.lastSettingsSig = sig
+	if s.ReportsUPnP() {
+		changed = changed || a.lastUPnPEnabled != nil && *a.lastUPnPEnabled != s.UPnPEnabled
+		a.lastUPnPEnabled = new(s.UPnPEnabled)
+	}
+	return changed
+}
+
 // settingsOnlySignature computes a deterministic digest string over the site's
 // security-relevant controller settings for config_drift detection.
 func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
@@ -599,6 +610,7 @@ func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 	// The collector sorts set-valued settings. Omit the resolved display name
 	// so renaming a VLAN does not report a change to the fallback assignment.
 	settings := *s
+	settings.UPnPEnabled, settings.UPnPEnabledKnown = false, false
 	settings.Dot1XFallbackNetworkName = ""
 	settings.EnabledConntrackALGs = slices.Sorted(slices.Values(s.EnabledConntrackALGs))
 	record, _ := json.Marshal(settings)

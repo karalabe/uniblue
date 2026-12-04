@@ -28,8 +28,11 @@ var isolatedSSIDPattern = regexp.MustCompile(`(?i)\b(iot|guest|visitor|smart|cam
 // even before active IPMI/Redfish probing runs.
 var bmcIdentityPattern = regexp.MustCompile(`(?i)(^|[-_.\s(])(ipmi|idrac|ilo[0-9]?|ikvm|bmc|asmb[0-9]?|megarac|mgmt[-_]?console|management\s+console|openbmc)($|[-_.\s)])`)
 
-// oobVLANPattern matches dedicated out-of-band management VLAN names.
-var oobVLANPattern = regexp.MustCompile(`(?i)\b(oob|mgmt|management|bmc|ipmi|idrac|ilo)\b`)
+// IsManagementNetworkName reports whether a network or zone name contains a management
+// word such as mgmt, oob, or idrac. It matches whole tokens, so Noob Lab does not count.
+func IsManagementNetworkName(name string) bool {
+	return hasAnyWordToken(splitIdentityTokens(name), "oob", "mgmt", "management", "bmc", "ipmi", "idrac", "ilo")
+}
 
 // UniFiPostureSummary packages site-wide UniFi controller security settings,
 // Wi-Fi SSID inventory, neighboring AP counts, WAN/VPN health, and recent
@@ -678,7 +681,7 @@ func AnalyzeUniFiPosture(
 		if !bmcIdentityPattern.MatchString(cl.Name) && !bmcIdentityPattern.MatchString(cl.Hostname) {
 			continue
 		}
-		if oobVLANPattern.MatchString(cl.NetworkName) ||
+		if IsManagementNetworkName(cl.NetworkName) ||
 			containsFold(mgmtVLANs, cl.NetworkName) ||
 			(cl.VLAN != "" && containsFold(mgmtVLANs, cl.VLAN)) {
 			continue

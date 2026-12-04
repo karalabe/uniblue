@@ -3608,6 +3608,7 @@ func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) bool {
 	changed := e.snap != nil && (switchPortsOK.IsZero() != e.lastSwitchPortsOK.IsZero() || clientEnrichOK.IsZero() != e.lastClientEnrichOK.IsZero() ||
 		next.SwitchACLTableAvailable() != e.snap.SwitchACLTableAvailable() || hadNetworks != hasNetworks ||
 		next.PolicySelectorsAvailable() != e.snap.PolicySelectorsAvailable() ||
+		next.SecuritySettings.ReportsUPnP() != e.snap.SecuritySettings.ReportsUPnP() ||
 		next.SecuritySettings.GuestAccessExpired() != e.snap.SecuritySettings.GuestAccessExpired() ||
 		next.SecuritySettings != nil && e.snap.SecuritySettings != nil && next.SecuritySettings.SwitchIsolationUnavailable != e.snap.SecuritySettings.SwitchIsolationUnavailable ||
 		next.SwitchACLCoverage != nil && e.snap.SwitchACLCoverage != nil && *next.SwitchACLCoverage != *e.snap.SwitchACLCoverage)

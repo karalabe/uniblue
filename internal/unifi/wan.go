@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/karalabe/uniblue/internal/config"
 )
 
 // WANInterface describes one gateway internet connection.
@@ -91,10 +93,20 @@ type integrationWAN struct {
 	Name string `json:"name"`
 }
 
-// applyWANInterfaces joins uplink slots to their configurations by network
-// group and ID. Integration list order can change independently of the slots.
+// applyWANInterfaces joins uplink slots to their configurations by network group and
+// ID. Integration list order can change independently of the slots. Pending and
+// unadopted gateways carry no site traffic, so their uplinks stay out.
 func (s *Snapshot) applyWANInterfaces(devices []rawDevice, configs []rawNetwork, wans []integrationWAN) {
+	pending := make(map[string]bool)
+	for _, d := range s.Devices {
+		if mac := config.CanonicalMAC(d.MAC); mac != "" && d.IsUnadopted() {
+			pending[mac] = true
+		}
+	}
 	for _, d := range devices {
+		if (Device{Adopted: d.Adopted, State: d.deviceState()}).IsUnadopted() || pending[config.CanonicalMAC(d.MAC)] {
+			continue
+		}
 		for _, uplink := range []struct {
 			slot, defaultName string
 			port              *rawWANPort

@@ -739,7 +739,7 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 				}
 			}
 			s.UPnPWANInterface = mapString(m, "upnp_wan_interface")
-			s.UPnPEnabled = mapBool(m, "upnp_enabled")
+			s.UPnPEnabled, s.UPnPEnabledKnown = m["upnp_enabled"].(bool)
 			s.UPnPNATPMPEnabled = mapBool(m, "upnp_nat_pmp_enabled")
 			s.UPnPSecureMode = mapBool(m, "upnp_secure_mode")
 		case "ips":
