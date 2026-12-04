@@ -784,7 +784,7 @@ func (f *Fingerprinter) storageAppliance(hp probe.HostProfile) bool {
 		}
 	}
 	for _, svc := range hp.Services {
-		// Nerva records web page titles separately from raw protocol greetings.
+		// Service titles include web page titles and verified IPP printer models
 		if storageAdminTitle.MatchString(strings.TrimSpace(svc.Title)) {
 			return true
 		}

@@ -34,6 +34,221 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// TestSinkPortProtection checks static serial ports and cached printer guards before any dial.
+func TestSinkPortProtection(t *testing.T) {
+	cl := unifi.Client{IP: "127.0.0.1", IPv6: []string{"FD00:0:0:0::12"}}
+	disc := &LANDiscovery{RawPrintIPs: map[string]map[int]struct{}{"fd00::12": {9201: {}}}}
+	fp := NewFingerprinter([]int{9201}, 1, time.Second, nil)
+	fp.SetCachedDiscovery(disc)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	hp := fp.FingerprintHost(ctx, cl)
+	for _, p := range []int{515, 9100, 6638, 6639, 20108, 9201, 9202} {
+		want := p != 9202
+		if got := hp.IsRawPrintPort(p); got != want {
+			t.Errorf("profile guard on %d = %v, want %v", p, got, want)
+		}
+		if got := isRawPrintSinkPortAny(p, disc, cl.AllIPs()); got != want {
+			t.Errorf("discovery guard on %d = %v, want %v", p, got, want)
+		}
+	}
+}
+
+// TestScopedAddressSafety keeps an interface zone from bypassing a guard on the address.
+func TestScopedAddressSafety(t *testing.T) {
+	const address = "fe80::12"
+	cl := unifi.Client{IP: "127.0.0.1", IPv6: []string{address + "%eth0"}}
+	disc := &LANDiscovery{RawPrintIPs: map[string]map[int]struct{}{address: {9201: {}}}}
+	fp := NewFingerprinter(nil, 1, time.Second, nil)
+	fp.SetCachedDiscovery(disc)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if !fp.FingerprintHost(ctx, cl).IsRawPrintPort(9201) || !isRawPrintSinkPortAny(9201, disc, cl.AllIPs()) {
+		t.Error("scoped alias lost its raw sink guard")
+	}
+	if got := ClientExclusionReason(cl, map[string]struct{}{address: {}}, nil); got != "Excluded via network.exclude_ips" {
+		t.Errorf("scoped alias exclusion = %q", got)
+	}
+}
+
+// TestLinkLocalSinkGuard verifies that a printer's advertised IPv6 endpoint remains
+// protected without treating its link-local source as authoritative on another interface.
+func TestLinkLocalSinkGuard(t *testing.T) {
+	cache := NewDiscoveryCache()
+	now := time.Now()
+	ip := net.ParseIP("fd00::50")
+	packet := buildMDNSTestPacket("_pdl-datastream._tcp", "Printer", "printer.local", 9103, 120, nil, ip.To16(), nil)
+	cache.IngestMDNSPacket(packet, "fe80::50", "eth0", "", now)
+	disc := cache.Snapshot(now)
+	if records := disc.MDNS[ip.String()]; len(records) != 1 || !records[0].Reflected || records[0].TrustedReflector {
+		t.Fatalf("expected an unverified address association, got %+v", records)
+	}
+	fp := NewFingerprinter([]int{9103}, 1, time.Second, nil)
+	fp.SetCachedDiscovery(disc)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		alias     string
+		protected bool
+	}{{"FD00::50", true}, {"fd00::51", false}} {
+		cl := unifi.Client{IPv6: []string{tc.alias}}
+		if hp := fp.FingerprintHost(ctx, cl); hp.IsRawPrintPort(9103) != tc.protected || isRawPrintSinkPortAny(9103, disc, cl.AllIPs()) != tc.protected {
+			t.Errorf("raw sink on %s: profile %t, discovery %t, want %t", tc.alias, hp.IsRawPrintPort(9103), isRawPrintSinkPortAny(9103, disc, cl.AllIPs()), tc.protected)
+		}
+	}
+}
+
+// TestIncompletePortSweep checks that a silent cutoff or cancellation never completes a sweep.
+func TestIncompletePortSweep(t *testing.T) {
+	cl := unifi.Client{IP: "127.0.0.1"}
+	fp := NewFingerprinter([]int{21001, 21002, 21003, 21004, 21005, 21006, 21007, 21008, 21009}, 1, time.Nanosecond, nil)
+	if hp := fp.FingerprintHost(t.Context(), cl); hp.ScannedAt.IsZero() || hp.SweepComplete || hp.AssessmentComplete {
+		t.Error("silent cutoff must retain the scan time without completing the assessment")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if hp := fp.FingerprintHost(ctx, cl); hp.ScannedAt.IsZero() || hp.SweepComplete || hp.AssessmentComplete {
+		t.Error("cancelled sweep must retain the scan time without completing the assessment")
+	}
+}
+
+// TestPrinterEvidenceConfirmsRawPort accepts a printer's panel but not a generic web
+// title or relayed advertisement. The print guard sends zero bytes in either case.
+func TestPrinterEvidenceConfirmsRawPort(t *testing.T) {
+	raw, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9100})
+	if err != nil {
+		t.Skipf("loopback print port unavailable: %v", err)
+	}
+	defer raw.Close()
+	cl := unifi.Client{IP: "127.0.0.1"}
+	for _, tc := range []struct {
+		title     string
+		confirmed bool
+	}{
+		{"Printer Web Interface", false},
+		{"HP Color LaserJet Pro", true},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			ln, err := net.Listen("tcp4", net.JoinHostPort(cl.IP, "8081"))
+			if err != nil {
+				t.Skipf("loopback port unavailable: %v", err)
+			}
+			srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, "<title>%s</title>", tc.title)
+			})}}
+			srv.Start()
+			defer srv.Close()
+			fp := NewFingerprinter([]int{9100, 8081}, 1, time.Second, nil)
+			fp.SetCachedDiscovery(&LANDiscovery{MDNS: map[string][]MDNSService{cl.IP: {{Type: "_ipp._tcp", Port: 631, Reflected: true, ResponderIP: "127.0.0.2"}}}})
+			hp := fp.FingerprintAll(t.Context(), []unifi.Client{cl})[0]
+			if hp.AssessmentComplete != tc.confirmed || slices.Contains(hp.UnassessedPorts, 9100) == tc.confirmed || !slices.Equal(hp.ConnectOnlyPorts, []int{9100}) {
+				t.Errorf("complete=%t, connect-only=%v, unassessed=%v", hp.AssessmentComplete, hp.ConnectOnlyPorts, hp.UnassessedPorts)
+			}
+			raw.SetDeadline(time.Now().Add(time.Second))
+			conn, err := raw.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetReadDeadline(time.Now().Add(time.Second))
+			if n, err := conn.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+				t.Fatalf("print connection: got %d bytes, %v; want immediate EOF", n, err)
+			}
+			raw.SetDeadline(time.Now().Add(10 * time.Millisecond))
+			if extra, err := raw.Accept(); err == nil {
+				extra.Close()
+				t.Fatal("print listener received a second connection")
+			}
+		})
+	}
+}
+
+// TestIPPPrinterCoverage requires a successful model reply whether or not Nerva
+// identifies the listener. The IPP client connects to an ephemeral port.
+func TestIPPPrinterCoverage(t *testing.T) {
+	const ip = "127.0.0.1"
+	const ipp = "application/ipp"
+	const end = "\x03"
+	const model = "\x04\x41\x00\x16printer-make-and-model\x00\x0bAcme Office"
+	const localized = "\x04\x35\x00\x16printer-make-and-model\x00\x11\x00\x02en\x00\x0bAcme Office"
+	for _, tc := range []struct {
+		name, media, attributes string
+		status                  uint16
+		httpStatus              int
+		requestID               byte
+		chunked, confirmed      bool
+	}{
+		{"not found", ipp, end, 0x0406, 200, 1, false, false},
+		{"no model", ipp, end, 0, 200, 1, false, false},
+		{"printer", ipp, model + end, 0, 200, 1, false, true},
+		{"HTTP failure", ipp, model + end, 0, 503, 1, false, false},
+		{"wrong request", ipp, model + end, 0, 200, 2, false, false},
+		{"wrong content type", "text/html", model + end, 0, 200, 1, false, false},
+		{"no end tag", ipp, model, 0, 200, 1, false, false},
+		{"model outside printer group", ipp, "\x01" + model[1:] + end, 0, 200, 1, false, false},
+		{"truncated model", ipp, model[:len(model)-4] + end, 0, 200, 1, false, false},
+		{"chunked printer", ipp, model + end, 0, 200, 1, true, true},
+		{"localized model", ipp, localized + end, 0, 200, 1, true, true},
+		{"chunked error", ipp, model + end, 0x0406, 200, 1, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/ipp/print" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", tc.media)
+				w.WriteHeader(tc.httpStatus)
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				}
+				w.Write([]byte{2, 0, byte(tc.status >> 8), byte(tc.status), 0, 0, 0, tc.requestID})
+				io.WriteString(w, tc.attributes)
+			}))
+			defer srv.Close()
+			profiles := []HostProfile{{Client: unifi.Client{IP: ip}, ProbeIP: ip, SweepComplete: true, OpenPorts: []int{631, 9100}, ConnectOnlyPorts: []int{9100}, UnassessedPorts: []int{9100}}}
+			if !tc.chunked {
+				profiles[0].Services = []Service{{Port: 631, Transport: "tcp", Protocol: "ipp", State: ServiceStateObservedProtocol, IP: ip}}
+			}
+			fp := NewFingerprinter(nil, 1, time.Second, nil)
+			fp.httpClient.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr != "127.0.0.1:631" {
+					t.Errorf("unexpected HTTP destination %s", addr)
+					return nil, net.ErrClosed
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+			}
+			hp := &profiles[0]
+			if tc.chunked && !tc.confirmed {
+				fp.verifyIPPPrinter(t.Context(), hp, ip, -1)
+			} else {
+				fp.enrichAlternatePorts(t.Context(), profiles, time.Second)
+			}
+			hp.updateSweepCoverage()
+			if hp.AssessmentComplete != tc.confirmed || slices.Contains(hp.UnassessedPorts, 9100) == tc.confirmed || !slices.Equal(hp.ConnectOnlyPorts, []int{9100}) {
+				t.Fatalf("complete=%t, unassessed=%v, connect-only=%v", hp.AssessmentComplete, hp.UnassessedPorts, hp.ConnectOnlyPorts)
+			}
+			if tc.confirmed && (len(hp.Services) != 1 || hp.Services[0].Title != "Acme Office") {
+				t.Errorf("expected one IPP service with the returned model, got %+v", hp.Services)
+			}
+		})
+	}
+	t.Run("guarded IPP port", func(t *testing.T) {
+		profiles := []HostProfile{{Client: unifi.Client{IP: ip}, ProbeIP: ip, SweepComplete: true,
+			OpenPorts: []int{631, 9100}, RawPrintPorts: []int{631}, UnassessedPorts: []int{631, 9100}}}
+		fp := NewFingerprinter(nil, 1, time.Second, nil)
+		fp.httpClient.Transport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
+			t.Error("attempted IPP on a guarded listener")
+			return nil, net.ErrClosed
+		}
+		fp.enrichAlternatePorts(t.Context(), profiles, time.Second)
+		profiles[0].updateSweepCoverage()
+		if profiles[0].AssessmentComplete || !slices.Equal(profiles[0].UnassessedPorts, []int{631, 9100}) {
+			t.Error("a guarded IPP port cannot confirm raw print coverage")
+		}
+	})
+}
+
 // TestFingerprintHostAndExclusions verifies open port discovery, exclude_ips
 // enforcement, and HTTP landing-page title and header extraction.
 func TestFingerprintHostAndExclusions(t *testing.T) {

@@ -7,8 +7,10 @@
 package probe
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -185,6 +187,8 @@ func TestMDNS150SourceFloodEvictionCompletesQuickly(t *testing.T) {
 	}
 }
 
+// TestSinkPortTrustByResponder checks that the source, not the conventional use
+// of a serial port, determines whether a serial advertisement suppresses writes.
 func TestSinkPortTrustByResponder(t *testing.T) {
 	const target, gateway, neighbor = "192.168.20.10", "192.168.1.1", "192.168.1.66"
 	for _, tc := range []struct {
@@ -192,7 +196,7 @@ func TestSinkPortTrustByResponder(t *testing.T) {
 		ports      []int
 		trustRelay bool
 	}{
-		{"_slzb-06._tcp", []int{1880, 5555, 8545, 8551, 8888, 9222, 9229, 16992, 59777}, false},
+		{"_slzb-06._tcp", []int{1880, 5555, 8545, 8551, 8888, 9222, 9229, 16992, 59777}, true},
 		{"_slzb-06._tcp", []int{6638, 6639, 20108, 7777}, true},
 		{"_printer._tcp", []int{9101, 9107}, true},
 		{"_pdl-datastream._tcp", []int{8888}, false},
@@ -208,10 +212,50 @@ func TestSinkPortTrustByResponder(t *testing.T) {
 				hp := HostProfile{Client: unifi.Client{IP: target}, MDNSServices: snap.MDNS[target]}
 				want := sender == target || (sender == gateway && tc.trustRelay)
 				_, protected := snap.RawPrintIPs[target][port]
-				if protected != want || hp.IsRawPrintPort(port) != want {
-					t.Fatalf("%s port %d from %s: snapshot=%t profile=%t, want %t", tc.service, port, sender, protected, hp.IsRawPrintPort(port), want)
+				alwaysProtected := port == 6638 || port == 6639 || port == 20108
+				if protected != want || hp.IsRawPrintPort(port) != (want || alwaysProtected) {
+					t.Fatalf("%s port %d from %s: discovery guard=%t, host guard=%t", tc.service, port, sender, protected, hp.IsRawPrintPort(port))
 				}
 			}
 		}
+	}
+}
+
+// TestSnapshotKeepsSinkGuardsBeforeDisplaySelection checks conflicting cached
+// observations without sending packets or opening sockets.
+func TestSnapshotKeepsSinkGuardsBeforeDisplaySelection(t *testing.T) {
+	const target, host, gateway = "2001:db8::10", "bridge.local", "2001:db8::1"
+	now := time.Unix(0, 0).UTC()
+	expiry := now.Add(time.Minute)
+	cache := NewDiscoveryCache()
+	cache.SetTrustedReflectors([]string{gateway})
+	cache.hostIPs[host] = map[string]cachedHostIP{target: {target: expiry}}
+	for _, row := range []struct {
+		responder string
+		port      int
+	}{
+		{target, 7010}, {"fe80::10", 7011}, {gateway, 8080}, {"2001:db8::2", 8443},
+	} {
+		cache.mdnsInst[row.responder] = &cachedMDNSInst{
+			createdBy: row.responder,
+			svc: MDNSService{Type: "_slzb-06._tcp", Instance: "Bridge", TargetHost: host,
+				Port: row.port, Transport: "tcp", ResponderIP: row.responder, ExpiresAt: &expiry},
+		}
+	}
+	snap := cache.Snapshot(now)
+	services := snap.MDNS[target]
+	if len(services) != 1 || services[0].ResponderIP != target || services[0].Reflected || services[0].TrustedReflector || services[0].Port != 7010 {
+		t.Fatalf("expected only the self-announced display record, got %+v", services)
+	}
+	fp := NewFingerprinter(nil, 1, time.Second, nil)
+	fp.SetCachedDiscovery(snap)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	hp := fp.FingerprintHost(ctx, unifi.Client{IPv6: []string{target}})
+	if !slices.Equal(hp.RawPrintPorts, []int{7010, 7011, 8080}) || len(snap.PortsByIP[target]) != 0 {
+		t.Fatalf("host guards=%v, hints=%v; only self, link-local, and trusted observations should suppress writes", hp.RawPrintPorts, snap.PortsByIP[target])
+	}
+	if !hp.recordOpenPort(8080) || !slices.Equal(hp.UnassessedPorts, []int{8080}) {
+		t.Fatalf("trusted serial port was not kept open but unassessed: open=%v connect-only=%v", hp.OpenPorts, hp.ConnectOnlyPorts)
 	}
 }

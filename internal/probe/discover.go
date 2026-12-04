@@ -13,11 +13,11 @@ import (
 	"encoding/binary"
 	"encoding/xml"
 	"fmt"
-	"io"
+	"maps"
 	"net"
-	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,15 +35,8 @@ const (
 	// wsDiscoveryAddr is the IPv4 WS-Discovery multicast group (ONVIF & WSD).
 	wsDiscoveryAddr = "239.255.255.250:3702"
 
-	// maxUPnPDescBytes caps fetched UPnP XML device description documents.
-	maxUPnPDescBytes = 64 * 1024
-
 	// discoveryWindow bounds the one-shot multicast collection window per scan.
 	discoveryWindow = 1400 * time.Millisecond
-
-	// ssdpFetchBudget gives UPnP XML description fetches their own short timeout
-	// budget independent of the multicast listen deadline.
-	ssdpFetchBudget = 2500 * time.Millisecond
 
 	// mDNS anti-DoS memory caps bounding packet parsing, per-host/responder
 	// cardinality, and global cache tables against spoofed multicast floods.
@@ -61,8 +54,7 @@ const (
 	maxMDNSIPsPerHost               = 16
 	maxMDNSRespondersPerAddress     = 8 // distinct responders tracked per (hostname, ip) address claim
 
-	// SSDP anti-DoS caps and string length bounds preventing noisy or spoofed
-	// responders from exhausting description fetches or starving gateway IGDs.
+	// SSDP limits bound advertisement storage and reserve space for gateway IGDs.
 	maxSSDPHeaderLen        = 256
 	maxSSDPLocationLen      = 512
 	maxSSDPLocHitsPerIP     = 8
@@ -236,8 +228,8 @@ type MDNSService struct {
 	TXT []string `json:"txt,omitempty"`
 }
 
-// UPnPDevice records one SSDP / UPnP device advertisement and its validated
-// same-host XML device description summary.
+// UPnPDevice records SSDP advertisements. Saved profiles may also contain
+// metadata from a UPnP device description.
 type UPnPDevice struct {
 	// ST is the SSDP Search Target / Notification Type URN.
 	ST string `json:"st,omitempty"`
@@ -245,7 +237,7 @@ type UPnPDevice struct {
 	// Server is the SSDP SERVER header (e.g., "Linux/4.14 UPnP/1.0 MiniUPnPd/2.3").
 	Server string `json:"server,omitempty"`
 
-	// Port is the TCP port extracted from the pinned same-host LOCATION URL.
+	// Port is the advertised TCP port of a same-host HTTP(S) LOCATION.
 	Port int `json:"port,omitempty"`
 
 	// DeviceType is the XML <deviceType> URN.
@@ -260,7 +252,7 @@ type UPnPDevice struct {
 	// ModelNumber is the XML <modelNumber> string.
 	ModelNumber string `json:"model_number,omitempty"`
 
-	// ServiceTypes lists normalized XML <serviceType> URNs advertised by the device.
+	// ServiceTypes lists UPnP service URNs advertised by the device.
 	ServiceTypes []string `json:"service_types,omitempty"`
 
 	// ObserverInterface names the local interface where this SSDP advertisement was received.
@@ -1346,53 +1338,14 @@ func isWellKnownSerialSinkPort(port int) bool {
 	}
 }
 
-// isKnownNonSerialServicePort lists standard non-serial administrative, database,
-// web, remote-desktop, and messaging TCP ports that a reflected serial-bridge
-// advertisement must never be allowed to hide from active security checks.
-func isKnownNonSerialServicePort(port int) bool {
-	if port < 1024 {
-		return true
-	}
-	if port >= 5900 && port <= 5919 {
-		return true
-	}
-	switch port {
-	case 1080, 1433, 1521, 1880, 1883, 2049, 2181, 2375, 2376, 2379,
-		3000, 3128, 3306, 3389, 4444, 5000, 5001, 5432, 5555, 5601, 5672,
-		5984, 5985, 5986, 6379, 6443, 7001, 8000, 8006, 8008, 8080,
-		8081, 8086, 8088, 8123, 8200, 8443, 8545, 8551, 8883, 8888, 9000, 9090,
-		9200, 9222, 9229, 9300, 10000, 10250, 11211, 15672, 16992, 27017, 32400, 59777:
-		return true
-	default:
-		return false
-	}
-}
-
-// shouldProtectMDNSSinkPort reports whether an mDNS zero-byte sink (raw print
-// or serial/Zigbee UART bridge) should enforce connect-only protection on port.
-// Authoritative self-announcements are always honored; reflected announcements
-// from a configured trusted reflector are honored for JetDirect raw print ports (9100-9107)
-// and for serial coordinator ports (6638, 6639, 20108, or custom high ports
-// outside well-known non-serial services) so legitimate relayed coordinators
-// and printers stay zero-byte protected while forged adverts cannot hide
-// Redis, Docker, RDP, VNC, SMB, SSH, or HTTP admin ports.
+// shouldProtectMDNSSinkPort honors self-announced sinks, and trusts configured
+// reflectors for serial bridges and JetDirect print ports. A port number alone
+// does not establish that a serial endpoint accepts another protocol's bytes.
 func shouldProtectMDNSSinkPort(svcType string, port int, authoritative, trustedReflector bool) bool {
 	if port <= 0 || !isMDNSZeroByteSink(svcType) {
 		return false
 	}
-	if authoritative {
-		return true
-	}
-	if !trustedReflector {
-		return false
-	}
-	if isMDNSRawSerialSink(svcType) {
-		return isWellKnownSerialSinkPort(port) || !isKnownNonSerialServicePort(port)
-	}
-	if isMDNSRawPrintSink(svcType) {
-		return port >= 9100 && port <= 9107
-	}
-	return false
+	return authoritative || trustedReflector && (isMDNSRawSerialSink(svcType) || (port >= 9100 && port <= 9107))
 }
 
 // PruneExpired drops expired or withdrawn mDNS records (including A/AAAA entries) as of now.
@@ -1473,6 +1426,20 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 		for _, ip := range ips {
 			svc.Reflected = inst.createdBy != ip
 			svc.TrustedReflector = svc.Reflected && c.isTrustedReflectorLocked(inst.createdBy)
+			// Keep every supported sink port from the bounded cache, not just the
+			// port on the display record. A link-local reply can describe the sender's
+			// routable IPv6 socket without proving ownership of that address.
+			if svc.Port > 0 && isMDNSZeroByteSink(svc.Type) {
+				source, _ := netip.ParseAddr(svc.ResponderIP)
+				target, _ := netip.ParseAddr(ip)
+				uncertainSink := source.Is6() && source.IsLinkLocalUnicast() && target.Is6() && !target.IsLinkLocalUnicast()
+				if uncertainSink || shouldProtectMDNSSinkPort(svc.Type, svc.Port, !svc.Reflected, svc.TrustedReflector) {
+					if res.RawPrintIPs[ip] == nil {
+						res.RawPrintIPs[ip] = make(map[int]struct{})
+					}
+					res.RawPrintIPs[ip][svc.Port] = struct{}{}
+				}
+			}
 			key := strings.ToLower(ip + "|" + svc.ObserverVLAN + "|" + svc.Type + "|" + svc.Instance)
 			if idx, ok := seenIdx[key]; ok {
 				if preferMDNSService(svc, byIP[ip][idx]) {
@@ -1486,9 +1453,7 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 	}
 
 	for ip, list := range byIP {
-		// Prioritize authoritative services and zero-byte sinks ahead of reflected
-		// services before enforcing the per-target-IP cap so spoofed reflected
-		// floods cannot evict a host's own announcements or sink protections.
+		// Prefer authoritative services and sinks when limiting display records per target
 		sort.Slice(list, func(i, j int) bool {
 			if list[i].Reflected != list[j].Reflected {
 				return !list[i].Reflected
@@ -1516,12 +1481,6 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 			res.MDNS[ip] = append(res.MDNS[ip], svcForIP)
 
 			if isMDNSZeroByteSink(svcForIP.Type) {
-				if shouldProtectMDNSSinkPort(svcForIP.Type, svcForIP.Port, !svcForIP.Reflected, svcForIP.TrustedReflector) {
-					if res.RawPrintIPs[ip] == nil {
-						res.RawPrintIPs[ip] = make(map[int]struct{})
-					}
-					res.RawPrintIPs[ip][svcForIP.Port] = struct{}{}
-				}
 				continue
 			}
 			// Never dial Matter operational (_matter._tcp uses UDP) or any UDP service via TCP.
@@ -1593,6 +1552,12 @@ func IPFamily(ips []string) string {
 	}
 }
 
+// safetyIPKey ignores interface zones for exclusions and zero-byte guards, not identity or routing.
+func safetyIPKey(raw string) string {
+	ip, _, _ := strings.Cut(canonicalIPKey(raw), "%")
+	return ip
+}
+
 // isExcludedIP reports whether ip matches any entry in excluded either verbatim
 // or after canonical IP normalization (e.g., IPv4-mapped IPv6 or shorthand IPv6).
 func isExcludedIP(ip string, excluded map[string]struct{}) bool {
@@ -1602,7 +1567,7 @@ func isExcludedIP(ip string, excluded map[string]struct{}) bool {
 	if _, ok := excluded[ip]; ok {
 		return true
 	}
-	canon := canonicalIPKey(ip)
+	canon := safetyIPKey(ip)
 	if canon == "" {
 		return false
 	}
@@ -1610,35 +1575,18 @@ func isExcludedIP(ip string, excluded map[string]struct{}) bool {
 		return true
 	}
 	for ex := range excluded {
-		if canonicalIPKey(ex) == canon {
+		if safetyIPKey(ex) == canon {
 			return true
 		}
 	}
 	return false
 }
 
-// DiscoverLAN performs one bounded, read-only multicast discovery sweep across
-// mDNS/DNS-SD (UDP 5353), SSDP/UPnP (UDP 1900), and WS-Discovery (UDP 3702).
-// Any network permission errors (e.g., in restricted sandboxes) degrade
-// gracefully to an empty result so LAN scanning still succeeds.
-func DiscoverLAN(ctx context.Context, httpClient *http.Client) *LANDiscovery {
-	return DiscoverLANWithExclusions(ctx, httpClient, nil)
-}
-
-// DiscoverLANWithExclusions performs one bounded, read-only multicast discovery
-// sweep while ensuring that any IP in excluded never receives unicast SSDP
-// description HTTP GETs or discovery-derived port hints.
-func DiscoverLANWithExclusions(ctx context.Context, httpClient *http.Client, excluded map[string]struct{}) *LANDiscovery {
-	return discoverLANWithOptions(ctx, httpClient, excluded, nil, nil, nil)
-}
-
-// discoverLANWithOptions runs bounded concurrent mDNS, SSDP, and WS-Discovery
-// sweeps, then fetches same-host UPnP XML descriptions only after mDNS
-// completes so zero-byte print and serial sink ports are already known and protected.
-func discoverLANWithOptions(ctx context.Context, httpClient *http.Client, excluded map[string]struct{}, allowedSubnets []netip.Prefix, trustedReflectors []string, skipActiveTCP func(ip string, port int) bool) *LANDiscovery {
+// discoverLAN runs bounded concurrent mDNS, SSDP, and WS-Discovery multicast
+// sweeps. SSDP advertisements provide observations, not active probe targets.
+func discoverLAN(ctx context.Context, excluded map[string]struct{}, allowedSubnets []netip.Prefix, trustedReflectors []string) *LANDiscovery {
 	res := &LANDiscovery{
 		MDNS:        make(map[string][]MDNSService),
-		UPnP:        make(map[string][]UPnPDevice),
 		WSDiscovery: make(map[string][]WSDiscoveryRecord),
 		PortsByIP:   make(map[string][]int),
 		RawPrintIPs: make(map[string]map[int]struct{}),
@@ -1650,8 +1598,6 @@ func discoverLANWithOptions(ctx context.Context, httpClient *http.Client, exclud
 
 	var wg sync.WaitGroup
 	var mdnsSnap *LANDiscovery
-	var ssdpHits []ssdpHit
-	var ssdpNoLoc map[string][]ssdpHit
 	var wsdRes map[string][]WSDiscoveryRecord
 
 	wg.Add(3)
@@ -1661,7 +1607,7 @@ func discoverLANWithOptions(ctx context.Context, httpClient *http.Client, exclud
 	}()
 	go func() {
 		defer wg.Done()
-		ssdpHits, ssdpNoLoc = listenSSDPWithSubnets(listenCtx, allowedSubnets)
+		res.UPnP = discoverSSDP(listenCtx, excluded, allowedSubnets)
 	}()
 	go func() {
 		defer wg.Done()
@@ -1706,24 +1652,6 @@ func discoverLANWithOptions(ctx context.Context, httpClient *http.Client, exclud
 		}
 	}
 
-	// Fetch UPnP XML descriptions AFTER collecting mDNS zero-byte sink ports so
-	// SSDP never writes HTTP bytes to any advertised raw print or serial sink,
-	// using a fresh timeout budget derived from parent ctx.
-	fetchCtx, cancelFetch := context.WithTimeout(ctx, ssdpFetchBudget)
-	defer cancelFetch()
-
-	upnpRes := fetchSSDPDescriptionsWithSubnets(fetchCtx, httpClient, ssdpHits, ssdpNoLoc, res.RawPrintIPs, excluded, allowedSubnets, skipActiveTCP)
-	for ip, devs := range upnpRes {
-		if isExcludedIP(ip, excluded) {
-			continue
-		}
-		res.UPnP[ip] = devs
-		for _, d := range devs {
-			if d.Port > 0 && !isRawPrintSinkPort(d.Port, res, ip) {
-				addPort(ip, d.Port)
-			}
-		}
-	}
 	for ip, recs := range wsdRes {
 		if isExcludedIP(ip, excluded) {
 			continue
@@ -2115,6 +2043,12 @@ type ssdpHit struct {
 // ssdpCollector deduplicates raw SSDP responses by (ip, location) and enforces
 // per-IP, per-IGD, and global anti-DoS caps while preserving gateway IGD hits.
 type ssdpCollector struct {
+	// excluded holds canonical responder addresses to omit before parsing packets.
+	excluded map[string]struct{}
+
+	// allowedSubnets adds site prefixes to the built-in local responder ranges.
+	allowedSubnets []netip.Prefix
+
 	hitsByLoc       map[string]ssdpHit
 	locCountByIP    map[string]int
 	igdLocCountByIP map[string]int
@@ -2123,8 +2057,15 @@ type ssdpCollector struct {
 	totalNoLoc      int
 }
 
-func newSSDPCollector() *ssdpCollector {
+// newSSDPCollector creates a collector scoped to the site's allowed responders.
+func newSSDPCollector(excluded map[string]struct{}, allowedSubnets []netip.Prefix) *ssdpCollector {
+	blocked := make(map[string]struct{}, len(excluded))
+	for ip := range excluded {
+		blocked[canonicalIPKey(ip)] = struct{}{}
+	}
 	return &ssdpCollector{
+		excluded:        blocked,
+		allowedSubnets:  allowedSubnets,
 		hitsByLoc:       make(map[string]ssdpHit),
 		locCountByIP:    make(map[string]int),
 		igdLocCountByIP: make(map[string]int),
@@ -2238,7 +2179,7 @@ func (c *ssdpCollector) evictForFairness(incomingIP string, incomingIsIGD bool) 
 // non-IGD location receives an InternetGatewayDevice ST, it upgrades the entry
 // and charges igdLocCountByIP only while within maxSSDPIGDLocHitsPerIP.
 func (c *ssdpCollector) ingest(ip, raw string) {
-	if ip == "" || raw == "" {
+	if _, blocked := c.excluded[ip]; blocked || raw == "" || !isAllowedProbeIPWithSubnets(ip, c.allowedSubnets) {
 		return
 	}
 	hdrs := parseSSDPHeaders(raw)
@@ -2313,47 +2254,43 @@ func (c *ssdpCollector) ingest(ip, raw string) {
 	c.totalNoLoc++
 }
 
-func (c *ssdpCollector) result() ([]ssdpHit, map[string][]ssdpHit) {
-	hits := make([]ssdpHit, 0, len(c.hitsByLoc))
-	for _, h := range c.hitsByLoc {
-		hits = append(hits, h)
+// result returns advertisements grouped by responder. Only the port of a same-host
+// LOCATION enters the result; the collector never requests a description.
+func (c *ssdpCollector) result() map[string][]UPnPDevice {
+	out := make(map[string][]UPnPDevice)
+	add := func(h ssdpHit) {
+		st, services := mergedSSDPSTs(h)
+		out[h.ip] = append(out[h.ip], UPnPDevice{
+			ST:            st,
+			Server:        h.server,
+			Port:          sameHostURLPort(h.location, h.ip),
+			ServiceTypes:  services,
+			AddressFamily: ipFamilyOf(h.ip),
+		})
 	}
-	// Prioritize InternetGatewayDevice hits first so UPnP IGD descriptions are
-	// fetched immediately within the fetch budget ahead of noisy devices.
-	sort.Slice(hits, func(i, j int) bool {
-		igI := hitHasGatewayST(hits[i])
-		igJ := hitHasGatewayST(hits[j])
-		if igI != igJ {
-			return igI
+	for _, hits := range c.noLocHits {
+		for _, h := range hits {
+			add(h)
 		}
-		if hits[i].ip != hits[j].ip {
-			return hits[i].ip < hits[j].ip
-		}
-		return hits[i].location < hits[j].location
-	})
-	return hits, c.noLocHits
+	}
+	for _, key := range slices.Sorted(maps.Keys(c.hitsByLoc)) {
+		add(c.hitsByLoc[key])
+	}
+	return out
 }
 
-// listenSSDP sends a single bounded multicast SSDP M-SEARCH (MX: 1,
-// ST: ssdp:all) and collects the UDP responses without issuing HTTP fetches yet.
-func listenSSDP(ctx context.Context) ([]ssdpHit, map[string][]ssdpHit) {
-	return listenSSDPWithSubnets(ctx, nil)
-}
-
-// listenSSDPWithSubnets sends an SSDP M-SEARCH and collects UDP responses from
-// built-in local ranges or allowedSubnets until the earlier of discoveryWindow
-// or ctx's deadline (context cancellation alone need not interrupt an active
-// UDP read).
-func listenSSDPWithSubnets(ctx context.Context, allowedSubnets []netip.Prefix) ([]ssdpHit, map[string][]ssdpHit) {
+// discoverSSDP sends one multicast M-SEARCH and collects UDP advertisements
+// until the earlier of discoveryWindow or the context deadline.
+func discoverSSDP(ctx context.Context, excluded map[string]struct{}, allowedSubnets []netip.Prefix) map[string][]UPnPDevice {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
-		return nil, nil
+		return nil
 	}
 	defer conn.Close()
 
 	dst, err := net.ResolveUDPAddr("udp4", ssdpMulticastAddr)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
 	msearch := "M-SEARCH * HTTP/1.1\r\n" +
 		"HOST: 239.255.255.250:1900\r\n" +
@@ -2368,7 +2305,7 @@ func listenSSDPWithSubnets(ctx context.Context, allowedSubnets []netip.Prefix) (
 	}
 	_ = conn.SetReadDeadline(deadline)
 
-	collector := newSSDPCollector()
+	collector := newSSDPCollector(excluded, allowedSubnets)
 	buf := make([]byte, 4096)
 	for {
 		n, src, err := conn.ReadFromUDP(buf)
@@ -2378,11 +2315,7 @@ func listenSSDPWithSubnets(ctx context.Context, allowedSubnets []netip.Prefix) (
 		if src == nil || src.IP == nil || n == 0 {
 			continue
 		}
-		srcIP := src.IP.String()
-		if !isAllowedProbeIPWithSubnets(srcIP, allowedSubnets) {
-			continue
-		}
-		collector.ingest(srcIP, string(buf[:n]))
+		collector.ingest(src.IP.String(), string(buf[:n]))
 	}
 	return collector.result()
 }
@@ -2419,76 +2352,6 @@ func mergedSSDPSTs(h ssdpHit) (string, []string) {
 	return strings.Join(list, " "), extraSvcs
 }
 
-// fetchSSDPDescriptions fetches at most one same-host pinned UPnP XML
-// description per unique location while enforcing excluded IPs, allowed LAN
-// subnets, and the zero-byte sink guard across raw print and serial sinks.
-func fetchSSDPDescriptions(ctx context.Context, httpClient *http.Client, hits []ssdpHit, noLocHits map[string][]ssdpHit, rawPrintIPs map[string]map[int]struct{}, excluded map[string]struct{}) map[string][]UPnPDevice {
-	return fetchSSDPDescriptionsWithSubnets(ctx, httpClient, hits, noLocHits, rawPrintIPs, excluded, nil, nil)
-}
-
-// fetchSSDPDescriptionsWithSubnets concurrently fetches validated same-host
-// UPnP XML descriptions (up to 8 in flight) for allowed, non-excluded hosts,
-// retaining the advertisement alone when the listener is protected from probes.
-func fetchSSDPDescriptionsWithSubnets(ctx context.Context, httpClient *http.Client, hits []ssdpHit, noLocHits map[string][]ssdpHit, rawPrintIPs map[string]map[int]struct{}, excluded map[string]struct{}, allowedSubnets []netip.Prefix, skipActiveTCP func(ip string, port int) bool) map[string][]UPnPDevice {
-	out := make(map[string][]UPnPDevice)
-	for ip, list := range noLocHits {
-		if isExcludedIP(ip, excluded) || !isAllowedProbeIPWithSubnets(ip, allowedSubnets) {
-			continue
-		}
-		for _, h := range list {
-			out[ip] = append(out[ip], UPnPDevice{ST: h.st, Server: h.server, AddressFamily: ipFamilyOf(ip)})
-		}
-	}
-	isProtectedRawPrint := func(ip string, port int) bool {
-		if port == 9100 || port == 515 {
-			return true
-		}
-		if m := rawPrintIPs[ip]; m != nil {
-			_, ok := m[port]
-			return ok
-		}
-		return false
-	}
-
-	var mu sync.Mutex
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
-	for _, hit := range hits {
-		h := hit
-		if isExcludedIP(h.ip, excluded) || !isAllowedProbeIPWithSubnets(h.ip, allowedSubnets) {
-			continue
-		}
-		mergedST, stServices := mergedSSDPSTs(h)
-		port, safeURL, ok := validateSameHostURL(h.location, h.ip)
-		if ok {
-			if parsed, perr := url.Parse(safeURL); perr != nil || !isAllowedProbeIPWithSubnets(parsed.Hostname(), allowedSubnets) {
-				ok = false
-			}
-		}
-		if !ok {
-			mu.Lock()
-			out[h.ip] = append(out[h.ip], UPnPDevice{ST: mergedST, Server: h.server, ServiceTypes: stServices, AddressFamily: ipFamilyOf(h.ip)})
-			mu.Unlock()
-			continue
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			dev := UPnPDevice{ST: mergedST, Server: h.server, Port: port, ServiceTypes: stServices, AddressFamily: ipFamilyOf(h.ip)}
-			if httpClient != nil && !isProtectedRawPrint(h.ip, port) && (skipActiveTCP == nil || !skipActiveTCP(h.ip, port)) {
-				fetchUPnPXML(ctx, httpClient, safeURL, &dev)
-			}
-			mu.Lock()
-			out[h.ip] = append(out[h.ip], dev)
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
-	return out
-}
-
 // parseSSDPHeaders parses raw SSDP header lines into a lowercase-keyed map,
 // keeping the first non-empty value for each key and capping value lengths.
 func parseSSDPHeaders(raw string) map[string]string {
@@ -2514,20 +2377,15 @@ func parseSSDPHeaders(raw string) map[string]string {
 	return out
 }
 
-// validateSameHostURL enforces UniBlue's strict pinning rule: an advertised
-// SSDP LOCATION or WS-Discovery XAddr must be HTTP(S), have no userinfo, and
-// point strictly to the exact IP address that sent the UDP response.
-func validateSameHostURL(rawURL, responderIP string) (int, string, bool) {
+// sameHostURLPort returns the TCP port of an HTTP(S) URL on the responder's IP.
+// It returns zero for invalid URLs, other hosts, or URLs containing userinfo.
+func sameHostURLPort(rawURL, responderIP string) int {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return 0, "", false
+	if err != nil || u.User != nil || u.Host == "" || u.Hostname() != responderIP {
+		return 0
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
-		return 0, "", false
-	}
-	host := u.Hostname()
-	if host != responderIP {
-		return 0, "", false
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return 0
 	}
 	port := 80
 	if u.Scheme == "https" {
@@ -2536,90 +2394,11 @@ func validateSameHostURL(rawURL, responderIP string) (int, string, bool) {
 	if pStr := u.Port(); pStr != "" {
 		p, err := strconv.Atoi(pStr)
 		if err != nil || p < 1 || p > 65535 {
-			return 0, "", false
+			return 0
 		}
 		port = p
 	}
-	u.Fragment = ""
-	return port, u.String(), true
-}
-
-// fetchUPnPXML performs a single bounded GET (2s timeout, maxUPnPDescBytes cap)
-// against a validated same-host UPnP description URL and populates dev.
-func fetchUPnPXML(ctx context.Context, client *http.Client, targetURL string, dev *UPnPDevice) {
-	reqCtx, cancel := context.WithTimeout(ctx, 2000*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return
-	}
-	req.Header.Set("User-Agent", "UniBlue-Discovery/0.1")
-	resp, err := client.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUPnPDescBytes))
-	if err != nil || len(body) == 0 {
-		return
-	}
-	parseUPnPDescriptionXML(body, dev)
-}
-
-// parseUPnPDescriptionXML safely extracts root and embedded UPnP device
-// metadata and serviceType URNs without resolving external entities.
-func parseUPnPDescriptionXML(raw []byte, dev *UPnPDevice) {
-	dec := xml.NewDecoder(bytes.NewReader(raw))
-	dec.Strict = false
-	svcSeen := make(map[string]struct{}, len(dev.ServiceTypes))
-	for _, existing := range dev.ServiceTypes {
-		svcSeen[existing] = struct{}{}
-	}
-	var curTag string
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			break
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			curTag = strings.ToLower(t.Name.Local)
-		case xml.EndElement:
-			curTag = ""
-		case xml.CharData:
-			val := strings.TrimSpace(string(t))
-			if val == "" {
-				continue
-			}
-			switch curTag {
-			case "devicetype":
-				if dev.DeviceType == "" {
-					dev.DeviceType = val
-				}
-			case "manufacturer":
-				if dev.Manufacturer == "" {
-					dev.Manufacturer = val
-				}
-			case "modelname":
-				if dev.ModelName == "" {
-					dev.ModelName = val
-				}
-			case "modelnumber":
-				if dev.ModelNumber == "" {
-					dev.ModelNumber = val
-				}
-			case "servicetype":
-				if _, dup := svcSeen[val]; !dup && len(dev.ServiceTypes) < 32 {
-					svcSeen[val] = struct{}{}
-					dev.ServiceTypes = append(dev.ServiceTypes, val)
-				}
-			}
-		}
-	}
-	sort.Strings(dev.ServiceTypes)
+	return port
 }
 
 // newRandomUUID returns an RFC 4122 version-4 UUID for WS-Discovery MessageID
@@ -2738,7 +2517,7 @@ func parseWSDProbeMatch(raw []byte, responderIP string) (WSDiscoveryRecord, bool
 				}
 			case "xaddrs":
 				for _, addr := range strings.Fields(val) {
-					if port, _, ok := validateSameHostURL(addr, responderIP); ok {
+					if port := sameHostURLPort(addr, responderIP); port != 0 {
 						if _, dup := portSeen[port]; !dup {
 							portSeen[port] = struct{}{}
 							rec.Ports = append(rec.Ports, port)

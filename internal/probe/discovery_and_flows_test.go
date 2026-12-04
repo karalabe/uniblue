@@ -244,6 +244,17 @@ func TestRawPrinterReceivesZeroApplicationBytesAtSocketBoundary(t *testing.T) {
 	if !slices.Equal(profiles[0].RawPrintPorts, []int{port}) || !slices.Equal(profiles[0].ConnectOnlyPorts, []int{port}) {
 		t.Fatalf("raw print ports %v, connect-only ports %v, want [%d]", profiles[0].RawPrintPorts, profiles[0].ConnectOnlyPorts, port)
 	}
+	if !profiles[0].SweepComplete || profiles[0].AssessmentComplete || !slices.Equal(profiles[0].UnassessedPorts, []int{port}) {
+		t.Error("a guard alone completed the assessment")
+	}
+	fp.discovery.MDNS = map[string][]MDNSService{"127.0.0.1": {{Type: "_pdl-datastream._udp", Port: port, ResponderIP: "127.0.0.1"}}}
+	if hp := fp.FingerprintHost(t.Context(), profiles[0].Client); hp.AssessmentComplete || !slices.Equal(hp.UnassessedPorts, []int{port}) {
+		t.Error("a UDP announcement confirmed a TCP listener")
+	}
+	fp.discovery.MDNS["127.0.0.1"][0].Type = "_pdl-datastream._tcp"
+	if hp := fp.FingerprintHost(t.Context(), profiles[0].Client); !hp.AssessmentComplete || !slices.Equal(hp.ConnectOnlyPorts, []int{port}) || len(hp.UnassessedPorts) != 0 {
+		t.Error("a self-announced printer should be assessed and remain connect-only")
+	}
 	if got := bytesRead.Load(); got != 0 {
 		t.Fatalf("SAFETY VIOLATION: fake raw printer received %d application bytes (must be strictly 0)", got)
 	}

@@ -551,7 +551,7 @@ func (m Merged) FindProbeOptOut(host, transport string, port int) (ProbeOptOut, 
 // ProbeOptOutsForClient resolves per-port probe opt-outs across all inventory
 // identities of cl (MAC, controller ID, and IPv4/IPv6 addresses). When cl has
 // no MAC and an address is not mapped to a device in the snapshot aliases
-// (such as `check test -target <ip>` or an unlisted SSDP responder), it also
+// (such as `check test -target <ip>`), it also
 // falls back to matching rules by their recorded last-seen IP.
 func (m Merged) ProbeOptOutsForClient(cl unifi.Client) []ProbeOptOut {
 	if len(m.ProbeOptOuts) == 0 {

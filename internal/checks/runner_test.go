@@ -469,6 +469,63 @@ func TestRunAllIPv6HostOrder(t *testing.T) {
 	}
 }
 
+// TestSSDPCheckPortSelection separates advertised ports from confirmed listeners
+// when selecting active check targets, including implicit UDP defaults.
+func TestSSDPCheckPortSelection(t *testing.T) {
+	checks := loadBuiltinMap(t)
+	http := checks["UB-2026-0024"]
+	observe := checks["UB-2026-0045"]
+	pinned := checks["UB-0013"]
+	implicit := *pinned
+	implicit.Probe.Port = 0
+	for _, tc := range []struct {
+		name   string
+		check  *Check
+		device string
+		ports  []int
+		open   []int
+		want   []int
+	}{
+		{"HTTP advertisement alone", http, "IpBridge", []int{8000}, nil, nil},
+		{"HTTP other open port", http, "IpBridge", []int{8000}, []int{80}, nil},
+		{"HTTP confirmed listener only", http, "IpBridge", []int{8000, 8080}, []int{8080}, []int{8080}},
+		{"passive advertised port", observe, "Victron", []int{8000}, nil, []int{8000}},
+		{"passive without LOCATION", observe, "Victron", []int{0}, nil, []int{0}},
+		{"UDP cannot use TCP confirmation", &implicit, "InternetGatewayDevice", []int{8000}, []int{8000}, nil},
+		{"UDP cannot fall back without evidence", &implicit, "InternetGatewayDevice", []int{0}, nil, nil},
+		{"check pins its own UDP port", pinned, "InternetGatewayDevice", []int{8000}, nil, []int{5351}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: tc.open}
+			for _, port := range tc.ports {
+				hp.UPnPDevices = append(hp.UPnPDevices, probe.UPnPDevice{Server: tc.device, Port: port})
+			}
+			ports, gate := matchPreconditions(tc.check, hp, nil)
+			if (gate == match) != (len(tc.want) > 0) || !slices.Equal(ports, tc.want) {
+				t.Errorf("gate %v, ports %v; want %v", gate, ports, tc.want)
+			}
+		})
+	}
+	t.Run("UDP listener evidence", func(t *testing.T) {
+		hp := probe.HostProfile{
+			ProbeIP:     "127.0.0.1",
+			UPnPDevices: []probe.UPnPDevice{{ST: "urn:schemas-upnp-org:device:InternetGatewayDevice:1"}},
+			Services:    []probe.Service{{IP: "127.0.0.1", Transport: "udp", Port: 5351, State: probe.ServiceStateObservedProtocol}},
+		}
+		if ports, gate := matchPreconditions(&implicit, hp, nil); gate != match || !slices.Equal(ports, []int{0}) {
+			t.Fatalf("confirmed default UDP listener rejected: gate %v, ports %v", gate, ports)
+		}
+		hp.Services[0].IP = "127.0.0.2"
+		if ports, gate := matchPreconditions(&implicit, hp, nil); gate != inconclusive || len(ports) != 0 {
+			t.Fatalf("another address supplied UDP evidence: %v", ports)
+		}
+		hp.Services[0].IP, hp.Services[0].State = hp.ProbeIP, probe.ServiceStateAdvertisedService
+		if ports, gate := matchPreconditions(&implicit, hp, nil); gate != inconclusive || len(ports) != 0 {
+			t.Fatalf("advertisement supplied UDP evidence: %v", ports)
+		}
+	})
+}
+
 // TestRunHostProbeOptOut checks active and passive checks on the same host,
 // including a TCP service whose verification also sends UDP traffic.
 func TestRunHostProbeOptOut(t *testing.T) {

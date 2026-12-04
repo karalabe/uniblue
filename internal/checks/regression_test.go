@@ -831,7 +831,8 @@ func TestBuiltinCheckFixes_HomeKit_deCONZ_VNC_STUN_OT_ActiveMQ(t *testing.T) {
 	_, pStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
 	port, _ := strconv.Atoi(pStr)
 	hpDeconz := probe.HostProfile{
-		Client: unifi.Client{IP: "127.0.0.1"},
+		Client:    unifi.Client{IP: "127.0.0.1"},
+		OpenPorts: []int{port},
 		UPnPDevices: []probe.UPnPDevice{{
 			Port:         port,
 			Server:       "Linux/3.14.0 UPnP/1.0 IpBridge/1.26.0",

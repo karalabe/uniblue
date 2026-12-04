@@ -510,7 +510,7 @@ func (c *Classifier) ClassifyClient(cl unifi.Client, hp *probe.HostProfile, isWA
 	// that did not match a Mac/personal OUI or hostname rule above).
 	if hp != nil {
 		for _, md := range hp.MDNSServices {
-			if md.Withdrawn {
+			if md.Withdrawn || (md.Reflected && !md.TrustedReflector) {
 				continue
 			}
 			switch strings.ToLower(md.Type) {
@@ -706,7 +706,7 @@ func classifyByDiscovery(hp *probe.HostProfile, vendor string) (Result, bool) {
 		}
 	}
 	for _, md := range hp.MDNSServices {
-		if md.Withdrawn {
+		if md.Withdrawn || (md.Reflected && !md.TrustedReflector) {
 			continue
 		}
 		switch strings.ToLower(md.Type) {
@@ -856,7 +856,7 @@ func classifyByDiscovery(hp *probe.HostProfile, vendor string) (Result, bool) {
 		}
 	}
 	for _, u := range hp.UPnPDevices {
-		comb := strings.ToLower(u.Manufacturer + " " + u.ModelName + " " + u.DeviceType)
+		comb := strings.ToLower(strings.Join([]string{u.ST, u.Server, u.Manufacturer, u.ModelName, u.DeviceType}, " "))
 		if strings.Contains(comb, "victron") {
 			return Result{
 				Category:   CategoryIoT,
@@ -894,8 +894,8 @@ func resolveVendor(ouiRes oui.Result, unifiOUI string) string {
 	return trimmed
 }
 
-// collectHTTPTitles joins all non-empty HTML titles collected across open web
-// ports on hp.
+// collectHTTPTitles joins page and service titles for device classification,
+// including printer models verified over IPP.
 func collectHTTPTitles(hp *probe.HostProfile) string {
 	var titles []string
 	for _, b := range hp.HTTP {

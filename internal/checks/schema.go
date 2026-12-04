@@ -428,10 +428,11 @@ type Preconditions struct {
 	// key=value pair matches this pattern (e.g., excluding encrypted nodes).
 	MDNSTXTNotRegex string `yaml:"mdns_txt_not_regex"`
 
-	// UPnPDeviceRegex matches SSDP/UPnP deviceType, ST, manufacturer, model, or Server.
+	// UPnPDeviceRegex matches SSDP search targets and server headers. Saved profiles
+	// can also supply device type, manufacturer, and model.
 	UPnPDeviceRegex string `yaml:"upnp_device_regex"`
 
-	// UPnPServiceRegex matches advertised UPnP XML serviceType URNs.
+	// UPnPServiceRegex matches UPnP service URNs or SSDP search targets.
 	UPnPServiceRegex string `yaml:"upnp_service_regex"`
 
 	// WSTypeRegex matches WS-Discovery Types or Scopes (e.g., "NetworkVideoTransmitter").

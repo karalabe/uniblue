@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -184,6 +185,8 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 		name          string
 		ports         []int
 		classifiedTLS map[int][]int
+		verifyPrinter bool
+		ippIndex      int
 	}
 	var fallbackJobs []fallbackHostJob
 	totalFallbacks := 0
@@ -196,11 +199,15 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 		allIPs := hp.Client.AllIPs()
 		covered := make(map[int]bool, len(hp.Services))
 		classifiedTLS := make(map[int][]int)
+		ippIndex := -1
 		listenerIP := canonicalIPKey(targetIP)
 		for j := range hp.Services {
 			s := &hp.Services[j]
 			if hp.ServiceIP(*s) == listenerIP && (s.Transport == "" || strings.EqualFold(s.Transport, "tcp")) {
 				covered[s.Port] = true
+				if s.Port == 631 && s.Protocol == "ipp" {
+					ippIndex = j
+				}
 				b := hp.HTTP[s.Port]
 				s.TLSClientAuth = b.TLSClientAuth
 				if (s.TLS || s.Protocol == "tls" || s.Protocol == "ssl" || s.Protocol == "https") && b.TLSVersion == "" && b.TLSClientAuth == "" {
@@ -208,6 +215,8 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 				}
 			}
 		}
+		verifyPrinter := (!covered[631] || ippIndex >= 0) &&
+			(slices.Contains(hp.UnassessedPorts, 515) || slices.Contains(hp.UnassessedPorts, 9100))
 		var pendingPorts []int
 		for _, port := range hp.OpenPorts {
 			if hp.sshPort(port) || port == 445 || hp.IsRawPrintPort(port) || isRawPrintSinkPortAny(port, f.discovery, allIPs) {
@@ -217,7 +226,7 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 				continue
 			}
 			if covered[port] {
-				if len(classifiedTLS[port]) > 0 {
+				if len(classifiedTLS[port]) > 0 || port == 631 && verifyPrinter {
 					pendingPorts = append(pendingPorts, port)
 				}
 				continue
@@ -261,6 +270,8 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 				name:          hp.Client.DisplayName(),
 				ports:         pendingPorts,
 				classifiedTLS: classifiedTLS,
+				verifyPrinter: verifyPrinter,
+				ippIndex:      ippIndex,
 			})
 			totalFallbacks += len(pendingPorts)
 		}
@@ -289,6 +300,7 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 							return
 						}
 						label := fmt.Sprintf("%s:%d", job.name, port)
+						ipp := port == 631 && job.verifyPrinter && (f.verifyIPPPrinter(ctx, hp, job.ip, job.ippIndex) || job.ippIndex >= 0)
 						if indices := job.classifiedTLS[port]; len(indices) != 0 {
 							if tlsSvc, ok := probeTLSListener(ctx, job.ip, port, nervaTimeout); ok {
 								for _, index := range indices {
@@ -299,7 +311,7 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 									hp.HTTP[port] = banner
 								}
 							}
-						} else {
+						} else if !ipp {
 							var svc Service
 							var ok bool
 							if port == rpcBindPort {
@@ -356,6 +368,24 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 			return profiles[i].Services[a].Transport < profiles[i].Services[b].Transport
 		})
 	}
+}
+
+// verifyIPPPrinter confirms the host's standard print ports only if its IPP reply
+// names a printer model. The service title records that model for device classification.
+func (f *Fingerprinter) verifyIPPPrinter(ctx context.Context, hp *HostProfile, ip string, index int) bool {
+	model := readIPPModel(ctx, f.httpClient, ip, index >= 0 && hp.Services[index].TLS)
+	if model == "" {
+		return false
+	}
+	if index >= 0 {
+		hp.Services[index].Title = model
+	} else {
+		now := time.Now().UTC()
+		hp.Services = append(hp.Services, Service{Port: 631, Transport: "tcp", Protocol: "ipp", State: ServiceStateObservedProtocol,
+			IP: ip, AddressFamily: ipFamilyOf(ip), ObservedAt: &now, Title: model})
+	}
+	hp.confirmPrintPorts()
+	return true
 }
 
 // convertNervaService translates a raw Nerva plugin detection into UniBlue's
@@ -607,15 +637,12 @@ func shouldKeepNervaFinding(sf plugins.SecurityFinding) bool {
 // serial/Zigbee UART sink ports that must remain strictly connect-only
 // (zero application bytes written).
 func isRawPrintSinkPort(port int, disc *LANDiscovery, ip string) bool {
-	if port == 9100 || port == 515 {
+	if port == 9100 || port == 515 || isWellKnownSerialSinkPort(port) {
 		return true
 	}
 	if disc != nil {
-		if m := disc.RawPrintIPs[ip]; m != nil {
-			if _, ok := m[port]; ok {
-				return true
-			}
-		}
+		_, ok := disc.RawPrintIPs[safetyIPKey(ip)][port]
+		return ok
 	}
 	return false
 }

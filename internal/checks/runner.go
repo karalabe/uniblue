@@ -712,7 +712,8 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 	}
 
 	// Match passive SSDP / UPnP device and service preconditions.
-	if chk.compiled.upnpDevice != nil || chk.compiled.upnpService != nil {
+	matchUPnP := chk.compiled.upnpDevice != nil || chk.compiled.upnpService != nil
+	if matchUPnP {
 		upnpMatched := false
 		for _, dev := range hp.UPnPDevices {
 			if !matchesUPnPDevice(chk, dev) {
@@ -834,7 +835,32 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 		return []int{chk.Probe.Port}, match
 	}
 	if len(matchedPorts) == 0 && (chk.Probe.Type == "observe" || isNonTCPProbe(chk.Probe.Type)) {
-		return []int{0}, match
+		matchedPorts = []int{0}
+	}
+	// SSDP can identify the device but cannot establish an active probe's listener
+	if matchUPnP && chk.Probe.Type != "observe" {
+		needsUDP := allowUDPPortMatch || chk.Probe.Type == "comfoconnect"
+		var openUDP map[int]bool
+		if needsUDP {
+			target, err := netip.ParseAddr(hp.EffectiveProbeIP())
+			if err != nil {
+				return nil, inconclusive
+			}
+			ip := target.Unmap().String()
+			openUDP = make(map[int]bool)
+			for _, s := range hp.Services {
+				if strings.EqualFold(s.Transport, "udp") && hp.ServiceIP(s) == ip &&
+					(s.State == probe.ServiceStateObservedProtocol || s.State == probe.ServiceStateTLSUnknownApp) {
+					openUDP[s.Port] = true
+				}
+			}
+		}
+		matchedPorts = slices.DeleteFunc(matchedPorts, func(port int) bool {
+			return (!allowUDPPortMatch && !hp.HasPort(port)) || (needsUDP && !openUDP[effectiveProbePort(chk.Probe.Type, port)])
+		})
+		if len(matchedPorts) == 0 {
+			return nil, inconclusive
+		}
 	}
 	if len(matchedPorts) == 0 {
 		return nil, noMatch

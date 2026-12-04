@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -664,52 +663,16 @@ func probeNATPMP(ctx context.Context, ip string, port int, obs *Observation) (st
 // probeIPP sends a minimal read-only IPP 1.1 Get-Printer-Attributes (0x000B)
 // request asking ONLY for printer-make-and-model and ipp-versions-supported.
 func (r *Runner) probeIPP(ctx context.Context, ip string, port int, obs *Observation) (string, bool) {
-	scheme := "http"
-	if port == 443 || port == 8443 {
-		scheme = "https"
-	}
-	printerURI := fmt.Sprintf("ipp://%s/ipp/print", net.JoinHostPort(ip, strconv.Itoa(port)))
-	var body bytes.Buffer
-	// IPP v1.1 (0x01 0x01), Op=Get-Printer-Attributes (0x000B), ReqID=1
-	body.Write([]byte{0x01, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x01})
-	body.WriteByte(0x01) // operation-attributes-tag
-	writeIPPAttr(&body, 0x47, "attributes-charset", "utf-8")
-	writeIPPAttr(&body, 0x48, "attributes-natural-language", "en")
-	writeIPPAttr(&body, 0x45, "printer-uri", printerURI)
-	writeIPPAttr(&body, 0x44, "requested-attributes", "printer-make-and-model")
-	writeIPPAttr(&body, 0x44, "", "ipp-versions-supported")
-	body.WriteByte(0x03) // end-of-attributes-tag
-
-	targetURL := fmt.Sprintf("%s://%s/ipp/print", scheme, net.JoinHostPort(ip, strconv.Itoa(port)))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body.Bytes()))
+	req, err := probe.NewIPPAttributesRequest(ctx, ip, port, port == 443 || port == 8443)
 	if err != nil {
 		return "", false
 	}
-	req.Header.Set("Content-Type", "application/ipp")
-	req.Header.Set("User-Agent", "UniBlue-Checker/0.1")
-
-	raw := r.protocolBody(req, 8192, obs)
-	// Valid IPP reply: major version 1 or 2, status code 0x0000..0x0002 (successful-*), reqID=1.
-	if len(raw) < 8 || (raw[0] != 1 && raw[0] != 2) {
-		return "", false
-	}
-	status := binary.BigEndian.Uint16(raw[2:4])
-	reqID := binary.BigEndian.Uint32(raw[4:8])
-	if reqID != 1 || status > 0x0002 {
+	status, ok := probe.IPPSuccessStatus(r.protocolBody(req, 8192, obs))
+	if !ok {
 		return "", false
 	}
 	obs.Fields = map[string]string{"status": strconv.Itoa(int(status))}
 	return fmt.Sprintf("IPP Get-Printer-Attributes returned status 0x%04x on port %d", status, port), true
-}
-
-// writeIPPAttr appends a single RFC 8010 IPP attribute (value-tag, big-endian
-// name-length + name, big-endian value-length + value) to w.
-func writeIPPAttr(w *bytes.Buffer, tag byte, name, val string) {
-	w.WriteByte(tag)
-	_ = binary.Write(w, binary.BigEndian, uint16(len(name)))
-	w.WriteString(name)
-	_ = binary.Write(w, binary.BigEndian, uint16(len(val)))
-	w.WriteString(val)
 }
 
 // matchJSONPredicates evaluates bounded dot/index JSONPath predicates against

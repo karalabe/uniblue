@@ -191,7 +191,7 @@ type Service struct {
 	// or handshake, when advertised (e.g., "nginx/1.24.0", "OpenSSH_9.6p1").
 	Version string `json:"version,omitempty"`
 
-	// Title holds an extracted web page title when Protocol is HTTP/HTTPS.
+	// Title holds a web page title or a printer model verified over IPP.
 	Title string `json:"title,omitempty"`
 
 	// Banner holds raw service identification text (such as an SSH greeting).
@@ -272,7 +272,7 @@ type HostProfile struct {
 	// MDNSServices lists DNS-SD services advertised by this host on UDP 5353.
 	MDNSServices []MDNSService `json:"mdns_services,omitempty"`
 
-	// UPnPDevices lists SSDP/UPnP device descriptions advertised by this host.
+	// UPnPDevices lists SSDP advertisements from this host.
 	UPnPDevices []UPnPDevice `json:"upnp_devices,omitempty"`
 
 	// WSDiscovery lists WS-Discovery (ONVIF / WSD) announcements from this host.
@@ -294,7 +294,16 @@ type HostProfile struct {
 	// skipped all application probes.
 	ConnectOnlyPorts []int `json:"connect_only_ports,omitempty"`
 
-	// ScannedAt records when fingerprinting finished for this host.
+	// UnassessedPorts lists guarded listeners not explained by the endpoint's own evidence.
+	UnassessedPorts []int `json:"unassessed_ports,omitempty"`
+
+	// SweepComplete records whether the active sweep finished.
+	SweepComplete bool `json:"-"`
+
+	// AssessmentComplete requires a finished sweep with no unexplained guarded ports.
+	AssessmentComplete bool `json:"assessment_complete"`
+
+	// ScannedAt records when fingerprinting started, including an incomplete attempt.
 	ScannedAt time.Time `json:"scanned_at"`
 }
 
@@ -379,7 +388,7 @@ func (h HostProfile) IsSSHAuthOptedOut(port int) bool {
 // print or raw serial sink zero-byte guard. Self-announced sinks are always
 // honored. Configured reflectors can identify JetDirect and serial bridge ports.
 func (h HostProfile) IsRawPrintPort(port int) bool {
-	if port == 9100 || port == 515 {
+	if isRawPrintSinkPort(port, nil, "") {
 		return true
 	}
 	for _, p := range h.RawPrintPorts {
@@ -412,7 +421,36 @@ func (h *HostProfile) recordOpenPort(port int) bool {
 		sort.Ints(h.RawPrintPorts)
 	}
 	h.ConnectOnlyPorts = append(h.ConnectOnlyPorts, port)
+	endpoint := canonicalIPKey(h.ProbeIP)
+	if !slices.ContainsFunc(h.MDNSServices, func(md MDNSService) bool {
+		return !md.Withdrawn && !md.Reflected && md.Port == port && mdnsRealTransport(md.Type) == "tcp" && isMDNSZeroByteSink(md.Type) &&
+			endpoint != "" && canonicalIPKey(md.ResponderIP) == endpoint
+	}) {
+		h.UnassessedPorts = append(h.UnassessedPorts, port)
+	}
 	return true
+}
+
+// printerPanel matches model families in a printer's own page title.
+var printerPanel = regexp.MustCompile(`(?i)\b(laserjet|officejet|deskjet|pixma|ecotank|workcentre|jetdirect)\b`)
+
+// confirmPrintPorts accounts for standard print listeners without sending bytes to them.
+func (h *HostProfile) confirmPrintPorts() {
+	h.UnassessedPorts = slices.DeleteFunc(h.UnassessedPorts, func(port int) bool { return port == 515 || port == 9100 })
+}
+
+// updateSweepCoverage accounts for standard print listeners when the endpoint's own
+// page title names a printer family. Coverage requires a finished sweep with no unassessed ports.
+func (h *HostProfile) updateSweepCoverage() {
+	if len(h.UnassessedPorts) > 0 {
+		for _, banner := range h.HTTP {
+			if banner.StatusCode > 0 && printerPanel.MatchString(banner.Title) {
+				h.confirmPrintPorts()
+				break
+			}
+		}
+	}
+	h.AssessmentComplete = h.SweepComplete && len(h.UnassessedPorts) == 0
 }
 
 // hostOwnsIP reports whether candidate matches any IPv4 or IPv6 address belonging to cl.
@@ -444,6 +482,7 @@ func (h HostProfile) Clone() HostProfile {
 	}
 	cp.ConnectOnlyPorts = slices.Clone(h.ConnectOnlyPorts)
 	cp.UnverifiedTCPPorts = maps.Clone(h.UnverifiedTCPPorts)
+	cp.UnassessedPorts = slices.Clone(h.UnassessedPorts)
 	cp.ProbeOptOuts = slices.Clone(h.ProbeOptOuts)
 	if len(h.Client.IPv6) > 0 {
 		cp.Client.IPv6 = append([]string(nil), h.Client.IPv6...)
@@ -540,7 +579,7 @@ type Fingerprinter struct {
 	// excludeIPs contains IP addresses skipped without sending any packets.
 	excludeIPs map[string]struct{}
 
-	// probeOptOuts resolves owner-defined restrictions for each target and SSDP responder.
+	// probeOptOuts resolves owner-defined restrictions for each probe target.
 	probeOptOuts ProbeOptOutFunc
 
 	// allowedSubnets lists explicitly configured site prefixes (in addition to
@@ -613,37 +652,6 @@ func (f *Fingerprinter) resolveProbeOptOuts(cl unifi.Client) []ProbeOptOut {
 	return slices.SortedFunc(maps.Values(rules), func(a, b ProbeOptOut) int {
 		return cmp.Or(strings.Compare(a.Transport, b.Transport), cmp.Compare(a.Port, b.Port))
 	})
-}
-
-// skipActiveTCPForDiscovery indexes every address of each target. SSDP can also
-// reach devices outside the target list, whose policy is resolved by responder IP.
-func (f *Fingerprinter) skipActiveTCPForDiscovery(targets []unifi.Client) func(string, int) bool {
-	if f.probeOptOuts == nil {
-		return nil
-	}
-	byIP := make(map[string]map[int]bool)
-	for _, cl := range targets {
-		rules := f.resolveProbeOptOuts(cl)
-		for _, addr := range cl.AllIPs() {
-			ip := canonicalIPKey(addr)
-			if byIP[ip] == nil {
-				byIP[ip] = make(map[int]bool)
-			}
-			for _, r := range rules {
-				if r.Transport == "tcp" && r.Mode == ProbeOptOutSkipActiveProbe {
-					byIP[ip][r.Port] = true
-				}
-			}
-		}
-	}
-	return func(ip string, port int) bool {
-		ip = canonicalIPKey(ip)
-		if ports, ok := byIP[ip]; ok {
-			return ports[port]
-		}
-		hp := HostProfile{ProbeOptOuts: f.resolveProbeOptOuts(unifi.Client{IP: ip})}
-		return hp.IsActiveProbeOptedOut("tcp", port)
-	}
 }
 
 // SetPreviousSSHHostKeys provides saved host-key fingerprints from the prior
@@ -756,9 +764,8 @@ func (f *Fingerprinter) Discovery() *LANDiscovery {
 	return f.discovery
 }
 
-// isAllowedProbeIPWithSubnets enforces that active probing and discovery
-// fetches only target private/local LAN ranges or explicitly configured site
-// subnets, never arbitrary public internet addresses.
+// isAllowedProbeIPWithSubnets reports whether an active probe target or SSDP
+// responder belongs to a built-in local range or an explicitly allowed site subnet.
 func isAllowedProbeIPWithSubnets(rawIP string, allowedSubnets []netip.Prefix) bool {
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
 	if err != nil {
@@ -847,7 +854,7 @@ func (f *Fingerprinter) reportProgress(phase string, done, total int, host strin
 // client's addresses. An active honeypot takes priority over an owner exclusion.
 func ClientExclusionReason(cl unifi.Client, excluded map[string]struct{}, honeypots []string) string {
 	for _, raw := range cl.AllIPs() {
-		if slices.Contains(honeypots, canonicalIPKey(raw)) {
+		if slices.Contains(honeypots, safetyIPKey(raw)) {
 			return "Skipped (UniFi Honeypot IP)"
 		}
 	}
@@ -875,7 +882,7 @@ func NewFingerprinter(ports []int, concurrency int, timeout time.Duration, exclu
 	sortedPorts := append([]int(nil), ports...)
 	sort.Ints(sortedPorts)
 
-	// Discovery also makes unicast requests, so it needs the same exclusions as the port scan.
+	// Omit honeypots from discovery results and active probing
 	if len(honeypots) > 0 {
 		combined := make(map[string]struct{}, len(excludeIPs)+len(honeypots))
 		maps.Copy(combined, excludeIPs)
@@ -939,7 +946,7 @@ func (f *Fingerprinter) FingerprintAll(ctx context.Context, clients []unifi.Clie
 	// service metadata enrich every matching HostProfile with zero blind dials.
 	if f.discovery == nil && !f.skipDiscovery && f.hasNonLoopbackTarget(targets) {
 		f.reportProgress("discovery", 0, len(targets), "")
-		f.discovery = discoverLANWithOptions(ctx, f.httpClient, f.excludeIPs, f.allowedSubnets, f.trustedReflectors, f.skipActiveTCPForDiscovery(targets))
+		f.discovery = discoverLAN(ctx, f.excludeIPs, f.allowedSubnets, f.trustedReflectors)
 	}
 	return f.collectProfiles(ctx, targets, workers)
 }
@@ -1006,6 +1013,9 @@ func (f *Fingerprinter) collectProfiles(ctx context.Context, targets []unifi.Cli
 	// Enrich every discovered open port using Nerva's FastMode protocol
 	// fingerprinters (170+ protocols, MaxHostConn=1 for IoT safety).
 	f.enrichWithNerva(ctx, profiles)
+	for i := range profiles {
+		profiles[i].updateSweepCoverage()
+	}
 	CompareSSHHostKeys(profiles, nil)
 	return profiles
 }
@@ -1030,7 +1040,8 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 		mdnsIdx := make(map[string]int)
 		upnpSeen := make(map[string]struct{})
 		wsdSeen := make(map[string]struct{})
-		for _, ip := range allIPs {
+		for _, raw := range allIPs {
+			ip := canonicalIPKey(raw)
 			for _, svc := range f.discovery.MDNS[ip] {
 				key := strings.ToLower(fmt.Sprintf("%s|%s|%d|%s|%s", svc.ObserverVLAN, svc.Type, svc.Port, svc.Transport, svc.Instance))
 				if idx, dup := mdnsIdx[key]; dup {
@@ -1060,7 +1071,7 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 				wsdSeen[key] = struct{}{}
 				profile.WSDiscovery = append(profile.WSDiscovery, rec)
 			}
-			for rp := range f.discovery.RawPrintIPs[ip] {
+			for rp := range f.discovery.RawPrintIPs[safetyIPKey(raw)] {
 				if _, dup := rawSeen[rp]; !dup {
 					rawSeen[rp] = struct{}{}
 					profile.RawPrintPorts = append(profile.RawPrintPorts, rp)
@@ -1101,7 +1112,7 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 	consecutiveTimeouts := 0
 	for i, port := range ports {
 		if ctx.Err() != nil {
-			break
+			return profile
 		}
 		// Pause briefly between ports on the same host to avoid flooding tiny
 		// IoT TCP state tables.
@@ -1138,7 +1149,7 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 				if i >= priorityCount {
 					consecutiveTimeouts++
 					if len(profile.OpenPorts) == 0 && consecutiveTimeouts >= maxConsecutiveSilentTimeouts {
-						break
+						return profile
 					}
 				}
 			} else {
@@ -1230,6 +1241,10 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 	f.auditSSH(ctx, &profile)
 
 	sort.Ints(profile.OpenPorts)
+	if ctx.Err() == nil {
+		profile.SweepComplete = true
+		profile.updateSweepCoverage()
+	}
 	return profile
 }
 
@@ -1248,7 +1263,7 @@ func isRawPrintSinkPortAny(port int, disc *LANDiscovery, ips []string) bool {
 }
 
 // splitPortsForHost separates priority ports (UniFi port-forward/firewall hints
-// and per-host mDNS/SSDP/WS-Discovery ports) from the baseline scan port list.
+// and per-host mDNS/WS-Discovery ports) from the baseline scan port list.
 // Priority ports are dialed first and exempt from the silent-host timeout cutoff.
 func (f *Fingerprinter) splitPortsForHost(ips ...string) (priority, baseline []int) {
 	seen := make(map[int]struct{}, len(f.ports)+16)

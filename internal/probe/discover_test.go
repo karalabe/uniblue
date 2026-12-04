@@ -9,6 +9,7 @@ package probe
 import (
 	"bytes"
 	"encoding/binary"
+	"reflect"
 	"testing"
 )
 
@@ -91,49 +92,43 @@ func TestMDNSPacketParseAndTXTAllowlist(t *testing.T) {
 	}
 }
 
-// TestValidateSameHostURLPinning verifies that SSDP/WSD URL pinning accepts
-// same-host HTTP(S) URLs and rejects cross-host SSRF, userinfo, and non-HTTP schemes.
-func TestValidateSameHostURLPinning(t *testing.T) {
-	if port, u, ok := validateSameHostURL("http://192.0.2.10:49000/tr64desc.xml", "192.0.2.10"); !ok || port != 49000 || u == "" {
-		t.Fatalf("expected same-host UPnP URL to pass, got ok=%v port=%d u=%q", ok, port, u)
-	}
-	// Cross-host SSRF URL must be rejected.
-	if _, _, ok := validateSameHostURL("http://192.0.2.99:49000/tr64desc.xml", "192.0.2.10"); ok {
-		t.Fatal("cross-host LOCATION URL must be rejected")
-	}
-	// Userinfo URL must be rejected.
-	if _, _, ok := validateSameHostURL("http://admin:pass@192.0.2.10/desc.xml", "192.0.2.10"); ok {
-		t.Fatal("URL with userinfo must be rejected")
-	}
-	// Non-HTTP scheme must be rejected.
-	if _, _, ok := validateSameHostURL("file:///etc/passwd", "192.0.2.10"); ok {
-		t.Fatal("non-http scheme must be rejected")
+// TestSameHostURLPort checks which SSDP and WSD URLs supply an advertised port.
+func TestSameHostURLPort(t *testing.T) {
+	for _, tc := range []struct {
+		url  string
+		want int
+	}{
+		{"http://192.0.2.10:49000/description.xml", 49000},
+		{"http://192.0.2.10/description.xml", 80},
+		{"https://192.0.2.10/description.xml", 443},
+		{"http://192.0.2.99:49000/description.xml", 0},
+		{"http://user@192.0.2.10/description.xml", 0},
+		{"ftp://192.0.2.10/description.xml", 0},
+		{"http://192.0.2.10:65536/description.xml", 0},
+	} {
+		if got := sameHostURLPort(tc.url, "192.0.2.10"); got != tc.want {
+			t.Errorf("%s: port %d, want %d", tc.url, got, tc.want)
+		}
 	}
 }
 
-// TestUPnPAndWSDParsers verifies XML extraction of UPnP device/service metadata
-// and WS-Discovery ProbeMatch types, scopes, and same-host XAddr ports.
-func TestUPnPAndWSDParsers(t *testing.T) {
-	upnpXML := `<?xml version="1.0"?>
-<root xmlns="urn:schemas-upnp-org:device-1-0">
-  <device>
-    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
-    <manufacturer>ExampleNet</manufacturer>
-    <modelName>HomeRouter 3000</modelName>
-    <serviceList>
-      <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType></service>
-    </serviceList>
-  </device>
-</root>`
-	var dev UPnPDevice
-	parseUPnPDescriptionXML([]byte(upnpXML), &dev)
-	if dev.Manufacturer != "ExampleNet" || dev.ModelName != "HomeRouter 3000" {
-		t.Fatalf("unexpected UPnP device metadata: %+v", dev)
+// TestSSDPAdvertisementWithoutPort keeps the notification type and server even
+// when an advertisement supplies no same-host description port.
+func TestSSDPAdvertisementWithoutPort(t *testing.T) {
+	const service = "urn:schemas-upnp-org:service:RenderingControl:1"
+	for _, location := range []string{"", "LOCATION: http://player.local/description.xml\r\n"} {
+		c := newSSDPCollector(nil, nil)
+		c.ingest("127.0.0.1", "NOTIFY * HTTP/1.1\r\n"+location+"NT: "+service+"\r\nSERVER: UPnP/1.0\r\n\r\n")
+		devs := c.result()["127.0.0.1"]
+		want := UPnPDevice{ST: service, Server: "UPnP/1.0", ServiceTypes: []string{service}, AddressFamily: "ipv4"}
+		if len(devs) != 1 || !reflect.DeepEqual(devs[0], want) {
+			t.Errorf("%q: advertisements = %+v, want %+v", location, devs, want)
+		}
 	}
-	if len(dev.ServiceTypes) != 1 || dev.ServiceTypes[0] != "urn:schemas-upnp-org:service:WANIPConnection:1" {
-		t.Fatalf("unexpected UPnP service types: %+v", dev.ServiceTypes)
-	}
+}
 
+// TestWSDProbeMatch verifies extraction of types, scopes, and same-host XAddr ports.
+func TestWSDProbeMatch(t *testing.T) {
 	wsdXML := `<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery">
   <e:Body><d:ProbeMatches><d:ProbeMatch>
     <d:Types>dn:NetworkVideoTransmitter tds:Device</d:Types>

@@ -120,6 +120,47 @@ func TestClassifyDeterministicSignals(t *testing.T) {
 	}
 }
 
+// TestClassifyVictronSSDPIdentity checks the GX role against advertised headers
+// and device descriptions retained in saved profiles.
+func TestClassifyVictronSSDPIdentity(t *testing.T) {
+	for _, device := range []probe.UPnPDevice{
+		{ST: "urn:schemas-victronenergy-com:device:venus:1"},
+		{ST: "upnp:rootdevice", Server: "UPnP/1.0 Victron Energy"},
+		{Manufacturer: "Victron Energy", ModelName: "Cerbo GX"},
+	} {
+		got, ok := classifyByDiscovery(&probe.HostProfile{UPnPDevices: []probe.UPnPDevice{device}}, "")
+		if !ok || got.Role != "Victron GX Energy Controller" || got.Category != CategoryIoT {
+			t.Errorf("device %+v: got %+v, want Victron GX identity", device, got)
+		}
+	}
+}
+
+// TestClassifyMDNSRequiresTrustedAssociation checks that only direct or trusted
+// announcements identify a host, including the ambient media fallback.
+func TestClassifyMDNSRequiresTrustedAssociation(t *testing.T) {
+	c, err := Load(classifydata.BuiltinFS, oui.New(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		service            string
+		reflected, trusted bool
+		want               Category
+	}{
+		{"_pdl-datastream._tcp", true, false, CategoryUnknown},
+		{"_pdl-datastream._tcp", true, true, CategoryPrinter},
+		{"_pdl-datastream._tcp", false, false, CategoryPrinter},
+		{"_airplay._tcp", true, false, CategoryUnknown},
+		{"_airplay._tcp", true, true, CategoryMedia},
+	} {
+		md := probe.MDNSService{Type: tc.service, Reflected: tc.reflected, TrustedReflector: tc.trusted}
+		got := c.ClassifyClient(unifi.Client{}, &probe.HostProfile{MDNSServices: []probe.MDNSService{md}}, false)
+		if got.Category != tc.want {
+			t.Errorf("service %+v: got %+v, want %s", md, got, tc.want)
+		}
+	}
+}
+
 // TestClassifyPreservesHardwareIdentityOverServicesAndWAN verifies that specific
 // hardware roles (printers with SMB, WAN-forwarded cameras, Hue/AirPlay mDNS
 // receivers, SIP endpoints, hypervisors, and backup servers) are not overwritten

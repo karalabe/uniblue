@@ -101,26 +101,9 @@ func TestForgedMDNSRawPrintCannotHideVictimPort(t *testing.T) {
 	}
 }
 
-// TestFetchSSDPDescriptionsSkipsExcludedIPs verifies that excluded IPs never
-// receive unicast UPnP XML description HTTP GETs or appear in discovery output.
-func TestFetchSSDPDescriptionsSkipsExcludedIPs(t *testing.T) {
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`<root><device><modelName>ExcludedDevice</modelName></device></root>`))
-	}))
-	defer srv.Close()
-
-	ssdpHits := []ssdpHit{{
-		ip:       "127.0.0.1",
-		st:       "upnp:rootdevice",
-		location: srv.URL + "/desc.xml",
-	}}
-	noLoc := map[string][]ssdpHit{
-		"127.0.0.1": {{ip: "127.0.0.1", st: "ssdp:all", server: "Test/1.0"}},
-	}
-
+// TestSSDPExcludedResponders verifies that explicit exclusions and honeypot IPs
+// omit advertisements with or without a LOCATION from discovery results.
+func TestSSDPExcludedResponders(t *testing.T) {
 	site := unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{
 		HoneypotEnabled: true, HoneypotIPs: []string{"::ffff:127.0.0.1"},
 	}}
@@ -128,19 +111,12 @@ func TestFetchSSDPDescriptionsSkipsExcludedIPs(t *testing.T) {
 		NewFingerprinter(nil, 1, time.Second, map[string]struct{}{"127.0.0.1": {}}),
 		NewFingerprinter(nil, 1, time.Second, nil, site.ActiveHoneypotIPs()...),
 	} {
-		res := fetchSSDPDescriptionsWithSubnets(t.Context(), fp.httpClient, ssdpHits, noLoc, nil, fp.excludeIPs, fp.allowedSubnets, fp.skipActiveTCPForDiscovery(nil))
-		if got := hits.Load(); got != 0 {
-			t.Fatalf("excluded IP received %d unicast UPnP HTTP GETs, want 0", got)
+		c := newSSDPCollector(fp.excludeIPs, nil)
+		c.ingest("127.0.0.1", "HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1/description.xml\r\nST: upnp:rootdevice\r\n\r\n")
+		c.ingest("127.0.0.1", "HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n\r\n")
+		if got := c.result(); len(got) != 0 {
+			t.Fatalf("excluded IP produced UPnP entries: %+v", got)
 		}
-		if len(res["127.0.0.1"]) != 0 {
-			t.Fatalf("excluded IP produced UPnP entries: %+v", res["127.0.0.1"])
-		}
-	}
-
-	// Non-excluded fetch against the same server succeeds.
-	resAllowed := fetchSSDPDescriptions(context.Background(), srv.Client(), ssdpHits, nil, nil, nil)
-	if got := hits.Load(); got != 1 || len(resAllowed["127.0.0.1"]) != 1 || resAllowed["127.0.0.1"][0].ModelName != "ExcludedDevice" {
-		t.Fatalf("expected non-excluded UPnP fetch to succeed, hits=%d res=%+v", hits.Load(), resAllowed)
 	}
 }
 
@@ -429,7 +405,7 @@ func TestRawSerialCoordinatorPortsAreConnectOnly(t *testing.T) {
 // no-LOCATION deduplication and caps, header string truncation, and merging
 // multiple ST headers observed for the same LOCATION.
 func TestSSDPCollectorCapsDedupAndMergeSTs(t *testing.T) {
-	c := newSSDPCollector()
+	c := newSSDPCollector(nil, nil)
 
 	// Flooder 192.168.1.66 sends 150 distinct LOCATION replies; per-IP cap must
 	// keep it from exhausting the 128-entry global cap.
@@ -456,39 +432,27 @@ func TestSSDPCollectorCapsDedupAndMergeSTs(t *testing.T) {
 		c.ingest("192.168.1.77", raw)
 	}
 
-	hits, noLoc := c.result()
-	var floodCount int
-	var routerHit *ssdpHit
-	for i := range hits {
-		switch hits[i].ip {
-		case "192.168.1.66":
-			floodCount++
-		case "192.168.1.1":
-			routerHit = &hits[i]
-		}
-	}
-	if floodCount != maxSSDPLocHitsPerIP {
+	devs := c.result()
+	if floodCount := len(devs["192.168.1.66"]); floodCount != maxSSDPLocHitsPerIP {
 		t.Fatalf("expected flooder LOCATION hits capped at %d, got %d", maxSSDPLocHitsPerIP, floodCount)
 	}
-	if routerHit == nil {
-		t.Fatal("real router LOCATION hit was starved by flooder")
+	router := devs["192.168.1.1"]
+	if len(router) != 1 {
+		t.Fatalf("expected one router advertisement, got %+v", router)
 	}
-	if len(routerHit.sts) != 3 {
-		t.Fatalf("expected all 3 STs merged on router LOCATION, got %v", routerHit.sts)
+	if got := router[0].ST; got != "upnp:rootdevice urn:schemas-upnp-org:device:InternetGatewayDevice:1 urn:schemas-upnp-org:service:WANIPConnection:1" {
+		t.Fatalf("unexpected merged search targets: %q", got)
 	}
-	mergedST, extraSvcs := mergedSSDPSTs(*routerHit)
-	if !strings.Contains(mergedST, "InternetGatewayDevice:1") || !strings.Contains(mergedST, "WANIPConnection:1") {
-		t.Fatalf("merged ST missing device/service URNs: %q", mergedST)
-	}
-	if len(extraSvcs) != 1 || extraSvcs[0] != "urn:schemas-upnp-org:service:WANIPConnection:1" {
+	if extraSvcs := router[0].ServiceTypes; len(extraSvcs) != 1 || extraSvcs[0] != "urn:schemas-upnp-org:service:WANIPConnection:1" {
 		t.Fatalf("expected service URN extracted into ServiceTypes, got %v", extraSvcs)
 	}
 
-	if len(noLoc["192.168.1.77"]) != maxSSDPNoLocHitsPerIP {
-		t.Fatalf("expected noLocHits capped at %d, got %d", maxSSDPNoLocHitsPerIP, len(noLoc["192.168.1.77"]))
+	noLoc := devs["192.168.1.77"]
+	if len(noLoc) != maxSSDPNoLocHitsPerIP {
+		t.Fatalf("expected noLocHits capped at %d, got %d", maxSSDPNoLocHitsPerIP, len(noLoc))
 	}
-	if len(noLoc["192.168.1.77"][0].server) > maxSSDPHeaderLen {
-		t.Fatalf("expected SSDP SERVER header truncated to <= %d bytes, got %d", maxSSDPHeaderLen, len(noLoc["192.168.1.77"][0].server))
+	if got := len(noLoc[0].Server); got > maxSSDPHeaderLen {
+		t.Fatalf("expected SSDP SERVER header truncated to <= %d bytes, got %d", maxSSDPHeaderLen, got)
 	}
 }
 
@@ -1032,84 +996,43 @@ func TestMDNSReflectorLargeDeviceCountAndPerTargetCap(t *testing.T) {
 	}
 }
 
-type recordingRoundTripper struct {
-	reqs []string
-}
-
-func (rt *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	rt.reqs = append(rt.reqs, req.URL.String())
-	return &http.Response{
-		StatusCode: http.StatusOK,
-		Body:       http.NoBody,
-		Header:     make(http.Header),
-		Request:    req,
-	}, nil
-}
-
-// TestSSDPFetchRefusesPublicRespondersUnlessAllowed verifies that a spoofed
-// SSDP reply from a public internet address never triggers an outbound HTTP GET
-// unless that prefix is explicitly permitted via allowedSubnets.
-func TestSSDPFetchRefusesPublicRespondersUnlessAllowed(t *testing.T) {
-	rt := &recordingRoundTripper{}
-	client := &http.Client{Transport: rt}
-	hits := []ssdpHit{{
-		ip:       "203.0.113.7",
-		st:       "upnp:rootdevice",
-		location: "http://203.0.113.7:8080/desc.xml",
-	}}
-	noLoc := map[string][]ssdpHit{
-		"203.0.113.7": {{ip: "203.0.113.7", st: "ssdp:all", server: "Spoof/1.0"}},
+// TestSSDPAllowedSubnets verifies that SSDP observations outside the built-in
+// local ranges require an explicitly allowed site prefix.
+func TestSSDPAllowedSubnets(t *testing.T) {
+	const ip = "203.0.113.7"
+	const raw = "HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\nLOCATION: http://203.0.113.7:8080/description.xml\r\n\r\n"
+	c := newSSDPCollector(nil, nil)
+	c.ingest(ip, raw)
+	if devs := c.result()[ip]; len(devs) != 0 {
+		t.Fatalf("unexpected out-of-scope SSDP responder: %+v", devs)
 	}
-
-	res := fetchSSDPDescriptions(context.Background(), client, hits, noLoc, nil, nil)
-	if len(rt.reqs) != 0 {
-		t.Fatalf("public SSDP responder must never trigger HTTP GET, got %v", rt.reqs)
-	}
-	if len(res["203.0.113.7"]) != 0 {
-		t.Fatalf("public SSDP responder must not be recorded, got %+v", res["203.0.113.7"])
-	}
-
-	// Explicit site subnet allows the fetch.
-	allowed := []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}
-	_ = fetchSSDPDescriptionsWithSubnets(context.Background(), client, hits, nil, nil, nil, allowed, nil)
-	if len(rt.reqs) != 1 || rt.reqs[0] != "http://203.0.113.7:8080/desc.xml" {
-		t.Fatalf("expected explicitly allowed subnet SSDP fetch to proceed, got %v", rt.reqs)
-	}
-}
-
-// TestSSDPProbeOptOut keeps announcements from target and infrastructure IPs
-// while fetching descriptions only on listeners that allow active probing.
-func TestSSDPProbeOptOut(t *testing.T) {
-	cl := unifi.Client{ID: "target", IP: "127.0.0.1", IPv6: []string{"0:0:0:0:0:0:0:1"}}
-	fp := NewFingerprinter(nil, 1, time.Second, nil)
-	fp.SetProbeOptOuts(func(client unifi.Client) []ProbeOptOut {
-		if client.ID == cl.ID || client.IP == "127.0.0.2" {
-			return []ProbeOptOut{{Port: 8080, Mode: ProbeOptOutSkipActiveProbe}}
-		}
-		return nil
-	})
-	skip := fp.skipActiveTCPForDiscovery([]unifi.Client{cl})
-	for _, tc := range []struct {
-		ip        string
-		port      int
-		wantFetch bool
-	}{{"127.0.0.1", 8080, false}, {"::1", 8080, false}, {"127.0.0.2", 8080, false}, {"127.0.0.1", 8000, true}} {
-		h := ssdpHit{ip: tc.ip, st: "upnp:rootdevice", server: "fixture",
-			location: "http://" + net.JoinHostPort(tc.ip, strconv.Itoa(tc.port)) + "/desc.xml"}
-		rt := new(recordingRoundTripper)
-		devs := fetchSSDPDescriptionsWithSubnets(t.Context(), &http.Client{Transport: rt}, []ssdpHit{h}, nil, nil, nil, nil, skip)[tc.ip]
-		if len(devs) != 1 || devs[0].ST != h.st || devs[0].Server != h.server || devs[0].Port != tc.port ||
-			(len(rt.reqs) > 0) != tc.wantFetch {
-			t.Errorf("%s: devices %+v, requests %v", h.location, devs, rt.reqs)
-		}
+	c = newSSDPCollector(nil, []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")})
+	c.ingest(ip, raw)
+	if devs := c.result()[ip]; len(devs) != 1 || devs[0].Port != 8080 {
+		t.Fatalf("expected advertisement from the explicitly allowed subnet, got %+v", devs)
 	}
 }
 
 // TestSSDPMultiSourceFloodDoesNotStarveGatewayIGD verifies that multi-source
 // SSDP LOCATION floods cannot evict or starve the gateway's IGD LOCATION.
 func TestSSDPMultiSourceFloodDoesNotStarveGatewayIGD(t *testing.T) {
+	checkGateway := func(t *testing.T, c *ssdpCollector) {
+		t.Helper()
+		c.ingest("192.168.1.1", "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:49000/igd.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nSERVER: MiniUPnPd/2.3\r\n\r\n")
+		devs := c.result()
+		var count int
+		for _, list := range devs {
+			count += len(list)
+		}
+		if count > maxSSDPLocHitsTotal {
+			t.Fatalf("global SSDP cap exceeded: %d > %d", count, maxSSDPLocHitsTotal)
+		}
+		if router := devs["192.168.1.1"]; len(router) != 1 || router[0].Port != 49000 {
+			t.Fatalf("expected the gateway advertisement, got %+v", router)
+		}
+	}
 	t.Run("many multi-location sources", func(t *testing.T) {
-		c := newSSDPCollector()
+		c := newSSDPCollector(nil, nil)
 		// 40 distinct flooder IPs x 8 LOCATIONs each = 320 > maxSSDPLocHitsTotal.
 		for src := range 40 {
 			ip := fmt.Sprintf("192.168.10.%d", src+10)
@@ -1118,36 +1041,21 @@ func TestSSDPMultiSourceFloodDoesNotStarveGatewayIGD(t *testing.T) {
 				c.ingest(ip, raw)
 			}
 		}
-		routerRaw := "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:49000/igd.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nSERVER: MiniUPnPd/2.3\r\n\r\n"
-		c.ingest("192.168.1.1", routerRaw)
-
-		hits, _ := c.result()
-		if len(hits) > maxSSDPLocHitsTotal {
-			t.Fatalf("global SSDP cap exceeded: %d > %d", len(hits), maxSSDPLocHitsTotal)
-		}
-		if len(hits) == 0 || hits[0].ip != "192.168.1.1" {
-			t.Fatalf("expected gateway IGD hit to survive multi-source flood and sort first, got first=%+v", hits[:min(3, len(hits))])
-		}
+		checkGateway(t, c)
 	})
 
 	t.Run("single-location flood exceeding global cap", func(t *testing.T) {
-		c := newSSDPCollector()
+		c := newSSDPCollector(nil, nil)
 		for src := range maxSSDPLocHitsTotal + 50 {
 			ip := fmt.Sprintf("10.50.%d.%d", src/250, (src%250)+1)
 			raw := fmt.Sprintf("HTTP/1.1 200 OK\r\nLOCATION: http://%s:8080/d.xml\r\nST: upnp:rootdevice\r\nSERVER: Flood/1.0\r\n\r\n", ip)
 			c.ingest(ip, raw)
 		}
-		routerRaw := "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:49000/igd.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nSERVER: MiniUPnPd/2.3\r\n\r\n"
-		c.ingest("192.168.1.1", routerRaw)
-
-		hits, _ := c.result()
-		if len(hits) == 0 || hits[0].ip != "192.168.1.1" {
-			t.Fatalf("expected gateway IGD hit to survive full single-slot flood via reserved IGD priority, got first=%+v", hits[:min(3, len(hits))])
-		}
+		checkGateway(t, c)
 	})
 
 	t.Run("32 sources forged IGD flood does not starve router", func(t *testing.T) {
-		c := newSSDPCollector()
+		c := newSSDPCollector(nil, nil)
 		for src := range 32 {
 			ip := fmt.Sprintf("192.168.30.%d", src+10)
 			for i := range maxSSDPLocHitsPerIP {
@@ -1155,26 +1063,14 @@ func TestSSDPMultiSourceFloodDoesNotStarveGatewayIGD(t *testing.T) {
 				c.ingest(ip, raw)
 			}
 		}
-		routerRaw := "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:49000/igd.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nSERVER: MiniUPnPd/2.3\r\n\r\n"
-		c.ingest("192.168.1.1", routerRaw)
-
-		hits, _ := c.result()
-		foundRouter := false
-		for _, h := range hits {
-			if h.ip == "192.168.1.1" && h.location == "http://192.168.1.1:49000/igd.xml" {
-				foundRouter = true
-			}
-		}
-		if !foundRouter {
-			t.Fatalf("real router IGD was starved by 32-source forged IGD flood (total hits=%d)", len(hits))
-		}
+		checkGateway(t, c)
 		if got := c.igdLocCountByIP["192.168.30.10"]; got > maxSSDPIGDLocHitsPerIP {
 			t.Fatalf("expected per-source IGD locations capped at %d, got %d", maxSSDPIGDLocHitsPerIP, got)
 		}
 	})
 
 	t.Run("128 sources saturating table with forged IGDs evicts excess for router", func(t *testing.T) {
-		c := newSSDPCollector()
+		c := newSSDPCollector(nil, nil)
 		for src := range 128 {
 			ip := fmt.Sprintf("10.60.%d.%d", src/250, (src%250)+1)
 			for i := range maxSSDPIGDLocHitsPerIP {
@@ -1182,23 +1078,7 @@ func TestSSDPMultiSourceFloodDoesNotStarveGatewayIGD(t *testing.T) {
 				c.ingest(ip, raw)
 			}
 		}
-		routerRaw := "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:49000/igd.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nSERVER: MiniUPnPd/2.3\r\n\r\n"
-		c.ingest("192.168.1.1", routerRaw)
-
-		hits, _ := c.result()
-		if len(hits) > maxSSDPLocHitsTotal {
-			t.Fatalf("global SSDP cap exceeded: %d > %d", len(hits), maxSSDPLocHitsTotal)
-		}
-		foundRouter := false
-		for _, h := range hits {
-			if h.ip == "192.168.1.1" {
-				foundRouter = true
-				break
-			}
-		}
-		if !foundRouter {
-			t.Fatalf("real router IGD was starved when 128 sources saturated table with 2 forged IGDs each")
-		}
+		checkGateway(t, c)
 	})
 }
 
