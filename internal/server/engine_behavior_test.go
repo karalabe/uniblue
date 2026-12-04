@@ -1141,8 +1141,8 @@ func TestAnomalyTrackerTransientFeedHistoryRefreshAndPortBaseline(t *testing.T) 
 		},
 	}
 	ports := map[string]portLiveState{
-		"sw|2": {DeviceName: "SW", PortIdx: 2, Zone: "internal", Up: true, MACTableCount: 3, PoEPowerWatts: 6.0},
-		"sw|3": {DeviceName: "SW", PortIdx: 3, Zone: "internal", Up: true, MACTableCount: 1},
+		"sw|2": {DeviceName: "SW", Zone: "internal", SwitchPort: &unifi.SwitchPort{PortIdx: 2, Up: true, MACTableCount: 3, PoEPowerWatts: 6.0}},
+		"sw|3": {DeviceName: "SW", Zone: "internal", SwitchPort: &unifi.SwitchPort{PortIdx: 3, Up: true, MACTableCount: 1}},
 	}
 	at.Seed(snapOK, ports, now)
 
@@ -1168,12 +1168,12 @@ func TestAnomalyTrackerTransientFeedHistoryRefreshAndPortBaseline(t *testing.T) 
 	// Link-up repopulating a known 3-MAC mini-switch port must NOT raise port_mac_surge,
 	// whereas a mini-switch inserted across a link-down on a single-MAC port MUST alert.
 	downPorts := map[string]portLiveState{
-		"sw|2": {DeviceName: "SW", PortIdx: 2, Zone: "internal", Up: false, MACTableCount: 0, PoEPowerWatts: 0},
-		"sw|3": {DeviceName: "SW", PortIdx: 3, Zone: "internal", Up: false, MACTableCount: 0},
+		"sw|2": {DeviceName: "SW", Zone: "internal", SwitchPort: &unifi.SwitchPort{PortIdx: 2}},
+		"sw|3": {DeviceName: "SW", Zone: "internal", SwitchPort: &unifi.SwitchPort{PortIdx: 3}},
 	}
 	upPorts := map[string]portLiveState{
-		"sw|2": {DeviceName: "SW", PortIdx: 2, Zone: "internal", Up: true, MACTableCount: 3, PoEPowerWatts: 6.0},
-		"sw|3": {DeviceName: "SW", PortIdx: 3, Zone: "internal", Up: true, MACTableCount: 2},
+		"sw|2": {DeviceName: "SW", Zone: "internal", SwitchPort: &unifi.SwitchPort{PortIdx: 2, Up: true, MACTableCount: 3, PoEPowerWatts: 6.0}},
+		"sw|3": {DeviceName: "SW", Zone: "internal", SwitchPort: &unifi.SwitchPort{PortIdx: 3, Up: true, MACTableCount: 2}},
 	}
 	var port2Surge, port3Surge bool
 	for _, ev := range at.EvaluatePortAnomalies(downPorts, upPorts) {
@@ -3903,6 +3903,151 @@ func TestSwitchPortPosturePolls(t *testing.T) {
 	if e.Snapshot().View != before {
 		t.Error("routine port counters republished posture")
 	}
+	p.PoEMode = "auto"
+	poll()
+	if e.Snapshot().View == before || e.Snapshot().Report.SwitchPorts[0].Ports[0].PoEMode != "auto" {
+		t.Error("configured PoE mode did not reach the published report")
+	}
+
+	t.Run("link-only detail", func(t *testing.T) {
+		const sites = "/proxy/network/integration/v1/sites"
+		var partial, down, stp, missingProfiles, missingNetworks, clearTags atomic.Bool
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case sites:
+				io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+			case sites + "/site/devices":
+				fmt.Fprintf(w, `{"count":1,"totalCount":1,"data":[{"id":"sw","model":"USW","macAddress":%q}]}`, sw)
+			case sites + "/site/networks":
+				io.WriteString(w, `{"count":2,"totalCount":2,"data":[{"id":"uuid","name":"Guest","vlanId":10},{"id":"iot-id","name":"IoT","vlanId":20}]}`)
+			case "/proxy/network/api/s/default/rest/networkconf":
+				if missingNetworks.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				io.WriteString(w, `{"data":[{"_id":"legacy","external_id":"uuid","name":"Guest","vlan":10},{"_id":"iot","external_id":"iot-id","name":"IoT","vlan":20}]}`)
+			case sites + "/site/devices/sw":
+				state := "UP"
+				if down.Load() {
+					state = "DOWN"
+				}
+				fmt.Fprintf(w, `{"id":"sw","interfaces":{"ports":[{"idx":1,"state":%q}]}}`, state)
+			case "/proxy/network/api/s/default/stat/device":
+				if partial.Load() {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				fmt.Fprintf(w, `{"data":[{"mac":%q,"type":"usw","port_table":[{"port_idx":1,"up":true,"isolation":true,"op_mode":"switch",
+					"native_networkconf_id":"iot","voice_networkconf_id":"voice","portconf_id":"guest"}]}]}`, sw)
+			case "/proxy/network/api/s/default/rest/portconf":
+				if down.Load() || missingProfiles.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				tags := `["legacy"]`
+				if clearTags.Load() {
+					tags = `[]`
+				}
+				fmt.Fprintf(w, `{"data":[{"_id":"guest","forward":"customize","tagged_networkconf_ids":%s,"stp_port_mode":%t}]}`, tags, stp.Load())
+			default:
+				io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+			}
+		}))
+		defer srv.Close()
+		cfg := config.Default()
+		cfg.UniFi.URL, cfg.UniFi.APIKey = srv.URL, "test"
+		cfg.UniFi.InsecureSkipVerify = true
+		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+		e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		observe := func(full bool, wantEdit, wantLink string) {
+			t.Helper()
+			// unifi.Controller caches a 403, so a new session per poll sees current permissions
+			e.ctrl, err = unifi.New(cfg.UniFi)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lastID := e.eventSeq.Load()
+			if full {
+				if err := e.runFullScan(t.Context(), "reconcile"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				s, err := e.ctrl.FetchSnapshot(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.applySnapshotDelta(t.Context(), s, s.CollectedAt)
+			}
+			state := e.Snapshot()
+			if len(state.Report.SwitchPorts) != 1 || len(state.Report.SwitchPorts[0].Ports) != 1 {
+				t.Fatalf("partial=%t: missing physical port in report", partial.Load())
+			}
+			port := state.Report.SwitchPorts[0].Ports[0]
+			if port.IsolationUnknown != partial.Load() || port.Isolation == partial.Load() || port.Up == down.Load() {
+				t.Fatalf("partial=%t down=%t: published port %+v", partial.Load(), down.Load(), port)
+			}
+			if partial.Load() && (port.NativeVLAN != "" || port.OpMode != "" || !port.PortSecurityUnknown || port.TaggedPolicy != "unknown") {
+				t.Errorf("link-only row published unconfirmed settings: %+v", port)
+			}
+			var edits, links []string
+			for _, ev := range state.Events {
+				if ev.ID > lastID && ev.SubjectID == portEntityID(sw, 1) {
+					switch ev.Type {
+					case "port_config_changed":
+						_, edit, _ := strings.Cut(ev.Summary, "): ")
+						edits = append(edits, edit)
+					case "port_link_down", "port_link_up":
+						links = append(links, ev.Type)
+					}
+				}
+			}
+			if strings.Join(edits, "/") != wantEdit || strings.Join(links, "/") != wantLink {
+				t.Errorf("full=%t partial=%t: edits %q, links %q; want %q and %q", full, partial.Load(), edits, links, wantEdit, wantLink)
+			}
+		}
+		observe(true, "", "")
+		partial.Store(true)
+		down.Store(true)
+		observe(false, "", "port_link_down")
+		down.Store(false)
+		observe(false, "", "port_link_up")
+		partial.Store(false)
+		observe(false, "", "")
+		partial.Store(true)
+		observe(true, "", "")
+		partial.Store(false)
+		stp.Store(true)
+		observe(false, "STP setting changed", "")
+		partial.Store(true)
+		observe(false, "", "")
+		partial.Store(false)
+		stp.Store(false)
+		observe(true, "STP setting changed", "")
+		observe(false, "", "")
+		missingNetworks.Store(true)
+		observe(false, "", "")
+		missingNetworks.Store(false)
+		observe(false, "", "")
+		missingProfiles.Store(true)
+		observe(false, "", "")
+		missingProfiles.Store(false)
+		observe(false, "", "")
+		missingProfiles.Store(true)
+		observe(false, "", "")
+		stp.Store(true)
+		missingProfiles.Store(false)
+		observe(false, "STP setting changed", "")
+		missingNetworks.Store(true)
+		clearTags.Store(true)
+		stp.Store(false)
+		observe(false, "STP setting changed", "")
+		missingNetworks.Store(false)
+		observe(false, "VLAN membership changed", "")
+		observe(false, "", "")
+	})
 }
 
 // TestAggregateLinkEvents keeps member transitions informational on outdoor

@@ -122,6 +122,9 @@ func (a *anomalyTracker) Seed(snap *unifi.Snapshot, ports map[string]portLiveSta
 		return
 	}
 	for pk, p := range ports {
+		if p.detailMissing {
+			continue
+		}
 		if p.PoEPowerWatts >= poeBaselineMinWatts {
 			a.poeBaselineWatts[pk] = p.PoEPowerWatts
 		}
@@ -170,6 +173,15 @@ func (a *anomalyTracker) EvaluatePortAnomalies(prevPorts, currPorts map[string]p
 	var events []LiveEvent
 	for pk, curr := range currPorts {
 		prev, existed := prevPorts[pk]
+		if curr.detailMissing {
+			continue
+		}
+		if prev.detailMissing {
+			if prev.confirmed == nil {
+				continue
+			}
+			prev = *prev.confirmed
+		}
 		if curr.PoEPowerWatts >= poeBaselineMinWatts {
 			// Track active PoE draw smoothly and clear any prior cable-swap latch
 			// once a PoE device is drawing power again.

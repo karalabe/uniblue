@@ -223,27 +223,8 @@ func TestAnomalyTrackerPortTamperAndBehavioralSignals(t *testing.T) {
 
 	initialPorts := map[string]portLiveState{
 		"sw1|1": {
-			DeviceName:    "Core Switch",
-			DeviceIP:      "192.168.1.2",
-			PortIdx:       1,
-			PortName:      "Port 1",
-			Zone:          "external",
-			Up:            true,
-			Enabled:       true,
-			PoEPowerWatts: 9.2,
-			MACTableCount: 1,
-			STPState:      "forwarding",
-		},
-		"sw1|2": {
-			DeviceName:    "Core Switch",
-			DeviceIP:      "192.168.1.2",
-			PortIdx:       2,
-			PortName:      "Port 2",
-			Zone:          "internal",
-			Up:            true,
-			Enabled:       true,
-			MACTableCount: 1,
-			STPState:      "forwarding",
+			DeviceName: "Core Switch", DeviceIP: "192.168.1.2", Zone: "external",
+			SwitchPort: &unifi.SwitchPort{PortIdx: 1, Up: true, PoEPowerWatts: 6, MACTableCount: 1, STPState: "forwarding"},
 		},
 	}
 
@@ -285,30 +266,25 @@ func TestAnomalyTrackerPortTamperAndBehavioralSignals(t *testing.T) {
 	// 1. Test PoE cable-swap tamper + inline hub MAC surge + STP blocking.
 	nextPorts := map[string]portLiveState{
 		"sw1|1": {
-			DeviceName:    "Core Switch",
-			DeviceIP:      "192.168.1.2",
-			PortIdx:       1,
-			PortName:      "Port 1",
-			Zone:          "external",
-			Up:            true,
-			Enabled:       true,
-			PoEPowerWatts: 0.0, // PoE camera replaced by battery laptop!
-			MACTableCount: 2,   // and an inline hub!
-			STPState:      "forwarding",
-		},
-		"sw1|2": {
-			DeviceName:    "Core Switch",
-			DeviceIP:      "192.168.1.2",
-			PortIdx:       2,
-			PortName:      "Port 2",
-			Zone:          "internal",
-			Up:            true,
-			Enabled:       true,
-			MACTableCount: 1,
-			STPState:      "discarding",
+			DeviceName: "Core Switch", DeviceIP: "192.168.1.2", Zone: "external",
+			SwitchPort: &unifi.SwitchPort{PortIdx: 1, Up: true, MACTableCount: 3, STPState: "discarding"},
 		},
 	}
-	portEvs := tr.EvaluatePortAnomalies(initialPorts, nextPorts)
+	gap := map[string]portLiveState{"sw1|1": {SwitchPort: &unifi.SwitchPort{Up: true}, detailMissing: true}}
+	if events := tr.EvaluatePortAnomalies(initialPorts, gap); len(events) != 0 {
+		t.Errorf("link-only poll produced %v", events)
+	}
+	if events := tr.EvaluatePortAnomalies(gap, nextPorts); len(events) != 0 {
+		t.Errorf("unconfirmed transition produced %v", events)
+	}
+	updatePortConfigs(initialPorts, gap)
+	portEvs := tr.EvaluatePortAnomalies(gap, nextPorts)
+	if len(portEvs) != 3 {
+		t.Errorf("recovery produced %d events, want one of each: %v", len(portEvs), portEvs)
+	}
+	if events := tr.EvaluatePortAnomalies(nextPorts, nextPorts); len(events) != 0 {
+		t.Errorf("unchanged port repeated %v", events)
+	}
 	seenTypes := map[string]string{}
 	for _, ev := range portEvs {
 		seenTypes[ev.Type] = ev.Severity
