@@ -1222,11 +1222,11 @@ func probeModbus(ctx context.Context, ip string, port int, obs *Observation) (st
 	return fmt.Sprintf("Modbus TCP slave responded without authentication (function code 0x%02X)", fc), true
 }
 
+// rtspResponse holds the response fields used to verify anonymous stream metadata.
 type rtspResponse struct {
 	statusCode       int
 	hasAuthChallenge bool
 	publicHeader     string
-	contentType      string
 	body             string
 }
 
@@ -1257,15 +1257,7 @@ func probeRTSP(ctx context.Context, ip string, port int, obs *Observation) (stri
 	// without WWW-Authenticate and only enforce auth on DESCRIBE/SETUP/PLAY.
 	descReq := fmt.Sprintf("DESCRIBE rtsp://%s/ RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\nUser-Agent: UniBlue/0.1\r\n\r\n", hostPort)
 	descResp, ok := sendRTSPDescribe(ctx, conn, reader, ip, port, descReq)
-	if !ok || descResp.statusCode != 200 || descResp.hasAuthChallenge {
-		return "", false
-	}
-
-	hasSDP := strings.Contains(strings.ToLower(descResp.contentType), "application/sdp") ||
-		strings.Contains(descResp.body, "v=0") ||
-		strings.Contains(descResp.body, "\nm=") ||
-		strings.HasPrefix(descResp.body, "m=")
-	if !hasSDP {
+	if !ok || descResp.statusCode != 200 || descResp.hasAuthChallenge || !hasSDPMedia(descResp.body) {
 		return "", false
 	}
 	obs.Fields = map[string]string{"describe_status": strconv.Itoa(descResp.statusCode)}
@@ -1273,6 +1265,38 @@ func probeRTSP(ctx context.Context, ip string, port int, obs *Observation) (stri
 		return fmt.Sprintf("RTSP DESCRIBE returned 200 OK with SDP without authentication (Public: %s)", optResp.publicHeader), true
 	}
 	return "RTSP DESCRIBE returned 200 OK with SDP without authentication", true
+}
+
+// hasSDPMedia requires an SDP version line and a complete media declaration in the body prefix.
+func hasSDPMedia(body string) bool {
+	version, body, ok := strings.Cut(body, "\n")
+	if !ok || strings.TrimSuffix(version, "\r") != "v=0" {
+		return false
+	}
+	for {
+		var line string
+		line, body, ok = strings.Cut(body, "\n")
+		if !ok || len(line) < 2 || line[0] < 'a' || line[0] > 'z' || line[1] != '=' {
+			return false
+		}
+		if line[0] != 'm' {
+			continue
+		}
+		// The media line names the medium, port, transport, and at least one format
+		fields := strings.Fields(line)
+		if len(fields) < 4 || len(fields[0]) == len("m=") {
+			return false
+		}
+		port, count, multi := strings.Cut(fields[1], "/")
+		if multi {
+			n, err := strconv.ParseUint(count, 10, 16)
+			if err != nil || n == 0 {
+				return false
+			}
+		}
+		_, err := strconv.ParseUint(port, 10, 16)
+		return err == nil
+	}
 }
 
 // sendRTSPDescribe sends an RTSP DESCRIBE request on conn and retries once on a
@@ -1297,13 +1321,28 @@ func sendRTSPDescribe(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 	return readRTSPResponse(ctx, conn2, bufio.NewReader(conn2), true)
 }
 
-// readRTSPResponse parses an RTSP/1.x status line, up to 64 headers (stopping
-// header processing once accumulated bytes exceed 8 KiB after ReadString returns
-// a line, not capping a single line read), and an optional bounded body (up to
-// 4 KiB) from reader.
+// readRTSPResponse requires a complete RTSP head within 8 KiB and 64 header fields.
+// It reads up to 4 KiB of body separately from the header budget.
 func readRTSPResponse(ctx context.Context, conn net.Conn, reader *bufio.Reader, wantBody bool) (rtspResponse, bool) {
-	statusLine, err := reader.ReadString('\n')
-	if err != nil {
+	var head [8 * 1024]byte
+	used := 0
+	readLine := func() (string, bool) {
+		start := used
+		for used < len(head) {
+			b, err := reader.ReadByte()
+			if err != nil {
+				break
+			}
+			head[used] = b
+			used++
+			if b == '\n' {
+				return strings.TrimSuffix(string(head[start:used-1]), "\r"), true
+			}
+		}
+		return "", false
+	}
+	statusLine, ok := readLine()
+	if !ok {
 		return rtspResponse{}, false
 	}
 	statusLine = strings.TrimSpace(statusLine)
@@ -1320,33 +1359,30 @@ func readRTSPResponse(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 	}
 
 	resp := rtspResponse{statusCode: code}
-	contentLen := 0
-	totalHeaderBytes := len(statusLine)
-	for range 64 {
-		line, err := reader.ReadString('\n')
-		totalHeaderBytes += len(line)
-		if totalHeaderBytes > 8192 {
+	contentLen := -1
+	for count := 0; ; count++ {
+		line, ok := readLine()
+		if !ok {
+			return rtspResponse{}, false
+		}
+		if line == "" {
 			break
 		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			break
+		name, value, ok := strings.Cut(line, ":")
+		if count >= 64 || !ok || strings.TrimSpace(name) == "" {
+			return rtspResponse{}, false
 		}
-		lower := strings.ToLower(trimmed)
-		switch {
-		case strings.HasPrefix(lower, "www-authenticate:"):
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "www-authenticate":
 			resp.hasAuthChallenge = true
-		case strings.HasPrefix(lower, "public:"):
-			resp.publicHeader = strings.TrimSpace(trimmed[len("public:"):])
-		case strings.HasPrefix(lower, "content-type:"):
-			resp.contentType = strings.TrimSpace(trimmed[len("content-type:"):])
-		case strings.HasPrefix(lower, "content-length:"):
-			if n, convErr := strconv.Atoi(strings.TrimSpace(trimmed[len("content-length:"):])); convErr == nil && n > 0 {
-				contentLen = n
+		case "public":
+			resp.publicHeader = strings.TrimSpace(value)
+		case "content-length":
+			n, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil || n < 0 || contentLen >= 0 {
+				return rtspResponse{}, false
 			}
-		}
-		if err != nil {
-			break
+			contentLen = n
 		}
 	}
 
@@ -1360,9 +1396,8 @@ func readRTSPResponse(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 		if wantBody {
 			resp.body = string(body[:n])
 		}
-	} else if wantBody && resp.statusCode == 200 && !strings.Contains(strings.ToLower(resp.contentType), "application/sdp") {
-		// Some embedded cameras omit Content-Length and Content-Type on DESCRIBE
-		// replies; attempt one brief read to capture any trailing SDP lines.
+	} else if contentLen < 0 && wantBody && resp.statusCode == 200 {
+		// Some cameras omit Content-Length on DESCRIBE replies; sample the body once
 		shortDeadline := time.Now().Add(150 * time.Millisecond)
 		if dl, ok := ctx.Deadline(); ok && dl.Before(shortDeadline) {
 			shortDeadline = dl

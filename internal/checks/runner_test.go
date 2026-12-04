@@ -454,6 +454,55 @@ func TestDefaultUDPProbeOptOut(t *testing.T) {
 	}
 }
 
+// TestReadRTSPResponseBounds checks the wire limits and requires a complete header section.
+func TestReadRTSPResponseBounds(t *testing.T) {
+	const status = "RTSP/1.0 200 OK\r\n"
+	const head = status + "Content-Length: 4097\r\nX-Pad: "
+	padding := strings.Repeat("x", 8*1024-len(head)-len("\r\n\r\n"))
+	fullHead := head + padding + "\r\n\r\n"
+	headers := strings.Repeat("X-Tag: a\r\n", 64)
+	for _, tc := range []struct {
+		name, wire string
+		want       bool
+	}{
+		{"long status", "RTSP/1.0 200 " + strings.Repeat("x", 8192) + "\r\n\r\n", false},
+		{"one byte over", head + padding + "x\r\n\r\n", false},
+		{"64 headers", status + headers + "\r\n", true},
+		{"65 headers", status + headers + "WWW-Authenticate: Basic\r\n\r\n", false},
+		{"no terminator after 64 headers", status + headers, false},
+		{"partial header", status + "CSeq: 1\r", false},
+		{"no terminator", status + "CSeq: 1\r\n", false},
+		{"whitespace instead of terminator", status + " \r\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ok := readRTSPResponse(t.Context(), nil, bufio.NewReader(strings.NewReader(tc.wire)), false)
+			if ok != tc.want {
+				t.Errorf("header accepted = %t, want %t", ok, tc.want)
+			}
+		})
+	}
+	t.Run("stop reading at budget", func(t *testing.T) {
+		for _, prefix := range []string{"RTSP/1.0 200 ", status + "X-Pad: "} {
+			src := strings.NewReader(prefix + strings.Repeat("x", 8*1024+128))
+			r := bufio.NewReaderSize(src, 32)
+			if _, ok := readRTSPResponse(t.Context(), nil, r, false); ok || src.Len() == 0 {
+				t.Errorf("unterminated line after %q: accepted = %t, unread input = %d", prefix, ok, src.Len())
+			}
+		}
+	})
+	t.Run("independent body budget", func(t *testing.T) {
+		body := strings.Repeat("b", 4096)
+		r := bufio.NewReader(strings.NewReader(fullHead + body + "!"))
+		resp, ok := readRTSPResponse(t.Context(), nil, r, true)
+		if !ok || resp.body != body {
+			t.Fatalf("8 KiB head and 4 KiB body: accepted = %t, body length = %d", ok, len(resp.body))
+		}
+		if b, err := r.ReadByte(); err != nil || b != '!' {
+			t.Errorf("first byte beyond body budget = %q, %v; want '!'", b, err)
+		}
+	})
+}
+
 // TestProtocolProbes verifies read-only TCP/UDP protocol probes (MQTT, Modbus,
 // VNC, Telnet, Denon/Marantz AVR, ComfoConnect, Ethereum RPC, ADB, RDP NLA,
 // anonymous FTP, ES File Explorer, and Redis) against local mock servers.
@@ -489,58 +538,56 @@ func TestProtocolProbes(t *testing.T) {
 		}
 	})
 
-	t.Run("rtsp unauthenticated describe vs auth challenge", func(t *testing.T) {
-		portOpen, closeOpen := startMockTCP(t, func(conn net.Conn) {
-			br := bufio.NewReader(conn)
-			for range 2 {
-				reqLine, err := br.ReadString('\n')
-				if err != nil {
-					return
-				}
-				for {
-					line, err := br.ReadString('\n')
-					if err != nil || strings.TrimSpace(line) == "" {
-						break
+	t.Run("rtsp describe", func(t *testing.T) {
+		const sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Cam\r\nm=video 0 RTP/AVP 96\r\n"
+		const okHead = "RTSP/1.0 200 OK\r\nCSeq: 2\r\n"
+		const typed = okHead + "Content-Type: application/sdp\r\n"
+		base := loadBuiltinMap(t)["UB-0044"]
+		for _, tc := range []struct {
+			name, reply string
+			want        int
+		}{
+			{"SDP media type only", typed + "Content-Length: 0\r\n\r\n", 0},
+			{"incidental version", okHead + "Content-Type: text/plain\r\nContent-Length: 12\r\n\r\nRev=0 ready\n", 0},
+			{"no media", typed + "Content-Length: 5\r\n\r\nv=0\r\n", 0},
+			{"no version", typed + "\r\nm=video 0 RTP/AVP 96\r\n", 0},
+			{"incomplete media", typed + "\r\nv=0\r\nm=video\r\n", 0},
+			{"session description", typed + "Content-Length: " + strconv.Itoa(len(sdp)) + "\r\n\r\n" + sdp, 1},
+			{"no length", typed + "\r\n" + sdp, 1},
+			{"no type", okHead + "Content-Length: " + strconv.Itoa(len(sdp)) + "\r\n\r\n" + sdp, 1},
+			{"auth challenge", "RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nWWW-Authenticate: Digest realm=\"cam\"\r\n\r\n", 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				port, stop := startMockTCP(t, func(conn net.Conn) {
+					br := bufio.NewReader(conn)
+					for _, method := range []string{"OPTIONS", "DESCRIBE"} {
+						line, err := br.ReadString('\n')
+						if err != nil || !strings.HasPrefix(line, method+" ") {
+							return
+						}
+						for line != "\r\n" {
+							line, err = br.ReadString('\n')
+							if err != nil {
+								return
+							}
+						}
+						if method == "OPTIONS" {
+							_, _ = io.WriteString(conn, "RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY\r\n\r\n")
+						} else {
+							_, _ = io.WriteString(conn, tc.reply)
+						}
 					}
+				})
+				defer stop()
+				chk := *base
+				chk.Probe.Port = port
+				got := NewRunner([]*Check{&chk}, 1).RunHost(t.Context(), probe.HostProfile{
+					Client: unifi.Client{IP: "127.0.0.1", MAC: "02:00:00:00:05:54"}, OpenPorts: []int{554},
+				})
+				if len(got) != tc.want {
+					t.Fatalf("RTSP findings = %d, want %d: %+v", len(got), tc.want, got)
 				}
-				if strings.HasPrefix(reqLine, "OPTIONS ") {
-					_, _ = io.WriteString(conn, "RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: OPTIONS, DESCRIBE, PLAY\r\n\r\n")
-				} else if strings.HasPrefix(reqLine, "DESCRIBE ") {
-					sdp := "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Cam\r\nm=video 0 RTP/AVP 96\r\n"
-					_, _ = io.WriteString(conn, "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/sdp\r\nContent-Length: "+strconv.Itoa(len(sdp))+"\r\n\r\n"+sdp)
-				}
-			}
-		})
-		defer closeOpen()
-
-		if _, ok := probeRTSP(context.Background(), "127.0.0.1", portOpen, &Observation{}); !ok {
-			t.Fatal("expected unauthenticated RTSP DESCRIBE probe to match")
-		}
-
-		portAuth, closeAuth := startMockTCP(t, func(conn net.Conn) {
-			br := bufio.NewReader(conn)
-			for range 2 {
-				reqLine, err := br.ReadString('\n')
-				if err != nil {
-					return
-				}
-				for {
-					line, err := br.ReadString('\n')
-					if err != nil || strings.TrimSpace(line) == "" {
-						break
-					}
-				}
-				if strings.HasPrefix(reqLine, "OPTIONS ") {
-					_, _ = io.WriteString(conn, "RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: OPTIONS, DESCRIBE, PLAY\r\n\r\n")
-				} else if strings.HasPrefix(reqLine, "DESCRIBE ") {
-					_, _ = io.WriteString(conn, "RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nWWW-Authenticate: Digest realm=\"cam\"\r\n\r\n")
-				}
-			}
-		})
-		defer closeAuth()
-
-		if ev, ok := probeRTSP(context.Background(), "127.0.0.1", portAuth, &Observation{}); ok {
-			t.Fatalf("expected password-protected RTSP camera (DESCRIBE 401) NOT to match, got ev=%q", ev)
+			})
 		}
 	})
 
