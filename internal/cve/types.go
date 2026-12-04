@@ -120,7 +120,7 @@ type CPEMatch struct {
 }
 
 // CurrentIndexSchemaVersion identifies the format compiled from the cached feeds.
-const CurrentIndexSchemaVersion = 2
+const CurrentIndexSchemaVersion = 3
 
 // YearCoverageStats measures NVD enrichment for a publication year.
 type YearCoverageStats struct {
@@ -163,6 +163,8 @@ type CacheStats struct {
 
 	// KEVCount is the number of entries in the cached CISA KEV catalog.
 	KEVCount int `json:"kev_count"`
+	// KEVPeak is the largest catalog count accepted by a sync.
+	KEVPeak int `json:"kev_peak,omitempty"`
 
 	// KEVSHA records the SHA256 digest of the cached CISA KEV catalog so
 	// newly KEV-listed CVEs trigger a vendor shard rebuild even when NVD
@@ -181,6 +183,14 @@ type CacheStats struct {
 	// YearSHAs maps each synced NVD yearly feed key (e.g., "2025") to its last
 	// synced .meta SHA256 checksum.
 	YearSHAs map[string]string `json:"year_shas"`
+
+	// FeedCounts counts the accepted advisories in each yearly archive, keyed by
+	// archive year rather than publication year.
+	FeedCounts map[string]int `json:"feed_counts,omitempty"`
+	// FeedMatchable counts the advisories in each yearly archive that reach a vendor shard.
+	FeedMatchable map[string]int `json:"feed_matchable,omitempty"`
+	// FeedPeaks records the largest accepted total and matchable counts for each archive year.
+	FeedPeaks map[string]YearCoverageStats `json:"feed_peaks,omitempty"`
 
 	// YearMeta maps each synced NVD yearly feed key to the verified local file's
 	// size and modification time so unchanged incremental syncs avoid

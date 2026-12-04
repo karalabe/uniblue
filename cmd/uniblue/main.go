@@ -2118,7 +2118,7 @@ func runCVEExplore(ctx context.Context, args []string, stdout, stderr io.Writer)
 	cache := cve.NewCache(dir)
 	stats, err := cache.Stats()
 	if err != nil {
-		return fmt.Errorf("cve cache not ready at %q (run `uniblue cve sync` first): %w", cache.Dir(), err)
+		return fmt.Errorf("cve cache not ready at %q: %w", cache.Dir(), err)
 	}
 
 	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)

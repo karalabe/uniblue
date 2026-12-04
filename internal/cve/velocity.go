@@ -57,50 +57,52 @@ type TargetVelocity struct {
 // only the local vendor shards and CISA KEV catalog. Callers should set
 // HighConfidence when querying an explicit vendor and product directly.
 func (c *Cache) ProductVelocity(p Product, now time.Time) (TargetVelocity, error) {
-	st, err := c.Stats()
-	if err != nil {
-		return TargetVelocity{}, fmt.Errorf("read CVE cache stats (run uniblue cve sync): %w", err)
-	}
-	if st.SchemaVersion != CurrentIndexSchemaVersion {
-		return TargetVelocity{}, errors.New("CVE history requires an updated index (run uniblue cve sync)")
-	}
-	records := make(map[string]Record)
-	for _, vendor := range p.Vendors {
-		recs, err := c.LookupVendor(vendor)
+	return readIndex(c, func() (TargetVelocity, error) {
+		st, _, err := c.readVerifiedIndex()
 		if err != nil {
 			return TargetVelocity{}, err
 		}
-		for _, r := range recs {
-			for _, m := range r.Matches {
-				if strings.EqualFold(m.Vendor, vendor) && matchesAnyPattern(p.Products, m.Product) {
-					records[r.ID] = r
-					break
+		if st.SchemaVersion != CurrentIndexSchemaVersion {
+			return TargetVelocity{}, errors.New("CVE history requires an updated index (run uniblue cve sync)")
+		}
+		records := make(map[string]Record)
+		for _, vendor := range p.Vendors {
+			recs, err := c.lookupVendor(vendor)
+			if err != nil {
+				return TargetVelocity{}, err
+			}
+			for _, r := range recs {
+				for _, m := range r.Matches {
+					if strings.EqualFold(m.Vendor, vendor) && matchesAnyPattern(p.Products, m.Product) {
+						records[r.ID] = r
+						break
+					}
 				}
 			}
 		}
-	}
-	// CISA can identify the affected product before NVD supplies any CPE.
-	// Match whole catalog names so similarly named products do not inherit its history.
-	catalog, _, err := readKEV(filepath.Join(c.dir, "kev.json"))
-	if err != nil && (!errors.Is(err, os.ErrNotExist) || st.KEVCount > 0) {
-		return TargetVelocity{}, fmt.Errorf("read local KEV catalog: %w", err)
-	}
-	for id, e := range catalog {
-		r, indexed := records[id]
-		if !indexed && !(containsCatalogName(p.Vendors, e.Vendor) && containsCatalogName(p.Products, e.Product)) {
-			continue
+		// CISA can identify the affected product before NVD supplies any CPE.
+		// Match whole catalog names so similarly named products do not inherit its history.
+		catalog, _, err := readKEV(filepath.Join(c.dir, "kev.json"))
+		if err != nil && (!errors.Is(err, os.ErrNotExist) || st.KEVCount > 0) {
+			return TargetVelocity{}, fmt.Errorf("read local KEV catalog: %w", err)
 		}
-		r.ID, r.KEV, r.KEVDateAdded, r.KEVRansomware = id, true, e.DateAdded, e.Ransomware == "Known"
-		records[id] = r
-	}
-	// The yearly archives are keyed by CVE ID. A few late publications from
-	// older archives cannot establish coverage for a year that was never synced.
-	for year := range st.YearCoverage {
-		if st.YearSHAs != nil && st.YearSHAs[year] == "" {
-			delete(st.YearCoverage, year)
+		for id, e := range catalog {
+			r, indexed := records[id]
+			if !indexed && !(containsCatalogName(p.Vendors, e.Vendor) && containsCatalogName(p.Products, e.Product)) {
+				continue
+			}
+			r.ID, r.KEV, r.KEVDateAdded, r.KEVRansomware = id, true, e.DateAdded, e.Ransomware == "Known"
+			records[id] = r
 		}
-	}
-	return summarizeVelocity(records, p.HighConfidence, now.UTC(), st.YearCoverage), nil
+		// The yearly archives are keyed by CVE ID. A few late publications from
+		// older archives cannot establish coverage for a year that was never synced.
+		for year := range st.YearCoverage {
+			if st.YearSHAs != nil && st.YearSHAs[year] == "" {
+				delete(st.YearCoverage, year)
+			}
+		}
+		return summarizeVelocity(records, p.HighConfidence, now.UTC(), st.YearCoverage), nil
+	})
 }
 
 // containsCatalogName accepts CPE underscores in place of spaces in a CISA name.

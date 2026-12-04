@@ -12,6 +12,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -46,6 +48,18 @@ const (
 
 	// syncWorkers bounds parallel downloads against NIST's CDN to stay polite.
 	syncWorkers = 4
+
+	// shardManifest names the vendors/ file that lists the sorted vendor keys of
+	// the compiled index.
+	shardManifest = ".uniblue-shards.json"
+
+	// refreshMarker names the cache file that records the current publication
+	// and any pending rollback journal.
+	refreshMarker = ".uniblue-refresh.json"
+
+	// indexStagePrefix starts the name of each private directory that builds
+	// and publishes an index.
+	indexStagePrefix = ".uniblue-index-"
 
 	// maxDescriptionLen caps cached English CVE summaries so vendor shards stay
 	// compact while retaining readable context for `uniblue cve show`.
@@ -105,6 +119,13 @@ type Cache struct {
 	// httpClient performs upstream feed downloads with generous timeouts for
 	// large yearly archives.
 	httpClient *http.Client
+
+	// compressedLimit bounds the size of one yearly archive in bytes.
+	compressedLimit int64
+	// expandedLimit bounds the decompressed bytes in each pass over a yearly archive.
+	expandedLimit int64
+	// valueLimit bounds the JSON bytes buffered for one advisory or top-level feed field.
+	valueLimit int64
 }
 
 // NewCache opens or prepares a local CVE cache at dir.
@@ -113,10 +134,13 @@ func NewCache(dir string) *Cache {
 		dir = DefaultCacheDir()
 	}
 	return &Cache{
-		dir:        dir,
-		nvdBaseURL: defaultNVDBaseURL,
-		kevURL:     defaultKEVURL,
-		httpClient: &http.Client{Timeout: 2 * time.Minute},
+		dir:             dir,
+		nvdBaseURL:      defaultNVDBaseURL,
+		kevURL:          defaultKEVURL,
+		httpClient:      &http.Client{Timeout: 2 * time.Minute},
+		compressedLimit: 512 << 20,
+		expandedLimit:   2 << 30,
+		valueLimit:      16 << 20,
 	}
 }
 
@@ -127,33 +151,91 @@ func (c *Cache) Dir() string {
 
 // Stats reads the summary metadata for the local vendor index.
 func (c *Cache) Stats() (*CacheStats, error) {
-	st, err := c.readStats()
-	if err != nil {
-		return nil, err
-	}
-	// stats.json can outlive deleted or emptied vendors/ shards, so verify that
-	// the shard directory exists and, when VendorCount > 0, at least one shard
-	// file exists on disk.
-	vendors := filepath.Join(c.dir, "vendors")
-	info, err := os.Stat(vendors)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("CVE vendor index %q is not a directory", vendors)
-	}
-	if st.VendorCount > 0 && !hasVendorShards(vendors) {
-		return nil, fmt.Errorf("cve cache vendor shards missing (%d expected)", st.VendorCount)
-	}
-	return st, nil
+	return readIndex(c, func() (*CacheStats, error) {
+		st, _, err := c.readVerifiedIndex()
+		return st, err
+	})
 }
 
-// hasVendorShards checks that at least one regular shard remains available for matching.
-func hasVendorShards(vendorsDir string) bool {
-	entries, err := os.ReadDir(vendorsDir)
-	return err == nil && slices.ContainsFunc(entries, func(e os.DirEntry) bool {
-		return e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".json.gz")
-	})
+// readVerifiedIndex reads the index stats and verifies the vendor shards, returning the
+// shard keys for queries that scan every shard.
+func (c *Cache) readVerifiedIndex() (*CacheStats, []string, error) {
+	st, err := c.readStats()
+	if err != nil {
+		return nil, nil, fmt.Errorf("read CVE cache stats (run uniblue cve sync): %w", err)
+	}
+	shards, err := c.verifyShards(st)
+	if err != nil {
+		return nil, nil, err
+	}
+	return st, shards, nil
+}
+
+// verifyShards checks that every shard in the manifest exists and that vendors/ holds
+// exactly VendorCount shards, and returns their sorted keys. An index without a manifest
+// gets only the count check.
+func (c *Cache) verifyShards(st *CacheStats) ([]string, error) {
+	dir := filepath.Join(c.dir, "vendors")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read CVE vendor index (run uniblue cve sync): %w", err)
+		}
+		if info, statErr := os.Stat(dir); statErr == nil && !info.IsDir() {
+			return nil, fmt.Errorf("CVE vendor index %q is not a directory", dir)
+		}
+		return nil, err
+	}
+	actual := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if shard, ok := vendorShardKey(entry); ok {
+			actual[shard] = true
+		}
+	}
+	if st.SchemaVersion >= 3 {
+		shards, err := c.readShardManifest(st.VendorCount)
+		if err != nil {
+			return nil, err
+		}
+		for _, shard := range shards {
+			if !actual[shard] {
+				return nil, fmt.Errorf("missing CVE vendor shard %q (run uniblue cve sync)", shard)
+			}
+		}
+		if len(actual) == len(shards) {
+			return shards, nil
+		}
+	}
+	if len(actual) != st.VendorCount {
+		return nil, fmt.Errorf("CVE cache has %d vendor shards, expected %d (run uniblue cve sync)", len(actual), st.VendorCount)
+	}
+	return slices.Sorted(maps.Keys(actual)), nil
+}
+
+// vendorShardKey returns the vendor key of a regular shard file named after a normalized vendor.
+func vendorShardKey(entry os.DirEntry) (string, bool) {
+	shard, ok := strings.CutSuffix(entry.Name(), ".json.gz")
+	return shard, ok && entry.Type().IsRegular() && shard != "" && sanitizeVendor(shard) == shard
+}
+
+// readShardManifest reads the vendor keys of the compiled index. It rejects a
+// list that is unsorted, repeats a key, or does not hold count keys.
+func (c *Cache) readShardManifest(count int) ([]string, error) {
+	raw, err := os.ReadFile(filepath.Join(c.dir, "vendors", shardManifest))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read CVE shard manifest (run uniblue cve sync): %w", err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read CVE shard manifest: %w", err)
+	}
+	var shards []string
+	if err := json.Unmarshal(raw, &shards); err != nil {
+		return nil, fmt.Errorf("parse CVE shard manifest (run uniblue cve sync): %w", err)
+	}
+	if len(shards) != count || !slices.IsSorted(shards) || len(slices.Compact(shards)) != count {
+		return nil, errors.New("invalid CVE shard manifest (run uniblue cve sync)")
+	}
+	return shards, nil
 }
 
 // readStats lets Sync reuse verified feed metadata when the vendor index needs rebuilding.
@@ -208,9 +290,49 @@ func (c *Cache) Sync(ctx context.Context, opts SyncOptions) (*CacheStats, error)
 	}
 	defer unlock()
 
-	// Remove any leftover temporary spill directories or partial temp files
-	// from an earlier interrupted/OOM-killed sync while holding the sync lock.
+	// Restore an interrupted publication before deleting staging files or contacting
+	// upstream, and rebuild when its marker or journal is unusable
+	state, err := c.refreshState()
+	if err != nil && !errors.Is(err, errInvalidRefreshMarker) {
+		return nil, err
+	}
+	rebuild := err != nil || state.Rebuild
+	if state.JournalSHA != "" {
+		files, err := c.readRefreshJournal(state)
+		if err != nil {
+			return nil, err
+		}
+		if files == nil {
+			rebuild = true
+		} else if err := c.restoreRefresh(state, files); err != nil {
+			return nil, fmt.Errorf("restore interrupted CVE refresh: %w", err)
+		}
+	}
+	stageName := indexStagePrefix + rand.Text()
+	if rebuild {
+		// Force a full rebuild and keep readers out until a rebuild publishes
+		opts.Force = true
+		if err := writeJSONAtomic(filepath.Join(c.dir, refreshMarker), refreshState{Stage: stageName, Rebuild: true}); err != nil {
+			return nil, err
+		}
+	}
 	cleanupStaleSyncArtifacts(c.dir, feedsDir, vendorsDir)
+
+	stage := filepath.Join(c.dir, stageName)
+	if err := os.Mkdir(stage, 0700); err != nil {
+		return nil, err
+	}
+	defer func() {
+		// A failed rollback leaves the journal active, so keep its backups for the next sync
+		if state, err := c.refreshState(); err == nil && state.JournalSHA == "" {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	for _, sub := range []string{"feeds", "vendors"} {
+		if err := os.Mkdir(filepath.Join(stage, sub), 0o755); err != nil {
+			return nil, err
+		}
+	}
 
 	prevStats, _ := c.readStats()
 	prevSHAs := map[string]string{}
@@ -232,9 +354,20 @@ func (c *Cache) Sync(ctx context.Context, opts SyncOptions) (*CacheStats, error)
 	}
 	if !migrating || err != nil {
 		progress("Fetching CISA KEV catalog...")
-		kevSet, kevSHA, err = c.fetchKEV(ctx, kevPath)
+		kevSet, kevSHA, err = c.fetchKEV(ctx, filepath.Join(stage, "kev.json"))
 		if err != nil {
 			return nil, fmt.Errorf("fetch cisa kev: %w", err)
+		}
+	}
+	depletedFeedHint := "; remove the cache directory to rebuild from scratch"
+	if !rebuild {
+		depletedFeedHint = "; keeping the cached index" + depletedFeedHint
+	}
+	kevPeak := len(kevSet)
+	if prevStats != nil {
+		kevPeak = max(kevPeak, prevStats.KEVCount, prevStats.KEVPeak)
+		if len(kevSet)*2 < kevPeak {
+			return nil, fmt.Errorf("CISA KEV entry count is %d (peak %d)%s", len(kevSet), kevPeak, depletedFeedHint)
 		}
 	}
 	progress(fmt.Sprintf("Loaded %d CISA KEV entries.", len(kevSet)))
@@ -254,7 +387,7 @@ func (c *Cache) Sync(ctx context.Context, opts SyncOptions) (*CacheStats, error)
 		go func() {
 			defer func() { done <- struct{}{} }()
 			for year := range jobs {
-				results <- c.syncYearFeed(ctx, feedsDir, year, prevSHAs[year], prevMeta[year], opts.Force, migrating)
+				results <- c.syncYearFeed(ctx, filepath.Join(stage, "feeds"), year, prevSHAs[year], prevMeta[year], opts.Force, migrating)
 			}
 		}()
 	}
@@ -313,35 +446,292 @@ func (c *Cache) Sync(ctx context.Context, opts SyncOptions) (*CacheStats, error)
 	// catalog match the last successful build of the current schema.
 	if downloaded == 0 && !opts.Force && !migrating && prevStats != nil &&
 		prevStats.KEVSHA != "" && prevStats.KEVSHA == kevSHA &&
-		equalFeedSHAs(prevStats.YearSHAs, newSHAs) && (prevStats.VendorCount == 0 || hasVendorShards(vendorsDir)) {
-		// Backfill YearMeta into stats.json for caches created before archive
-		// size/mtime tracking was recorded so future syncs skip re-hashing.
-		if len(prevStats.YearMeta) == 0 && len(newMeta) > 0 {
-			updated := *prevStats
-			updated.YearMeta = newMeta
-			_ = writeJSONAtomic(filepath.Join(c.dir, "stats.json"), &updated)
-			return &updated, nil
+		equalFeedSHAs(prevStats.YearSHAs, newSHAs) {
+		if _, err := c.verifyShards(prevStats); err == nil {
+			// Restore a missing or damaged local catalog even if its upstream digest is unchanged
+			if err := os.Rename(filepath.Join(stage, "kev.json"), kevPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			if !maps.Equal(prevStats.YearMeta, newMeta) {
+				prevStats.YearMeta = newMeta
+				if err := writeJSONAtomic(filepath.Join(c.dir, "stats.json"), prevStats); err != nil {
+					return nil, err
+				}
+			}
+			progress("All NVD yearly feeds and CISA KEV catalog are already up to date.")
+			return prevStats, nil
 		}
-		progress("All NVD yearly feeds and CISA KEV catalog are already up to date.")
-		return prevStats, nil
 	}
 
 	// Step 3: Stream all local yearly .json.gz feeds into hash-partitioned spill
 	// buckets and compile vendor-sharded compressed index files.
 	progress(fmt.Sprintf("Indexing %d NVD yearly feeds into vendor shards...", len(feedFiles)))
-	stats, err := c.buildVendorIndex(ctx, feedFiles, vendorsDir, kevSet, kevSHA, newSHAs, rawBytes, start)
+	stats, err := c.buildVendorIndex(ctx, feedFiles, filepath.Join(stage, "vendors"), kevSet, newSHAs, prevStats, depletedFeedHint)
 	if err != nil {
 		return nil, err
 	}
 	stats.YearMeta = newMeta
-	if err := ctx.Err(); err != nil {
+	stats.KEVSHA = kevSHA
+	stats.KEVPeak = kevPeak
+	stats.RawFeedBytes = rawBytes
+	stats.ElapsedMS = time.Since(start).Milliseconds()
+	if err := writeJSONAtomic(filepath.Join(stage, "stats.json"), stats); err != nil {
 		return nil, err
 	}
-
-	if err := writeJSONAtomic(filepath.Join(c.dir, "stats.json"), stats); err != nil {
+	if err := c.publishRefresh(ctx, stage, rebuild); err != nil {
 		return nil, err
 	}
 	return stats, nil
+}
+
+// refreshState is the content of the refresh marker. Every publication names a new
+// stage, so the marker changes even when the publication rolls back.
+type refreshState struct {
+	// Stage names the staging directory of the latest publication.
+	Stage string `json:"stage"`
+	// JournalSHA is the rollback journal checksum while live files may be partly
+	// replaced. Readers reject the index while it is set.
+	JournalSHA string `json:"journal_sha,omitempty"`
+	// Rebuild blocks reads until a full rebuild publishes. Sync sets it when the marker
+	// or journal is unusable, since the live files may then mix generations.
+	Rebuild bool `json:"rebuild,omitempty"`
+}
+
+// errInvalidRefreshMarker reports a malformed refresh marker. Sync answers it with a full
+// rebuild, while other errors reading the marker fail the sync.
+var errInvalidRefreshMarker = errors.New("invalid CVE refresh marker (run uniblue cve sync)")
+
+// refreshState reads and validates the refresh marker. A cache without a marker
+// reports the zero state.
+func (c *Cache) refreshState() (refreshState, error) {
+	var state refreshState
+	raw, err := os.ReadFile(filepath.Join(c.dir, refreshMarker))
+	if errors.Is(err, os.ErrNotExist) {
+		return state, nil
+	}
+	if err != nil {
+		return state, err
+	}
+	if err := json.Unmarshal(raw, &state); err != nil || !strings.HasPrefix(state.Stage, indexStagePrefix) ||
+		filepath.Base(state.Stage) != state.Stage || (state.JournalSHA != "" && !isHexSHA256(state.JournalSHA)) {
+		return refreshState{}, errInvalidRefreshMarker
+	}
+	return state, nil
+}
+
+// readIndex runs read and rejects its result when a journal is active or the marker
+// changes meanwhile, even if that refresh has already finished.
+func readIndex[T any](c *Cache, read func() (T, error)) (T, error) {
+	var zero T
+	before, err := c.refreshState()
+	if err != nil {
+		return zero, err
+	}
+	if before.JournalSHA != "" || before.Rebuild {
+		return zero, errors.New("CVE refresh is incomplete (run uniblue cve sync)")
+	}
+	result, readErr := read()
+	after, err := c.refreshState()
+	if err != nil {
+		return zero, err
+	}
+	if before != after {
+		return zero, errors.New("CVE index changed during the query; retry the query")
+	}
+	return result, readErr
+}
+
+// refreshFile is a journal entry for one file that a publication installs or retires.
+type refreshFile struct {
+	// Path is relative to the cache root.
+	Path string `json:"path"`
+	// Existed distinguishes files to restore from new files to remove on rollback.
+	Existed bool `json:"existed,omitempty"`
+	// MoveBackup records that linking the backup failed, so publication moves the live
+	// file into the rollback directory instead.
+	MoveBackup bool `json:"move_backup,omitempty"`
+	// Retire removes the live shard instead of installing a staged file.
+	Retire bool `json:"retire,omitempty"`
+}
+
+// prepareRefresh journals every file that the stage installs or retires and links the
+// live copies into the rollback directory, marking a copy to move there when linking
+// fails. It activates the journal in the marker before any live file changes.
+func (c *Cache) prepareRefresh(stage string, rebuild bool) ([]refreshFile, refreshState, error) {
+	var files []refreshFile
+	state := refreshState{Stage: filepath.Base(stage), Rebuild: rebuild}
+	backup := filepath.Join(stage, "rollback")
+	for _, dir := range []string{"feeds", "vendors"} {
+		if err := os.MkdirAll(filepath.Join(backup, dir), 0o700); err != nil {
+			return nil, state, err
+		}
+		entries, err := os.ReadDir(filepath.Join(stage, dir))
+		if err != nil {
+			return nil, state, err
+		}
+		for _, e := range entries {
+			files = append(files, refreshFile{Path: filepath.Join(dir, e.Name())})
+		}
+	}
+	if _, err := os.Stat(filepath.Join(stage, "kev.json")); err == nil {
+		files = append(files, refreshFile{Path: "kev.json"})
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, state, err
+	}
+	// Retire generated shards that the new index lacks and leave other files alone
+	entries, err := os.ReadDir(filepath.Join(c.dir, "vendors"))
+	if err != nil {
+		return nil, state, err
+	}
+	for _, e := range entries {
+		if _, ok := vendorShardKey(e); !ok {
+			continue
+		}
+		path := filepath.Join("vendors", e.Name())
+		if _, err := os.Stat(filepath.Join(stage, path)); errors.Is(err, os.ErrNotExist) {
+			files = append(files, refreshFile{Path: path, Retire: true})
+		} else if err != nil {
+			return nil, state, err
+		}
+	}
+	files = append(files, refreshFile{Path: "stats.json"})
+	for i, file := range files {
+		live := filepath.Join(c.dir, file.Path)
+		info, err := os.Lstat(live)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, state, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, state, fmt.Errorf("cannot replace non-regular cache file %q", live)
+		}
+		if err := os.Link(live, filepath.Join(backup, file.Path)); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return nil, state, err
+			}
+			files[i].MoveBackup = true
+		}
+		files[i].Existed = true
+	}
+	raw, err := json.Marshal(files)
+	if err != nil {
+		return nil, state, err
+	}
+	if err := os.WriteFile(filepath.Join(stage, "journal.json"), raw, 0600); err != nil {
+		return nil, state, err
+	}
+	state.JournalSHA = fmt.Sprintf("%x", sha256.Sum256(raw))
+	return files, state, writeJSONAtomic(filepath.Join(c.dir, refreshMarker), state)
+}
+
+// publishRefresh moves the staged files into the cache, installing stats.json last.
+// On failure it restores the journaled files, and a failed restore leaves the journal
+// active for the next sync.
+func (c *Cache) publishRefresh(ctx context.Context, stage string, rebuild bool) error {
+	files, state, err := c.prepareRefresh(stage, rebuild)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		live := filepath.Join(c.dir, file.Path)
+		if file.MoveBackup {
+			if err = os.Rename(live, filepath.Join(stage, "rollback", file.Path)); err != nil {
+				break
+			}
+		}
+		if !file.Retire {
+			err = os.Rename(filepath.Join(stage, file.Path), live)
+		} else if !file.MoveBackup {
+			err = os.Remove(live)
+		}
+		if err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = writeJSONAtomic(filepath.Join(c.dir, refreshMarker), refreshState{Stage: state.Stage})
+	}
+	if err != nil {
+		return errors.Join(err, c.restoreRefresh(state, files))
+	}
+	return nil
+}
+
+// readRefreshJournal returns nil files for a missing or damaged journal and an error
+// when the file exists but cannot be read.
+func (c *Cache) readRefreshJournal(state refreshState) ([]refreshFile, error) {
+	stage := filepath.Join(c.dir, state.Stage)
+	raw, err := os.ReadFile(filepath.Join(stage, "journal.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(raw)) != state.JournalSHA {
+		return nil, nil
+	}
+	var files []refreshFile
+	if err := json.Unmarshal(raw, &files); err != nil {
+		return nil, nil
+	}
+	for _, file := range files {
+		if !filepath.IsLocal(file.Path) {
+			return nil, nil
+		}
+	}
+	return files, nil
+}
+
+// restoreRefresh puts each journaled file back from its backup, removes files that did not
+// exist before, and then clears the journal. It can run again after an interruption, since
+// a moved backup is absent only before publication moves it or after a restore moves it back.
+func (c *Cache) restoreRefresh(state refreshState, files []refreshFile) error {
+	stage := filepath.Join(c.dir, state.Stage)
+	for _, file := range files {
+		live := filepath.Join(c.dir, file.Path)
+		if !file.Existed {
+			if err := os.Remove(live); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		backup := filepath.Join(stage, "rollback", file.Path)
+		old, err := os.Lstat(backup)
+		if errors.Is(err, os.ErrNotExist) && file.MoveBackup {
+			if liveInfo, liveErr := os.Lstat(live); liveErr == nil && liveInfo.Mode().IsRegular() {
+				continue
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if !old.Mode().IsRegular() {
+			return fmt.Errorf("invalid CVE refresh backup %q", backup)
+		}
+		if file.MoveBackup {
+			if err := os.Rename(backup, live); err != nil {
+				return err
+			}
+			continue
+		}
+		if current, err := os.Lstat(live); err == nil && os.SameFile(current, old) {
+			continue
+		}
+		if err := os.Remove(live); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Link(backup, live); err != nil {
+			return err
+		}
+	}
+	state.JournalSHA = ""
+	return writeJSONAtomic(filepath.Join(c.dir, refreshMarker), state)
 }
 
 // equalFeedSHAs compares feed digests regardless of the case used by the NVD meta file.
@@ -370,9 +760,10 @@ type feedResult struct {
 
 // syncYearFeed reuses verified archives during migration. Regular refreshes
 // also check the upstream checksum before deciding whether to download.
-func (c *Cache) syncYearFeed(ctx context.Context, feedsDir, year, prevSHA string, prevMeta FeedFileMeta, force, migrating bool) feedResult {
-	out := feedResult{year: year, filePath: filepath.Join(feedsDir, fmt.Sprintf("nvdcve-2.0-%s.json.gz", year))}
-	if migrating && out.reuseArchive(prevSHA, prevSHA, prevMeta) {
+func (c *Cache) syncYearFeed(ctx context.Context, stagedFeeds, year, prevSHA string, prevMeta FeedFileMeta, force, migrating bool) feedResult {
+	name := fmt.Sprintf("nvdcve-2.0-%s.json.gz", year)
+	out := feedResult{year: year, filePath: filepath.Join(c.dir, "feeds", name)}
+	if migrating && c.reuseArchive(ctx, &out, prevSHA, prevSHA, prevMeta) {
 		return out
 	}
 
@@ -394,10 +785,11 @@ func (c *Cache) syncYearFeed(ctx context.Context, feedsDir, year, prevSHA string
 	}
 	out.sha = sha
 
-	if !force && out.reuseArchive(sha, prevSHA, prevMeta) {
+	if !force && c.reuseArchive(ctx, &out, sha, prevSHA, prevMeta) {
 		return out
 	}
 
+	out.filePath = filepath.Join(stagedFeeds, name)
 	feedURL := fmt.Sprintf("%s/nvdcve-2.0-%s.json.gz", c.nvdBaseURL, year)
 	size, err := c.downloadFeedFile(ctx, feedURL, out.filePath, sha)
 	if err != nil {
@@ -414,9 +806,9 @@ func (c *Cache) syncYearFeed(ctx context.Context, feedsDir, year, prevSHA string
 
 // reuseArchive checks file metadata or verifies the uncompressed checksum
 // before reusing an archive. Older caches may lack either piece of metadata.
-func (r *feedResult) reuseArchive(sha, prevSHA string, prev FeedFileMeta) bool {
+func (c *Cache) reuseArchive(ctx context.Context, r *feedResult, sha, prevSHA string, prev FeedFileMeta) bool {
 	info, err := os.Stat(r.filePath)
-	if err != nil || info.Size() == 0 {
+	if err != nil || info.Size() == 0 || info.Size() > c.compressedLimit || (sha != "" && !isHexSHA256(sha)) {
 		return false
 	}
 	meta := FeedFileMeta{Size: info.Size(), ModTimeUnixNano: info.ModTime().UnixNano()}
@@ -424,7 +816,7 @@ func (r *feedResult) reuseArchive(sha, prevSHA string, prev FeedFileMeta) bool {
 	// reuse the archive without decompressing. Slow path: stream through feedDigest
 	// to verify integrity and compute a missing SHA.
 	if sha == "" || !strings.EqualFold(sha, prevSHA) || prev != meta {
-		digest, err := feedDigest(r.filePath, sha)
+		digest, err := c.feedDigest(ctx, r.filePath, sha)
 		if err != nil {
 			return false
 		}
@@ -508,7 +900,7 @@ func (c *Cache) fetchKEV(ctx context.Context, dst string) (map[string]kevEntry, 
 		return nil, "", fmt.Errorf("invalid kev json payload: %w", err)
 	}
 	// A freshness check with the same catalog leaves the cached file untouched.
-	if local, err := os.ReadFile(dst); err == nil && bytes.Equal(local, raw) {
+	if local, err := os.ReadFile(filepath.Join(c.dir, "kev.json")); err == nil && bytes.Equal(local, raw) {
 		return set, sha, nil
 	}
 	if err := writeBytesAtomic(dst, raw, 0o644); err != nil {
@@ -536,14 +928,21 @@ func (c *Cache) fetchMetaSHA(ctx context.Context, metaURL string) (string, int, 
 		return "", resp.StatusCode, fmt.Errorf("HTTP %d from %s", resp.StatusCode, metaURL)
 	}
 
-	scanner := bufio.NewScanner(io.LimitReader(resp.Body, 4096))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil {
+		return "", resp.StatusCode, err
+	}
+	if len(raw) > 4096 {
+		return "", resp.StatusCode, errors.New("NVD metadata exceeds 4096 bytes")
+	}
+	for line := range strings.Lines(string(raw)) {
+		line = strings.TrimSpace(line)
 		if strings.HasPrefix(strings.ToLower(line), "sha256:") {
 			sha := strings.TrimSpace(line[len("sha256:"):])
-			if sha != "" {
-				return sha, resp.StatusCode, nil
+			if !isHexSHA256(sha) {
+				return "", resp.StatusCode, fmt.Errorf("invalid sha256 in %s: expected 64 hexadecimal digits", metaURL)
 			}
+			return sha, resp.StatusCode, nil
 		}
 	}
 	return "", resp.StatusCode, fmt.Errorf("missing sha256 line in %s", metaURL)
@@ -557,25 +956,52 @@ func isHexSHA256(s string) bool {
 	return err == nil
 }
 
-// verifyFeedGzipFile validates that path is a readable gzipped JSON object and,
-// when expectedSHA is a 64-character hex SHA256 digest, verifies the
-// uncompressed JSON payload matches expectedSHA.
-func verifyFeedGzipFile(path, expectedSHA string) error {
-	_, err := feedDigest(path, expectedSHA)
-	return err
+// feedReader charges a feed stream against a byte budget. It allows EOF exactly at
+// the limit and checks for cancellation on every read.
+type feedReader struct {
+	// ctx cancels the stream.
+	ctx context.Context
+	// r is the underlying stream.
+	r io.Reader
+	// kind names the budget in size errors.
+	kind string
+	// used counts the bytes charged to the budget.
+	used int64
+	// limit is the budget in bytes.
+	limit int64
+	// err repeats a limit violation on every later read.
+	err error
 }
 
-// feedDigest streams a gzipped NVD feed archive, verifies that it begins with
-// a JSON object, computes the uncompressed SHA256 digest, and validates it
-// against expectedSHA when expectedSHA is a 64-character hex SHA256 string.
-func feedDigest(path, expectedSHA string) (string, error) {
+// Read reads at most one byte past the budget to detect an overrun and never
+// returns that byte.
+func (r *feedReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	remaining := r.limit - r.used
+	n, err := r.r.Read(p[:min(int64(len(p)), max(remaining, 1))])
+	if int64(n) > remaining {
+		r.err = fmt.Errorf("%s exceeds %d bytes", r.kind, r.limit)
+		return 0, r.err
+	}
+	r.used += int64(n)
+	return n, err
+}
+
+// feedDigest computes the SHA256 of a gzipped feed's payload within the size limits,
+// rejects a payload that is not a JSON object, and compares any expectedSHA.
+func (c *Cache) feedDigest(ctx context.Context, path, expectedSHA string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 
-	gz, err := gzip.NewReader(f)
+	gz, err := gzip.NewReader(&feedReader{ctx: ctx, r: f, limit: c.compressedLimit, kind: "compressed NVD feed"})
 	if err != nil {
 		return "", fmt.Errorf("invalid gzip header: %w", err)
 	}
@@ -585,8 +1011,9 @@ func feedDigest(path, expectedSHA string) (string, error) {
 	h := sha256.New()
 	var buf [32 * 1024]byte
 	foundNonSpace := false
+	payload := &feedReader{ctx: ctx, r: gz, limit: c.expandedLimit, kind: "expanded NVD feed"}
 	for {
-		n, readErr := gz.Read(buf[:])
+		n, readErr := payload.Read(buf[:])
 		if n > 0 {
 			chunk := buf[:n]
 			if !foundNonSpace {
@@ -602,14 +1029,14 @@ func feedDigest(path, expectedSHA string) (string, error) {
 			break
 		}
 		if readErr != nil {
-			return "", fmt.Errorf("corrupt gzip stream: %w", readErr)
+			return "", fmt.Errorf("read NVD feed: %w", readErr)
 		}
 	}
 	if !foundNonSpace || firstByte[0] != '{' {
 		return "", errors.New("feed payload is not a JSON object")
 	}
 	got := hex.EncodeToString(h.Sum(nil))
-	if isHexSHA256(expectedSHA) && !strings.EqualFold(got, expectedSHA) {
+	if expectedSHA != "" && !strings.EqualFold(got, expectedSHA) {
 		return "", fmt.Errorf("feed sha256 mismatch: got %s, want %s", got, expectedSHA)
 	}
 	return got, nil
@@ -623,6 +1050,8 @@ func (c *Cache) downloadFeedFile(ctx context.Context, url, dst, expectedSHA stri
 		return 0, err
 	}
 	req.Header.Set("User-Agent", "UniBlue/1.0")
+	// Ask for the raw archive so the transport cannot decompress it before the size check
+	req.Header.Set("Accept-Encoding", "identity")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -634,19 +1063,22 @@ func (c *Cache) downloadFeedFile(ctx context.Context, url, dst, expectedSHA stri
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
 	}
+	if resp.ContentLength > c.compressedLimit {
+		return 0, fmt.Errorf("compressed NVD feed exceeds %d bytes", c.compressedLimit)
+	}
 
 	tmpFile, err := os.CreateTemp(filepath.Dir(dst), ".uniblue-cve-sync-"+filepath.Base(dst)+".*.tmp")
 	if err != nil {
 		return 0, err
 	}
 	tmp := tmpFile.Name()
-	n, copyErr := io.Copy(tmpFile, resp.Body)
+	n, copyErr := io.Copy(tmpFile, &feedReader{ctx: ctx, r: resp.Body, limit: c.compressedLimit, kind: "compressed NVD feed"})
 	closeErr := tmpFile.Close()
 	if copyErr != nil || closeErr != nil {
 		_ = os.Remove(tmp)
 		return 0, errors.Join(copyErr, closeErr)
 	}
-	if err := verifyFeedGzipFile(tmp, expectedSHA); err != nil {
+	if _, err := c.feedDigest(ctx, tmp, expectedSHA); err != nil {
 		_ = os.Remove(tmp)
 		return 0, fmt.Errorf("validate downloaded feed %s: %w", url, err)
 	}
@@ -666,7 +1098,7 @@ func cleanupStaleSyncArtifacts(cacheDir, feedsDir, vendorsDir string) {
 		for _, entry := range entries {
 			name := entry.Name()
 			path := filepath.Join(dir, name)
-			if dir == cacheDir && entry.IsDir() && strings.HasPrefix(name, ".uniblue-index-") {
+			if dir == cacheDir && entry.IsDir() && strings.HasPrefix(name, indexStagePrefix) {
 				_ = os.RemoveAll(path)
 				continue
 			}
@@ -701,7 +1133,7 @@ func cleanupStaleSyncArtifacts(cacheDir, feedsDir, vendorsDir string) {
 // into compact gzipped vendor shard files under vendorsDir. Partitioning by
 // sanitized shard key across 64 buckets avoids vendor filename collisions and
 // keeps working memory bounded on the full 400k+ NVD dataset.
-func (c *Cache) buildVendorIndex(ctx context.Context, feedFiles []string, vendorsDir string, kevSet map[string]kevEntry, kevSHA string, yearSHAs map[string]string, rawBytes int64, started time.Time) (*CacheStats, error) {
+func (c *Cache) buildVendorIndex(ctx context.Context, feedFiles []string, vendorsDir string, kevSet map[string]kevEntry, yearSHAs map[string]string, prev *CacheStats, depletedFeedHint string) (*CacheStats, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -767,21 +1199,23 @@ func (c *Cache) buildVendorIndex(ctx context.Context, feedFiles []string, vendor
 	totalCVEs := 0
 	indexedCPECVEs := 0
 	coverage := make(map[string]YearCoverageStats)
+	feedCounts := make(map[string]int, len(feedFiles))
+	feedMatchable := make(map[string]int, len(feedFiles))
 	for _, path := range feedFiles {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		total, withCPE, err := streamNVDFeed(ctx, path, kevSet, coverage, func(vendor string, rec Record) error {
+		total, withCPE, err := c.streamNVDFeed(ctx, path, kevSet, coverage, func(vendor string, rec Record) error {
 			shardKey := sanitizeVendor(vendor)
-			if shardKey == "" {
-				return nil
-			}
 			b := buckets[shardBucket(shardKey)]
 			return b.enc.Encode(spillEntry{Shard: shardKey, Record: rec})
 		})
 		if err != nil {
 			return nil, err
 		}
+		year := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "nvdcve-2.0-"), ".json.gz")
+		feedCounts[year] = total
+		feedMatchable[year] = withCPE
 		totalCVEs += total
 		indexedCPECVEs += withCPE
 	}
@@ -794,6 +1228,14 @@ func (c *Cache) buildVendorIndex(ctx context.Context, feedFiles []string, vendor
 		}
 		b.file = nil
 		b.buf = nil
+	}
+	stats := &CacheStats{
+		SchemaVersion: CurrentIndexSchemaVersion, YearSHAs: yearSHAs, YearCoverage: coverage,
+		FeedCounts: feedCounts, FeedMatchable: feedMatchable, TotalCVEs: totalCVEs,
+		IndexedCPECVEs: indexedCPECVEs, KEVCount: len(kevSet),
+	}
+	if err := c.checkFeedCounts(ctx, stats, prev, depletedFeedHint); err != nil {
+		return nil, err
 	}
 
 	// Pass 2: Load one bucket at a time, group/dedup/sort by sanitized shard key,
@@ -952,52 +1394,86 @@ func (c *Cache) buildVendorIndex(ctx context.Context, feedFiles []string, vendor
 		}
 	}
 
-	// A vendor can lose its last vulnerable CPE. Remove obsolete generated
-	// shards so a successful rebuild cannot serve records from the old index.
-	entries, err := os.ReadDir(vendorsDir)
-	if err != nil {
+	if err := writeJSONAtomic(filepath.Join(vendorsDir, shardManifest), slices.Sorted(maps.Keys(built))); err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		shard, ok := strings.CutSuffix(e.Name(), ".json.gz")
-		if ok && e.Type().IsRegular() && !built[shard] && shard != "" && sanitizeVendor(shard) == shard {
-			if err := os.Remove(filepath.Join(vendorsDir, e.Name())); err != nil {
-				return nil, err
+	stats.IndexBytes = indexBytes
+	stats.VendorCount = len(built)
+	stats.SyncedAt = time.Now().UTC()
+	return stats, nil
+}
+
+// checkFeedCounts rejects a yearly archive whose total or matchable count falls below half
+// its peak, and an index that loses every advisory. It records the peaks in st, keeping
+// those of years outside this sync's range.
+func (c *Cache) checkFeedCounts(ctx context.Context, st, prev *CacheStats, depletedFeedHint string) error {
+	if prev == nil {
+		prev = new(CacheStats)
+	}
+	st.FeedPeaks = make(map[string]YearCoverageStats, len(st.FeedCounts))
+	maps.Copy(st.FeedPeaks, prev.FeedPeaks)
+	for year, count := range prev.FeedCounts {
+		peak := st.FeedPeaks[year]
+		st.FeedPeaks[year] = YearCoverageStats{Total: max(count, peak.Total), WithCPE: max(prev.FeedMatchable[year], peak.WithCPE)}
+	}
+	for year, count := range st.FeedCounts {
+		peak := st.FeedPeaks[year]
+		_, knownPeak := prev.FeedPeaks[year]
+		_, hasTotal := prev.FeedCounts[year]
+		_, hasMatchable := prev.FeedMatchable[year]
+		sha := prev.YearSHAs[year]
+		if !knownPeak && (!hasTotal || !hasMatchable) && sha != "" && !strings.EqualFold(sha, st.YearSHAs[year]) {
+			// Stats without per-archive counts total the whole index, so recount the year
+			// from its previous archive when that archive still verifies
+			path := filepath.Join(c.dir, "feeds", fmt.Sprintf("nvdcve-2.0-%s.json.gz", year))
+			if _, err := c.feedDigest(ctx, path, sha); err == nil {
+				peak.Total, peak.WithCPE, err = c.streamNVDFeed(ctx, path, nil, nil, nil)
+				if err != nil {
+					return err
+				}
+			} else if ctx.Err() != nil {
+				return ctx.Err()
 			}
 		}
+		if count*2 < peak.Total {
+			return fmt.Errorf("NVD feed %s advisory count is %d (peak %d)%s", year, count, peak.Total, depletedFeedHint)
+		}
+		matchable := st.FeedMatchable[year]
+		if matchable*2 < peak.WithCPE {
+			return fmt.Errorf("NVD feed %s matchable advisory count is %d (peak %d)%s", year, matchable, peak.WithCPE, depletedFeedHint)
+		}
+		st.FeedPeaks[year] = YearCoverageStats{Total: max(count, peak.Total), WithCPE: max(matchable, peak.WithCPE)}
 	}
-	return &CacheStats{
-		SchemaVersion:  CurrentIndexSchemaVersion,
-		YearCoverage:   coverage,
-		SyncedAt:       time.Now().UTC(),
-		TotalCVEs:      totalCVEs,
-		IndexedCPECVEs: indexedCPECVEs,
-		VendorCount:    len(built),
-		KEVCount:       len(kevSet),
-		KEVSHA:         kevSHA,
-		RawFeedBytes:   rawBytes,
-		IndexBytes:     indexBytes,
-		ElapsedMS:      time.Since(started).Milliseconds(),
-		YearSHAs:       yearSHAs,
-	}, nil
+	if prev.TotalCVEs > 0 && st.TotalCVEs == 0 {
+		return errors.New("NVD feeds contain no advisories" + depletedFeedHint)
+	}
+	return nil
 }
 
 // streamNVDFeed streams a single nvdcve-2.0-<year>.json.gz archive one
-// vulnerability item at a time without materializing the whole feed in RAM.
-func streamNVDFeed(ctx context.Context, path string, kevSet map[string]kevEntry, coverage map[string]YearCoverageStats, emit func(vendor string, rec Record) error) (int, int, error) {
+// vulnerability item at a time and returns the accepted and matchable advisory
+// counts. A nil coverage or emit skips that output.
+func (c *Cache) streamNVDFeed(ctx context.Context, path string, kevSet map[string]kevEntry, coverage map[string]YearCoverageStats, emit func(vendor string, rec Record) error) (int, int, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer f.Close()
 
-	gz, err := gzip.NewReader(f)
+	gz, err := gzip.NewReader(&feedReader{ctx: ctx, r: f, limit: c.compressedLimit, kind: "compressed NVD feed"})
 	if err != nil {
 		return 0, 0, fmt.Errorf("gunzip %s: %w", path, err)
 	}
 	defer gz.Close()
 
-	dec := json.NewDecoder(bufio.NewReaderSize(gz, 64*1024))
+	payload := &feedReader{ctx: ctx, r: gz, limit: c.expandedLimit, kind: "expanded NVD feed"}
+	value := &feedReader{ctx: ctx, r: payload, limit: c.valueLimit, kind: "NVD feed value"}
+	dec := json.NewDecoder(value)
+	// Charge bytes already buffered by the decoder to the next field or advisory
+	more := func() bool {
+		value.used = payload.used - dec.InputOffset()
+		return dec.More()
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return 0, 0, fmt.Errorf("decode %s: %w", path, err)
@@ -1010,7 +1486,7 @@ func streamNVDFeed(ctx context.Context, path string, kevSet map[string]kevEntry,
 	withCPE := 0
 	foundVulns := false
 
-	for dec.More() {
+	for more() {
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
 		}
@@ -1034,7 +1510,7 @@ func streamNVDFeed(ctx context.Context, path string, kevSet map[string]kevEntry,
 		if delim, ok := arrTok.(json.Delim); !ok || delim != '[' {
 			return 0, 0, fmt.Errorf("decode %s vulnerabilities: expected array", path)
 		}
-		for dec.More() {
+		for more() {
 			if err := ctx.Err(); err != nil {
 				return 0, 0, err
 			}
@@ -1051,7 +1527,8 @@ func streamNVDFeed(ctx context.Context, path string, kevSet map[string]kevEntry,
 			total++
 
 			vendorMatches := extractVendorMatches(c.Configurations)
-			if len(c.Published) >= 10 {
+			maps.DeleteFunc(vendorMatches, func(vendor string, _ []CPEMatch) bool { return sanitizeVendor(vendor) == "" })
+			if coverage != nil && len(c.Published) >= 10 {
 				year := c.Published[:4]
 				count := coverage[year]
 				count.Total++
@@ -1064,6 +1541,9 @@ func streamNVDFeed(ctx context.Context, path string, kevSet map[string]kevEntry,
 				continue
 			}
 			withCPE++
+			if emit == nil {
+				continue
+			}
 			rec := c.record(kevSet)
 			if len(rec.Description) > maxDescriptionLen {
 				rec.Description = rec.Description[:maxDescriptionLen-3] + "..."
@@ -1081,6 +1561,15 @@ func streamNVDFeed(ctx context.Context, path string, kevSet map[string]kevEntry,
 			return 0, 0, fmt.Errorf("decode %s close array: %w", path, err)
 		}
 	}
+	if _, err := dec.Token(); err != nil {
+		return 0, 0, fmt.Errorf("decode %s close object: %w", path, err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return 0, 0, fmt.Errorf("decode %s: %w", path, err)
+		}
+		return 0, 0, fmt.Errorf("decode %s: unexpected data after feed", path)
+	}
 	if !foundVulns {
 		return 0, 0, fmt.Errorf("decode %s: missing vulnerabilities array", path)
 	}
@@ -1088,8 +1577,14 @@ func streamNVDFeed(ctx context.Context, path string, kevSet map[string]kevEntry,
 }
 
 // LookupVendor loads all cached CVE Records for a single normalized vendor token.
-// Missing vendor shards return (nil, nil) rather than an error.
+// A vendor missing from the index has no records, while a listed vendor whose
+// shard is missing reports an error.
 func (c *Cache) LookupVendor(vendor string) ([]Record, error) {
+	return readIndex(c, func() ([]Record, error) { return c.lookupVendor(vendor) })
+}
+
+// lookupVendor implements LookupVendor for callers already inside readIndex.
+func (c *Cache) lookupVendor(vendor string) ([]Record, error) {
 	safe := sanitizeVendor(vendor)
 	if safe == "" {
 		return nil, nil
@@ -1098,6 +1593,24 @@ func (c *Cache) LookupVendor(vendor string) ([]Record, error) {
 	f, err := os.Open(shardPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			st, err := c.readStats()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if st.SchemaVersion < 3 {
+				_, err := c.verifyShards(st)
+				return nil, err
+			}
+			shards, err := c.readShardManifest(st.VendorCount)
+			if err != nil {
+				return nil, err
+			}
+			if _, expected := slices.BinarySearch(shards, safe); expected {
+				return nil, fmt.Errorf("missing CVE vendor shard %q (run uniblue cve sync)", safe)
+			}
 			return nil, nil
 		}
 		return nil, fmt.Errorf("open vendor shard %q: %w", vendor, err)
@@ -1146,6 +1659,11 @@ func clientOnlyOpenSSH(rec Record) bool {
 // MatchProducts evaluates a slice of detected LAN/UniFi Products against the
 // local vendor shards and retains the evidence for each match.
 func (c *Cache) MatchProducts(products []Product, opts MatchOptions) ([]Match, error) {
+	return readIndex(c, func() ([]Match, error) { return c.matchProducts(products, opts) })
+}
+
+// matchProducts implements MatchProducts inside readIndex.
+func (c *Cache) matchProducts(products []Product, opts MatchOptions) ([]Match, error) {
 	// Load each referenced vendor shard once and reuse it across all products.
 	loaded := make(map[string][]Record)
 	for _, p := range products {
@@ -1154,7 +1672,7 @@ func (c *Cache) MatchProducts(products []Product, opts MatchOptions) ([]Match, e
 			if _, ok := loaded[key]; ok {
 				continue
 			}
-			recs, err := c.LookupVendor(key)
+			recs, err := c.lookupVendor(key)
 			if err != nil {
 				return nil, err
 			}
@@ -1283,6 +1801,11 @@ func (c *Cache) MatchProducts(products []Product, opts MatchOptions) ([]Match, e
 // directly for sub-second lookup with the full untruncated description, and
 // falls back to scanning vendor shards if raw feeds are unavailable.
 func (c *Cache) LookupCVE(ctx context.Context, cveID string) (*Record, error) {
+	return readIndex(c, func() (*Record, error) { return c.lookupCVE(ctx, cveID) })
+}
+
+// lookupCVE implements LookupCVE inside readIndex.
+func (c *Cache) lookupCVE(ctx context.Context, cveID string) (*Record, error) {
 	want := strings.ToUpper(strings.TrimSpace(cveID))
 	if want == "" {
 		return nil, errors.New("cve id is required")
@@ -1297,21 +1820,13 @@ func (c *Cache) LookupCVE(ctx context.Context, cveID string) (*Record, error) {
 		}
 	}
 
-	entries, err := os.ReadDir(filepath.Join(c.dir, "vendors"))
+	_, shardNames, err := c.readVerifiedIndex()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("cve cache not initialized at %q (run `uniblue cve sync` first)", c.dir)
-		}
 		return nil, err
 	}
 
-	var shardNames []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json.gz") {
-			shardNames = append(shardNames, strings.TrimSuffix(e.Name(), ".json.gz"))
-		}
-	}
-
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	jobs := make(chan string)
 	results := make(chan Record, syncWorkers*2)
 	done := make(chan struct{}, syncWorkers*2)
@@ -1323,9 +1838,10 @@ func (c *Cache) LookupCVE(ctx context.Context, cveID string) (*Record, error) {
 				if ctx.Err() != nil {
 					return
 				}
-				recs, err := c.LookupVendor(vendor)
+				recs, err := c.lookupVendor(vendor)
 				if err != nil {
-					continue
+					cancel(err)
+					return
 				}
 				for _, r := range recs {
 					if strings.EqualFold(r.ID, want) {
@@ -1362,6 +1878,9 @@ func (c *Cache) LookupCVE(ctx context.Context, cveID string) (*Record, error) {
 		}
 		combined.Matches = append(combined.Matches, r.Matches...)
 		combined.NeedsContext = combined.NeedsContext || r.NeedsContext
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
 	if combined == nil {
 		return nil, fmt.Errorf("%s not found in local CVE cache", want)
@@ -1421,6 +1940,15 @@ func (c *Cache) lookupCVEInFeed(feedPath, wantID string) (*Record, bool, error) 
 // Search scans the local CVE cache offline (either one vendor shard or all
 // shards concurrently via a channel worker pool) for records matching query.
 func (c *Cache) Search(ctx context.Context, query string, opts SearchOptions) ([]Record, error) {
+	return readIndex(c, func() ([]Record, error) { return c.search(ctx, query, opts) })
+}
+
+// search implements Search inside readIndex.
+func (c *Cache) search(ctx context.Context, query string, opts SearchOptions) ([]Record, error) {
+	_, shardNames, err := c.readVerifiedIndex()
+	if err != nil {
+		return nil, err
+	}
 	if opts.Limit <= 0 {
 		opts.Limit = 50
 	}
@@ -1429,7 +1957,7 @@ func (c *Cache) Search(ctx context.Context, query string, opts SearchOptions) ([
 	// Fast path: if the caller narrowed to one vendor, read only that shard and
 	// enforce the same sort order and result limit as full-cache search.
 	if opts.Vendor != "" {
-		recs, err := c.LookupVendor(opts.Vendor)
+		recs, err := c.lookupVendor(opts.Vendor)
 		if err != nil {
 			return nil, err
 		}
@@ -1441,21 +1969,8 @@ func (c *Cache) Search(ctx context.Context, query string, opts SearchOptions) ([
 		return matched, nil
 	}
 
-	entries, err := os.ReadDir(filepath.Join(c.dir, "vendors"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("cve cache not initialized at %q (run `uniblue cve sync` first)", c.dir)
-		}
-		return nil, err
-	}
-
-	var shardNames []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json.gz") {
-			shardNames = append(shardNames, strings.TrimSuffix(e.Name(), ".json.gz"))
-		}
-	}
-
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	jobs := make(chan string)
 	results := make(chan []Record, syncWorkers*2)
 	done := make(chan struct{}, syncWorkers*2)
@@ -1467,9 +1982,10 @@ func (c *Cache) Search(ctx context.Context, query string, opts SearchOptions) ([
 				if ctx.Err() != nil {
 					return
 				}
-				recs, err := c.LookupVendor(vendor)
-				if err != nil || len(recs) == 0 {
-					continue
+				recs, err := c.lookupVendor(vendor)
+				if err != nil {
+					cancel(err)
+					return
 				}
 				if matched := filterRecords(recs, needle, opts); len(matched) > 0 {
 					results <- matched
@@ -1504,6 +2020,9 @@ func (c *Cache) Search(ctx context.Context, query string, opts SearchOptions) ([
 			seen[r.ID] = struct{}{}
 			all = append(all, r)
 		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
 
 	sortRecords(all)
@@ -1635,14 +2154,17 @@ func ParseCPE23(criteria string) (CPEMatch, bool) {
 	if version == "*" || version == "-" {
 		version = ""
 	}
+	qualifier := 6
 	if version != "" && len(parts) > 6 {
 		version = joinCPEVersionUpdate(version, parts[6])
+		qualifier = 7
 	}
 	return CPEMatch{
-		Part:    parts[2],
-		Vendor:  vendor,
-		Product: product,
-		Version: version,
+		NeedsContext: slices.ContainsFunc(parts[qualifier:], func(s string) bool { return s != "*" && s != "" }),
+		Part:         parts[2],
+		Vendor:       vendor,
+		Product:      product,
+		Version:      version,
 	}, true
 }
 
@@ -1824,6 +2346,8 @@ type nvdMetrics struct {
 }
 
 type nvdCVSSMetric struct {
+	// Type is "Primary" for the primary source's assessment and "Secondary" for others.
+	Type         string `json:"type"`
 	BaseSeverity string `json:"baseSeverity"`
 	// UserInteractionRequired is optional in CVSS v2 assessments.
 	UserInteractionRequired *bool `json:"userInteractionRequired"`
@@ -1880,7 +2404,7 @@ func (n nvdConfigNode) collectMatches(out map[string][]CPEMatch, needsContext bo
 		}
 		m.StartIncl, m.StartExcl = cm.VersionStartIncluding, cm.VersionStartExcluding
 		m.EndIncl, m.EndExcl = cm.VersionEndIncluding, cm.VersionEndExcluding
-		m.NeedsContext = needsContext
+		m.NeedsContext = m.NeedsContext || needsContext
 		out[m.Vendor] = append(out[m.Vendor], m)
 	}
 	for _, child := range n.Nodes {
@@ -1897,9 +2421,8 @@ func extractVendorMatches(configs []nvdConfigNode) map[string][]CPEMatch {
 	return out
 }
 
-// record converts an NVD JSON 2.0 CVE item into a compact Record, selecting
-// the newest available CVSS metric (v4.0, v3.1, v3.0, then v2.0) and enriching
-// it with CISA KEV metadata from kev.
+// record applies the primary assessment of the newest CVSS version that has one,
+// or else the first assessment of the newest version present, and adds CISA KEV metadata.
 func (c nvdCVE) record(kev map[string]kevEntry) Record {
 	entry, listed := kev[strings.ToUpper(c.ID)]
 	rec := Record{ID: c.ID, Published: c.Published[:min(10, len(c.Published))],
@@ -1917,11 +2440,20 @@ func (c nvdCVE) record(kev map[string]kevEntry) Record {
 			}
 		}
 	}
+	var fallback *nvdCVSSMetric
 	for _, group := range [][]nvdCVSSMetric{c.Metrics.CVSSMetricV40, c.Metrics.CVSSMetricV31, c.Metrics.CVSSMetricV30, c.Metrics.CVSSMetricV2} {
-		if len(group) > 0 {
-			group[0].apply(&rec)
-			break
+		for i := range group {
+			if strings.EqualFold(group[i].Type, "Primary") {
+				group[i].apply(&rec)
+				return rec
+			}
+			if fallback == nil {
+				fallback = &group[i]
+			}
 		}
+	}
+	if fallback != nil {
+		fallback.apply(&rec)
 	}
 	return rec
 }

@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/karalabe/uniblue/internal/blast"
@@ -1569,6 +1570,42 @@ func TestBackgroundCVESyncAutoLoadsAndSkipsUnchanged(t *testing.T) {
 	<-done
 	t.Fatalf("expected nginx ExactCVEs with TotalCount=2 after background sync, got CVELoaded=%v ExactCVEs=%+v",
 		eng.Snapshot().CVELoaded, eng.Snapshot().ExactCVEs)
+}
+
+// TestFailedSyncLoadsRestoredCache checks that a failed refresh enables matching against
+// the recovered index without reporting a successful update or delaying the retry.
+func TestFailedSyncLoadsRestoredCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := NewDemoEngineForTest(t)
+		e.demoMode = false
+		e.cveCache, e.cveIdent = nil, nil
+		e.current.CVELoaded = false
+		e.cfg.CVE.CacheDir = t.TempDir()
+		e.cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+		e.opts.CVERefreshInterval = 24 * time.Hour
+		calls := 0
+		e.cveSyncFn = func(_ context.Context, cache *cve.Cache) (*cve.CacheStats, error) {
+			calls++
+			if err := writeTestCVEShard(cache.Dir(), nil, &cve.CacheStats{VendorCount: 1}); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("upstream unavailable")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go e.cveSyncLoop(ctx)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		snap := e.Snapshot()
+		if !snap.CVELoaded || slices.ContainsFunc(snap.Events, func(ev LiveEvent) bool { return ev.Type == "cve_synced" }) {
+			t.Fatalf("restored cache loaded=%t, events=%v", snap.CVELoaded, snap.Events)
+		}
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if calls != 2 {
+			t.Errorf("sync attempts after retry: %d", calls)
+		}
+	})
 }
 
 // TestWebhookRetryPreservesIDAndResigns verifies that Engine.drainWebhooks

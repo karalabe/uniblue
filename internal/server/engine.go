@@ -755,31 +755,38 @@ func (e *Engine) cveSyncLoop(ctx context.Context) {
 		} else {
 			e.logger.Debug("checking local NVD + CISA KEV CVE cache for updates", "dir", e.cfg.CVE.CacheDir)
 		}
-		stats, err := syncFn(ctx, cache)
-		if err != nil {
+		next := interval
+		stats, syncErr := syncFn(ctx, cache)
+		if syncErr != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			e.logger.Warn("background CVE cache sync failed; will retry", "err", err, "retry_in", retryBackoff)
-			timer.Reset(retryBackoff)
-			retryBackoff *= 2
-			if retryBackoff > maxRetryBackoff {
-				retryBackoff = maxRetryBackoff
+			e.logger.Warn("background CVE cache sync failed; will retry", "err", syncErr, "retry_in", retryBackoff)
+			next = retryBackoff
+			retryBackoff = min(2*retryBackoff, maxRetryBackoff)
+			if alreadyLoaded {
+				timer.Reset(next)
+				continue
 			}
-			continue
-		}
-
-		retryBackoff = 2 * time.Minute
-		if alreadyLoaded && !cveStatsChanged(prevStats, stats) {
-			e.logger.Debug("local CVE cache already up to date")
-			timer.Reset(interval)
-			continue
+			// A failed refresh can restore the previous index before contacting upstream
+			var err error
+			if stats, err = cache.Stats(); err != nil {
+				timer.Reset(next)
+				continue
+			}
+		} else {
+			retryBackoff = 2 * time.Minute
+			if alreadyLoaded && !cveStatsChanged(prevStats, stats) {
+				e.logger.Debug("local CVE cache already up to date")
+				timer.Reset(interval)
+				continue
+			}
 		}
 
 		ident, err := cve.LoadFingerprinter(fingerprints.BuiltinFS)
 		if err != nil {
 			e.logger.Warn("failed to load CVE fingerprinter after sync", "err", err)
-			timer.Reset(interval)
+			timer.Reset(next)
 			continue
 		}
 
@@ -798,12 +805,16 @@ func (e *Engine) cveSyncLoop(ctx context.Context) {
 			kevs = stats.KEVCount
 		}
 		e.logger.Info("local CVE cache ready", "cves", totalCVEs, "vendors", vendors, "kev", kevs)
-		e.recomputeAndPublish(ctx, false, []LiveEvent{{
-			Type:     "cve_synced",
-			Severity: "info",
-			Summary:  fmt.Sprintf("CVE cache updated (%d CVEs across %d vendors, %d KEV)", totalCVEs, vendors, kevs),
-		}})
-		timer.Reset(interval)
+		var events []LiveEvent
+		if syncErr == nil {
+			events = []LiveEvent{{
+				Type:     "cve_synced",
+				Severity: "info",
+				Summary:  fmt.Sprintf("CVE cache updated (%d CVEs across %d vendors, %d KEV)", totalCVEs, vendors, kevs),
+			}}
+		}
+		e.recomputeAndPublish(ctx, false, events)
+		timer.Reset(next)
 	}
 }
 

@@ -938,6 +938,38 @@ func mapUniFiDeviceProducts(dev unifi.Device) []string {
 		return []string{"unifi_cloudkey_firmware", "unifi_cloud_key_plus_firmware"}
 	}
 
+	// Consoles with model-specific NVD firmware map to that product and UniFi OS only
+	switch strings.TrimPrefix(compact, "unifi") {
+	case "udment", "efg", "enterprisefirewall", "enterprisefortressgateway":
+		return []string{"enterprise_fortress_gateway_firmware", "unifi_os"}
+	case "udma69b", "ux7", "express7":
+		return []string{"unifi_express_7_firmware", "unifi_os"}
+	case "udma67a", "udr7", "dreamrouter7":
+		return []string{"unifi_dream_router_7_firmware", "unifi_os"}
+	case "udma6b9", "udr5gmax", "dreamrouter5gmax":
+		return []string{"unifi_dream_router_5g_max_firmware", "unifi_os"}
+	case "udmea4c", "udmbeast", "dreammachinebeast":
+		return []string{"unifi_dream_machine_beast_firmware", "unifi_os"}
+	case "udmpromax", "dreammachinepromax":
+		return []string{"unifi_dream_machine_pro_max_firmware", "unifi_os"}
+	case "udmse", "udmprose", "dreammachinese", "dreammachinespecialedition":
+		return []string{"unifi_dream_machine_special_edition_firmware", "unifi_os"}
+	case "udmpro", "dreammachinepro":
+		return []string{"unifi_dream_machine_pro_firmware", "unifi_os"}
+	case "udm", "dreammachine":
+		return []string{"unifi_dream_machine_firmware", "unifi_os"}
+	case "udr", "dreamrouter":
+		return []string{"unifi_dream_router_firmware", "unifi_os"}
+	case "udrult", "ucgultra", "cloudgatewayultra":
+		return []string{"unifi_cloud_gateway_ultra_firmware", "unifi_os"}
+	case "ucgmax", "cloudgatewaymax":
+		return []string{"unifi_cloud_gateway_max_firmware", "unifi_os"}
+	case "udma6a8", "ucgfiber", "cloudgatewayfiber":
+		return []string{"unifi_cloud_gateway_fiber_firmware", "unifi_os"}
+	case "udma6ad", "ucgindustrial", "cloudgatewayindustrial":
+		return []string{"unifi_cloud_gateway_industrial_firmware", "unifi_os"}
+	}
+
 	// 2. Discriminate on model codes before falling back to generic "ugw"/"udm"
 	// types. Order AP, switch, UXG, and UniFi Express cases before USG/UDM
 	// patterns so next-gen gateways never map to legacy USG firmware.
@@ -945,6 +977,7 @@ func mapUniFiDeviceProducts(dev unifi.Device) []string {
 	// Access points (UAP, UAL6, U6-*, U7-*, U7 Pro Max, UK-Ultra, etc.).
 	case strings.HasPrefix(compact, "uap") ||
 		strings.HasPrefix(compact, "ual") ||
+		compact == "uhdiw" || compact == "iwhd" ||
 		strings.HasPrefix(compact, "u6") ||
 		strings.HasPrefix(compact, "u7") ||
 		strings.HasPrefix(compact, "uac") ||
@@ -969,34 +1002,16 @@ func mapUniFiDeviceProducts(dev unifi.Device) []string {
 			return []string{"unifi_next-generation_gateway_pro_firmware", "unifi_gateway_firmware"}
 		}
 		return []string{"unifi_gateway_firmware"}
-	case compact == "ux" ||
-		strings.HasPrefix(compact, "ux7") ||
-		strings.HasPrefix(model, "ux-") ||
-		strings.HasPrefix(model, "ux ") ||
-		strings.Contains(compact, "unifiexpress") ||
-		strings.Contains(model, "express"):
+	case compact == "ux" || compact == "unifiexpress" || compact == "express":
 		return []string{"unifi_express_firmware", "unifi_gateway_firmware", "unifi_os"}
 	case strings.HasPrefix(compact, "ugw") || strings.HasPrefix(compact, "usg"):
 		return []string{"unifi_security_gateway_firmware"}
 
-	// UniFi OS consoles (UDM Pro Max, UDM SE / UDMPROSE, UDM Pro, UDM, UDR, UCG, UDW).
-	case strings.Contains(compact, "udmpromax") ||
-		strings.Contains(compact, "dreammachinepromax") ||
-		(typ == "udm" && strings.Contains(compact, "promax")):
-		return []string{"unifi_dream_machine_pro_max_firmware", "unifi_os"}
-	case strings.Contains(compact, "udmse") ||
-		strings.Contains(compact, "udmprose") ||
-		strings.Contains(compact, "dreammachinese") ||
-		strings.Contains(compact, "specialedition"):
-		return []string{"unifi_dream_machine_special_edition_firmware", "unifi_os"}
-	case strings.Contains(compact, "udmpro") || strings.Contains(compact, "dreammachinepro"):
-		return []string{"unifi_dream_machine_pro_firmware", "unifi_os"}
-	case strings.HasPrefix(compact, "udm") || strings.Contains(compact, "dreammachine"):
-		return []string{"unifi_dream_machine_firmware", "unifi_os"}
-	case strings.HasPrefix(compact, "udr") || strings.Contains(compact, "dreamrouter"):
-		return []string{"unifi_dream_router_firmware", "unifi_os"}
-	case strings.HasPrefix(compact, "ucg") || strings.Contains(compact, "cloudgateway"):
-		return []string{"unifi_cloud_gateway_*_firmware", "unifi_os"}
+	// Unrecognized consoles map to UniFi OS without any model-specific firmware
+	case strings.HasPrefix(compact, "udm"), strings.Contains(compact, "dreammachine"),
+		strings.HasPrefix(compact, "udr"), strings.Contains(compact, "dreamrouter"),
+		strings.HasPrefix(compact, "ucg"), strings.Contains(compact, "cloudgateway"):
+		return []string{"unifi_os"}
 	case strings.HasPrefix(compact, "udw") || strings.Contains(compact, "dreamwall"):
 		return []string{"unifi_dream_wall_firmware", "unifi_os"}
 	case strings.HasPrefix(compact, "uck") || strings.Contains(compact, "cloudkey"):

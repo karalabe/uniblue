@@ -472,6 +472,12 @@ func TestOpenSSHVersionEvidence(t *testing.T) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeJSONAtomic(filepath.Join(cache.dir, "stats.json"), CacheStats{SchemaVersion: CurrentIndexSchemaVersion, VendorCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONAtomic(filepath.Join(dir, shardManifest), []string{"openbsd"}); err != nil {
+		t.Fatal(err)
+	}
 	ssh := CPEMatch{Vendor: "openbsd", Product: "openssh", Version: "*"}
 	rhel, linux := ssh, ssh
 	rhel.Version, rhel.NeedsContext = "-", true
@@ -687,9 +693,9 @@ func TestBuildVendorIndexCancelsAndDrainsOnError(t *testing.T) {
 
 	baseGoroutines := runtime.NumGoroutine()
 	cache := NewCache(dir)
-	_, err := cache.buildVendorIndex(context.Background(), feedFiles, vendorsDir, nil, "kevsha", map[string]string{}, 0, time.Now())
-	if err == nil {
-		t.Fatal("expected parse error from corrupt gzip feed")
+	_, err := cache.buildVendorIndex(context.Background(), feedFiles, vendorsDir, nil, nil, nil, "")
+	if !errors.Is(err, gzip.ErrHeader) {
+		t.Fatalf("corrupt archive: got %v, want an invalid gzip header", err)
 	}
 
 	// Allow any finishing goroutines a brief moment to settle, then verify no leak.
@@ -713,16 +719,17 @@ func TestSyncInvalidYearRange(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		opts SyncOptions
+		want string
 	}{
-		{"future since year", SyncOptions{SinceYear: futureYear}},
-		{"too early since year", SyncOptions{SinceYear: 2001}},
-		{"negative since year", SyncOptions{SinceYear: -1}},
-		{"since greater than end", SyncOptions{SinceYear: 2025, EndYear: 2024}},
-		{"end before 2002", SyncOptions{EndYear: 1999}},
+		{"future since year", SyncOptions{SinceYear: futureYear}, "invalid since year"},
+		{"too early since year", SyncOptions{SinceYear: 2001}, "invalid since year 2001"},
+		{"negative since year", SyncOptions{SinceYear: -1}, "invalid since year -1"},
+		{"since greater than end", SyncOptions{SinceYear: 2025, EndYear: 2024}, "invalid since year 2025"},
+		{"end before 2002", SyncOptions{EndYear: 1999}, "invalid end year 1999"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := cache.Sync(context.Background(), tc.opts); err == nil {
-				t.Fatalf("expected error for %+v, got nil", tc.opts)
+			if _, err := cache.Sync(context.Background(), tc.opts); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Sync(%+v) error = %v, want %q", tc.opts, err, tc.want)
 			}
 		})
 	}
@@ -826,8 +833,8 @@ func TestSyncRebuildsOnKEVChange(t *testing.T) {
 	if err := os.Remove(filepath.Join(cache.Dir(), "vendors", "vendorx.json.gz")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cache.Stats(); err == nil {
-		t.Fatal("empty vendor index reported healthy")
+	if _, err := cache.Stats(); err == nil || !strings.Contains(err.Error(), `missing CVE vendor shard "vendorx"`) {
+		t.Fatalf("stats without vendorx: %v", err)
 	}
 	if _, err := cache.Sync(t.Context(), SyncOptions{SinceYear: 2026, EndYear: 2026}); err != nil {
 		t.Fatal(err)
@@ -920,6 +927,10 @@ func TestMapUniFiDeviceProducts(t *testing.T) {
 			dev:  unifi.Device{Model: "USW Pro Max 24 PoE", Name: "Core", Version: "7.1.26"},
 			want: []string{"unifi_switch_firmware"},
 		},
+		{name: "switch display name", dev: unifi.Device{Model: "USW 24 PoE"}, want: []string{"unifi_switch_firmware"}},
+		{name: "Flex Mini display name", dev: unifi.Device{Model: "USW Flex Mini"}, want: []string{"unifi_switch_flex_mini_firmware"}},
+		{name: "In-Wall HD display name", dev: unifi.Device{Model: "IW HD"}, want: []string{"unifi_uap_firmware"}},
+		{name: "In-Wall HD controller code", dev: unifi.Device{Model: "UHDIW"}, want: []string{"unifi_uap_firmware"}},
 		{
 			name: "Duck pond AP ignores uck substring in Name",
 			dev:  unifi.Device{Type: "uap", Model: "U6-Pro", Name: "Duck pond AP", Version: "6.6.77"},
@@ -1475,7 +1486,7 @@ func TestMapUniFiDeviceProductsInferredUGWAndUDMProSE(t *testing.T) {
 		{
 			name: "UniFi Express 7 UX7 with inferred ugw type never maps to USG",
 			dev:  unifi.Device{Type: "ugw", Model: "UX7", Name: "Express 7", Version: "4.1.0"},
-			want: []string{"unifi_express_firmware", "unifi_gateway_firmware", "unifi_os"},
+			want: []string{"unifi_express_7_firmware", "unifi_os"},
 		},
 		{
 			name: "classic USG-3P with ugw type maps to USG firmware",
@@ -1976,7 +1987,7 @@ func TestOfflineIndexMigration(t *testing.T) {
 		}
 	}}
 	st, err := cache.Sync(t.Context(), opts)
-	if err != nil || st.SchemaVersion != 2 || st.YearCoverage["2025"] != (YearCoverageStats{Total: 2, WithCPE: 1}) {
+	if err != nil || st.SchemaVersion != CurrentIndexSchemaVersion || st.YearCoverage["2025"] != (YearCoverageStats{Total: 2, WithCPE: 1}) {
 		t.Fatalf("migrated stats: %+v, %v", st, err)
 	}
 	if obsolete, err := cache.LookupVendor("withdrawn"); err != nil || len(obsolete) > 0 {
@@ -2043,10 +2054,13 @@ func TestTargetVelocity(t *testing.T) {
 	if _, err := writeGzipJSONAtomic(filepath.Join(cache.dir, "vendors", "example.json.gz"), records); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeJSONAtomic(filepath.Join(cache.dir, "vendors", shardManifest), []string{"example"}); err != nil {
+		t.Fatal(err)
+	}
 	p := Product{Vendors: []string{"example"}, Products: []string{"portal"}, HighConfidence: true}
 	query := func() TargetVelocity {
 		t.Helper()
-		if err := writeJSONAtomic(filepath.Join(cache.dir, "stats.json"), CacheStats{SchemaVersion: 2, YearCoverage: coverage}); err != nil {
+		if err := writeJSONAtomic(filepath.Join(cache.dir, "stats.json"), CacheStats{SchemaVersion: CurrentIndexSchemaVersion, VendorCount: 1, YearCoverage: coverage}); err != nil {
 			t.Fatal(err)
 		}
 		h, err := cache.ProductVelocity(p, now)
@@ -2087,12 +2101,70 @@ func TestTargetVelocity(t *testing.T) {
 	}
 }
 
+// TestGatewayAdvisoryModels checks that every controller code, SKU and display name of a
+// console matches only its own firmware branch, and that unrecognized consoles match none.
+func TestGatewayAdvisoryModels(t *testing.T) {
+	cache := NewCache(t.TempDir())
+	// Pair each CVE-2026-34908 branch with its consoles' controller codes, SKUs and display names
+	models := []struct{ product, end, names string }{
+		{"unifi_express_7_firmware", "5.1.12", "UDMA69B|UX7|Express 7|UniFi Express 7"},
+		{"enterprise_fortress_gateway_firmware", "5.1.12", "UDMENT|EFG|Enterprise Firewall|Enterprise Fortress Gateway"},
+		{"unifi_dream_router_7_firmware", "5.1.12", "UDMA67A|UDR7|Dream Router 7"},
+		{"unifi_dream_router_5g_max_firmware", "5.1.12", "UDMA6B9|UDR-5G-Max|UDR 5G Max|Dream Router 5G Max"},
+		{"unifi_dream_machine_beast_firmware", "5.1.11", "UDMEA4C|UDM-Beast|UDM Beast|Dream Machine Beast"},
+		{"unifi_cloud_gateway_ultra_firmware", "5.1.12", "UDRULT|UCG-Ultra|UCG Ultra|Cloud Gateway Ultra"},
+		{"unifi_cloud_gateway_fiber_firmware", "5.1.12", "UDMA6A8|UCG-Fiber|UCG Fiber|Cloud Gateway Fiber"},
+		{"unifi_cloud_gateway_industrial_firmware", "5.1.12", "UDMA6AD|UCG-Industrial|UCG Industrial|Cloud Gateway Industrial"},
+		{"unifi_dream_machine_pro_firmware", "5.1.12", "UDMPRO|UDM-Pro|UDM Pro|Dream Machine Pro"},
+		{"unifi_dream_machine_pro_max_firmware", "5.1.12", "UDMPROMAX|UDM-Pro-Max|UDM Pro Max|Dream Machine Pro Max"},
+		{"unifi_dream_machine_firmware", "5.1.12", "UDM|Dream Machine"},
+		{"unifi_dream_router_firmware", "5.1.12", "UDR|Dream Router"},
+	}
+	var branches []CPEMatch
+	for _, m := range models {
+		branches = append(branches, CPEMatch{Part: "o", Vendor: "ui", Product: m.product, Version: "*", EndExcl: m.end})
+	}
+	if err := os.MkdirAll(filepath.Join(cache.Dir(), "vendors"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeGzipJSONAtomic(filepath.Join(cache.Dir(), "vendors", "ui.json.gz"), []Record{
+		{ID: "CVE-2026-34908", Matches: branches},
+		{ID: "CVE-2026-55112", Matches: []CPEMatch{{Vendor: "ui", Product: "unifi_cloud_gateway_max_firmware", EndIncl: "5.1.15"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range models {
+		for name := range strings.SplitSeq(m.names, "|") {
+			snap := &unifi.Snapshot{Devices: []unifi.Device{{Type: "udm", Model: name, Version: "5.1.10", IP: "192.0.2.1"}}}
+			matches, err := cache.MatchProducts((&Fingerprinter{}).Identify(snap, nil), MatchOptions{})
+			if err != nil || len(matches) != 1 || matches[0].Record.ID != "CVE-2026-34908" || matches[0].Confidence != ConfidenceExact || matches[0].MatchedCPE.Product != m.product {
+				t.Errorf("%s: matches=%v, %v; want exact %s", name, matches, err, m.product)
+			}
+		}
+	}
+	for _, tc := range []struct{ model, version, want string }{
+		{"UX", "5.1.10", ""}, {"UDMEA4C", "5.1.11", ""}, {"Enterprise Firewall Core", "5.1.10", ""},
+		{"UCG-Max", "5.1.15", "CVE-2026-55112"}, {"UCG-Ultra", "5.1.15", ""}, {"UCG-Unknown", "5.1.15", ""},
+		{"UCG-Pro-Max", "5.1.10", ""}, {"UDR-Unknown", "5.1.10", ""}, {"UDM-Unknown", "5.1.10", ""},
+	} {
+		snap := &unifi.Snapshot{Devices: []unifi.Device{{Type: "udm", Model: tc.model, Version: tc.version, IP: "192.0.2.1"}}}
+		matches, err := cache.MatchProducts((&Fingerprinter{}).Identify(snap, nil), MatchOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" && len(matches) != 0 || tc.want != "" && (len(matches) != 1 || matches[0].Record.ID != tc.want || matches[0].Confidence != ConfidenceExact) {
+			t.Errorf("%s %s: matches=%v, want %q", tc.model, tc.version, matches, tc.want)
+		}
+	}
+}
+
 // TestCVSSMetricPrecedence checks the older metric layouts and keeps the score,
 // vector, and compact fields together when both v3 and v2 are available.
 func TestCVSSMetricPrecedence(t *testing.T) {
 	var advisory nvdCVE
 	err := json.Unmarshal([]byte(`{"metrics":{
-		"cvssMetricV30":[{"cvssData":{"baseScore":7.2,"vectorString":"CVSS:3.0/AV:A/PR:L/UI:N"}}],
+		"cvssMetricV40":[{"type":"Secondary","cvssData":{"baseScore":5.1}}],
+		"cvssMetricV30":[{"type":"Secondary","cvssData":{"baseScore":4.1}}, {"type":"Primary","source":"nvd@nist.gov","cvssData":{"baseScore":7.2,"vectorString":"CVSS:3.0/AV:A/PR:L/UI:N"}}],
 		"cvssMetricV2":[{"baseSeverity":"HIGH","userInteractionRequired":true,"cvssData":{"baseScore":7.5,"vectorString":"AV:N/AC:L/Au:S/C:P/I:P/A:P"}}]}}`), &advisory)
 	if err != nil {
 		t.Fatal(err)
@@ -2101,10 +2173,34 @@ func TestCVSSMetricPrecedence(t *testing.T) {
 	if r.CVSS != 7.2 || r.AttackVector != "A" || r.PrivilegesRequired != "L" || r.UserInteraction != "N" {
 		t.Fatalf("v3.0 score and vector: %+v", r)
 	}
+	advisory.Metrics.CVSSMetricV40 = nil
 	advisory.Metrics.CVSSMetricV30 = nil
 	r = advisory.record(nil)
 	if r.CVSS != 7.5 || r.AttackVector != "N" || r.PrivilegesRequired != "" || r.UserInteraction != "R" {
 		t.Fatalf("v2.0 score and vector: %+v", r)
+	}
+}
+
+// TestJenkinsEditionRanges checks that a Jenkins version alone cannot confirm
+// the release track required by CVE-2024-23897.
+func TestJenkinsEditionRanges(t *testing.T) {
+	var adv nvdCVE
+	if err := json.Unmarshal([]byte(`{"configurations":[{"nodes":[{"cpeMatch":[
+		{"vulnerable":true,"criteria":"cpe:2.3:a:jenkins:jenkins:*:*:*:*:lts:*:*:*","versionEndExcluding":"2.426.3"},
+		{"vulnerable":true,"criteria":"cpe:2.3:a:jenkins:jenkins:*:*:*:*:-:*:*:*","versionEndExcluding":"2.442"}]}]}]}`), &adv); err != nil {
+		t.Fatal(err)
+	}
+	cache := NewCache(t.TempDir())
+	dir := filepath.Join(cache.Dir(), "vendors")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeGzipJSONAtomic(filepath.Join(dir, "jenkins.json.gz"), []Record{{ID: "CVE-2024-23897", Matches: extractVendorMatches(adv.Configurations)["jenkins"]}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cache.MatchProducts([]Product{{Vendors: []string{"jenkins"}, Products: []string{"jenkins"}, Version: "2.426.1", HighConfidence: true}}, MatchOptions{})
+	if err != nil || len(got) != 1 || got[0].Confidence != ConfidencePotential {
+		t.Fatalf("version without a release track: %+v, %v", got, err)
 	}
 }
 
