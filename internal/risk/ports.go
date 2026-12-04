@@ -9,6 +9,7 @@ package risk
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -122,6 +123,10 @@ type SwitchPortView struct {
 	// ("all", "block_all", "custom", "disabled", or "unknown").
 	TaggedPolicy string `json:"tagged_policy"`
 
+	// VLANCoverageUnknown reports that an enabled exterior port references a native, voice,
+	// or custom tagged network missing from the site inventory.
+	VLANCoverageUnknown bool `json:"vlan_coverage_unknown,omitempty"`
+
 	// PortSecurity reports whether MAC restriction, Device Lock or per-device 802.1X is effective.
 	PortSecurity bool `json:"port_security"`
 
@@ -166,6 +171,13 @@ type SwitchPortView struct {
 
 	// Issues lists human-readable security or link warnings identified on this port.
 	Issues []string `json:"issues,omitempty"`
+}
+
+// EnabledUnusedJack reports whether the aggregate unused-port finding lists this jack, so the
+// house view and the finding name the same jacks.
+func (p *SwitchPortView) EnabledUnusedJack() bool {
+	return p.Zone == "unused" && (p.State == "active" || p.State == "inactive_enabled") ||
+		p.Zone == "external" && p.State == "inactive_enabled" && !p.IsLAGMember && p.OpMode != "mirror"
 }
 
 // SwitchDeviceView summarizes physical port allocation and perimeter security
@@ -336,6 +348,13 @@ func AnalyzeSwitchPorts(
 	}
 	fallbackName := cmp.Or(fallback.Name, fallback.ID)
 
+	networksByID := make(map[string]*unifi.Network, len(snap.Networks))
+	for i := range snap.Networks {
+		n := &snap.Networks[i]
+		if n.ID != "" {
+			networksByID[n.ID] = n
+		}
+	}
 	for i, dev := range snap.Devices {
 		if len(dev.Ports) == 0 {
 			continue
@@ -500,6 +519,67 @@ func AnalyzeSwitchPorts(
 				accessZone = ""
 			}
 			externalAccess := accessZone == "external" || accessZone == "external_uplink"
+			voiceIsTrusted := networkInTier(voice, trustedSet)
+			var customTagIssues []string
+			if sp.Enabled && externalAccess {
+				// A network ID missing from the inventory leaves its VLAN unknown, even when the
+				// port's network name matches a trusted network
+				if sp.NativeNetworkID != "" && networksByID[sp.NativeNetworkID] == nil {
+					nativeIsTrusted = false
+					pv.VLANCoverageUnknown = true
+					pv.Issues = append(pv.Issues, fmt.Sprintf("Native VLAN unknown (network ID %q is missing from the site inventory)", sp.NativeNetworkID))
+				}
+				if sp.VoiceNetworkID != "" && networksByID[sp.VoiceNetworkID] == nil {
+					voiceIsTrusted = false
+					pv.VLANCoverageUnknown = true
+					pv.Issues = append(pv.Issues, fmt.Sprintf("Voice VLAN unknown (network ID %q is missing from the site inventory)", sp.VoiceNetworkID))
+				}
+				if taggedPolicy == "custom" {
+					carried := make(map[string]*unifi.Network, len(sp.TaggedNetworkIDs))
+					unknown := false
+					if sp.TaggedNetworkIDs == nil {
+						maps.Copy(carried, networksByID)
+					} else {
+						for _, id := range sp.TaggedNetworkIDs {
+							carried[id] = networksByID[id]
+							unknown = unknown || carried[id] == nil
+						}
+					}
+					unresolved := make(map[string]bool)
+					for _, id := range sp.ExcludedNetworkIDs {
+						if networksByID[id] == nil {
+							unknown, unresolved[id] = true, true
+						}
+						delete(carried, id)
+					}
+					for _, n := range carried {
+						if n != nil && n.IsLAN() && !n.MatchesIdentity(sp.NativeNetworkID, sp.NativeNetworkName) && networkInTier(*n, trustedSet) {
+							customTagIssues = append(customTagIssues, fmt.Sprintf("Custom tagged VLAN %q is Trusted/Internal", cmp.Or(n.Name, n.ID)))
+						}
+					}
+					// An unresolved exclusion may remove any one network from an "all except"
+					// list. Exposure then needs more trusted VLANs than unresolved IDs, and the
+					// evidence names none of them. A resolved inclusion cannot be an
+					// unresolved ID, so it stays exposed.
+					if sp.TaggedNetworkIDs == nil && len(unresolved) > 0 {
+						if len(customTagIssues) > len(unresolved) {
+							customTagIssues = []string{"At least one Trusted/Internal VLAN remains tagged"}
+						} else {
+							customTagIssues = nil
+						}
+					}
+					slices.Sort(customTagIssues)
+					customTagIssues = slices.Compact(customTagIssues)
+					if unknown {
+						pv.VLANCoverageUnknown = true
+						pv.Issues = append(pv.Issues, "Tagged VLAN membership unknown (the site inventory does not identify every network in the custom list)")
+					}
+				}
+				if pv.VLANCoverageUnknown {
+					pv.Status, atRisk = "warn", true
+				}
+			}
+			vlanExposed := isTrunkAll || nativeIsTrusted || len(customTagIssues) != 0
 			fallbackIssue := ""
 			if fallbackExposed {
 				fallbackIssue = fmt.Sprintf("Unauthenticated devices are assigned to 802.1X fallback VLAN %q, which is not identified as isolated", fallbackName)
@@ -510,9 +590,9 @@ func AnalyzeSwitchPorts(
 			}
 			switch accessZone {
 			case "external_uplink":
-				if sp.Enabled && (isTrunkAll || nativeIsTrusted || fallbackExposed && sp.Up) {
+				if sp.Enabled && (vlanExposed || fallbackExposed && sp.Up) {
 					pv.Status = "critical"
-					var problems []string
+					problems := customTagIssues
 					if isTrunkAll {
 						problems = append(problems, "Tagged VLANs = All (full trunk leaving building)")
 					}
@@ -548,8 +628,8 @@ func AnalyzeSwitchPorts(
 						Evidence: fmt.Sprintf("%s Port %d (%s): %s", dev.Name, sp.PortIdx, label, strings.Join(problems, "; ")),
 						Remediation: checks.Remediation{
 							Summary: fmt.Sprintf(
-								"This indoor switch port feeds physical equipment outside the secured perimeter (%s). %s Restrict Tagged VLAN Management to Custom (or Block All) carrying only isolated external VLANs and move Native VLAN off %q.",
-								label, threat, sp.NativeNetworkName,
+								"This indoor switch port feeds physical equipment outside the secured perimeter (%s). %s Use an isolated native VLAN. In Tagged VLAN Management, select Block All or use Custom to allow only the isolated VLANs needed outside.",
+								label, threat,
 							),
 							UniFiActions: []string{
 								"restrict_tagged_vlans_on_external_uplink",
@@ -579,11 +659,11 @@ func AnalyzeSwitchPorts(
 					if isTrunkAll {
 						pv.Issues = append(pv.Issues, "Carries All tagged VLANs")
 					}
+					pv.Issues = append(pv.Issues, customTagIssues...)
 					atRisk = true
-					extUnusedPorts = append(extUnusedPorts, sp.PortIdx)
 				} else {
 					// Active external port: verify VLAN isolation, trunking, and MAC lock.
-					var problems []string
+					problems := customTagIssues
 					if isTrunkAll {
 						problems = append(problems, "Tagged VLANs = All (VLAN-hopping trunk)")
 					}
@@ -601,7 +681,7 @@ func AnalyzeSwitchPorts(
 					if len(problems) > 0 {
 						sev := checks.SeverityHigh
 						pv.Status = "warn"
-						if isTrunkAll || nativeIsTrusted {
+						if vlanExposed {
 							sev = checks.SeverityCritical
 							pv.Status = "critical"
 						}
@@ -653,7 +733,6 @@ func AnalyzeSwitchPorts(
 					pv.Status = "warn"
 					pv.Issues = append(pv.Issues, "Port marked unused in policy is still enabled")
 					atRisk = true
-					extUnusedPorts = append(extUnusedPorts, sp.PortIdx)
 				}
 
 			case "internal":
@@ -725,7 +804,7 @@ func AnalyzeSwitchPorts(
 				}
 				report("UB-UNIFI-PORT-MIRROR", "Switch Port Mirrors Network Traffic", issue, "Disable port mirroring when monitoring is complete, or physically secure the monitor connection.", sev)
 			}
-			if sp.Enabled && taggedPolicy != "all" && (externalAccess || accessZone == "internal" && nativeIsIsolated) && networkInTier(voice, trustedSet) {
+			if sp.Enabled && taggedPolicy != "all" && (externalAccess || accessZone == "internal" && nativeIsIsolated) && voiceIsTrusted {
 				sev := checks.SeverityHigh
 				if externalAccess {
 					sev = checks.SeverityCritical
@@ -899,18 +978,26 @@ func AnalyzeSwitchPorts(
 			if atRisk {
 				dv.AtRiskPorts++
 			}
+			if pv.EnabledUnusedJack() {
+				extUnusedPorts = append(extUnusedPorts, sp.PortIdx)
+			}
 			dv.Ports = append(dv.Ports, pv)
 		}
 
 		// Emit one crisp aggregated HIGH finding per switch for unused enabled
 		// external (or policy-unused) ports so operators get clean actionable signal.
 		if len(extUnusedPorts) > 0 {
+			var refs []checks.SwitchPortRef
+			for _, idx := range extUnusedPorts {
+				refs = append(refs, checks.SwitchPortRef{SwitchMAC: devMAC, PortIdx: idx})
+			}
 			findings = append(findings, checks.Finding{
-				CheckID:           "UB-UNIFI-PORT-EXT-UNUSED-OPEN",
-				Title:             fmt.Sprintf("Unused External Switch Ports Left Enabled (%s: %d port(s))", dev.Name, len(extUnusedPorts)),
-				Category:          "physical-port",
-				BaseSeverity:      checks.SeverityHigh,
-				EffectiveSeverity: checks.SeverityHigh,
+				CheckID:             "UB-UNIFI-PORT-EXT-UNUSED-OPEN",
+				AffectedSwitchPorts: refs,
+				Title:               fmt.Sprintf("Unused External Switch Ports Left Enabled (%s: %d port(s))", dev.Name, len(extUnusedPorts)),
+				Category:            "physical-port",
+				BaseSeverity:        checks.SeverityHigh,
+				EffectiveSeverity:   checks.SeverityHigh,
 				Client: unifi.Client{
 					MAC:  devMAC,
 					IP:   dev.IP,

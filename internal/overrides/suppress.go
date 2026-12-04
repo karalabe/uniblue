@@ -32,7 +32,12 @@ func (e *RiskEvaluation) coversFinding(t targets, f checks.Finding) bool {
 			}
 		}
 	}
-	return e.covers(t.findingIDs(f))
+	ids := t.findingIDs(f)
+	// The aggregate unused-jack finding stays open until decisions cover every jack it lists
+	if f.CheckID == "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
+		return !slices.ContainsFunc(ids, func(id string) bool { _, ok := e.ActiveRule(id); return !ok })
+	}
+	return e.covers(ids)
 }
 
 // IsFindingSuppressed reports whether an active decision covers this finding.

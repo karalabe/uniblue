@@ -321,6 +321,86 @@ func TestAnalyzeSwitchPortsExternalDeviceAndFeederTracing(t *testing.T) {
 	}
 }
 
+// TestExteriorPortVLANMembership grades the same VLAN assignments on a locked outdoor jack and
+// on an indoor feeder to an outdoor AP. Only a trusted VLAN the port provably carries earns a
+// finding, and a network ID missing from the inventory marks VLAN coverage unknown.
+func TestExteriorPortVLANMembership(t *testing.T) {
+	const core = "00:00:5e:00:53:01"
+	custom := func(in, out []string) unifi.SwitchPort {
+		return unifi.SwitchPort{TaggedVLANMgmt: "custom", TaggedNetworkIDs: in, ExcludedNetworkIDs: out}
+	}
+	for _, tc := range []struct {
+		name     string
+		port     unifi.SwitchPort
+		disabled bool
+		status   string
+		issues   []string
+	}{
+		{"trusted inclusion", custom([]string{"staff"}, nil), false, "critical", []string{`"Office"`}},
+		{"trusted outside exclusions", custom(nil, []string{"guest"}), false, "critical", []string{`"Office"`}},
+		{"isolated inclusion", custom([]string{"guest"}, nil), false, "ok", nil},
+		{"all trusted excluded", custom(nil, []string{"staff", "mgmt"}), false, "ok", nil},
+		{"exclusion overrides inclusion", custom([]string{"staff", "guest"}, []string{"staff"}), false, "ok", nil},
+		{"empty inclusion", custom([]string{}, nil), false, "ok", nil},
+		{"empty exclusion", custom(nil, []string{}), false, "critical", []string{`"Office"`}},
+		{"missing native ID", unifi.SwitchPort{NativeNetworkID: "missing", NativeNetworkName: "Office"}, false, "warn", []string{"native", "unknown"}},
+		{"missing voice ID", unifi.SwitchPort{VoiceNetworkID: "missing", VoiceNetworkName: "Office"}, false, "warn", []string{"voice", "unknown"}},
+		{"missing included ID", custom([]string{"missing"}, nil), false, "warn", []string{"tagged", "unknown"}},
+		{"missing excluded ID", custom(nil, []string{"missing", "mgmt"}), false, "warn", []string{"tagged", "unknown"}},
+		{"trusted inclusion with unresolved exclusion", custom([]string{"staff"}, []string{"missing"}), false, "critical", []string{`"Office"`, "unknown"}},
+		{"two trusted LANs with one unresolved exclusion", custom(nil, []string{"missing"}), false, "critical", []string{"at least one", "unknown"}},
+		{"partly resolved inclusion", custom([]string{"missing", "staff"}, nil), false, "critical", []string{`"Office"`, "unknown"}},
+		{"disabled", custom([]string{"missing", "staff"}, nil), true, "ok", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.port
+			p.PortIdx, p.Enabled, p.Up, p.PortSecurityEnabled = 1, !tc.disabled, true, true
+			if p.NativeNetworkID == "" {
+				p.NativeNetworkID, p.NativeNetworkName = "cams", "Cameras"
+			}
+			if p.TaggedVLANMgmt == "" {
+				p.TaggedVLANMgmt = "block_all"
+			}
+			snap := &unifi.Snapshot{
+				Networks: []unifi.Network{{ID: "staff", Name: "Office", VLAN: "10"}, {ID: "mgmt", Name: "Management", VLAN: "11"}, {ID: "cams", Name: "Cameras"}, {ID: "guest", Name: "Guest"}},
+				Devices: []unifi.Device{
+					{Name: "Core", MAC: core, Ports: []unifi.SwitchPort{p}},
+					{Name: "Garden AP", UplinkMAC: core, UplinkPort: 1},
+					{Name: "Garage switch", MAC: "00:00:5e:00:53:02", Ports: []unifi.SwitchPort{p}},
+				},
+			}
+			views, fs, _ := AnalyzeSwitchPorts(snap, config.NetworkConfig{}, map[string]struct{}{"10": {}, "11": {}}, map[string]struct{}{"cameras": {}, "guest": {}})
+			wantID := map[string]string{"external": "UB-UNIFI-PORT-EXT-UNRESTRICTED", "external_uplink": "UB-UNIFI-PORT-EXT-UPLINK"}
+			for _, sw := range views {
+				v := sw.Ports[0]
+				issues := strings.ToLower(strings.Join(v.Issues, "; "))
+				if v.VLANCoverageUnknown != slices.Contains(tc.issues, "unknown") {
+					t.Errorf("%s: VLAN coverage unknown=%t", v.Zone, v.VLANCoverageUnknown)
+				}
+				if v.Status != tc.status || (sw.AtRiskPorts == 1) != (tc.status != "ok") || (issues == "") != (tc.status == "ok") {
+					t.Errorf("%s: status=%s at risk=%d issues=%q, want %s", v.Zone, v.Status, sw.AtRiskPorts, issues, tc.status)
+				}
+				for _, want := range tc.issues {
+					if !strings.Contains(issues, strings.ToLower(want)) {
+						t.Errorf("%s: issues %q missing %q", v.Zone, issues, want)
+					}
+				}
+				if tc.status == "critical" && !slices.ContainsFunc(fs, func(f checks.Finding) bool {
+					if slices.Contains(tc.issues, "at least one") && (strings.Contains(f.Evidence, `"Office"`) || strings.Contains(f.Evidence, `"Management"`)) {
+						return false
+					}
+					return f.Client.MAC == sw.MAC && f.CheckID == wantID[v.Zone] && f.EffectiveSeverity == checks.SeverityCritical && strings.Contains(strings.ToLower(f.Evidence), strings.ToLower(tc.issues[0]))
+				}) {
+					t.Errorf("%s: missing critical finding with the confirmed VLAN exposure", v.Zone)
+				}
+			}
+			if len(views) != 2 || tc.status == "critical" && len(fs) != 2 || tc.status != "critical" && len(fs) != 0 {
+				t.Errorf("got %d switch views and %d findings", len(views), len(fs))
+			}
+		})
+	}
+}
+
 // TestAnalyzeSwitchPortsUnauthorizedMACAndAutoExternal verifies explicit
 // allowed_macs enforcement and automatic outdoor switch inference by device name.
 func TestAnalyzeSwitchPortsUnauthorizedMACAndAutoExternal(t *testing.T) {

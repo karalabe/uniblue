@@ -690,6 +690,63 @@ assert.doesNotMatch(page(), /Cables Going Outside Your House/);`)
 
 }
 
+// TestActivePortMarkedUnused checks that an active link on a jack marked unused appears on the
+// house map and counts once in the switch's queue entry. The aggregate finding stays open until
+// decisions cover every jack it lists.
+func TestActivePortMarkedUnused(t *testing.T) {
+	const mac = "00:00:5e:00:53:02"
+	cfg := config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{{Device: mac, Port: 2, Zone: "unused"}, {Device: mac, Port: 3, Zone: "unused"}}}
+	snap := &unifi.Snapshot{Devices: []unifi.Device{{Name: "Garage Switch", MAC: mac, Type: "usw", Ports: []unifi.SwitchPort{
+		{PortIdx: 1, Enabled: true, TaggedVLANMgmt: "block_all"},
+		{PortIdx: 2, Enabled: true, Up: true, TaggedVLANMgmt: "block_all"},
+		{PortIdx: 3},
+		{PortIdx: 4, Enabled: true, Up: true, TaggedVLANMgmt: "block_all", PortSecurityEnabled: true},
+	}}}}
+	ports, findings, _ := risk.AnalyzeSwitchPorts(snap, cfg, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{SwitchPorts: ports, Findings: findings}, cfg, nil, nil, nil, nil, nil)
+	active := pm.Entities[portEntityID(mac, 2)]
+	if active.State != VerdictExposed || active.PortZone != "unused" || active.PortState != "active" || len(active.Reasons) != 1 {
+		t.Errorf("active jack: verdict=%s zone=%s link=%s reasons=%d", active.State, active.PortZone, active.PortState, len(active.Reasons))
+	} else if r := active.Reasons[0]; r.Ref != "UB-UNIFI-PORT-EXT-UNUSED-OPEN" || !strings.Contains(r.Title, "marked unused") || !strings.Contains(r.Observed, "active link") || !r.Secondary {
+		t.Errorf("active jack reason: %+v", r)
+	}
+	for _, idx := range []int{3, 4} {
+		if p := pm.Entities[portEntityID(mac, idx)]; p.State != VerdictOK || len(p.Reasons) != 0 {
+			t.Errorf("port %d: unexpected %s with reasons %+v", idx, p.State, p.Reasons)
+		}
+	}
+	if len(pm.Queue) != 1 || pm.Queue[0].SubjectID != devEntityID(mac) || pm.Census.ExposedCount != 1 || !strings.Contains(pm.Queue[0].Sentence, "2 ports should be disabled (1 with an active link)") {
+		t.Errorf("switch rollup: queue=%+v exposed=%d", pm.Queue, pm.Census.ExposedCount)
+	}
+	payload, err := json.Marshal(pm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runDashboardScript(t, "const vm = "+string(payload)+";"+`
+state = {view: vm};
+renderHouse();
+const house = document.getElementById("view-house").innerHTML;
+assert.match(house, /Highlight Issues \(2\)/);
+assert.match(house, /Socket #2 · active link · Needs attention/);
+assert.deepEqual(physicalSocketAlerts(vm).map(p => p.port_idx), [1, 2]);`)
+	in := overrides.EvaluateInput{Snapshot: snap, Report: risk.Report{SwitchPorts: ports, Findings: findings}, Merged: overrides.Merged{Risks: []overrides.RiskOverride{{ID: active.Reasons[0].ActionID, Source: overrides.SourceUI, Disposition: overrides.DispositionAccept}}}}
+	in.Merged.Risks[0].Baseline = overrides.CaptureBaseline(active.Reasons[0].ActionID, in)
+	AttachOverrides(pm, snap, cfg, nil, in.Merged, overrides.EvaluateRisks(in), true)
+	if active.State != VerdictOK || pm.Entities[portEntityID(mac, 1)].State != VerdictExposed {
+		t.Errorf("accepted second jack: first=%s second=%s", pm.Entities[portEntityID(mac, 1)].State, active.State)
+	}
+	first := overrides.RiskOverride{ID: "act:port-ext:" + mac + ":1", Source: overrides.SourceConfig, Disposition: overrides.DispositionAccept}
+	second := in.Merged.Risks[0]
+	for _, rules := range [][]overrides.RiskOverride{{first}, {first, second}} {
+		in.Merged.Risks = rules
+		diff := risk.Diff{NewFindings: slices.Clone(findings)}
+		overrides.EvaluateRisks(in).SuppressDiff(&diff, &risk.State{}, snap)
+		if len(diff.NewFindings) != 2-len(rules) {
+			t.Errorf("%d accepted jack(s): %d new findings", len(rules), len(diff.NewFindings))
+		}
+	}
+}
+
 // TestQueueSentenceReportsActualCheckFindingCount verifies that when a host has
 // both exact CVEs and check findings, the queue sentence reports the real
 // check-finding count rather than hard-coded "0 check findings".

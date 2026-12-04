@@ -1749,10 +1749,7 @@ func BuildPresentationModel(
 				de, hasSwitchEnt := pm.Entities[devEntityID(swMAC)]
 				if sw, ok := swByMAC[swMAC]; ok {
 					for _, sp := range sw.Ports {
-						if (sp.Zone != "external" && sp.Zone != "unused") || sp.State != "inactive_enabled" {
-							continue
-						}
-						if sp.Zone == "external" && (sp.IsLAGMember || sp.OpMode == "mirror") {
+						if !sp.EnabledUnusedJack() {
 							continue
 						}
 						pe := pm.Entities[portEntityID(swMAC, sp.PortIdx)]
@@ -1760,12 +1757,15 @@ func BuildPresentationModel(
 							continue
 						}
 						title := "Unused indoor port left enabled"
-						if pe.Side == "outside" || sp.Zone == "external" {
+						link := "inactive"
+						if sp.State == "active" {
+							title, link = "Port marked unused has an active link", "active link"
+						} else if pe.Side == "outside" || sp.Zone == "external" {
 							title = "Unused external port left enabled"
 						}
 						r := reasonFor(Reason{
 							ID: fmt.Sprintf("%s/%d", fid, sp.PortIdx), State: VerdictExposed, Kind: "policy",
-							Title: title, Expected: "Operation = Disabled", Observed: "Enabled (inactive, " + sp.TaggedPolicy + ")",
+							Title: title, Expected: "Operation = Disabled", Observed: "Enabled (" + link + ", " + sp.TaggedPolicy + ")",
 							Source: "unifi-port", Port: sp.PortIdx, ActionID: portAction(sp.PortIdx),
 						})
 						// The controller aggregates unused jacks in one finding. Only
@@ -2515,14 +2515,21 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 					}
 					seenKey[r.Ref] = true
 					// The switch owns one queue entry for its remaining unused jacks.
-					open := 0
+					open, linked := 0, 0
 					for _, reason := range ent.Reasons {
 						if reason.Ref == r.Ref && reason.OverrideStatus != "active" {
 							open++
+							if p := pm.Entities[portEntityID(ent.MAC, reason.Port)]; p != nil && p.PortZone == "unused" && p.PortState == "active" {
+								linked++
+							}
 						}
 					}
+					sentence := fmt.Sprintf("%s: %d unused port%s left enabled", ent.Label, open, pluralS(open))
+					if linked > 0 {
+						sentence = fmt.Sprintf("%s: %d port%s should be disabled (%d with an active link)", ent.Label, open, pluralS(open), linked)
+					}
 					items = append(items, QueueItem{
-						Sentence:  fmt.Sprintf("%s: %d unused port%s left enabled", ent.Label, open, pluralS(open)),
+						Sentence:  sentence,
 						Category:  "perimeter",
 						Severity:  r.Severity,
 						State:     ent.State,

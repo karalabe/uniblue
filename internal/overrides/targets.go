@@ -223,7 +223,16 @@ func (t targets) findingIDs(f checks.Finding) []string {
 		return []string{"act:switch-config:dot1x-fallback"}
 	case "UB-UNIFI-SWITCH-STP-DISABLED":
 		return []string{"act:switch-config:stp"}
-	case "UB-UNIFI-PORT-MIRROR", "UB-UNIFI-PORT-EXT-UNRESTRICTED", "UB-UNIFI-PORT-EXT-UPLINK", "UB-UNIFI-PORT-EXT-MULTI-MAC", "UB-UNIFI-PORT-EXT-UNUSED-OPEN":
+	case "UB-UNIFI-PORT-EXT-UNUSED-OPEN":
+		if len(f.AffectedSwitchPorts) != 0 {
+			var ids []string
+			for _, p := range f.AffectedSwitchPorts {
+				ids = append(ids, "act:port-ext:"+config.CanonicalMAC(p.SwitchMAC)+":"+strconv.Itoa(p.PortIdx))
+			}
+			return ids
+		}
+		fallthrough
+	case "UB-UNIFI-PORT-MIRROR", "UB-UNIFI-PORT-EXT-UNRESTRICTED", "UB-UNIFI-PORT-EXT-UPLINK", "UB-UNIFI-PORT-EXT-MULTI-MAC":
 		return []string{"act:port-ext:" + host + ":" + port}
 	}
 	if host == "" || f.Port <= 0 || strings.HasPrefix(strings.ToUpper(f.CheckID), "UB-UNIFI-") {
@@ -244,6 +253,9 @@ func FindingActionID(f checks.Finding, snap *unifi.Snapshot) string {
 	if strings.HasPrefix(f.CheckID, "UB-UNIFI-PORT-") && f.Port <= 0 {
 		return ""
 	}
+	// A dashboard decision covers the finding's own jack, even when an aggregate
+	// finding lists several
+	f.AffectedSwitchPorts = nil
 	var t targets
 	if f.CheckID == "UB-UNIFI-PORTFWD" {
 		t = scanTargets(snap, nil)

@@ -54,7 +54,7 @@ type Finding struct {
 	// AffectedClientMACs lists concrete client endpoints of permitted peer paths.
 	AffectedClientMACs []string `json:"affected_client_macs,omitempty"`
 
-	// AffectedSwitchPorts lists wired sockets with actionable isolation settings.
+	// AffectedSwitchPorts lists the wired sockets an isolation or unused-port finding applies to.
 	AffectedSwitchPorts []SwitchPortRef `json:"affected_switch_ports,omitempty"`
 
 	// Title summarizes the detected exposure or vulnerability.
