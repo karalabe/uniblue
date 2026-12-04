@@ -1913,6 +1913,19 @@ type PortForward struct {
 	IPVersion string `json:"ip_version,omitempty"`
 }
 
+// FindingID identifies the rule in findings, keeping ID-less DNAT tuples separate
+// from classic rules on the same socket.
+func (p PortForward) FindingID() string {
+	if p.ID != "" {
+		return p.ID
+	}
+	id := strings.Join([]string{p.Proto, p.DstPort, p.FwdIP, p.FwdPort}, "-")
+	if p.Kind == "dnat" {
+		return "dnat:" + id
+	}
+	return id
+}
+
 // ExposesPort reports whether an enabled port-forwarding rule forwards traffic
 // to the given internal port (supporting single ports and "start-end" ranges).
 func (p PortForward) ExposesPort(port int) bool {

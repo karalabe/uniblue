@@ -771,7 +771,7 @@ func TestOfflineHostCarryForwardStableKeysAndTTL(t *testing.T) {
 					Destination: unifi.PolicyEndpoint{ZoneName: "Internal", AnyTarget: true, AnyPort: true},
 				},
 			},
-			Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true},
+			Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true},
 		}
 	}
 

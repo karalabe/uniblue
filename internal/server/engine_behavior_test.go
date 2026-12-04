@@ -3509,6 +3509,75 @@ func TestWirelessCollectionOutage(t *testing.T) {
 	}
 }
 
+// TestClassicForwardPollLifecycle checks the published coverage and risk baseline across a missed read.
+func TestClassicForwardPollLifecycle(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://127.0.0.1", "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.notifier = nil
+	rule := unifi.PortForward{ID: "rdp", Name: "Remote desktop", Enabled: true, Proto: "tcp", FwdIP: "192.0.2.9", FwdPort: "3389", DstPort: "3389"}
+	var nat []unifi.NATRule
+	poll := func(available bool, rows ...unifi.PortForward) {
+		s := &unifi.Snapshot{PortForwards: rows, NATRules: nat, Visibility: &unifi.SiteVisibility{NATRulesAvailable: true, PortForwardsAvailable: available, GatewayPoliciesAvailable: true},
+			Networks: []unifi.Network{{ID: "lan", Name: "Main", ZoneName: "Internal", Purpose: "corporate", Subnet: "192.0.2.1/24"}},
+			Clients:  []unifi.Client{{MAC: "02:00:00:00:00:09", IP: "192.0.2.9", Name: "Desktop", NetworkName: "Main"}}}
+		if !available {
+			s.Visibility.MissingFeeds = []string{"port-forwards (HTTP 503)"}
+		}
+		e.applySnapshotDelta(t.Context(), s, time.Now())
+	}
+	poll(true, rule)
+	e.recomputeAndPublish(t.Context(), true, nil)
+	const action = "act:wan-pf:rdp"
+	if e.prevRiskState.Actions[action] != "P1" {
+		t.Fatalf("initial forward action priority: %q", e.prevRiskState.Actions[action])
+	}
+	poll(false)
+	if e.Snapshot().View.Visibility.PortForwardsAvailable {
+		t.Error("published classic forward coverage remains available after a missed read")
+	}
+	e.recomputeAndPublish(t.Context(), false, nil)
+	if len(e.prevRiskState.PortForwards) != 1 || len(e.Snapshot().Report.WANSurface) != 1 || e.prevRiskState.Actions[action] != "P1" {
+		t.Errorf("recompute discarded the last known forward or its action: %v, %v", e.prevRiskState.PortForwards, e.prevRiskState.Actions)
+	}
+	poll(true, rule)
+	e.recomputeAndPublish(t.Context(), false, nil)
+	if !e.Snapshot().View.Visibility.PortForwardsAvailable || slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool {
+		return ev.Type == "port_forward_added" || ev.Type == "port_forward_removed" || ev.Type == "finding_new" && strings.Contains(ev.Summary, "UB-UNIFI-PORTFWD")
+	}) {
+		t.Errorf("unchanged forward after recovery: %+v", e.Snapshot().Events)
+	}
+	poll(true)
+	if len(e.prevRiskState.PortForwards) != 0 || e.prevRiskState.Actions[action] != "" || len(e.Snapshot().Report.WANSurface) != 0 || !slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool {
+		return ev.Type == "port_forward_removed"
+	}) {
+		t.Error("authoritative empty table did not remove the forward")
+	}
+
+	// Expose the same service through the independently readable DNAT table
+	const dnat = "act:wan-pf:dnat:rdp"
+	nat = []unifi.NATRule{{Type: "DNAT", WANIngress: new(true), PortForward: rule}}
+	poll(true)
+	seen, peak := e.prevRiskState.ActionLastSeen[dnat], e.prevRiskState.ActionPeakAt[dnat]
+	if e.prevRiskState.Actions[dnat] != "P1" || seen.IsZero() || peak.IsZero() {
+		t.Fatal("missing initial DNAT action", e.prevRiskState.Actions)
+	}
+	poll(false)
+	e.recomputeAndPublish(t.Context(), false, nil)
+	if e.prevRiskState.Actions[dnat] != "P1" || !e.prevRiskState.ActionLastSeen[dnat].Equal(seen) || !e.prevRiskState.ActionPeakAt[dnat].Equal(peak) {
+		t.Error("recompute dropped or refreshed the known DNAT action during a classic outage")
+	}
+	nat = nil
+	poll(false)
+	if e.prevRiskState.Actions[dnat] != "" || len(e.Snapshot().Report.WANSurface) != 0 {
+		t.Error("classic outage masked an authoritative DNAT removal")
+	}
+}
+
 // TestNATPollLifecycle exercises publication and event baselines through an outage,
 // a scope edit and an authoritative empty response.
 func TestNATPollLifecycle(t *testing.T) {

@@ -598,6 +598,40 @@ func TestPrintReportFirmwareCoverage(t *testing.T) {
 	}
 }
 
+// TestWANReportCoverage requires both forwarding tables for an empty inventory claim.
+func TestWANReportCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		visibility *unifi.SiteVisibility
+		complete   bool
+	}{
+		{nil, false}, {&unifi.SiteVisibility{}, false},
+		{&unifi.SiteVisibility{PortForwardsAvailable: true}, false}, {&unifi.SiteVisibility{NATRulesAvailable: true}, false},
+		{&unifi.SiteVisibility{PortForwardsAvailable: true, NATRulesAvailable: true, MissingFeeds: []string{"nat-rules (HTTP 503)"}}, false},
+		{&unifi.SiteVisibility{PortForwardsAvailable: true, NATRulesAvailable: true}, true},
+	} {
+		var inventory bytes.Buffer
+		printInventory(&inventory, &unifi.Snapshot{Visibility: tc.visibility}, nil)
+		if strings.Contains(inventory.String(), "Port Forwards: 0\n") != tc.complete || strings.Contains(inventory.String(), "Port Forwards: incomplete") == tc.complete {
+			t.Errorf("inventory visibility %+v: %s", tc.visibility, inventory.String())
+		}
+		for _, forward := range []bool{false, true} {
+			var report risk.Report
+			if forward {
+				report.WANSurface = []risk.ExposureAssessment{{Forward: unifi.PortForward{Name: "Reviewed rule"}}}
+			}
+			var out bytes.Buffer
+			printReport(&out, &unifi.Snapshot{Visibility: tc.visibility}, report, nil, nil, nil, nil, false)
+			text := out.String()
+			if strings.Contains(text, "WAN Exposure Surface (incomplete)") == tc.complete ||
+				strings.Contains(text, "No active WAN port forwards.") != (tc.complete && !forward) ||
+				strings.Contains(text, "0 enabled forward(s)") != (tc.complete && !forward) ||
+				strings.Contains(text, "Reviewed rule") != forward {
+				t.Errorf("visibility %+v, forward %t:\n%s", tc.visibility, forward, text)
+			}
+		}
+	}
+}
+
 // TestPrintReportCleanProbedExcludesSkippedHostFindings verifies that
 // printReport counts clean probed hosts directly from profiles so a finding on
 // a skipped/excluded host (such as a WAN port forward to an excluded NAS) does
@@ -1616,6 +1650,53 @@ func TestPortsDeviceLockColumn(t *testing.T) {
 	}
 	if !slices.Equal(locks, []string{"UNIFI", "UNIFI!", "unknown", "MAC", "off", "802.1X", "unknown"}) {
 		t.Fatal(out.String())
+	}
+}
+
+// TestWatchClassicForwardOutage retains a classic exposure until a successful read removes it.
+func TestWatchClassicForwardOutage(t *testing.T) {
+	w := &watchSession{cfg: config.Default()}
+	f := unifi.PortForward{ID: "rdp", Name: "Remote desktop", Enabled: true, Proto: "tcp", FwdIP: "192.0.2.9", FwdPort: "3389", DstPort: "3389"}
+	nat := unifi.NATRule{Type: "DNAT", WANIngress: new(true), PortForward: unifi.PortForward{
+		ID: "other", Enabled: true, Proto: "tcp", FwdIP: "192.0.2.10", FwdPort: "5000", DstPort: "5000"}}
+	const classicKey = "UB-UNIFI-PORTFWD|portfwd:rdp|3389"
+	var confirmed time.Time
+	for _, tc := range []struct {
+		step                                  string
+		available, classic, custom            bool
+		wantRows, wantKeys, wantNew, resolved int
+	}{
+		{"initial read", true, true, false, 1, 1, 0, 0},
+		{"outage with new DNAT", false, false, true, 2, 2, 1, 0},
+		{"restart during outage with DNAT removal", false, false, false, 0, 1, 0, 1},
+		{"continued outage", false, false, false, 0, 1, 0, 0},
+		{"same forward recovered", true, true, false, 1, 1, 0, 0},
+		{"confirmed removal", true, false, false, 0, 0, 0, 1},
+		{"outage after removal", false, false, false, 0, 0, 0, 0},
+	} {
+		if tc.step == "restart during outage with DNAT removal" {
+			w = &watchSession{cfg: w.cfg, prevState: w.prevState}
+		}
+		snap := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{PortForwardsAvailable: tc.available, NATRulesAvailable: true}}
+		if tc.classic {
+			snap.PortForwards = []unifi.PortForward{f}
+		}
+		if tc.custom {
+			snap.NATRules = []unifi.NATRule{nat}
+		}
+		w.adoptTelemetry(snap)
+		report := risk.Evaluate(snap, nil, w.cfg.Network)
+		diff := risk.ComputeDiff(w.prevState, snap, report, w.cfg.Network)
+		w.prevState = risk.BuildStateWithPrev(w.prevState, snap, report, w.cfg.Network, nil)
+		if seen := w.prevState.FindingLastSeen[classicKey]; tc.classic {
+			confirmed = seen
+		} else if !tc.available && tc.wantKeys > 0 && (seen.IsZero() || !seen.Equal(confirmed)) {
+			t.Errorf("%s: classic forward last seen %v, want %v", tc.step, seen, confirmed)
+		}
+		if len(report.WANSurface) != tc.wantRows || len(w.prevState.PortForwards) != tc.wantKeys || snap.Visibility.PortForwardsAvailable != tc.available ||
+			len(diff.NewPortForwards) != tc.wantNew || len(diff.ResolvedKeys) != tc.resolved {
+			t.Errorf("%s: %d WAN rows, %d baseline forwards, available %t, new %v, resolved %v", tc.step, len(report.WANSurface), len(w.prevState.PortForwards), snap.Visibility.PortForwardsAvailable, diff.NewPortForwards, diff.ResolvedKeys)
+		}
 	}
 }
 

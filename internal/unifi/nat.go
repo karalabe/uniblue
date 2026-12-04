@@ -339,6 +339,25 @@ func (s *Snapshot) applyNAT(table feed[rawNATRule], groups groupIndex, ids alias
 
 const natPreserveWindow = 15 * time.Minute
 
+// NATInventoryComplete reports whether the current poll establishes the custom NAT rules.
+func (v *SiteVisibility) NATInventoryComplete() bool {
+	return v != nil && v.NATRulesAvailable && !v.missingFeed("nat-rules")
+}
+
+// WANForwardInventoryComplete reports whether the current poll establishes the contents
+// of both forwarding tables. A controller without custom NAT has an empty NAT table.
+func (v *SiteVisibility) WANForwardInventoryComplete() bool {
+	return v.NATInventoryComplete() && v.PortForwardsAvailable
+}
+
+// PreserveUnavailablePortForwards retains the last known classic rules on a failed
+// read without marking the feed available or replacing custom NAT rules.
+func (s *Snapshot) PreserveUnavailablePortForwards(prev *Snapshot) {
+	if prev != nil && s.Visibility != nil && !s.Visibility.PortForwardsAvailable {
+		s.PortForwards = slices.Clone(prev.PortForwards)
+	}
+}
+
 // PreserveUnavailableNAT returns the time of the last clean NAT observation.
 // Known forwards remain actionable throughout an outage, but a cached table
 // can certify the absence of other rules only during the grace window.

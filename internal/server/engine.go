@@ -3639,15 +3639,13 @@ func preserveVPNHealth(prev *unifi.SystemHealth, next *unifi.Snapshot) {
 	next.Health.ActiveVPNUsers = max(next.Health.ActiveVPNUsers, prev.ActiveVPNUsers, len(next.Health.VPNConnections))
 }
 
-// preserveUnavailableTelemetry carries forward last-known settings, WLANs,
-// logs, and profile-governed switch port fields across transient controller
-// telemetry fetch failures so temporary errors do not drop findings or fire
-// false drift / port_config_changed alerts, while keeping direct per-port live
-// changes (Enabled, PortSecurity, non-empty NativeNetworkName) visible.
+// preserveUnavailableTelemetry retains classic port forwards, settings, WLANs, logs
+// and profile-governed switch port fields across outages. Direct port changes stay visible.
 func preserveUnavailableTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 	if prevSnap == nil || nextSnap == nil || nextSnap.Visibility == nil {
 		return
 	}
+	nextSnap.PreserveUnavailablePortForwards(prevSnap)
 	nextSnap.PreserveUnavailableUPnP(prevSnap)
 	nextSnap.PreserveUnavailablePolicySettings(prevSnap, 0)
 	if !nextSnap.Visibility.WLANsAvailable {
@@ -4110,7 +4108,7 @@ func siteVisibilityChanged(prev, next *unifi.SiteVisibility) bool {
 	if next == nil {
 		next = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
 	}
-	return prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
+	return prev.PortForwardsAvailable != next.PortForwardsAvailable || prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
 		prev.PolicyInventoryUnavailable("trafficrules") != next.PolicyInventoryUnavailable("trafficrules") ||
 		prev.PolicyInventoryUnavailable("object-oriented-network-configs") != next.PolicyInventoryUnavailable("object-oriented-network-configs") ||
 		prev.ControllerVersion != next.ControllerVersion || prev.ActiveTrafficRules != next.ActiveTrafficRules || prev.ActiveTrafficAllowRules != next.ActiveTrafficAllowRules ||

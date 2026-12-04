@@ -207,6 +207,10 @@ type State struct {
 
 	// ScoringVersion identifies the scoring rules used to build this baseline.
 	ScoringVersion int `json:"scoring_version,omitempty"`
+	// PendingForwardUpgrade waits for the first complete classic table after a scoring upgrade.
+	PendingForwardUpgrade bool `json:"pending_forward_upgrade,omitempty"`
+	// PendingNATUpgrade waits for the first complete custom NAT table after a scoring upgrade.
+	PendingNATUpgrade bool `json:"pending_nat_upgrade,omitempty"`
 
 	// Actions maps stable action IDs to their retained priority. An empty map records a seeded site.
 	Actions map[string]string `json:"actions"`
@@ -557,7 +561,7 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 			continue
 		}
 
-		fwdProp := "portfwd:" + firstNonEmptyStr(pf.ID, fmt.Sprintf("%s-%s-%s-%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort))
+		fwdProp := "portfwd:" + pf.FindingID()
 		fwdPort := 0
 		if expanded := pf.ExpandFwdPorts(1); len(expanded) > 0 {
 			fwdPort = expanded[0]
@@ -848,6 +852,11 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 	// Carry forward previously known trusted clients so a household phone or
 	// rebooting NAS is never re-alerted as a brand-new trusted device.
 	if prev != nil {
+		if snap != nil && snap.Visibility != nil {
+			v := snap.Visibility
+			st.PendingForwardUpgrade = (prev.NeedsScoringRebaseline() || prev.PendingForwardUpgrade) && !v.PortForwardsAvailable
+			st.PendingNATUpgrade = (prev.NeedsScoringRebaseline() || prev.PendingNATUpgrade) && !v.NATInventoryComplete()
+		}
 		st.RiskOverrideBaselines = maps.Clone(prev.RiskOverrideBaselines)
 		for id, baseline := range st.RiskOverrideBaselines {
 			st.RiskOverrideBaselines[id] = baseline.Clone()
@@ -897,6 +906,9 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 		seen := f.ConfirmedAt
 		if seen.IsZero() && !f.RecheckInconclusive {
 			seen = now // findings derived from this snapshot have no separate check timestamp
+			if prev != nil && classicForwardFeedMissing(snap, k) {
+				seen = observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now)
+			}
 		}
 		if seen.After(st.FindingLastSeen[k]) {
 			st.FindingLastSeen[k] = seen
@@ -911,6 +923,11 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 				continue
 			}
 			if _, migrated := migratedLegacyKeys[k]; migrated {
+				continue
+			}
+			if classicForwardFeedMissing(snap, k) {
+				st.Findings[k] = sev
+				st.FindingLastSeen[k] = observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now)
 				continue
 			}
 			hostLow, lastSeen := report.retainedFinding(prev, k, activeHosts, probedHostKeys, now, false)
@@ -966,6 +983,13 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 		for _, cl := range snap.Clients {
 			if cl.MAC != "" && matchesVLAN(cl, trustedSet) {
 				st.TrustedClients[cl.MAC] = cl.DisplayName()
+			}
+		}
+		if prev != nil && snap.Visibility != nil && !snap.Visibility.PortForwardsAvailable {
+			for key, label := range prev.PortForwards {
+				if !slices.Contains(strings.Split(key, "|"), "kind=dnat") {
+					st.PortForwards[key] = label
+				}
 			}
 		}
 		for _, pf := range snap.AllWANForwards() {
@@ -1099,6 +1123,34 @@ func StateFindingKey(f checks.Finding) string {
 		return fmt.Sprintf("%s|%s|%d", f.CheckID, f.Property, f.Port)
 	}
 	return f.Key()
+}
+
+// forwardFindingTable identifies the forwarding table for a persisted finding key.
+func forwardFindingTable(key string) string {
+	id, ok := strings.CutPrefix(key, "UB-UNIFI-PORTFWD|portfwd:")
+	if !ok {
+		return ""
+	}
+	if strings.HasPrefix(id, "dnat:") {
+		return "dnat"
+	}
+	return "classic"
+}
+
+// classicForwardFeedMissing reports whether a finding's classic forwarding table is unavailable.
+func classicForwardFeedMissing(snap *unifi.Snapshot, key string) bool {
+	return snap != nil && snap.Visibility != nil && !snap.Visibility.PortForwardsAvailable && forwardFindingTable(key) == "classic"
+}
+
+// upgradingForwardFinding recognizes findings whose table still needs a scoring baseline.
+func (s *State) upgradingForwardFinding(key string) bool {
+	switch forwardFindingTable(key) {
+	case "dnat":
+		return s.PendingNATUpgrade
+	case "classic":
+		return s.PendingForwardUpgrade
+	}
+	return false
 }
 
 // isClientScopedFinding reports whether a state finding key belongs to an
@@ -1273,6 +1325,9 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 		}
 		key := StateFindingKey(f)
 		currentKeys[key] = struct{}{}
+		if prev.upgradingForwardFinding(key) {
+			continue
+		}
 		oldSev, existed := prev.Findings[key]
 		if existed {
 			matchedPrevKeys[key] = struct{}{}
@@ -1300,6 +1355,9 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 		if _, migrated := matchedPrevKeys[oldKey]; migrated {
 			continue
 		}
+		if classicForwardFeedMissing(snap, oldKey) || prev.upgradingForwardFinding(oldKey) {
+			continue
+		}
 		if snap != nil {
 			if _, seen := report.retainedFinding(prev, oldKey, activeHosts, probedHostKeys, now, prev.CarriedFindings[oldKey]); !seen.IsZero() {
 				continue
@@ -1319,7 +1377,7 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 	}
 
 	for _, pf := range snap.AllWANForwards() {
-		if !pf.Enabled {
+		if !pf.Enabled || pf.Kind == "dnat" && prev.PendingNATUpgrade || pf.Kind != "dnat" && prev.PendingForwardUpgrade {
 			continue
 		}
 		if _, known := prev.PortForwards[PortForwardKey(pf)]; !known {

@@ -8,7 +8,6 @@ package overrides
 
 import (
 	"cmp"
-	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -75,8 +74,7 @@ func scanTargets(snap *unifi.Snapshot, known map[string]string) targets {
 	}
 	for _, pf := range snap.AllWANForwards() {
 		if pf.Enabled {
-			id := cmp.Or(pf.ID, fmt.Sprintf("%s-%s-%s-%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort))
-			t.forwards[RiskKey(id)] = pf
+			t.forwards[RiskKey(pf.FindingID())] = pf
 			t.names[RiskKey(pf.Name)]++
 		}
 	}

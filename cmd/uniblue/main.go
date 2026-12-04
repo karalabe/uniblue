@@ -853,12 +853,13 @@ func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profi
 	return all, unresolved
 }
 
-// preserveUnavailableWatchTelemetry carries forward last-known SecuritySettings,
-// LAN UPnP settings, WLANs and switch port profiles across controller outages.
+// preserveUnavailableWatchTelemetry carries forward classic port forwards, security
+// settings, LAN UPnP settings, WLANs and switch port profiles across controller outages.
 func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot, interval time.Duration) {
 	if prevSnap == nil || nextSnap == nil || nextSnap.Visibility == nil {
 		return
 	}
+	nextSnap.PreserveUnavailablePortForwards(prevSnap)
 	nextSnap.PreserveUnavailableUPnP(prevSnap)
 	nextSnap.PreserveUnavailablePolicySettings(prevSnap, interval)
 	if !nextSnap.Visibility.WLANsAvailable && len(nextSnap.WLANs) == 0 && len(prevSnap.WLANs) > 0 {
@@ -915,6 +916,7 @@ func cloneWatchTelemetrySnapshot(snap *unifi.Snapshot) *unifi.Snapshot {
 		Networks:          slices.Clone(snap.Networks),
 		SwitchACLs:        slices.Clone(snap.SwitchACLs),
 		SwitchACLCoverage: snap.SwitchACLCoverage,
+		PortForwards:      slices.Clone(snap.PortForwards),
 		NATRules:          slices.Clone(snap.NATRules),
 		Zones:             slices.Clone(snap.Zones),
 		FirewallPolicies:  slices.Clone(snap.FirewallPolicies),
@@ -1819,10 +1821,16 @@ func printReport(w io.Writer, snap *unifi.Snapshot, report risk.Report, blastRep
 	}
 
 	// 2. Classified WAN Surface (separating dangerous forwards from expected P2P/VPN).
-	fmt.Fprintf(w, "\n2. WAN Exposure Surface (%d enabled forward(s)):\n", len(report.WANSurface))
-	if len(report.WANSurface) == 0 {
-		fmt.Fprintln(w, "  No active WAN port forwards.")
+	if snap.Visibility.WANForwardInventoryComplete() {
+		fmt.Fprintf(w, "\n2. WAN Exposure Surface (%d enabled forward(s)):\n", len(report.WANSurface))
+		if len(report.WANSurface) == 0 {
+			fmt.Fprintln(w, "  No active WAN port forwards.")
+		}
 	} else {
+		fmt.Fprintln(w, "\n2. WAN Exposure Surface (incomplete):")
+		fmt.Fprintln(w, "  Some port forwards or custom NAT rules may be missing.")
+	}
+	if len(report.WANSurface) > 0 {
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 		fmt.Fprintln(tw, "  SEVERITY\tCLASS\tRULE\tWAN -> TARGET\tHOST\tASSESSMENT")
 		for _, a := range report.WANSurface {
@@ -1940,8 +1948,12 @@ func countCleanProbedHosts(profiles []probe.HostProfile, findings []checks.Findi
 
 // printInventory renders the UniFi snapshot tables cleanly for `uniblue inventory`.
 func printInventory(w io.Writer, snap *unifi.Snapshot, classes map[string]classify.Result) {
-	fmt.Fprintf(w, "UniFi Site: %s (%s) | Clients: %d | Devices: %d | Networks: %d | Zones: %d | Port Forwards: %d\n\n",
-		snap.Site, snap.ControllerType, len(snap.Clients), len(snap.Devices), len(snap.Networks), len(snap.Zones), len(snap.AllWANForwards()))
+	count := "incomplete"
+	if snap.Visibility.WANForwardInventoryComplete() {
+		count = fmt.Sprint(len(snap.AllWANForwards()))
+	}
+	fmt.Fprintf(w, "UniFi Site: %s (%s) | Clients: %d | Devices: %d | Networks: %d | Zones: %d | Port Forwards: %s\n\n",
+		snap.Site, snap.ControllerType, len(snap.Clients), len(snap.Devices), len(snap.Networks), len(snap.Zones), count)
 
 	if len(snap.Networks) > 0 {
 		clientsPerNet := make(map[string]int, len(snap.Networks))

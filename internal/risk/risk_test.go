@@ -882,6 +882,83 @@ func TestLegacyStateScoringVersionSilentRebaseline(t *testing.T) {
 	}
 }
 
+// TestForwardUpgradeDuringOutage seeds each forward table on its first clean read.
+func TestForwardUpgradeDuringOutage(t *testing.T) {
+	const old = "UB-UNIFI-PORTFWD|portfwd:rdp|0"
+	cfg := config.NetworkConfig{}
+	f := unifi.PortForward{ID: "rdp", Enabled: true, Proto: "tcp", DstPort: "3389", FwdIP: "192.0.2.9"}
+	prev := &State{ScoringVersion: 4, Findings: map[string]checks.Severity{old: checks.SeverityCritical}, PortForwards: map[string]string{"tcp|3389|192.0.2.9|": "rdp"}}
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{NATRulesAvailable: true}}
+	for range 2 {
+		r := Evaluate(s, nil, cfg)
+		if d := ComputeDiff(prev, s, r, cfg); d.HasAlerts(checks.SeverityInfo) || len(d.ResolvedKeys) != 0 {
+			t.Fatalf("upgrade outage: %+v", d)
+		}
+		prev = BuildStateWithPrev(prev, s, r, cfg, nil)
+	}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := SaveState(path, prev); err != nil {
+		t.Fatal(err)
+	}
+	prev, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Visibility.PortForwardsAvailable = true
+	s.PortForwards = []unifi.PortForward{f}
+	s.NATRules = []unifi.NATRule{{Type: "DNAT", ExternalNetwork: true, PortForward: f}}
+	r := Evaluate(s, nil, cfg)
+	d := ComputeDiff(prev, s, r, cfg)
+	if len(d.ResolvedKeys) != 0 || len(d.NewFindings) != 1 || d.NewFindings[0].Property != "portfwd:dnat:rdp" || len(d.NewPortForwards) != 1 || d.NewPortForwards[0].Kind != "dnat" {
+		t.Fatalf("rebaselined classic and new DNAT after upgrade: %+v", d)
+	}
+	prev = BuildStateWithPrev(prev, s, r, cfg, nil)
+	s.PortForwards = nil
+	if d := ComputeDiff(prev, s, Evaluate(s, nil, cfg), cfg); !slices.Equal(d.ResolvedKeys, []string{"UB-UNIFI-PORTFWD|portfwd:rdp|3389"}) {
+		t.Fatalf("classic removal after rebaseline: %+v", d)
+	}
+}
+
+// TestNATUpgradeDuringOutage seeds a corrected inverted-port DNAT on recovery
+// without announcing the existing finding or forward as new.
+func TestNATUpgradeDuringOutage(t *testing.T) {
+	cfg := config.NetworkConfig{}
+	prev := &State{ScoringVersion: 5, Findings: map[string]checks.Severity{"UB-UNIFI-PORTFWD|portfwd:dnat:mail|25": checks.SeverityMedium},
+		PortForwards: map[string]string{"tcp|25|192.0.2.9|25|wan||any|kind=dnat": "mail"}}
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true, NATRulesAvailable: true, MissingFeeds: []string{"nat-rules (HTTP 503)"}}}
+	r := Evaluate(s, nil, cfg)
+	prev = BuildStateWithPrev(prev, s, r, cfg, nil)
+	s.Visibility.MissingFeeds = nil
+	s.NATRules = []unifi.NATRule{{Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{
+		ID: "mail", Enabled: true, Proto: "tcp", Interface: "wan", Src: "any", DstPort: "1-24,26-65535", FwdIP: "192.0.2.9", FwdPort: "1-24,26-65535",
+	}}}
+	r = Evaluate(s, nil, cfg)
+	if d := ComputeDiff(prev, s, r, cfg); len(d.NewFindings)+len(d.NewPortForwards)+len(d.ResolvedKeys) != 0 {
+		t.Fatalf("DNAT recovery: %d new findings, %d new forwards, resolved %v", len(d.NewFindings), len(d.NewPortForwards), d.ResolvedKeys)
+	}
+	prev = BuildStateWithPrev(prev, s, r, cfg, nil)
+	s.NATRules = nil
+	if d := ComputeDiff(prev, s, Evaluate(s, nil, cfg), cfg); !slices.Equal(d.ResolvedKeys, []string{"UB-UNIFI-PORTFWD|portfwd:dnat:mail|0"}) {
+		t.Fatalf("DNAT removal after rebaseline: %+v", d)
+	}
+}
+
+// TestUnnamedDNATRemoval resolves an ID-less NAT finding on a clean NAT poll
+// even if the classic table cannot be read.
+func TestUnnamedDNATRemoval(t *testing.T) {
+	cfg := config.NetworkConfig{}
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true, NATRulesAvailable: true},
+		NATRules: []unifi.NATRule{{Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{
+			Enabled: true, Proto: "tcp", DstPort: "3389", FwdIP: "192.0.2.9", FwdPort: "3389",
+		}}}}
+	prev := BuildState(s, Evaluate(s, nil, cfg), cfg)
+	s.Visibility.PortForwardsAvailable, s.NATRules = false, nil
+	d := ComputeDiff(prev, s, Evaluate(s, nil, cfg), cfg)
+	if !slices.Equal(d.ResolvedKeys, []string{"UB-UNIFI-PORTFWD|portfwd:dnat:tcp-3389-192.0.2.9-3389|3389"}) {
+		t.Fatalf("ID-less DNAT removed while classic table is unavailable: resolved %v", d.ResolvedKeys)
+	}
+}
+
 // actionCycle advances the action and client identity baselines together, as a saved scan does.
 func actionCycle(prev *State, snap *unifi.Snapshot, current []ActionAlert, probed map[string]struct{}, cveMatched bool) (*State, Diff) {
 	next := BuildStateWithPrev(prev, snap, Report{}, config.NetworkConfig{}, probed)

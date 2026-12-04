@@ -743,6 +743,20 @@ func ApplyBlastActionsToDiff(diff *risk.Diff, prev *risk.State, snap *unifi.Snap
 	}
 	alerts := ActionAlertsFromBlast(blastRep.Actions)
 	newActions, escalated, resolved, next, seen, peakAt, carried, assets, owners := risk.ComputeActionDiff(prev, snap, alerts, probedHostKeys, cveMatched)
+	// Unknown classic routes can mask the benefit of closing a known classic or DNAT forward
+	if prev != nil && snap != nil && snap.Visibility != nil && !snap.Visibility.PortForwardsAvailable && len(resolved) > 0 {
+		forward := func(id string) bool { return strings.HasPrefix(id, "act:wan-pf:") }
+		for _, a := range blastRep.Actions {
+			if _, lost := slices.BinarySearch(resolved, a.ID); !lost || a.HighestTierReduced != "" || !(forward(a.ID) || slices.ContainsFunc(a.BundledActions, forward)) {
+				continue
+			}
+			next[a.ID], seen[a.ID], peakAt[a.ID] = prev.Actions[a.ID], prev.ActionLastSeen[a.ID], prev.ActionPeakAt[a.ID]
+			if old := prev.ActionAssets[a.ID]; len(old) > 0 {
+				assets[a.ID] = maps.Clone(old)
+			}
+		}
+		resolved = slices.DeleteFunc(resolved, func(id string) bool { return next[id] != "" })
+	}
 	// Drop new patch actions that duplicate an exact CVE alert at equal or
 	// higher severity in this same diff.
 	if len(newCVEs) > 0 && len(newActions) > 0 {
@@ -872,11 +886,7 @@ func blastCoversForward(snap *unifi.Snapshot, f checks.Finding, has func(string)
 		if !pf.Enabled {
 			continue
 		}
-		key := pf.ID
-		if key == "" {
-			key = fmt.Sprintf("%s-%s-%s-%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort)
-		}
-		if strings.ToLower(key) != id {
+		if strings.ToLower(pf.FindingID()) != id {
 			continue
 		}
 		if pf.ID != "" && has("act:wan-pf:"+pf.ID) {
@@ -2197,7 +2207,7 @@ func BuildPresentationModel(
 		case wanIPv6Public:
 			flow.Label += " (public IPv6 WAN address)"
 		}
-		if f, ok := forwardFindings["portfwd:"+firstStr(pf.ID, fmt.Sprintf("%s-%s-%s-%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort))]; ok {
+		if f, ok := forwardFindings["portfwd:"+pf.FindingID()]; ok {
 			flow.ActionID, flow.findingKey = overrides.FindingActionID(f, snap), risk.StateFindingKey(f)
 		}
 		pm.WANFlows = append(pm.WANFlows, flow)
