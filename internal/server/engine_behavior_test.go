@@ -725,6 +725,50 @@ func TestFirewallBlockPolls(t *testing.T) {
 	}
 }
 
+// TestCoveragePolls publishes changes to feed availability without requiring an inventory edit.
+func TestCoveragePolls(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, tc := range []struct {
+		minute    int
+		gap, ssid string
+		want      bool
+	}{
+		{0, "", "Home", true}, {1, "rogue-aps (unavailable)", "", true},
+		{14, "rogue-aps (HTTP 503)", "", true}, {15, "rogue-aps (HTTP 503)", "", false},
+		{16, "", "Home", true}, {17, "rogue-aps (HTTP 503)", "", true},
+		{20, "", "Home", true}, {21, "", "Cafe", false}, {22, "", "Home", true}, {23, "", "Home", true},
+	} {
+		gap := tc.gap
+		v := &unifi.SiteVisibility{WLANsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true}
+		if gap != "" {
+			v.MissingFeeds = []string{gap}
+		}
+		snap := &unifi.Snapshot{Visibility: v, WLANs: []unifi.WLANConfig{{Name: "Home", Enabled: true, Security: "wpapsk"}}}
+		if tc.ssid != "" {
+			snap.RogueAPs = []unifi.RogueAP{{ESSID: tc.ssid, BSSID: "02:00:00:00:00:03", RSSI: -30 - tc.minute, IsRogue: true}}
+		}
+		before := e.Snapshot().View
+		e.applySnapshotDelta(t.Context(), snap, now.Add(time.Duration(tc.minute)*time.Minute))
+		s := e.Snapshot()
+		if got := slices.ContainsFunc(s.View.Queue, func(i QueueItem) bool { return i.ReasonRef == "UB-UNIFI-WIFI-EVIL-TWIN" }); got != tc.want {
+			t.Errorf("minute %d: queued radio finding = %t, want %t", tc.minute, got, tc.want)
+		}
+		if (tc.minute == 14 || tc.minute == 23) && before != s.View {
+			t.Errorf("minute %d: unchanged coverage and radio identities republished the assessment", tc.minute)
+		}
+		if s.Report.UniFiPosture == nil || s.Report.UniFiPosture.EvilTwinKnown != (gap == "") || s.View.Census.CoverageIncomplete != (gap != "") {
+			t.Fatalf("gap %q: posture %+v, census %+v", gap, s.Report.UniFiPosture, s.View.Census)
+		}
+	}
+}
+
 // TestPartialSystemLogPolls checks the published log window and live alerts across
 // partial polls, expiry during a total outage, and an authoritative empty recovery.
 func TestPartialSystemLogPolls(t *testing.T) {
@@ -863,7 +907,7 @@ func TestScannerIPSPolls(t *testing.T) {
 	}
 	if !slices.Equal(state.ScannerIPs, []string{scanner}) || len(state.Events) == 0 ||
 		state.Events[0].Type != "scanner_ips_blocked" || state.Events[0].Severity != "info" ||
-		!strings.Contains(state.Events[0].Summary, hit.DstIP) {
+		!strings.Contains(state.Events[0].Summary, hit.DstIP) || strings.Contains(state.Events[0].Summary, "blocked") {
 		t.Fatalf("missing scanner notice: %+v", state.Events)
 	}
 	repeat, external := hit, hit
@@ -889,7 +933,7 @@ func TestScannerIPSPolls(t *testing.T) {
 		}
 	}
 	if notices != 1 || threats != 1 || !slices.ContainsFunc(state.Report.PostureNotes, func(n risk.PostureNote) bool {
-		return n.Title == "Gateway IDS/IPS blocked 1 intrusion attempt(s) in the last 24h"
+		return n.Title == "Gateway IDS/IPS detected 1 intrusion attempt(s) in the last 24h"
 	}) {
 		t.Fatalf("notices=%d threats=%d posture=%+v", notices, threats, state.Report.PostureNotes)
 	}
@@ -3714,6 +3758,107 @@ func TestDeviceLockPolls(t *testing.T) {
 	poll(true, "")
 	p.TrustedPortMAC, p.TrustedPortStatus = "", ""
 	poll(true, "unifi("+second+", untrusted)->off")
+}
+
+// TestSwitchPortPosturePolls checks the published peer verdict and physical port
+// findings when only one port changes between polls, before a full reconciliation.
+func TestSwitchPortPosturePolls(t *testing.T) {
+	const sw, camera = "00:00:5e:00:53:01", "00:00:5e:00:53:02"
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cfg.Network.IsolatedVLANs = []string{"IoT"}
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := unifi.SwitchPort{PortIdx: 1, Name: "Outdoor Camera", Up: true, Enabled: true, Isolation: true, MACTableCount: 1,
+		NativeNetworkName: "IoT", Forward: "native", STPPortMode: new(true), TrustedPortMAC: camera}
+	snapshot := func() *unifi.Snapshot {
+		return &unifi.Snapshot{
+			Networks: []unifi.Network{{ID: "main", Name: "Default", Purpose: "corporate", ZoneName: "Internal"},
+				{ID: "iot", Name: "IoT", Purpose: "corporate", ZoneName: "IoT", IsolationEnabled: true}},
+			Devices: []unifi.Device{{MAC: sw, Type: "usw", Name: "Switch", Ports: []unifi.SwitchPort{p, {PortIdx: 2, Up: true, Enabled: true, Isolation: true}}}},
+			Clients: []unifi.Client{{MAC: camera, IP: "192.0.2.2", NetworkName: "IoT", IsWired: true, SwitchMAC: sw, SwitchPort: 1},
+				{MAC: "00:00:5e:00:53:03", IP: "192.0.2.3", NetworkName: "IoT", IsWired: true, SwitchMAC: sw, SwitchPort: 2}},
+			SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
+		}
+	}
+	poll := func() { e.applySnapshotDelta(t.Context(), snapshot(), time.Now()) }
+	poll()
+	checkPeer := func(want risk.IsolationVerdict) {
+		t.Helper()
+		for _, cell := range e.Snapshot().Report.Isolation.Cells {
+			if cell.SourceNetwork == "IoT" && cell.PathKind == "wired-same-vlan" {
+				if cell.Verdict != want {
+					t.Errorf("published wired peer verdict = %s, want %s", cell.Verdict, want)
+				}
+				return
+			}
+		}
+		t.Fatal("missing IoT wired peer verdict")
+	}
+	checkPeer(risk.IsolationBlockedOK)
+	p.Isolation = false
+	poll()
+	checkPeer(risk.IsolationViolation)
+	open := e.Snapshot().View
+	poll()
+	checkPeer(risk.IsolationViolation)
+	if e.Snapshot().View != open {
+		t.Error("identical open poll republished posture")
+	}
+	p.Isolation = true
+	poll()
+	checkPeer(risk.IsolationBlockedOK)
+	e.recomputeAndPublish(t.Context(), true, nil)
+	var edits []string
+	for _, ev := range e.Snapshot().Events {
+		if ev.Type == "port_config_changed" && ev.SubjectID == portEntityID(sw, 1) {
+			edits = append(edits, ev.Summary)
+		}
+	}
+	if len(edits) != 2 || !strings.Contains(edits[1], "isolation=true->false") || !strings.Contains(edits[0], "isolation=false->true") {
+		t.Errorf("expected the exposure and restoration in activity, got %v", edits)
+	}
+	p.IsolationUnknown = true
+	poll()
+	checkPeer(risk.IsolationUnknown)
+	p.IsolationUnknown = false
+	poll()
+	checkPeer(risk.IsolationBlockedOK)
+
+	base := p
+	for _, tc := range []struct {
+		id   string
+		edit func()
+	}{
+		{"UB-UNIFI-PORT-STP-DISABLED", func() { p.STPPortMode = new(false) }},
+		{"UB-UNIFI-PORT-VOICE-VLAN", func() { p.VoiceNetworkID = "main" }},
+		{"UB-UNIFI-PORT-MIRROR", func() { p.OpMode, p.MirrorPortIdx = "mirror", 2 }},
+		{"UB-UNIFI-PORT-MAC-MISMATCH", func() { p.PortSecurityEnabled, p.PortSecurityMACs = true, []string{"00:00:5e:00:53:ff"} }},
+		{"UB-UNIFI-PORT-STP-BLOCKED", func() { p.STPState = "blocking" }},
+		{"UB-UNIFI-PORT-EXT-MULTI-MAC", func() { p.MACTableCount++ }},
+	} {
+		for _, active := range []bool{true, false} {
+			p = base
+			if active {
+				tc.edit()
+			}
+			poll()
+			if found := slices.ContainsFunc(e.Snapshot().Report.Findings, func(f checks.Finding) bool {
+				return f.CheckID == tc.id && f.Port == p.PortIdx
+			}); found != active {
+				t.Errorf("published %s = %t, want %t", tc.id, found, active)
+			}
+		}
+	}
+	before := e.Snapshot().View
+	p.RXErrors, p.TXDropped, p.STPStateChanges, p.PoEPowerWatts = 3, 9, 7, 4.2
+	poll()
+	if e.Snapshot().View != before {
+		t.Error("routine port counters republished posture")
+	}
 }
 
 // TestAggregateLinkEvents keeps member transitions informational on outdoor

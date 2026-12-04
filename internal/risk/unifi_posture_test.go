@@ -165,7 +165,7 @@ func TestAnalyzeUniFiPostureAndPhysicalTamper(t *testing.T) {
 
 	_, portFindings, _ := AnalyzeSwitchPorts(snap, config.NetworkConfig{}, trusted, isolated)
 	summary, postureFindings, notes := AnalyzeUniFiPosture(snap, trusted, isolated)
-	for _, title := range []string{"Teleport VPN", "IDS/IPS blocked", "admin console access"} {
+	for _, title := range []string{"Teleport VPN", "IDS/IPS", "admin console access"} {
 		if !slices.ContainsFunc(notes, func(n PostureNote) bool {
 			return strings.Contains(n.Title, title) && strings.Contains(n.Detail, "Activity feed") && !strings.Contains(n.Detail, "`")
 		}) {
@@ -173,7 +173,7 @@ func TestAnalyzeUniFiPostureAndPhysicalTamper(t *testing.T) {
 		}
 	}
 	if !slices.ContainsFunc(notes, func(n PostureNote) bool {
-		return n.Title == "Gateway IDS/IPS blocked 1 intrusion attempt(s) in the last 24h"
+		return n.Title == "Gateway IDS/IPS detected 1 intrusion attempt(s) in the last 24h"
 	}) {
 		t.Errorf("expected exactly one intrusion in posture notes: %v", notes)
 	}
@@ -760,7 +760,7 @@ func TestScannerAllowlistPosture(t *testing.T) {
 		mode, title, outsideTitle, detection string
 	}{
 		{"ids", idsTitle, "UniFi IDS flagged recent UniBlue scanner probes", "IDS flagged scanner probes in 2 of the recent log entries (alert-only mode does not drop traffic)."},
-		{"ips", ipsTitle, "UniFi IPS blocked recent UniBlue scanner probes", "IPS blocked scanner probes in 2 of the recent log entries."},
+		{"ips", ipsTitle, "UniFi IPS detected recent UniBlue scanner probes", "IPS detected scanner probes in 2 of the recent log entries."},
 	} {
 		t.Run(tc.mode+" detections", func(t *testing.T) {
 			s := base()

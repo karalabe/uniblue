@@ -363,6 +363,8 @@ type hostScanTask struct {
 // portLiveState captures the previous link and security configuration of a
 // single physical switch port so pollDelta can emit real-time link/config events.
 type portLiveState struct {
+	// port retains the resolved controller settings, including VLAN membership and MAC lists.
+	port         *unifi.SwitchPort
 	DeviceMAC    string
 	DeviceName   string
 	DeviceIP     string
@@ -501,6 +503,7 @@ type Engine struct {
 	lastNATOK          time.Time
 	lastPolicyOK       time.Time
 	lastACLOK          time.Time
+	lastRogueAPsOK     time.Time
 	lastNetworkOK      time.Time
 	lastSwitchPortsOK  time.Time
 	lastClientEnrichOK time.Time
@@ -1403,11 +1406,15 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		pendingEvents = append(pendingEvents, *event)
 	}
 
-	// Detect live physical switch port link & security configuration changes.
+	// An added or removed socket changes the report but is not a configuration edit
+	if prevSnap != nil && len(e.lastPorts) != len(currPorts) {
+		changed = true
+	}
 	if len(e.lastPorts) > 0 {
 		for pk, curr := range currPorts {
 			prev, existed := e.lastPorts[pk]
 			if !existed {
+				changed = true
 				continue
 			}
 			outdoor := curr.Zone == "external_uplink" || (curr.Zone == "external" && !curr.IsLAGMember)
@@ -1474,7 +1481,8 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 			// generate alerts. A reported mismatch or recovery on a live link should.
 			portProfilesOK := snap.Visibility == nil || snap.Visibility.PortProfilesAvailable
 			statusChanged := prev.TrustedPortStatus != curr.TrustedPortStatus
-			if statusChanged {
+			edits := prev.policyEdits(curr)
+			if len(edits) > 0 || statusChanged || prev.observationsChanged(curr) {
 				changed = true
 			}
 			activeLock := curr.Enabled && curr.Up && curr.TrustedPortMAC != ""
@@ -1485,7 +1493,15 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 				(!prev.PortSecurityUnknown && !curr.PortSecurityUnknown && prev.PortSecurity != curr.PortSecurity) ||
 				(curr.NativeVLAN != "" && prev.NativeVLAN != curr.NativeVLAN)
 			profileChanged := portProfilesOK && ((prev.TaggedPolicy != "unknown" && curr.TaggedPolicy != "unknown" && prev.TaggedPolicy != curr.TaggedPolicy) || (curr.NativeVLAN == "" && prev.NativeVLAN != curr.NativeVLAN))
-			if directChanged || profileChanged {
+			// A missing profile can change the verdict without confirming a configuration edit
+			prevProfilesOK := prevSnap == nil || prevSnap.Visibility == nil || prevSnap.Visibility.PortProfilesAvailable
+			if (!portProfilesOK && curr.port.ProfileManaged) || (!prevProfilesOK && prev.port.ProfileManaged) {
+				edits = nil
+			}
+			if a, b := prev.port, curr.port; !a.IsolationUnknown && !b.IsolationUnknown && a.Isolation != b.Isolation {
+				edits = append(edits, fmt.Sprintf("isolation=%t->%t", a.Isolation, b.Isolation))
+			}
+			if directChanged || profileChanged || len(edits) > 0 {
 				changed = true
 				sev := "medium"
 				if untrusted {
@@ -1493,19 +1509,20 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 				} else if isSensitive {
 					sev = "high"
 				}
+				if directChanged || profileChanged {
+					edits = append(edits, fmt.Sprintf("enabled=%v->%v, VLAN=%s->%s, tagged=%s->%s, lock=%s->%s",
+						prev.Enabled, curr.Enabled, fallbackVLAN(prev.NativeVLAN), fallbackVLAN(curr.NativeVLAN),
+						prev.TaggedPolicy, curr.TaggedPolicy,
+						deviceLockLabel(prev.TrustedPortMAC, prev.TrustedPortStatus, prev.PortSecurity, prev.PortSecurityUnknown),
+						deviceLockLabel(curr.TrustedPortMAC, curr.TrustedPortStatus, curr.PortSecurity, curr.PortSecurityUnknown)))
+				}
 				pendingEvents = append(pendingEvents, LiveEvent{
 					Type:      "port_config_changed",
 					Severity:  sev,
 					Host:      fmt.Sprintf("%s Port %d", curr.DeviceName, curr.PortIdx),
 					IP:        curr.DeviceIP,
 					SubjectID: pid,
-					Summary: fmt.Sprintf("Port config changed on %s Port %d (zone=%s): enabled=%v->%v, VLAN=%s->%s, tagged=%s->%s, lock=%s->%s",
-						curr.DeviceName, curr.PortIdx, curr.Zone,
-						prev.Enabled, curr.Enabled,
-						fallbackVLAN(prev.NativeVLAN), fallbackVLAN(curr.NativeVLAN),
-						prev.TaggedPolicy, curr.TaggedPolicy,
-						deviceLockLabel(prev.TrustedPortMAC, prev.TrustedPortStatus, prev.PortSecurity, prev.PortSecurityUnknown),
-						deviceLockLabel(curr.TrustedPortMAC, curr.TrustedPortStatus, curr.PortSecurity, curr.PortSecurityUnknown)),
+					Summary:   fmt.Sprintf("Port config changed on %s Port %d (zone=%s): %s", curr.DeviceName, curr.PortIdx, curr.Zone, strings.Join(edits, ", ")),
 				})
 			}
 		}
@@ -3672,14 +3689,27 @@ func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) bool {
 	e.lastNATOK = next.PreserveUnavailableNAT(e.snap, e.lastNATOK, now)
 	e.lastPolicyOK = next.PreserveUnavailableGatewayPolicies(e.snap, e.lastPolicyOK, now)
 	e.lastACLOK = next.PreserveUnavailableSwitchACLs(e.snap, e.lastACLOK, now, 0)
+	if !next.Visibility.MissingFeed("rogue-aps") {
+		e.lastRogueAPsOK = cmp.Or(next.CollectedAt, now)
+	} else if e.snap != nil && now.Before(e.lastRogueAPsOK.Add(15*time.Minute)) {
+		next.RogueAPs = e.snap.RogueAPs
+	}
 	preserveUnavailableTelemetry(e.snap, next)
 	hadNetworks := e.snap != nil && (e.snap.NetworkConfigAvailable() || !e.lastNetworkOK.IsZero())
 	e.lastNetworkOK = next.PreserveUnavailableNetworks(e.snap, e.lastNetworkOK, now, 0)
 	hasNetworks := !e.lastNetworkOK.IsZero()
+	radioIDs := func(radios []unifi.RogueAP) map[[2]string]int {
+		ids := make(map[[2]string]int, len(radios))
+		for _, radio := range radios {
+			ids[[2]string{radio.BSSID, radio.ESSID}]++
+		}
+		return ids
+	}
 	// Expiry or first recovery can change port and peer findings even if every
 	// Integration inventory row still has the same identity and device state.
 	changed := e.snap != nil && (switchPortsOK.IsZero() != e.lastSwitchPortsOK.IsZero() || clientEnrichOK.IsZero() != e.lastClientEnrichOK.IsZero() ||
 		next.SwitchACLTableAvailable() != e.snap.SwitchACLTableAvailable() || hadNetworks != hasNetworks ||
+		!maps.Equal(radioIDs(next.RogueAPs), radioIDs(e.snap.RogueAPs)) ||
 		next.PolicySelectorsAvailable() != e.snap.PolicySelectorsAvailable() ||
 		next.SecuritySettings.ReportsUPnP() != e.snap.SecuritySettings.ReportsUPnP() ||
 		next.SecuritySettings.GuestAccessExpired() != e.snap.SecuritySettings.GuestAccessExpired() ||
@@ -4182,7 +4212,7 @@ func siteVisibilityChanged(prev, next *unifi.SiteVisibility) bool {
 	if next == nil {
 		next = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
 	}
-	return prev.MissingFeed("system-logs") != next.MissingFeed("system-logs") || prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
+	return prev.MissingFeed("system-logs") != next.MissingFeed("system-logs") || prev.EvilTwinCoverageAvailable() != next.EvilTwinCoverageAvailable() || prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
 		prev.PortForwardsAvailable != next.PortForwardsAvailable ||
 		prev.PolicyInventoryUnavailable("trafficrules") != next.PolicyInventoryUnavailable("trafficrules") ||
 		prev.PolicyInventoryUnavailable("object-oriented-network-configs") != next.PolicyInventoryUnavailable("object-oriented-network-configs") ||
@@ -4229,6 +4259,15 @@ func filterOfflineWiredClients(clients []unifi.Client, ports map[string]portLive
 func snapshotPortStates(snap *unifi.Snapshot, netCfg config.NetworkConfig) map[string]portLiveState {
 	views, _, _ := risk.AnalyzeSwitchPorts(snap, netCfg, nil, nil)
 	out := make(map[string]portLiveState)
+	if len(views) == 0 {
+		return out
+	}
+	for _, d := range snap.Devices {
+		for i := range d.Ports {
+			p := &d.Ports[i]
+			out[portKey(d.MAC, p.PortIdx)] = portLiveState{port: p}
+		}
+	}
 	for _, sw := range views {
 		swMAC := strings.ToLower(strings.TrimSpace(sw.MAC))
 		for _, p := range sw.Ports {
@@ -4241,6 +4280,7 @@ func snapshotPortStates(snap *unifi.Snapshot, netCfg config.NetworkConfig) map[s
 				}
 			}
 			out[key] = portLiveState{
+				port:                out[key].port,
 				DeviceMAC:           swMAC,
 				DeviceName:          sw.Name,
 				DeviceIP:            sw.IP,
@@ -4264,4 +4304,55 @@ func snapshotPortStates(snap *unifi.Snapshot, netCfg config.NetworkConfig) map[s
 		}
 	}
 	return out
+}
+
+// observationsChanged detects changes to port roles, coverage and operational risk
+// that require a fresh report but do not by themselves confirm a configuration edit.
+func (prev portLiveState) observationsChanged(curr portLiveState) bool {
+	a, b := prev.port, curr.port
+	highErrors := func(p *unifi.SwitchPort) bool { return p.Enabled && p.Up && p.RXErrors+p.TXErrors >= 1000 }
+	multipleMACs := func(p portLiveState) bool {
+		return p.MACTableCount > 1 && (p.Zone == "external" || p.port.Isolation && !p.port.IsolationUnknown)
+	}
+	return prev.Zone != curr.Zone || prev.HasUniFiPeer != curr.HasUniFiPeer || prev.STPState != curr.STPState ||
+		prev.NativeVLAN != curr.NativeVLAN || prev.TaggedPolicy != curr.TaggedPolicy ||
+		prev.PortSecurityUnknown != curr.PortSecurityUnknown || a.PortSecurityUnknown != b.PortSecurityUnknown ||
+		a.Isolation != b.Isolation || a.IsolationUnknown != b.IsolationUnknown ||
+		highErrors(a) != highErrors(b) || multipleMACs(prev) != multipleMACs(curr)
+}
+
+// policyEdits describes edits to profile settings that the link state, effective
+// lock and tagged policy do not distinguish.
+func (prev portLiveState) policyEdits(curr portLiveState) []string {
+	a, b := prev.port, curr.port
+	var edits []string
+	if (a.STPPortMode != nil && !*a.STPPortMode) != (b.STPPortMode != nil && !*b.STPPortMode) {
+		edits = append(edits, "STP setting changed")
+	}
+	if a.VoiceNetworkID != b.VoiceNetworkID || a.VoiceNetworkName != b.VoiceNetworkName {
+		edits = append(edits, "voice VLAN changed")
+	}
+	if a.IsMirror() != b.IsMirror() || a.MirrorPortIdx != b.MirrorPortIdx {
+		edits = append(edits, "port mirroring changed")
+	} else if !strings.EqualFold(a.OpMode, b.OpMode) || a.IsAggregated() != b.IsAggregated() ||
+		a.AggregatedBy != b.AggregatedBy || a.IsLAGMember != b.IsLAGMember || a.IsUplink != b.IsUplink || a.IsWAN != b.IsWAN {
+		edits = append(edits, "port role changed")
+	}
+	if !strings.EqualFold(a.Dot1XCtrl, b.Dot1XCtrl) {
+		edits = append(edits, "802.1X mode changed")
+	}
+	if !a.PortSecurityUnknown && !b.PortSecurityUnknown && (a.PortSecurityEnabled != b.PortSecurityEnabled || !equalPortMembers(a.PortSecurityMACs, b.PortSecurityMACs)) {
+		edits = append(edits, "MAC restriction changed")
+	}
+	if a.NativeNetworkID != b.NativeNetworkID || (a.TaggedNetworkIDs == nil) != (b.TaggedNetworkIDs == nil) ||
+		!equalPortMembers(a.TaggedNetworkIDs, b.TaggedNetworkIDs) || !equalPortMembers(a.ExcludedNetworkIDs, b.ExcludedNetworkIDs) {
+		edits = append(edits, "VLAN membership changed")
+	}
+	return edits
+}
+
+// equalPortMembers compares normalized membership lists without treating controller
+// row order as a change to the effective MAC or VLAN policy.
+func equalPortMembers(a, b []string) bool {
+	return slices.Equal(a, b) || len(a) == len(b) && slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }

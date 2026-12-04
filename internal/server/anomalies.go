@@ -393,7 +393,7 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 			live.Severity = firstStr(ev.Severity, "high")
 		case "scanner_ips_blocked":
 			live.Host = firstStr(ev.SrcHost, ev.SrcIP)
-			live.Summary = fmt.Sprintf("Router IPS blocked a UniBlue scan probe from %s to %s: %s",
+			live.Summary = fmt.Sprintf("Gateway IDS/IPS detected a UniBlue scan probe from %s to %s: %s",
 				ev.SrcIP, firstStr(ev.DstIP, "an unreported destination"), live.Summary)
 		case "firewall_block":
 			live.Severity = "info"

@@ -668,7 +668,7 @@ func AnalyzeUniFiPosture(
 	if counts.Threats > 0 {
 		notes = append(notes, PostureNote{
 			Severity: checks.SeverityInfo,
-			Title:    fmt.Sprintf("Gateway IDS/IPS blocked %d intrusion attempt(s) in the last 24h", counts.Threats),
+			Title:    fmt.Sprintf("Gateway IDS/IPS detected %d intrusion attempt(s) in the last 24h", counts.Threats),
 			Detail:   "Inspect individual source/destination IPs in the Activity feed or UniFi Security Detections.",
 		})
 	}
@@ -749,7 +749,7 @@ func scannerAllowlistPostureNote(snap *unifi.Snapshot, counts PostureLogCounts) 
 		if mode == "ids" {
 			note.Title = "UniFi IDS flagged recent UniBlue scanner probes"
 		} else {
-			note.Title = "UniFi IPS blocked recent UniBlue scanner probes"
+			note.Title = "UniFi IPS detected recent UniBlue scanner probes"
 		}
 		sources := counts.ScannerSources
 		if sources == "" {
@@ -784,7 +784,7 @@ func scannerAllowlistPostureNote(snap *unifi.Snapshot, counts PostureLogCounts) 
 	} else {
 		note.Detail += " Cross-VLAN probes can trigger router threat logs. In IPS blocking mode the gateway can drop those probes, leaving scan blind spots on other VLANs."
 		if counts.ScannerBlockedHits > 0 {
-			note.Detail += fmt.Sprintf(" IPS blocked scanner probes in %d of the recent log entries.", counts.ScannerBlockedHits)
+			note.Detail += fmt.Sprintf(" IPS detected scanner probes in %d of the recent log entries.", counts.ScannerBlockedHits)
 		}
 	}
 	note.Detail += " Add the scanner IP as a source allowlist entry only if UniBlue has its own dedicated IP on a VM, LXC, appliance, or Docker macvlan. Do not allowlist a shared workstation or multi-container Docker host."
