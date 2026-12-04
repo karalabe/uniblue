@@ -680,7 +680,9 @@ assert.doesNotMatch(page(), /Cables Going Outside Your House/);`)
 	merged := overrides.Merged{Risks: []overrides.RiskOverride{{
 		ID: overrides.FindingActionID(report.Findings[0], snap), Disposition: overrides.DispositionAccept, Source: overrides.SourceUI,
 	}}}
-	eval := overrides.EvaluateRisks(overrides.EvaluateInput{Snapshot: snap, Report: report, Merged: merged})
+	in := overrides.EvaluateInput{Snapshot: snap, Report: report, Merged: merged}
+	merged.Risks[0].Baseline = overrides.CaptureBaseline(merged.Risks[0].ID, in)
+	eval := overrides.EvaluateRisks(in)
 	AttachOverrides(pm, snap, config.NetworkConfig{}, nil, merged, eval, true)
 	if pm.Entities[portEntityID(snap.Devices[0].MAC, 5)].State != VerdictOK ||
 		pm.Entities[portEntityID(snap.Devices[0].MAC, 6)].State != VerdictExposed ||
@@ -1766,7 +1768,7 @@ func TestPostOverridePosture(t *testing.T) {
 	match.Product.HostIP = cl.IPv6[0]
 	input := overrides.EvaluateInput{Snapshot: snap, Report: report, CVEMatches: []cve.Match{match}}
 	for _, id := range []string{overrides.FindingActionID(check, snap), overrides.FindingActionID(jack, snap), "act:wan-pf:files", "act:patch:" + match.Record.ID + ":" + cl.IPv6[0]} {
-		input.Merged.Risks = append(input.Merged.Risks, overrides.RiskOverride{ID: id, Disposition: overrides.DispositionAccept, Source: overrides.SourceUI})
+		input.Merged.Risks = append(input.Merged.Risks, overrides.RiskOverride{ID: id, Disposition: overrides.DispositionAccept, Source: overrides.SourceUI, Baseline: overrides.CaptureBaseline(id, input)})
 	}
 	input.Merged.Risks[0].Disposition = overrides.DispositionFalsePositive
 	apply := func() {
@@ -1822,9 +1824,11 @@ func TestIndividualPatchRollup(t *testing.T) {
 	}
 	apply(2, VerdictExposed)
 	rule := overrides.RiskOverride{ID: "act:patch:" + first.Record.ID + ":" + cl.IPv6[0], Source: overrides.SourceUI, Disposition: overrides.DispositionAccept}
+	rule.Baseline = overrides.CaptureBaseline(rule.ID, input)
 	input.Merged.Risks = append(input.Merged.Risks, rule)
 	apply(1, VerdictExposed)
 	rule.ID = "act:patch:" + second.Record.ID + ":" + cl.MAC
+	rule.Baseline = overrides.CaptureBaseline(rule.ID, input)
 	input.Merged.Risks = append(input.Merged.Risks, rule)
 	apply(0, VerdictOK)
 	ref := host.CVEOverrides[product.Label]

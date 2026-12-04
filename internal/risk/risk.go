@@ -100,12 +100,25 @@ type Report struct {
 
 // OverrideBaseline preserves the evidence used to detect drift across scans and restarts.
 type OverrideBaseline struct {
+	// EvidenceVersion marks evidence that records owners, linked jacks, and gateway publications.
+	// Zero marks a legacy baseline whose empty fields were never measured.
+	EvidenceVersion int `json:"evidence_version,omitempty"`
 	// Priority is the action priority at the time of assessment.
 	Priority string `json:"priority,omitempty"`
 	// Severity is the severity of the underlying finding.
 	Severity string `json:"severity,omitempty"`
 	// ExposureScope identifies who could reach the affected service.
 	ExposureScope string `json:"exposure_scope,omitempty"`
+	// AddressOwner identifies the host that claimed the decision's literal IP address.
+	AddressOwner string `json:"address_owner,omitempty"`
+	// AddressConflict reports that several hosts claimed the decision's address
+	// or a backend address.
+	AddressConflict bool `json:"address_conflict,omitempty"`
+	// BackendOwners maps each published backend IP to the host that claimed it, or to an empty
+	// string when no single host did.
+	BackendOwners map[string]string `json:"backend_owners,omitempty"`
+	// LinkedUnusedPorts lists covered jacks marked unused that have an active link.
+	LinkedUnusedPorts []string `json:"linked_unused_ports,omitempty"`
 	// CVEIDs lists vulnerabilities covered by the decision.
 	CVEIDs []string `json:"cve_ids,omitempty"`
 	// MTLSEnforced records whether client certificates were required, when known.
@@ -117,13 +130,57 @@ type OverrideBaseline struct {
 	// Targets lists the canonical backend endpoints or firewall destinations
 	// published by a WAN rule so retargeting or adding ports triggers drift.
 	Targets []string `json:"targets,omitempty"`
+	// GatewayPublications binds each destination to the rule, family and sources that allow it.
+	GatewayPublications []GatewayPublication `json:"gateway_publications,omitempty"`
+}
+
+// GatewayPublication records the traffic allowed by one WAN firewall rule in one IP family.
+type GatewayPublication struct {
+	// RuleID identifies the gateway-local or gateway-routed action.
+	RuleID string `json:"rule_id"`
+	// Family is the address family, ipv4 or ipv6, of a resolved publication.
+	Family string `json:"family"`
+	// SourceIPs lists the allowed source addresses as sorted disjoint inclusive ranges.
+	SourceIPs [][2]netip.Addr `json:"source_ips,omitempty"`
+	// SourceMACs selects source devices, or excludes them when ExcludeIdentities is set.
+	SourceMACs []string `json:"source_macs,omitempty"`
+	// SourceNetworks selects source networks, or excludes them when ExcludeIdentities is set.
+	SourceNetworks []string `json:"source_networks,omitempty"`
+	// ExcludeIdentities reports that SourceMACs and SourceNetworks list exclusions.
+	ExcludeIdentities bool `json:"exclude_identities,omitempty"`
+	// SourcePorts lists the allowed source port ranges, sorted and disjoint.
+	SourcePorts []unifi.PortRange `json:"source_ports,omitempty"`
+	// DestinationZone identifies the destination zone. It is empty when a selector cannot be
+	// resolved, so the publication cannot establish coverage.
+	DestinationZone string `json:"destination_zone,omitempty"`
+	// DestinationNegated reports that the destination selectors list exclusions from the zone.
+	DestinationNegated bool `json:"destination_negated,omitempty"`
+	// DestinationMACs selects destination devices in the zone, or excludes them when negated.
+	DestinationMACs []string `json:"destination_macs,omitempty"`
+	// DestinationNetworks selects destination networks in the zone, or excludes them when negated.
+	DestinationNetworks []string `json:"destination_networks,omitempty"`
+	// Targets lists each destination host with every allowed transport and port range.
+	Targets []string `json:"targets,omitempty"`
 }
 
 // Clone returns an independent copy of the captured evidence.
 func (b OverrideBaseline) Clone() OverrideBaseline {
+	b.BackendOwners = maps.Clone(b.BackendOwners)
+	b.LinkedUnusedPorts = slices.Clone(b.LinkedUnusedPorts)
 	b.CVEIDs = slices.Clone(b.CVEIDs)
 	b.MemberIDs = slices.Clone(b.MemberIDs)
 	b.Targets = slices.Clone(b.Targets)
+	b.GatewayPublications = slices.Clone(b.GatewayPublications)
+	for i := range b.GatewayPublications {
+		p := &b.GatewayPublications[i]
+		p.SourceIPs = slices.Clone(p.SourceIPs)
+		p.SourceMACs = slices.Clone(p.SourceMACs)
+		p.SourceNetworks = slices.Clone(p.SourceNetworks)
+		p.SourcePorts = slices.Clone(p.SourcePorts)
+		p.DestinationMACs = slices.Clone(p.DestinationMACs)
+		p.DestinationNetworks = slices.Clone(p.DestinationNetworks)
+		p.Targets = slices.Clone(p.Targets)
+	}
 	if b.MTLSEnforced != nil {
 		required := *b.MTLSEnforced
 		b.MTLSEnforced = &required
@@ -134,7 +191,8 @@ func (b OverrideBaseline) Clone() OverrideBaseline {
 // State captures the minimal baseline persisted to disk between consecutive
 // scans so `uniblue watch` only alerts on new issues or posture regressions.
 type State struct {
-	// RiskOverrideBaselines holds first-seen evidence for rules without a sidecar baseline.
+	// RiskOverrideBaselines holds first-seen evidence for declarations and migrated evidence for
+	// legacy dashboard baselines.
 	RiskOverrideBaselines map[string]OverrideBaseline `json:"risk_override_baselines,omitempty"`
 
 	// ScoringVersion identifies the scoring rules used to build this baseline.
@@ -160,9 +218,8 @@ type State struct {
 	// UpgradeCarriedHosts records clients awaiting their first probe after a scoring upgrade.
 	UpgradeCarriedHosts map[string]time.Time `json:"upgrade_carried_hosts,omitempty"`
 
-	// KnownClientIPs maps canonical WAN backend IP addresses to the last
-	// unambiguously observed client MAC so offline WAN backends retain stable
-	// MAC-anchored action IDs across disconnects.
+	// KnownClientIPs maps published proxy and backend addresses to their last unambiguous
+	// client MAC so actions and decisions retain their host identity across disconnects.
 	KnownClientIPs map[string]string `json:"known_client_ips,omitempty"`
 
 	// SSHHostKeys holds the last observed public host-key fingerprint for each device and port.
@@ -794,9 +851,8 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 		}
 	}
 
-	// Retain IP-to-MAC mappings only for configured WAN backends and addresses
-	// backing active or carried WAN service actions so stale DHCP leases do not
-	// accumulate in state.
+	// Keep owners only for published proxy and backend addresses and active or carried WAN
+	// service targets so stale DHCP leases do not accumulate in state
 	onlineOwners := onlineIPOwners(snap)
 	st.KnownClientIPs = wanBackendOwners(snap, knownClientIPs(prev, onlineOwners), onlineOwners, st.Actions)
 
@@ -1236,7 +1292,7 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 //     an absent protected host temporarily lowers measured benefit).
 //   - nextCarried: actions currently retained only via online-unprobed carry-forward.
 //   - nextAssets: per-action map of normalized protected client hosts to last-seen time.
-//   - nextOwners: canonical WAN backend IP-to-MAC ownership map retained for offline continuity.
+//   - nextOwners: last known MACs for published proxy and backend addresses.
 //
 // Key invariants: IP-keyed WAN service actions are normalized to MAC-anchored
 // IDs once a client MAC is known, duplicate fallback port-forward actions
@@ -1297,7 +1353,7 @@ func ComputeActionDiff(
 			if seed {
 				continue
 			}
-			if _, marked := upgradeHosts[observationHostKey(actionClientHost(a.ID))]; marked {
+			if _, marked := upgradeHosts[observationHostKey(ActionClientHost(a.ID))]; marked {
 				continue
 			}
 			newActions = append(newActions, a)
@@ -1513,7 +1569,7 @@ func carryMissingAction(id string, prev *State, snap *unifi.Snapshot, lastSeen, 
 			return false, false, nil
 		}
 	}
-	host := observationHostKey(actionClientHost(id))
+	host := observationHostKey(ActionClientHost(id))
 	if assetTrackedAction(id) {
 		assets, onlineUnprobed = actionAssetObservations(prev, id, nil, lastSeen, now, infraHosts, activeHosts, probedHostKeys)
 		// A WAN bundle action ID still names its backend even when blast-radius
@@ -1590,8 +1646,8 @@ func wanServiceMACID(id string, owners, excludedIPs map[string]string) string {
 	return "act:wan-service:" + mac + ":" + s.proto + "/" + strconv.Itoa(s.port)
 }
 
-// wanBackendOwners limits persisted identities to configured backends and
-// addresses targeted by active or carried WAN service actions.
+// wanBackendOwners retains owners for published proxies and backends, including single-host
+// WAN rules and addresses targeted by active or carried WAN service actions.
 func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]string) map[string]string {
 	retained := make(map[string]string)
 	add := func(ip string) {
@@ -1609,11 +1665,19 @@ func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]s
 		}
 		for _, r := range snap.ProxyRoutes {
 			if r.PublicExposed {
+				add(r.ProxyIP)
 				add(r.BackendIP)
 			}
 		}
 		for _, t := range snap.PublishedTunnels {
 			add(t.BackendIP)
+		}
+		for _, p := range snap.FirewallPolicies {
+			if p.Enabled && strings.EqualFold(p.Action, "allow") && strings.EqualFold(p.Source.ZoneName, "External") {
+				if host := SinglePolicyHost(p.Destination); host != "" {
+					add(host)
+				}
+			}
 		}
 	}
 	onlineMACs := make(map[string]bool)
@@ -1645,6 +1709,16 @@ func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]s
 		}
 	}
 	return retained
+}
+
+// SinglePolicyHost returns the one address selected by a positive IP target, if any.
+func SinglePolicyHost(ep unifi.PolicyEndpoint) string {
+	if !ep.AnyTarget && !ep.NegateTarget && len(ep.IPs) == 1 {
+		if r, ok := IPSelectorBounds(ep.IPs[0]); ok && r[0] == r[1] {
+			return r[0].String()
+		}
+	}
+	return ""
 }
 
 // targetsIP accepts both forms of a bundle's host identity.
@@ -1742,7 +1816,7 @@ func assetTrackedAction(id string) bool {
 		strings.HasPrefix(id, "act:gateway-routed:") || strings.HasPrefix(id, "act:switch-routed:") || strings.HasPrefix(id, "act:wan-service:")
 }
 
-// actionClientHost extracts the host identifier (MAC or IP) from client-scoped
+// ActionClientHost extracts the host identifier (MAC or IP) from client-scoped
 // action IDs:
 //   - "act:patch:<...>:<host>", "act:patch-product:<...>:<host>", "act:check-host:<...>:<host>"
 //   - "act:check:<checkID>:<host>:<port>[:tcp|:udp]"
@@ -1750,7 +1824,7 @@ func assetTrackedAction(id string) bool {
 //
 // Splitting only on the known leading/trailing delimiters keeps colons inside
 // MACs and IPv6 addresses intact. Network-level control IDs return "".
-func actionClientHost(id string) string {
+func ActionClientHost(id string) string {
 	body, ok := strings.CutPrefix(id, "act:")
 	if !ok {
 		return ""

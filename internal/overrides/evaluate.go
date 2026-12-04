@@ -7,7 +7,10 @@
 package overrides
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,7 +69,7 @@ type EvaluateInput struct {
 	CVEMatches []cve.Match
 	// PrevBaselines preserves first-seen observations across cycles.
 	PrevBaselines map[string]risk.OverrideBaseline
-	// KnownOwners maps offline WAN backend addresses to their last known MAC.
+	// KnownOwners maps published proxy and backend addresses to their last known MAC.
 	KnownOwners map[string]string
 }
 
@@ -93,21 +96,41 @@ type RiskEvaluation struct {
 	knownOwners    map[string]string
 }
 
-// baselineFor gives a sidecar decision its own baseline and a declaration its
-// persisted baseline. A shadowed sidecar decision can seed a new declaration.
-func baselineFor(r RiskOverride, saved map[string]risk.OverrideBaseline) *DriftBaseline {
-	if r.Source != SourceUI || r.Baseline == nil {
+// baselineFor prefers a declaration's saved evidence, then the migrated copy of a legacy
+// dashboard baseline, then the dashboard baseline itself. It returns the legacy baseline's
+// migration key even when a declaration shadows it.
+func baselineFor(r RiskOverride, saved map[string]risk.OverrideBaseline) (*DriftBaseline, string) {
+	var sidecar string
+	if r.Baseline != nil && r.Baseline.EvidenceVersion == 0 {
+		data, _ := json.Marshal(r.Baseline)
+		sidecar = fmt.Sprintf("ui:%s:%x", riskIdentity(r.ID), sha256.Sum256(data))
+	}
+	if r.Source != SourceUI {
 		if b, ok := saved[RiskKey(r.ID)]; ok {
 			b = b.Clone()
-			return &b
+			return &b, sidecar
 		}
 	}
-	return r.Baseline
+	if b, ok := saved[sidecar]; ok && sidecar != "" {
+		b = b.Clone()
+		return &b, sidecar
+	}
+	return r.Baseline, sidecar
+}
+
+// actionIP returns the literal IP whose owner the action tracks, if it names one.
+func (o observations) actionIP(key string) netip.Addr {
+	host := risk.ActionClientHost(key)
+	if direct := o[key]; direct != nil && direct.addressKey != "" {
+		host = direct.addressKey
+	}
+	ip, _ := netip.ParseAddr(host)
+	return ip.Unmap()
 }
 
 // capture collects current evidence for id, including surviving bundle members
 // that still serve id's scope when a bundle shrinks below the two-member threshold.
-func (o observations) capture(id string, base *DriftBaseline) *DriftBaseline {
+func (o observations) capture(id string, base *DriftBaseline, t targets) *DriftBaseline {
 	key := RiskKey(id)
 	var cur evidence
 	if direct := o[key]; direct != nil {
@@ -126,12 +149,22 @@ func (o observations) capture(id string, base *DriftBaseline) *DriftBaseline {
 	if o[key] == nil && len(cur.MemberIDs) == 0 {
 		return nil
 	}
+	// Bind an address the action names to the device that claims it, so a new owner drifts
+	if ip := o.actionIP(key); ip.IsValid() {
+		addr := ip.String()
+		if owner, claimed := t.owners[addr]; claimed && owner != addr {
+			cur.AddressOwner = owner
+			cur.AddressConflict = cur.AddressConflict || owner == ""
+		}
+	}
 	for _, member := range cur.MemberIDs {
 		m := o[member]
 		cur.add(m.DriftBaseline)
 		cur.versions = append(cur.versions, m.versions...)
 	}
 	cur.CVEIDs = sortedUnique(cur.CVEIDs)
+	cur.EvidenceVersion = 1
+	cur.LinkedUnusedPorts = sortedUnique(cur.LinkedUnusedPorts)
 	cur.Targets = sortedUnique(cur.Targets)
 	cur.Version = strings.Join(sortedUnique(cur.versions), ", ")
 	// Keep severity at least as high as the priority's inherent severity so a
@@ -146,7 +179,9 @@ func (o observations) capture(id string, base *DriftBaseline) *DriftBaseline {
 func CaptureBaseline(actionID string, in EvaluateInput) *DriftBaseline {
 	r, _ := in.Merged.FindRisk(actionID)
 	r.ID = actionID
-	return collectObservations(in, scanTargets(in.Snapshot, in.KnownOwners)).capture(actionID, baselineFor(r, in.PrevBaselines))
+	t := scanTargets(in.Snapshot, in.KnownOwners)
+	base, _ := baselineFor(r, in.PrevBaselines)
+	return collectObservations(in, t).capture(actionID, base, t)
 }
 
 // additions compares identifiers case-insensitively while retaining canonical output.
@@ -167,17 +202,36 @@ func additions(base, cur []string, normalize func(string) string) []string {
 	return added
 }
 
-// coversTarget reports whether the baseline target descriptor ("host:proto/ports")
-// already covers cur so tightening a protocol or port range is never treated as drift.
-// Hosts and negated selectors only match exactly.
+// splitTarget lowercases a target and splits it at the last colon, so IPv6 and
+// MAC hosts stay whole.
+func splitTarget(s string) (host, socket string) {
+	s = strings.ToLower(s)
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		return s[:i], s[i+1:]
+	}
+	return s, ""
+}
+
+// coversTarget reports whether base allows every address, transport, and port of cur. Address
+// hosts compare as ranges, and any other host must match exactly.
 func coversTarget(base, cur string) bool {
-	split := func(s string) (host, proto, ports string) {
-		i := strings.LastIndexByte(s, ':')
-		if i < 0 {
-			return s, "", ""
+	bh, bs := splitTarget(base)
+	ch, cs := splitTarget(cur)
+	if bh != ch {
+		a, aOK := risk.IPSelectorBounds(bh)
+		b, bOK := risk.IPSelectorBounds(ch)
+		if !aOK || !bOK || !containsIPRange(a, b) {
+			return false
 		}
-		proto, ports, _ = strings.Cut(s[i+1:], "/")
-		return s[:i], proto, ports
+	}
+	return coversSocket(bs, cs)
+}
+
+// coversSocket reports whether a base transport and port range include cur. The all transport
+// includes every other, and a negated port list covers only an identical socket.
+func coversSocket(base, cur string) bool {
+	if base == cur {
+		return true
 	}
 	span := func(s string) (int, int, bool) {
 		if s == "any" {
@@ -191,11 +245,8 @@ func coversTarget(base, cur string) bool {
 		b, err2 := strconv.Atoi(hi)
 		return a, b, err1 == nil && err2 == nil && a > 0 && b >= a && b <= 65535
 	}
-	bh, bp, bports := split(strings.ToLower(base))
-	ch, cp, cports := split(strings.ToLower(cur))
-	if bh != ch || strings.HasPrefix(bp, "!") || strings.HasPrefix(cp, "!") || strings.HasPrefix(bports, "!") || strings.HasPrefix(cports, "!") {
-		return false
-	}
+	bp, bports, _ := strings.Cut(base, "/")
+	cp, cports, _ := strings.Cut(cur, "/")
 	if bp != cp && bp != "all" {
 		return false
 	}
@@ -207,6 +258,18 @@ func coversTarget(base, cur string) bool {
 // DetectDrift reports regressions against the evidence the operator originally assessed.
 func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 	var reasons []string
+	changedOwner := base.AddressOwner != cur.AddressOwner
+	for ip, owner := range cur.BackendOwners {
+		if accepted, ok := base.BackendOwners[ip]; ok && owner != accepted {
+			changedOwner = true
+		}
+	}
+	if base.AddressConflict || cur.AddressConflict || changedOwner {
+		reasons = append(reasons, "Device at this IP address changed or could not be verified")
+	}
+	if len(additions(base.LinkedUnusedPorts, cur.LinkedUnusedPorts, RiskKey)) > 0 {
+		reasons = append(reasons, "Port marked unused now has an active link")
+	}
 	if base.Priority != "" && cur.Priority != "" && risk.ActionPriorityRank(cur.Priority) > risk.ActionPriorityRank(base.Priority) {
 		reasons = append(reasons, fmt.Sprintf("Priority escalated from %s to %s", base.Priority, cur.Priority))
 	}
@@ -227,16 +290,97 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 	if (strings.HasPrefix(id, "act:patch:") || strings.HasPrefix(id, "act:patch-product:")) && base.Version != "" && cur.Version != "" && base.Version != cur.Version {
 		reasons = append(reasons, fmt.Sprintf("Observed software version changed from %s to %s", base.Version, cur.Version))
 	}
-	if len(base.Targets) > 0 {
-		var added []string
-		for _, target := range additions(base.Targets, cur.Targets, strings.ToLower) {
-			if !slices.ContainsFunc(base.Targets, func(b string) bool { return coversTarget(b, target) }) {
+	// A gateway target stays covered only while one accepted publication of its rule allows its
+	// destination, family, and sources together. A negated destination publishes ranges per
+	// family, so a socket that only another family published counts as a family change.
+	var added, families, sources []string
+	gatewayTargets := make(map[string]bool)
+	var unverified bool
+	for _, p := range cur.GatewayPublications {
+		unverified = unverified || p.DestinationZone == ""
+		for _, target := range p.Targets {
+			gatewayTargets[strings.ToLower(target)] = true
+			if len(base.GatewayPublications) == 0 {
+				continue
+			}
+			var destination, family, source, missing bool
+			var sameSocketFamily, otherSocketFamily bool
+			_, socket := splitTarget(target)
+			for _, old := range base.GatewayPublications {
+				if old.RuleID != p.RuleID {
+					continue
+				}
+				if old.DestinationZone == "" {
+					missing = true
+					continue
+				}
+				if old.DestinationZone != p.DestinationZone ||
+					!coversNames(old.DestinationMACs, p.DestinationMACs, old.DestinationNegated, p.DestinationNegated) ||
+					!coversNames(old.DestinationNetworks, p.DestinationNetworks, old.DestinationNegated, p.DestinationNegated) {
+					continue
+				}
+				_, exact := slices.BinarySearch(old.Targets, target)
+				if p.DestinationNegated && old.Family != p.Family {
+					otherSocketFamily = otherSocketFamily || exact || slices.ContainsFunc(old.Targets, func(t string) bool {
+						_, oldSocket := splitTarget(t)
+						return coversSocket(oldSocket, socket)
+					})
+					continue
+				}
+				if !exact && !slices.ContainsFunc(old.Targets, func(t string) bool {
+					host, oldSocket := splitTarget(t)
+					if !coversSocket(oldSocket, socket) {
+						return false
+					}
+					sameSocketFamily = sameSocketFamily || old.Family == p.Family
+					return coversTarget(t, target) || strings.HasPrefix(host, "zone:") && (p.DestinationNegated || len(old.DestinationMACs)+len(old.DestinationNetworks) > 0)
+				}) {
+					continue
+				}
+				destination = true
+				if old.Family == p.Family {
+					family = true
+					if coversNames(old.SourceMACs, p.SourceMACs, old.ExcludeIdentities, p.ExcludeIdentities) &&
+						coversNames(old.SourceNetworks, p.SourceNetworks, old.ExcludeIdentities, p.ExcludeIdentities) &&
+						coversRanges(old.SourceIPs, p.SourceIPs, func(a, b [2]netip.Addr) bool { return a[1].Less(b[0]) }, containsIPRange) &&
+						coversRanges(old.SourcePorts, p.SourcePorts, func(a, b unifi.PortRange) bool { return a.End < b.Start }, func(a, b unifi.PortRange) bool { return a.Start <= b.Start && b.End <= a.End }) {
+						source = true
+						break
+					}
+				}
+			}
+			switch {
+			case !source && missing:
+				unverified = true
+			case !destination && otherSocketFamily && !sameSocketFamily:
+				families = append(families, p.Family+" on "+target)
+			case !destination:
 				added = append(added, target)
+			case !family:
+				families = append(families, p.Family+" on "+target)
+			case !source:
+				sources = append(sources, p.Family+" on "+target)
 			}
 		}
-		if len(added) > 0 {
-			reasons = append(reasons, "Published target changed: "+strings.Join(added, ", "))
+	}
+	if len(base.GatewayPublications) == 0 && len(gatewayTargets) > 0 {
+		reasons = append(reasons, "Saved without gateway source or IP family evidence; review the current rule")
+	} else if unverified {
+		reasons = append(reasons, "Gateway rule coverage could not be verified")
+	}
+	for _, target := range additions(base.Targets, cur.Targets, strings.ToLower) {
+		if !gatewayTargets[target] && !slices.ContainsFunc(base.Targets, func(b string) bool { return coversTarget(b, target) }) {
+			added = append(added, target)
 		}
+	}
+	if len(added) > 0 {
+		reasons = append(reasons, "Published target changed: "+strings.Join(sortedUnique(added), ", "))
+	}
+	if len(families) > 0 {
+		reasons = append(reasons, "Published IP family changed: "+strings.Join(sortedUnique(families), ", "))
+	}
+	if len(sources) > 0 {
+		reasons = append(reasons, "Published source changed: "+strings.Join(sortedUnique(sources), ", "))
 	}
 	if len(base.MemberIDs) > 0 {
 		for _, added := range additions(base.MemberIDs, cur.MemberIDs, RiskKey) {
@@ -246,6 +390,61 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 		}
 	}
 	return reasons
+}
+
+// migrateBaseline fills missing evidence from the scan and compares gateway targets in their
+// saved format. On drift it returns the original baseline with reasons from the filled copy.
+// When only an owner is missing, it keeps the original baseline for the next scan.
+func (o observations) migrateBaseline(key string, base, cur *DriftBaseline) (*DriftBaseline, []string) {
+	b := base.Clone()
+	if b.AddressOwner == "" {
+		b.AddressOwner = cur.AddressOwner
+	}
+	if b.BackendOwners == nil {
+		b.BackendOwners = cur.BackendOwners
+	}
+	if b.LinkedUnusedPorts == nil {
+		b.LinkedUnusedPorts = cur.LinkedUnusedPorts
+	}
+	if len(b.GatewayPublications) == 0 && len(cur.GatewayPublications) > 0 {
+		var legacy []string
+		for _, id := range append(slices.Clone(cur.MemberIDs), key) {
+			if e := o[id]; e != nil {
+				if len(e.policies) == 0 {
+					legacy = append(legacy, e.Targets...)
+				}
+				for _, p := range e.policies {
+					legacy = append(legacy, legacyGatewayTargets(p)...)
+				}
+			}
+		}
+		if !slices.Equal(sortedUnique(legacy), sortedUnique(slices.Clone(b.Targets))) {
+			projected := *cur
+			projected.Targets, projected.GatewayPublications = legacy, nil
+			reasons := DetectDrift(key, b, projected)
+			if len(reasons) == 0 {
+				reasons = []string{"Saved without gateway source or IP family evidence; review the current rule"}
+			}
+			return base, reasons
+		}
+		b.Targets, b.GatewayPublications = cur.Targets, cur.GatewayPublications
+	}
+	if reasons := DetectDrift(key, b, *cur); len(reasons) != 0 {
+		return base, reasons
+	}
+	// Retry when a later scan can identify the owner of each newly tracked address
+	if b.AddressOwner == "" && o.actionIP(key).IsValid() {
+		return base, nil
+	}
+	if base.BackendOwners == nil {
+		for _, owner := range b.BackendOwners {
+			if owner == "" {
+				return base, nil
+			}
+		}
+	}
+	b.EvidenceVersion = cur.EvidenceVersion
+	return &b, nil
 }
 
 // EvaluateRisks evaluates the merged rules once against unsuppressed evidence.
@@ -269,18 +468,50 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 		key := RiskKey(r.ID)
 		v := &e.Rules[i]
 		v.Rule = r.clone()
-		v.Effective = baselineFor(v.Rule, in.PrevBaselines)
-		v.Observed = obs.capture(key, v.Effective)
-		if v.Effective == nil && v.Observed != nil {
+		base, sidecar := baselineFor(v.Rule, in.PrevBaselines)
+		v.Effective = base
+		v.Observed = obs.capture(key, v.Effective, t)
+		if r.Source != SourceUI && v.Effective == nil && v.Observed != nil {
 			b := v.Observed.Clone()
 			v.Effective = &b
 		}
-		if v.Effective != nil && (r.Source == SourceConfig || r.Baseline == nil) {
+		if v.Effective != nil && v.Observed != nil {
+			if v.Effective.EvidenceVersion == 0 {
+				v.Effective, v.DriftReasons = obs.migrateBaseline(key, v.Effective, v.Observed)
+			} else {
+				v.DriftReasons = DetectDrift(key, *v.Effective, *v.Observed)
+			}
+		}
+		if r.Source != SourceUI && v.Effective != nil {
 			e.NextBaselines[key] = v.Effective.Clone()
+		}
+		// Keep the dashboard's migrated evidence in state even when a declaration supplies the
+		// active baseline, so removing the declaration restores the dashboard's own assessment
+		if sidecar != "" {
+			b := v.Effective
+			if saved, ok := in.PrevBaselines[sidecar]; ok {
+				b = &saved
+			} else if base != v.Rule.Baseline {
+				b = v.Rule.Baseline
+				if cur := obs.capture(key, b, t); cur != nil {
+					b, _ = obs.migrateBaseline(key, b, cur)
+				}
+			}
+			if b.EvidenceVersion != 0 {
+				e.NextBaselines[sidecar] = b.Clone()
+			}
 		}
 		if v.Observed == nil {
 			v.Status = RiskStatusInactive
 			e.InactiveCount++
+			continue
+		}
+		// A dashboard decision saved without evidence cannot adopt whatever the scan now shows
+		if v.Effective == nil {
+			v.Status = RiskStatusDrifted
+			v.DriftReasons = []string{"Saved without baseline evidence; review the current finding"}
+			e.DriftedCount++
+			e.driftedByAction[key] = v
 			continue
 		}
 		v.MatchedIDs = slices.Clone(v.Observed.MemberIDs)
@@ -293,7 +524,6 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 			v.MatchedIDs = append(v.MatchedIDs, key)
 		}
 		v.MatchedIDs = sortedUnique(v.MatchedIDs)
-		v.DriftReasons = DetectDrift(key, *v.Effective, *v.Observed)
 		covered := e.activeByAction
 		if len(v.DriftReasons) > 0 {
 			v.Status = RiskStatusDrifted

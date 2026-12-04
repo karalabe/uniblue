@@ -39,9 +39,8 @@ func clientID(cl unifi.Client) string {
 	return cmp.Or(config.CanonicalMAC(cl.MAC), cl.ID, address(cl.PrimaryIP()))
 }
 
-// scanTargets indexes all attachments. A shared IP cannot identify a unique MAC.
-// Remembered WAN backend owners anchor addresses no live attachment claims so an
-// offline backend keeps the MAC-keyed identity its decisions were made under.
+// scanTargets indexes all attachments. It uses the last known owners of published proxy and
+// backend addresses only when no live attachment claims them. A shared IP has no unique owner.
 func scanTargets(snap *unifi.Snapshot, known map[string]string) targets {
 	t := targets{make(map[string]string), make(map[string]unifi.PortForward), make(map[string]int)}
 	defer func() {

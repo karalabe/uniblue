@@ -9,12 +9,15 @@ package overrides
 import (
 	"cmp"
 	"fmt"
+	"maps"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/karalabe/uniblue/internal/blast"
 	"github.com/karalabe/uniblue/internal/checks"
+	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/unifi"
@@ -88,6 +91,12 @@ func severity(s string) checks.Severity {
 // evidence accumulates independent witnesses before sorting and reducing them once.
 type evidence struct {
 	DriftBaseline
+	// addressKey identifies the proxy or dynamic mapping address whose owner the decision
+	// records separately from its backend evidence.
+	addressKey string
+	// policies keeps the WAN rules behind a gateway action so migration can compare them with
+	// a legacy destination-only baseline.
+	policies      []unifi.FirewallPolicy
 	versions      []string
 	actionScope   string
 	fallbackScope string
@@ -115,6 +124,15 @@ func (e *evidence) add(b DriftBaseline) {
 	}
 	e.CVEIDs = append(e.CVEIDs, b.CVEIDs...)
 	e.Targets = append(e.Targets, b.Targets...)
+	if len(b.BackendOwners) > 0 {
+		if e.BackendOwners == nil {
+			e.BackendOwners = make(map[string]string)
+		}
+		maps.Copy(e.BackendOwners, b.BackendOwners)
+	}
+	e.AddressConflict = e.AddressConflict || b.AddressConflict
+	e.LinkedUnusedPorts = append(e.LinkedUnusedPorts, b.LinkedUnusedPorts...)
+	e.GatewayPublications = append(e.GatewayPublications, b.GatewayPublications...)
 }
 
 func sortedUnique(values []string) []string {
@@ -294,6 +312,17 @@ func collectObservations(in EvaluateInput, t targets) observations {
 			}
 		}
 	}
+	// A link on an unused jack keeps the same finding, so the jack's evidence records the link
+	for _, sw := range in.Report.SwitchPorts {
+		for _, p := range sw.Ports {
+			if p.Zone == "unused" && p.State == "active" {
+				id := "act:port-ext:" + config.CanonicalMAC(sw.MAC) + ":" + strconv.Itoa(p.PortIdx)
+				if e := o[id]; e != nil {
+					e.LinkedUnusedPorts = append(e.LinkedUnusedPorts, id)
+				}
+			}
+		}
+	}
 	for _, m := range in.CVEMatches {
 		p := m.Product
 		b := DriftBaseline{Severity: m.Record.Severity.String(), CVEIDs: []string{strings.ToUpper(m.Record.ID)}, Version: p.Version}
@@ -349,84 +378,22 @@ func collectObservations(in EvaluateInput, t targets) observations {
 	return o
 }
 
-// policyTargets returns canonical destination descriptors for a WAN firewall
-// policy so adding ports, protocols, or target addresses triggers drift.
-func policyTargets(p unifi.FirewallPolicy) []string {
-	rawProto := strings.ToLower(strings.TrimSpace(p.Protocol))
-	if rawProto == "" {
-		rawProto = "all"
-	}
-	var protos []string
-	if !p.ProtocolNegated && (rawProto == "tcp_udp" || rawProto == "both") {
-		protos = []string{"tcp", "udp"}
-	} else {
-		if p.ProtocolNegated {
-			rawProto = "!" + rawProto
-		}
-		protos = []string{rawProto}
-	}
-	dst := p.Destination
-	var hosts []string
-	for _, ip := range dst.IPs {
-		if norm := address(ip); norm != "" {
-			hosts = append(hosts, norm)
-		}
-	}
-	for _, netID := range dst.NetworkIDs {
-		if s := strings.TrimSpace(netID); s != "" {
-			hosts = append(hosts, "net:"+strings.ToLower(s))
-		}
-	}
-	for _, mac := range dst.MACs {
-		if s := strings.ToLower(strings.TrimSpace(mac)); s != "" {
-			hosts = append(hosts, s)
-		}
-	}
-	if dst.AnyTarget || len(hosts) == 0 {
-		zone := strings.ToLower(strings.TrimSpace(cmp.Or(dst.ZoneName, dst.ZoneID, "any")))
-		hosts = []string{"zone:" + zone}
-	} else if dst.NegateTarget {
-		for i, h := range hosts {
-			hosts[i] = "!" + h
-		}
-	}
-	var ports []string
-	for _, port := range dst.Ports {
-		if port > 0 {
-			ports = append(ports, strconv.Itoa(port))
-		}
-	}
-	for _, pr := range dst.PortRanges {
-		if pr.Start > 0 && pr.End >= pr.Start {
-			if pr.Start == pr.End {
-				ports = append(ports, strconv.Itoa(pr.Start))
-			} else {
-				ports = append(ports, fmt.Sprintf("%d-%d", pr.Start, pr.End))
-			}
-		}
-	}
-	if dst.AnyPort || len(ports) == 0 {
-		ports = []string{"any"}
-	} else if dst.NegatePort {
-		for i, pt := range ports {
-			ports[i] = "!" + pt
-		}
-	}
-	var out []string
-	for _, h := range hosts {
-		for _, proto := range protos {
-			for _, pt := range ports {
-				out = append(out, h+":"+proto+"/"+pt)
-			}
-		}
-	}
-	return sortedUnique(out)
-}
-
 // publications retains evidence from enabled WAN rules even when their backends
 // are offline or fall outside the simulation's inventory limit.
 func (o observations) publications(snap *unifi.Snapshot, t targets, services map[listener]*evidence, published map[listener]string) {
-	record := func(id string, l listener, portSpec, scope string, extraTargets []string) {
+	// Bind a backend to its current owner, or its last known owner while offline
+	bindBackend := func(b *DriftBaseline, host string) {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			addr := ip.Unmap().String()
+			owner, claimed := t.owners[addr]
+			b.AddressConflict = claimed && owner == ""
+			if owner == addr {
+				owner = ""
+			}
+			b.BackendOwners = map[string]string{addr: owner}
+		}
+	}
+	record := func(id string, l listener, portSpec, scope string) {
 		var aliases []string
 		isRange := strings.Contains(portSpec, "-")
 		if !isRange && l.port > 0 {
@@ -436,7 +403,8 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 				aliases = append(aliases, RiskKey("act:wan-service:"+(listener{host, l.proto, l.port}).suffix()))
 			}
 		}
-		b := DriftBaseline{ExposureScope: scope, Targets: extraTargets}
+		b := DriftBaseline{ExposureScope: scope}
+		bindBackend(&b, l.host)
 		if l.host != "" && l.proto != "" && portSpec != "" {
 			b.Targets = append(b.Targets, l.host+":"+l.proto+"/"+portSpec)
 		} else if l.host != "" && l.proto != "" && l.port > 0 {
@@ -459,18 +427,20 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 	for _, pf := range snap.AllWANForwards() {
 		scope := wanScope(pf.IsSourceRestricted())
 		t.forwardTargets(pf, func(id string, l listener, portSpec string) {
-			record(id, l, portSpec, scope, nil)
+			record(id, l, portSpec, scope)
 		})
 	}
 	add := func(id string, l listener, scope string) {
-		record(id, l, strconv.Itoa(l.port), scope, nil)
+		record(id, l, strconv.Itoa(l.port), scope)
 		for _, host := range t.hosts(l.host) {
-			record("act:wan-service:"+(listener{host, l.proto, l.port}).suffix(), l, strconv.Itoa(l.port), scope, nil)
+			record("act:wan-service:"+(listener{host, l.proto, l.port}).suffix(), l, strconv.Itoa(l.port), scope)
 		}
 	}
 	for _, route := range snap.ProxyRoutes {
 		if route.PublicExposed {
-			add("act:proxy-route:"+route.ProxyIP+":"+route.Hostname, listener{address(route.BackendIP), "tcp", route.BackendPort}, "wan")
+			id := "act:proxy-route:" + route.ProxyIP + ":" + route.Hostname
+			add(id, listener{address(route.BackendIP), "tcp", route.BackendPort}, "wan")
+			o.observe(id).addressKey = route.ProxyIP
 		}
 	}
 	for _, tunnel := range snap.PublishedTunnels {
@@ -483,6 +453,7 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 		l := listener{address(m.InternalIP), strings.ToLower(m.Transport), m.IntPort}
 		id := fmt.Sprintf("act:dynamic-mapping:%s:%s:%d:%s:%d:%s", strings.ToLower(m.Protocol), l.proto, m.ExtPort, l.host, l.port, m.Source)
 		add(id, l, wanScope((unifi.PortForward{Src: m.Source}).IsSourceRestricted()))
+		o.observe(id).addressKey = l.host
 	}
 	for _, p := range snap.FirewallPolicies {
 		if !p.Enabled || !strings.EqualFold(p.Action, "allow") || !strings.EqualFold(p.Source.ZoneName, "External") {
@@ -492,7 +463,14 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 		if strings.EqualFold(p.Destination.ZoneName, "Gateway") {
 			kind = "gateway-local"
 		}
-		restricted := !p.Source.AnyTarget && len(p.Source.IPs)+len(p.Source.MACs)+len(p.Source.NetworkIDs) > 0
-		record("act:"+kind+":"+cmp.Or(p.ID, p.Name), listener{}, "", wanScope(restricted), policyTargets(p))
+		id := RiskKey("act:" + kind + ":" + cmp.Or(p.ID, p.Name))
+		b := gatewayBaseline(id, p)
+		// Use the same single-address selector as the state that retains offline owners
+		if len(b.Targets) > 0 {
+			bindBackend(&b, risk.SinglePolicyHost(p.Destination))
+		}
+		e := o.observe(id)
+		e.add(b)
+		e.policies = append(e.policies, p)
 	}
 }

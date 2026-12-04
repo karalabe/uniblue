@@ -2255,9 +2255,24 @@ type ipInterval struct {
 	hi netip.Addr
 }
 
-type portInterval struct {
-	lo int
-	hi int
+// IPSelectorBounds returns the inclusive bounds of a controller address, prefix, or range. An
+// IPv4-mapped prefix reports IPv4 bounds, and one shorter than /96 is rejected.
+func IPSelectorBounds(selector string) ([2]netip.Addr, bool) {
+	if prefix, err := netip.ParsePrefix(strings.TrimSpace(selector)); err == nil {
+		if prefix.Addr().Is4In6() {
+			if prefix.Bits() < 96 {
+				return [2]netip.Addr{}, false
+			}
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		return [2]netip.Addr{prefix.Masked().Addr(), lastAddrOfPrefix(prefix)}, true
+	}
+	for _, family := range []string{"ipv4", "ipv6"} {
+		if iv, ok := parseSelectorInterval(selector, family); ok {
+			return [2]netip.Addr{iv.lo, iv.hi}, true
+		}
+	}
+	return [2]netip.Addr{}, false
 }
 
 // parseSelectorInterval parses a single IP, CIDR prefix, or "start-end" IP
@@ -2474,7 +2489,7 @@ func representativeIPInInterval(iv ipInterval, prefixes []netip.Prefix, preferre
 // partitionPortIntervals splits [1, 65535] into disjoint atomic intervals where
 // every port in ports and every range in ranges has a constant membership truth
 // value.
-func partitionPortIntervals(ports []int, ranges []unifi.PortRange) []portInterval {
+func partitionPortIntervals(ports []int, ranges []unifi.PortRange) []unifi.PortRange {
 	bounds := make([]int, 0, 2+2*len(ports)+2*len(ranges))
 	bounds = append(bounds, 1, 65536)
 	for _, p := range ports {
@@ -2506,11 +2521,11 @@ func partitionPortIntervals(ports []int, ranges []unifi.PortRange) []portInterva
 			uniq = append(uniq, b)
 		}
 	}
-	out := make([]portInterval, 0, len(uniq))
+	out := make([]unifi.PortRange, 0, len(uniq))
 	for i := 0; i+1 < len(uniq); i++ {
 		lo, hi := uniq[i], uniq[i+1]-1
 		if lo <= hi && lo >= 1 && hi <= 65535 {
-			out = append(out, portInterval{lo: lo, hi: hi})
+			out = append(out, unifi.PortRange{Start: lo, End: hi})
 		}
 	}
 	return out
@@ -2518,13 +2533,13 @@ func partitionPortIntervals(ports []int, ranges []unifi.PortRange) []portInterva
 
 // representativePortInInterval chooses a deterministic probe port inside iv,
 // preferring common service ports (443, 80, 22, 53) when present.
-func representativePortInInterval(iv portInterval) int {
+func representativePortInInterval(iv unifi.PortRange) int {
 	for _, pref := range []int{443, 80, 22, 53} {
-		if pref >= iv.lo && pref <= iv.hi {
+		if pref >= iv.Start && pref <= iv.End {
 			return pref
 		}
 	}
-	return iv.lo
+	return iv.Start
 }
 
 // endpointCanMatchTarget reports whether ep's zone/network/IP/MAC selectors can
@@ -2622,13 +2637,13 @@ func collectApprovedPointsFor(
 
 // mergePortIntervals normalizes and merges overlapping or adjacent port
 // intervals inside [1, 65535] into sorted disjoint intervals.
-func mergePortIntervals(in []portInterval) []portInterval {
+func mergePortIntervals(in []unifi.PortRange) []unifi.PortRange {
 	if len(in) == 0 {
 		return nil
 	}
-	norm := make([]portInterval, 0, len(in))
+	norm := make([]unifi.PortRange, 0, len(in))
 	for _, iv := range in {
-		lo, hi := iv.lo, iv.hi
+		lo, hi := iv.Start, iv.End
 		if hi < lo {
 			hi = lo
 		}
@@ -2639,24 +2654,24 @@ func mergePortIntervals(in []portInterval) []portInterval {
 			hi = 65535
 		}
 		if lo <= hi {
-			norm = append(norm, portInterval{lo: lo, hi: hi})
+			norm = append(norm, unifi.PortRange{Start: lo, End: hi})
 		}
 	}
 	if len(norm) == 0 {
 		return nil
 	}
 	sort.Slice(norm, func(i, j int) bool {
-		if norm[i].lo != norm[j].lo {
-			return norm[i].lo < norm[j].lo
+		if norm[i].Start != norm[j].Start {
+			return norm[i].Start < norm[j].Start
 		}
-		return norm[i].hi < norm[j].hi
+		return norm[i].End < norm[j].End
 	})
 	merged := norm[:1]
 	for _, cur := range norm[1:] {
 		last := &merged[len(merged)-1]
-		if cur.lo <= last.hi+1 {
-			if cur.hi > last.hi {
-				last.hi = cur.hi
+		if cur.Start <= last.End+1 {
+			if cur.End > last.End {
+				last.End = cur.End
 			}
 		} else {
 			merged = append(merged, cur)
@@ -2667,53 +2682,46 @@ func mergePortIntervals(in []portInterval) []portInterval {
 
 // portBlockedByMerged reports whether p falls inside any interval of sorted
 // disjoint merged intervals.
-func portBlockedByMerged(merged []portInterval, p int) bool {
+func portBlockedByMerged(merged []unifi.PortRange, p int) bool {
 	if len(merged) == 0 || p < 1 || p > 65535 {
 		return false
 	}
 	idx := sort.Search(len(merged), func(i int) bool {
-		return merged[i].hi >= p
+		return merged[i].End >= p
 	})
-	return idx < len(merged) && merged[idx].lo <= p
+	return idx < len(merged) && merged[idx].Start <= p
 }
 
-// endpointPortIntervals returns the exact merged port intervals matched by ep
-// (returning ok=false when ep has an unresolved port selector).
-func endpointPortIntervals(ep unifi.PolicyEndpoint) ([]portInterval, bool) {
+// PolicyPortRanges returns the sorted disjoint port ranges an endpoint allows, complementing a
+// negated selector. An endpoint without AnyPort or a port selector reports false.
+func PolicyPortRanges(ep unifi.PolicyEndpoint) ([]unifi.PortRange, bool) {
 	if ep.AnyPort {
-		return []portInterval{{lo: 1, hi: 65535}}, true
+		return []unifi.PortRange{{Start: 1, End: 65535}}, true
 	}
 	if !ep.HasPortConstraint() {
 		return nil, false
 	}
-	raw := make([]portInterval, 0, len(ep.Ports)+len(ep.PortRanges))
+	raw := slices.Clone(ep.PortRanges)
 	for _, p := range ep.Ports {
 		if p >= 1 && p <= 65535 {
-			raw = append(raw, portInterval{lo: p, hi: p})
+			raw = append(raw, unifi.PortRange{Start: p, End: p})
 		}
-	}
-	for _, r := range ep.PortRanges {
-		lo, hi := r.Start, r.End
-		if hi < lo {
-			hi = lo
-		}
-		raw = append(raw, portInterval{lo: lo, hi: hi})
 	}
 	pos := mergePortIntervals(raw)
 	if !ep.NegatePort {
 		return pos, true
 	}
 	// Complement of pos inside [1, 65535].
-	var comp []portInterval
+	var comp []unifi.PortRange
 	cur := 1
 	for _, iv := range pos {
-		if cur < iv.lo {
-			comp = append(comp, portInterval{lo: cur, hi: iv.lo - 1})
+		if cur < iv.Start {
+			comp = append(comp, unifi.PortRange{Start: cur, End: iv.Start - 1})
 		}
-		cur = iv.hi + 1
+		cur = iv.End + 1
 	}
 	if cur <= 65535 {
-		comp = append(comp, portInterval{lo: cur, hi: 65535})
+		comp = append(comp, unifi.PortRange{Start: cur, End: 65535})
 	}
 	return comp, true
 }
@@ -2748,7 +2756,7 @@ type boundaryRule struct {
 	allow              bool
 	src                unifi.PolicyEndpoint
 	dst                unifi.PolicyEndpoint
-	priorUncondBlocked []portInterval
+	priorUncondBlocked []unifi.PortRange
 }
 
 // peerEndpoints constrains a boundary evaluation to concrete source and
@@ -3118,8 +3126,8 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 		var srcPorts, dstPorts []int
 		var srcRanges []unifi.PortRange
 		var dstPortRanges []unifi.PortRange
-		var pendingIntervals []portInterval
-		var uncondBlockedMerged []portInterval
+		var pendingIntervals []unifi.PortRange
+		var uncondBlockedMerged []unifi.PortRange
 		// Many consecutive deny rules can precede the first allow. Merge
 		// their intervals once when the ordered search actually needs them.
 		mergePending := func() {
@@ -3132,23 +3140,23 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 		srcMACSet := make(map[string]struct{})
 		dstMACSet := make(map[string]struct{})
 
-		isFullPortBlock := func(merged []portInterval) bool {
-			return len(merged) == 1 && merged[0].lo == 1 && merged[0].hi == 65535
+		isFullPortBlock := func(merged []unifi.PortRange) bool {
+			return len(merged) == 1 && merged[0].Start == 1 && merged[0].End == 65535
 		}
 
 		// Buffer unconditional deny intervals across policies that share the
 		// same Index before merging them into uncondBlockedMerged. Equal-index
 		// rules have undefined relative precedence, so a deny must never shadow
 		// an allow at the same Index; both must stay visible to trigger unknown.
-		var groupBlocked []portInterval
+		var groupBlocked []unifi.PortRange
 		deferBlocks := false
 		flushGroupBlocked := func() {
 			if len(groupBlocked) == 0 {
 				return
 			}
 			for _, iv := range groupBlocked {
-				if iv.lo == 1 && iv.hi == 65535 {
-					uncondBlockedMerged = []portInterval{iv}
+				if iv.Start == 1 && iv.End == 65535 {
+					uncondBlockedMerged = []unifi.PortRange{iv}
 					pendingIntervals = pendingIntervals[:0]
 					break
 				}
@@ -3189,7 +3197,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 				if !sawIndeterminateRule && (pr == "tcp" || pr == "udp" || dstEP.AnyPort) &&
 					endpointUnconditionallyMatchesNetwork(srcEP, srcZone, srcNet, true) &&
 					endpointUnconditionallyMatchesNetwork(dstEP, dstZone, dstNet, false) {
-					if ivs, ok := endpointPortIntervals(dstEP); ok {
+					if ivs, ok := PolicyPortRanges(dstEP); ok {
 						if deferBlocks {
 							groupBlocked = append(groupBlocked, ivs...)
 						} else if isFullPortBlock(ivs) {
@@ -3209,9 +3217,9 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 				if !sawIndeterminateRule && isFullPortBlock(uncondBlockedMerged) {
 					return
 				}
-				var priorCopy []portInterval
+				var priorCopy []unifi.PortRange
 				if !sawIndeterminateRule && len(uncondBlockedMerged) > 0 {
-					priorCopy = append([]portInterval(nil), uncondBlockedMerged...)
+					priorCopy = slices.Clone(uncondBlockedMerged)
 				}
 				allowRules = append(allowRules, boundaryRule{
 					allow:              true,
@@ -3319,9 +3327,9 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 		// another and their joint selector partitions must all be probed.
 		if len(path) > 1 || (defaultAllows && (sawIndeterminateRule || !isFullPortBlock(uncondBlockedMerged))) {
 			anyEP := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
-			var priorCopy []portInterval
+			var priorCopy []unifi.PortRange
 			if !sawIndeterminateRule && len(uncondBlockedMerged) > 0 {
-				priorCopy = append([]portInterval(nil), uncondBlockedMerged...)
+				priorCopy = slices.Clone(uncondBlockedMerged)
 			}
 			allowRules = append(allowRules, boundaryRule{
 				allow:              true,
@@ -3340,9 +3348,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 		approvedIPs, approvedPorts := collectApprovedPointsFor(o.snap, rawFindings, intent.ApprovedPaths, srcZone, srcNet.Name, dstNet, pr, fam)
 		dstPorts = append(dstPorts, approvedPorts...)
 		for _, ar := range allowRules {
-			for _, iv := range ar.priorUncondBlocked {
-				dstPortRanges = append(dstPortRanges, unifi.PortRange{Start: iv.lo, End: iv.hi})
-			}
+			dstPortRanges = append(dstPortRanges, ar.priorUncondBlocked...)
 		}
 
 		// Approval boundaries can split a rule that treats every source alike.

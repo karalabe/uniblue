@@ -583,13 +583,13 @@ func auditFirewallPolicies(snap *unifi.Snapshot, trustedSet map[string]struct{},
 		// 1024 allowed ports, while an exclusion list is broad above four allowed ports.
 		broadPorts := pol.Destination.CoversAllPorts()
 		if pol.Destination.HasPortConstraint() && !pol.Destination.AnyPort {
-			ranges, _ := endpointPortIntervals(pol.Destination)
+			ranges, _ := PolicyPortRanges(pol.Destination)
 			if len(ranges) == 0 {
 				continue
 			}
 			allowed := 0
 			for _, r := range ranges {
-				allowed += r.hi - r.lo + 1
+				allowed += r.End - r.Start + 1
 			}
 			broadPorts = allowed > 1024 || pol.Destination.NegatePort && allowed > 4
 		}

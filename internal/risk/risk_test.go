@@ -1314,7 +1314,7 @@ func TestOfflineWANBundleRequiresPublicSocket(t *testing.T) {
 // in MAC and IPv6 host keys for act:check-service: actions during state carry.
 func TestServiceSettingBundleHost(t *testing.T) {
 	for _, host := range []string{"02:00:00:00:00:0a", "2001:db8::a"} {
-		if got := actionClientHost("act:check-service:" + host + ":tcp/22"); got != host {
+		if got := ActionClientHost("act:check-service:" + host + ":tcp/22"); got != host {
 			t.Errorf("bundle host = %q, want %q", got, host)
 		}
 	}
