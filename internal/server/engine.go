@@ -1205,6 +1205,9 @@ func (e *Engine) pollDeltaTimeout() time.Duration {
 func (e *Engine) pollDelta(ctx context.Context) {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 
 	pollCtx, cancel := context.WithTimeout(ctx, e.pollDeltaTimeout())
 	defer cancel()
@@ -1219,7 +1222,7 @@ func (e *Engine) pollDelta(ctx context.Context) {
 
 	toScan := e.applySnapshotDelta(ctx, snap, time.Now().UTC())
 	// Debounce newly joined or replugged hosts briefly so DHCP & daemons finish starting before probing.
-	if len(toScan) > 0 {
+	if len(toScan) > 0 && ctx.Err() == nil {
 		go func(targets []hostScanTask) {
 			timer := time.NewTimer(defaultJoinDebounce)
 			select {
@@ -1559,7 +1562,11 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	}
 	e.mu.Unlock()
 	if changed {
-		e.recomputeAndPublish(ctx, false, pendingEvents)
+		// recomputeAndPublish skips a canceled context, but this poll has already
+		// advanced its baselines. Publish its events even if shutdown begins meanwhile.
+		e.recomputeMu.Lock()
+		e.publishAssessment(ctx, e.collectScanEvidence(), false, pendingEvents)
+		e.recomputeMu.Unlock()
 	}
 
 	return toScan
@@ -2103,6 +2110,14 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 		Initial:   isInitial,
 	})
 
+	// Holding recomputeMu from adoption through publication makes shutdown wait for this
+	// scan's alerts. A scan canceled before adoption leaves the baseline to the next one.
+	e.recomputeMu.Lock()
+	defer e.recomputeMu.Unlock()
+	if ctx.Err() != nil {
+		e.setScanProgress(nil)
+		return ctx.Err()
+	}
 	var scanExtraEvents []LiveEvent
 	e.mu.Lock()
 	adopted := e.deltaGen == startGen || e.snap == nil
@@ -2204,9 +2219,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	}
 	e.mu.Unlock()
 
-	// Keep scanProgress in the "evaluating" state until recomputeAndPublish
-	// atomically publishes LastFullScanAt and clears scanProgress together.
-	e.recomputeAndPublish(ctx, true, scanExtraEvents)
+	e.publishAssessment(ctx, e.collectScanEvidence(), true, scanExtraEvents)
 
 	e.emit(LiveEvent{
 		Type:     "scan_complete",
@@ -2419,6 +2432,9 @@ func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extra
 	// publish stale snapshots out of order, or race on state.json.
 	e.recomputeMu.Lock()
 	defer e.recomputeMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 
 	e.publishAssessment(ctx, e.collectScanEvidence(), isFullScan, extraEvents)
 }
@@ -2908,7 +2924,10 @@ func (e *Engine) commitWebhooksLocked(ctx context.Context, items []pendingWebhoo
 		if i == 0 && len(e.coalescedEvents) > 0 {
 			item.diff.Events = appendUniqueAlertEvents(e.coalescedEvents, item.diff.Events)
 		}
-		e.stageWebhookLocked(item)
+		if !e.stageWebhookLocked(item) && i == 0 && len(e.coalescedEvents) != 0 {
+			e.pendingWebhooks, e.webhookSeq = previous, seq
+			return errors.New("webhook queue has no room for buffered events")
+		}
 	}
 	if err := e.persistPendingWebhooksLocked(); err != nil {
 		e.pendingWebhooks, e.webhookSeq = previous, seq
@@ -2944,8 +2963,8 @@ func (e *Engine) enqueueWebhookLocked(ctx context.Context, item pendingWebhook, 
 
 // stageWebhookLocked inserts item into the in-memory pendingWebhooks slice
 // while enforcing maxPendingWebhooks priority eviction rules and preserving any
-// currently in-flight webhook ID at index 0.
-func (e *Engine) stageWebhookLocked(item pendingWebhook) {
+// currently in-flight webhook ID at index 0. It reports false when it drops item.
+func (e *Engine) stageWebhookLocked(item pendingWebhook) bool {
 	if item.id == "" {
 		item.id = notify.NewWebhookID()
 	}
@@ -2975,7 +2994,7 @@ func (e *Engine) stageWebhookLocked(item pendingWebhook) {
 				}
 			}
 			if merged {
-				return
+				return true
 			}
 			// Otherwise evict the oldest non-in-flight live-event batch if one exists;
 			// never evict a queued diff/finding batch for a live-event-only batch.
@@ -2988,7 +3007,7 @@ func (e *Engine) stageWebhookLocked(item pendingWebhook) {
 			}
 			if evictIdx < 0 {
 				e.logger.Warn("webhook queue full of state-diff alerts; dropping live-event-only batch to preserve queued findings")
-				return
+				return false
 			}
 			e.pendingWebhooks = append(e.pendingWebhooks[:evictIdx], e.pendingWebhooks[evictIdx+1:]...)
 		} else if isCVEOnlyDiff(item.diff) {
@@ -3012,7 +3031,7 @@ func (e *Engine) stageWebhookLocked(item pendingWebhook) {
 			}
 			if evictIdx < 0 {
 				e.logger.Warn("webhook queue full of higher-priority finding alerts; dropping overflow CVE-only batch")
-				return
+				return false
 			}
 			e.pendingWebhooks = append(e.pendingWebhooks[:evictIdx], e.pendingWebhooks[evictIdx+1:]...)
 		} else {
@@ -3041,6 +3060,7 @@ func (e *Engine) stageWebhookLocked(item pendingWebhook) {
 	e.webhookSeq++
 	item.seq = e.webhookSeq
 	e.pendingWebhooks = append(e.pendingWebhooks, item)
+	return true
 }
 
 // enqueueLiveEvents buffers high-signal live security events for

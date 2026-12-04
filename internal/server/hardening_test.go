@@ -50,7 +50,7 @@ func TestAPIDevicesAndHostFallbackIncludesGatewayWANIPAndSleepingClientGrace(t *
 		t.Fatal("expected at least one UniFi device in demo view")
 	}
 
-	h := eng.Handler()
+	h := eng.testHandler(t)
 
 	// 1. GET /api/v1/devices lists UniFi devices.
 	reqDevs := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v1/devices", nil)

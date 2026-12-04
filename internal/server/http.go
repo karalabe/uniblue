@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -40,6 +41,7 @@ import (
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/cve"
 	"github.com/karalabe/uniblue/internal/risk"
+	"github.com/karalabe/uniblue/internal/statefile"
 )
 
 // Browser session cookie lifetime/capacity and per-IP brute-force lockout
@@ -68,10 +70,11 @@ type sessionData struct {
 // sessionStore manages persisted HttpOnly browser sessions bound to the active
 // API token, invalidating saved sessions automatically if the token rotates.
 type sessionStore struct {
-	mu    sync.Mutex
-	path  string
-	data  sessionData
-	nowFn func() time.Time
+	mu     sync.Mutex
+	path   string
+	data   sessionData
+	nowFn  func() time.Time
+	logger *slog.Logger
 }
 
 func (s *sessionStore) now() time.Time {
@@ -86,9 +89,10 @@ func sessionDigest(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *sessionStore) configure(path, token string) error {
+func (s *sessionStore) configure(path, token string, logger *slog.Logger) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.logger = logger
 	if path != s.path {
 		s.path = path
 		s.data = sessionData{}
@@ -96,26 +100,94 @@ func (s *sessionStore) configure(path, token string) error {
 	return s.bindLocked(token)
 }
 
+// loadLocked reads the session file on first use. It quarantines a file whose contents
+// are malformed or oversized and starts empty. Errors reaching or reading the file are
+// returned instead, so a transient failure never discards sessions.
 func (s *sessionStore) loadLocked() error {
 	if s.data.Expires != nil || s.path == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(s.path)
+	dir, err := os.OpenRoot(filepath.Dir(s.path))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	var data sessionData
-	if err := json.Unmarshal(raw, &data); err != nil {
+	defer dir.Close()
+	name := filepath.Base(s.path)
+	entry, err := dir.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if data.TokenHash == "" || data.Expires == nil || len(data.Expires) > maxActiveSessions {
-		return errors.New("invalid session store")
+	if !entry.Mode().IsRegular() {
+		return fmt.Errorf("not a regular file: %s", filepath.Join(dir.Name(), name))
 	}
-	s.data = data
+	f, err := dir.Open(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(entry, info) || info.Mode() != entry.Mode() {
+		return fmt.Errorf("file changed while opening: %s", filepath.Join(dir.Name(), name))
+	}
+	const maxSessionBytes = 128 << 10 // fits 1024 SHA-256 digests with Unix expirations
+	raw, err := io.ReadAll(io.LimitReader(f, maxSessionBytes+1))
+	if err != nil {
+		return err
+	}
+	var data sessionData
+	if len(raw) <= maxSessionBytes && json.Unmarshal(raw, &data) == nil &&
+		validDigest(data.TokenHash) && data.Expires != nil && len(data.Expires) <= maxActiveSessions {
+		valid := true
+		for key, exp := range data.Expires {
+			if !validDigest(key) || exp <= 0 {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			s.data = data
+			return nil
+		}
+	}
+	// Keep the rejected file under a new private name for inspection. Reserving the name
+	// first ensures the rename never replaces another file.
+	quarantine := name + ".corrupt-" + rand.Text()
+	backup, err := dir.OpenFile(quarantine, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err = backup.Close(); err == nil {
+		err = f.Chmod(0o600)
+	}
+	if err == nil {
+		err = dir.Rename(name, quarantine)
+	}
+	if err != nil {
+		dir.Remove(quarantine)
+		return err
+	}
+	if s.logger != nil {
+		s.logger.Warn("quarantined invalid dashboard sessions", "path", filepath.Join(dir.Name(), quarantine))
+	}
 	return nil
+}
+
+// validDigest reports whether s is 64 lowercase hex digits, the form of session
+// digests and generated token secrets.
+func validDigest(s string) bool {
+	return len(s) == 64 && strings.Trim(s, "0123456789abcdef") == ""
 }
 
 // bindLocked discards sessions when the configured API token changes.
@@ -234,6 +306,12 @@ type authAttemptState struct {
 	lastSeen    time.Time
 }
 
+// stale reports whether a full failure window has passed since both the last failure
+// and the end of any lockout, so the address starts over without its lockout history.
+func (st authAttemptState) stale(now time.Time) bool {
+	return now.Sub(st.lastSeen) >= authFailureWindow && now.Sub(st.lockedUntil) >= authFailureWindow
+}
+
 // authFailureLimiter tracks failed dashboard/API authentication attempts per
 // remote IP and temporarily locks out clients after repeated invalid tokens.
 type authFailureLimiter struct {
@@ -249,32 +327,31 @@ func (l *authFailureLimiter) now() time.Time {
 	return time.Now()
 }
 
-// verifyToken checks lockout state, performs a constant-time comparison against
-// token, and records failed attempts under a single lock so concurrent requests
-// cannot race past authMaxFailedAttempts.
-func (l *authFailureLimiter) verifyToken(ip, candidate, token string) (valid bool, retryAfter time.Duration) {
+// attempt records one authentication result for ip and returns any lockout still in
+// force. A success outside a lockout clears the address's failure history.
+func (l *authFailureLimiter) attempt(ip string, valid bool) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
 	st, ok := l.clients[ip]
 	if now.Before(st.lockedUntil) {
-		return false, st.lockedUntil.Sub(now)
+		return st.lockedUntil.Sub(now)
 	}
-	if candidate != "" && subtle.ConstantTimeCompare([]byte(candidate), []byte(token)) == 1 {
-		return true, 0
+	if valid {
+		delete(l.clients, ip)
+		return 0
 	}
 	if l.clients == nil {
 		l.clients = make(map[string]authAttemptState)
 	}
-	if ok {
-		if st.windowStart.IsZero() || now.Sub(st.windowStart) > authFailureWindow {
-			st.failures = 0
-			st.windowStart = now
-		}
-	} else {
-		if len(l.clients) >= authMaxTrackedClients {
-			l.evictStaleLocked(now)
-		}
+	if !ok && len(l.clients) >= authMaxTrackedClients {
+		l.evictStaleLocked(now)
+	}
+	if st.stale(now) {
+		st = authAttemptState{}
+	}
+	if st.windowStart.IsZero() || now.Sub(st.windowStart) > authFailureWindow {
+		st.failures = 0
 		st.windowStart = now
 	}
 	st.failures++
@@ -288,10 +365,10 @@ func (l *authFailureLimiter) verifyToken(ip, candidate, token string) (valid boo
 		st.lockedUntil = now.Add(dur)
 		st.failures = 0
 		l.clients[ip] = st
-		return false, dur
+		return dur
 	}
 	l.clients[ip] = st
-	return false, 0
+	return 0
 }
 
 // evictStaleLocked bounds the tracked-IP map to authMaxTrackedClients, pruning
@@ -299,7 +376,7 @@ func (l *authFailureLimiter) verifyToken(ip, candidate, token string) (valid boo
 // when every tracked entry is locked, it evicts the oldest locked entry.
 func (l *authFailureLimiter) evictStaleLocked(now time.Time) {
 	for k, st := range l.clients {
-		if !now.Before(st.lockedUntil) && now.Sub(st.lastSeen) > authFailureWindow {
+		if st.stale(now) {
 			delete(l.clients, k)
 		}
 	}
@@ -332,22 +409,28 @@ func (l *authFailureLimiter) evictStaleLocked(now time.Time) {
 	}
 }
 
-// clientRemoteIP extracts and normalizes the peer IP from r.RemoteAddr,
-// stripping any port, IPv6 brackets, or IPv4-mapped IPv6 prefix.
-func clientRemoteIP(r *http.Request) string {
-	raw := strings.TrimSpace(r.RemoteAddr)
-	if raw == "" {
+// httpAuth applies one listener's token and trusted proxies to API and session requests.
+type httpAuth struct {
+	*Engine
+	token   string
+	proxies []netip.Prefix
+}
+
+// clientIP keys the failure limiter by the socket peer, or by the X-Forwarded-For
+// address from a trusted proxy. An address chain, a repeated header, or a malformed
+// address falls back to the peer, since a proxy that overwrites the header sends one.
+func (a *httpAuth) clientIP(r *http.Request) string {
+	peer, _ := netip.ParseAddr(requestHostName(r.RemoteAddr))
+	peer = peer.Unmap()
+	if !peer.IsValid() {
 		return "unknown"
 	}
-	host := raw
-	if h, _, err := net.SplitHostPort(raw); err == nil {
-		host = h
+	if values := r.Header.Values("X-Forwarded-For"); len(values) == 1 && slices.ContainsFunc(a.proxies, func(p netip.Prefix) bool { return p.Contains(peer) }) {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(values[0])); err == nil && ip.Zone() == "" {
+			return ip.Unmap().String()
+		}
 	}
-	host = strings.Trim(host, "[]")
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.Unmap().String()
-	}
-	return host
+	return peer.String()
 }
 
 // apiError is the uniform JSON error envelope returned by all /api/v1/* endpoints.
@@ -408,27 +491,15 @@ func writeAuthLockedResponse(w http.ResponseWriter, retryAfter time.Duration) {
 // Serve starts the HTTP server for the built-in web UI, JSON API, and SSE event
 // stream, shutting down gracefully when ctx is cancelled.
 func (e *Engine) Serve(ctx context.Context) error {
-	addr := e.opts.ListenAddr
-	if addr == "" {
-		addr = "127.0.0.1:8080"
-		e.opts.ListenAddr = addr
-	}
-
-	if !isLoopbackListenAddr(addr) && e.effectiveAPIToken() == "" {
-		e.logger.Warn("uniblue web UI listening on non-loopback address without UNIBLUE_API_TOKEN; set UNIBLUE_API_TOKEN to require bearer auth on /api/v1/*", "listen", addr)
-	}
-
-	mux := e.handler(ctx)
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-	}
-
+	addr := cmp.Or(e.opts.ListenAddr, "127.0.0.1:8080")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
+	}
+	srv, err := e.dashboardServer(ctx, ln.Addr().(*net.TCPAddr).IP)
+	if err != nil {
+		ln.Close()
+		return err
 	}
 
 	errCh := make(chan error, 1)
@@ -447,22 +518,92 @@ func (e *Engine) Serve(ctx context.Context) error {
 		if err := srv.Shutdown(shutCtx); err != nil {
 			_ = srv.Close()
 		}
-		return nil
+		flushed := make(chan error, 1)
+		go func() {
+			// A poll holds pollMu from fetch through publication. Wait for it before
+			// taking recomputeMu so it can hand its events to the webhook queue.
+			e.pollMu.Lock()
+			defer e.pollMu.Unlock()
+			e.recomputeMu.Lock()
+			defer e.recomputeMu.Unlock()
+			e.webhookMu.Lock()
+			defer e.webhookMu.Unlock()
+			if len(e.coalescedEvents) != 0 {
+				flushed <- e.enqueueWebhookLocked(shutCtx, pendingWebhook{site: e.coalescedSite}, false)
+			} else {
+				flushed <- nil
+			}
+		}()
+		select {
+		case err := <-flushed:
+			return err
+		case <-shutCtx.Done():
+			return shutCtx.Err()
+		}
 	case err := <-errCh:
 		return err
 	}
 }
 
-// Handler builds the HTTP router for UniBlue's live dashboard and /api/v1/*
-// endpoints wrapped with Host (DNS-rebinding), Origin/Sec-Fetch-Site (CSRF),
-// and optional Bearer token / HttpOnly session cookie protection.
-func (e *Engine) Handler() http.Handler {
-	return e.handler(context.Background())
+// dashboardServer requires a token on non-loopback sockets and behind allowed hosts or
+// trusted proxies, generating one beside the state file if none is set. It sets no
+// write timeout, which would cut event streams.
+func (e *Engine) dashboardServer(ctx context.Context, ip net.IP) (*http.Server, error) {
+	token := e.effectiveAPIToken()
+	loopback := ip.IsLoopback()
+	proxied := len(e.effectiveAllowedHosts()) > 0 || strings.TrimSpace(os.Getenv("UNIBLUE_TRUSTED_PROXIES")) != ""
+	if token == "" && (!loopback || proxied) {
+		var statePath string
+		if e.cfg != nil {
+			statePath = e.cfg.State.Path
+		}
+		if statePath == "" && e.demoMode {
+			statePath = "uniblue-demo"
+		}
+		if statePath == "" {
+			return nil, errors.New("a non-loopback or proxied dashboard requires a state path or UNIBLUE_API_TOKEN")
+		}
+		path, err := filepath.Abs(statePath + ".api-token")
+		if err != nil {
+			return nil, err
+		}
+		token, err = loadOrCreateAPIToken(path)
+		if err != nil {
+			return nil, fmt.Errorf("load dashboard API token %s: %w", path, err)
+		}
+		e.logger.Info("dashboard API token file", "path", path)
+	}
+	return &http.Server{
+		DisableGeneralOptionsHandler: token == "", // check forwarding headers on OPTIONS *
+		Handler:                      e.handler(ctx, token, loopback),
+		ReadHeaderTimeout:            10 * time.Second,
+		ReadTimeout:                  30 * time.Second,
+		IdleTimeout:                  time.Minute,
+		BaseContext:                  func(net.Listener) context.Context { return ctx },
+	}, nil
+}
+
+// loadOrCreateAPIToken returns the token stored at path, generating it on first use.
+// The ub_ prefix keeps a trust record's public 64-digit pin from passing as a token.
+func loadOrCreateAPIToken(path string) (string, error) {
+	var secret [32]byte
+	rand.Read(secret[:])
+	const prefix = "ub_"
+	raw, err := statefile.ReadOrCreate(path, prefix+hex.EncodeToString(secret[:])+"\n", int64(len(prefix)+66), true)
+	if err != nil {
+		return "", err
+	}
+	token := strings.TrimSuffix(string(raw), "\n")
+	hexToken, ok := strings.CutPrefix(token, prefix)
+	if !ok || !validDigest(hexToken) {
+		return "", errors.New("invalid API token file; remove it to generate a new token or set UNIBLUE_API_TOKEN")
+	}
+	return token, nil
 }
 
 // handler binds asynchronous webhook work triggered by dashboard edits to the
 // server lifetime so returning the HTTP response does not cancel delivery.
-func (e *Engine) handler(ctx context.Context) http.Handler {
+func (e *Engine) handler(ctx context.Context, token string, loopback bool) http.Handler {
 	// Store sessions in a sibling .sessions.json file alongside e.cfg.State.Path.
 	// Initializing here also invalidates saved sessions if the server starts with
 	// a rotated API token.
@@ -470,16 +611,34 @@ func (e *Engine) handler(ctx context.Context) http.Handler {
 	if e.cfg != nil && e.cfg.State.Path != "" {
 		path = e.cfg.State.Path + ".sessions.json"
 	}
-	if err := e.sessions.configure(path, e.effectiveAPIToken()); err != nil {
+	if err := e.sessions.configure(path, token, e.logger); err != nil {
 		e.logger.Error("failed to initialize sessions", "err", err)
+	}
+	auth := &httpAuth{Engine: e, token: token}
+	for entry := range strings.SplitSeq(os.Getenv("UNIBLUE_TRUSTED_PROXIES"), ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(entry); err == nil {
+			ip = ip.Unmap()
+			auth.proxies = append(auth.proxies, netip.PrefixFrom(ip, ip.BitLen()))
+		} else if prefix, err := netip.ParsePrefix(entry); err == nil {
+			if ip := prefix.Addr(); ip.Is4In6() && prefix.Bits() >= 96 {
+				prefix = netip.PrefixFrom(ip.Unmap(), prefix.Bits()-96)
+			}
+			auth.proxies = append(auth.proxies, prefix)
+		} else {
+			e.logger.Warn("ignoring invalid UNIBLUE_TRUSTED_PROXIES entry", "entry", entry)
+		}
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", e.handleIndex)
 	mux.HandleFunc("GET /api/v1/health", e.handleHealth)
-	mux.HandleFunc("GET /api/v1/session", e.handleSessionGet)
-	mux.HandleFunc("POST /api/v1/session", e.handleSessionCreate)
-	mux.HandleFunc("DELETE /api/v1/session", e.handleSessionDelete)
+	mux.HandleFunc("GET /api/v1/session", auth.handleSessionGet)
+	mux.HandleFunc("POST /api/v1/session", auth.handleSessionCreate)
+	mux.HandleFunc("DELETE /api/v1/session", auth.handleSessionDelete)
 	mux.HandleFunc("GET /api/v1/state", e.handleState)
 	mux.HandleFunc("GET /api/v1/overrides", e.handleOverrides)
 	for category := range overrideCategories {
@@ -530,7 +689,7 @@ func (e *Engine) handler(ctx context.Context) http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
-	return e.protectHTTP(jsonFallback)
+	return auth.protectHTTP(jsonFallback, loopback)
 }
 
 func (e *Engine) effectiveAPIToken() string {
@@ -555,17 +714,6 @@ func (e *Engine) effectiveAllowedHosts() []string {
 		}
 	}
 	return out
-}
-
-func isLoopbackListenAddr(addr string) bool {
-	if strings.TrimSpace(addr) == "" {
-		return false
-	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-	return isLoopbackHostName(host)
 }
 
 func isLoopbackHostName(host string) bool {
@@ -660,41 +808,46 @@ func requestHostName(hostHeader string) string {
 	return strings.Trim(h, "[]")
 }
 
-// authenticateAPI validates a browser HttpOnly session cookie first (clearing
-// invalid or expired cookies) before falling back to Bearer token auth guarded
-// by the per-IP failure limiter. When handled is true, an error or 429 lockout
-// response has already been written to w.
-func (e *Engine) authenticateAPI(w http.ResponseWriter, r *http.Request, tok string) (authenticated, handled bool) {
+// authenticateAPI accepts a matching Bearer token before reading the session store, so
+// a damaged store never blocks API clients. A valid session works during a token
+// lockout, and only a wrong Bearer token counts as a failure.
+func (a *httpAuth) authenticateAPI(w http.ResponseWriter, r *http.Request) (authenticated, handled bool) {
+	ip := a.clientIP(r)
+	candidate, bearer := strings.CutPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+	match := bearer && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(candidate)), []byte(a.token)) == 1
+	var retryAfter time.Duration
+	if match {
+		if retryAfter = a.authLimiter.attempt(ip, true); retryAfter == 0 {
+			return true, false
+		}
+	}
 	if ck, err := r.Cookie(sessionCookieName); err == nil && ck.Value != "" {
-		valid, err := e.sessions.lookup(ck.Value, tok, false)
+		valid, err := a.sessions.lookup(ck.Value, a.token, false)
 		if err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "session_error", "failed to read session")
 			return false, true
 		}
 		if valid {
+			a.authLimiter.attempt(ip, true)
 			return true, false
 		}
 		clearSessionCookie(w, r)
 	}
-	candidate, ok := strings.CutPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
-	if !ok {
-		return false, false
+	if bearer && !match {
+		retryAfter = a.authLimiter.attempt(ip, false)
 	}
-	valid, retryAfter := e.authLimiter.verifyToken(clientRemoteIP(r), strings.TrimSpace(candidate), tok)
 	if retryAfter > 0 {
 		writeAuthLockedResponse(w, retryAfter)
 		return false, true
 	}
-	return valid, false
+	return false, false
 }
 
-// protectHTTP rejects DNS-rebinding Host headers on both loopback and LAN
-// listeners (honoring UNIBLUE_ALLOWED_HOSTS for reverse proxies), blocks
-// cross-origin / cross-site browser requests (especially mutating CSRF calls),
-// and enforces Bearer token or HttpOnly session cookie auth on /api/v1/* when
-// UNIBLUE_API_TOKEN is set.
-func (e *Engine) protectHTTP(next http.Handler) http.Handler {
-	loopbackOnly := isLoopbackListenAddr(e.opts.ListenAddr)
+// protectHTTP rejects DNS-rebinding Host headers and cross-site requests. A listener
+// without a token rejects forwarding headers. One with a token requires it on /api/
+// paths other than the session endpoint.
+func (a *httpAuth) protectHTTP(next http.Handler, loopbackOnly bool) http.Handler {
+	allowedHosts := a.effectiveAllowedHosts()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
 		writeErr := func(status int, code, msg string) {
@@ -705,7 +858,23 @@ func (e *Engine) protectHTTP(next http.Handler) http.Handler {
 			http.Error(w, msg, status)
 		}
 
-		allowedHosts := e.effectiveAllowedHosts()
+		if a.token == "" {
+			for name := range r.Header {
+				name = http.CanonicalHeaderKey(name)
+				if name == "Forwarded" || name == "X-Real-Ip" || strings.HasPrefix(name, "X-Forwarded-") {
+					writeErr(http.StatusForbidden, "forbidden_proxy", "forwarded requests require a dashboard token; set UNIBLUE_API_TOKEN or UNIBLUE_TRUSTED_PROXIES")
+					return
+				}
+			}
+			if r.Method == http.MethodOptions && r.RequestURI == "*" {
+				// Match net/http's empty response and 4 KiB body limit for general OPTIONS
+				w.Header().Set("Content-Length", "0")
+				if r.ContentLength != 0 {
+					io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 4<<10))
+				}
+				return
+			}
+		}
 		if r.Host != "" && !matchesAllowedHost(r.Host, allowedHosts) {
 			hostName := requestHostName(r.Host)
 			if loopbackOnly {
@@ -738,17 +907,15 @@ func (e *Engine) protectHTTP(next http.Handler) http.Handler {
 		// handlers manage login, auth status checks, and cookie revocation directly.
 		isSessionEndpoint := r.URL.Path == "/api/v1/session" &&
 			(r.Method == http.MethodGet || r.Method == http.MethodPost || r.Method == http.MethodDelete)
-		if isAPI && !isSessionEndpoint {
-			if tok := e.effectiveAPIToken(); tok != "" {
-				authenticated, handled := e.authenticateAPI(w, r, tok)
-				if handled {
-					return
-				}
-				if !authenticated {
-					w.Header().Set("WWW-Authenticate", `Bearer realm="uniblue"`)
-					writeAPIError(w, http.StatusUnauthorized, "unauthorized", "valid bearer token or session cookie required")
-					return
-				}
+		if isAPI && !isSessionEndpoint && a.token != "" {
+			authenticated, handled := a.authenticateAPI(w, r)
+			if handled {
+				return
+			}
+			if !authenticated {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="uniblue"`)
+				writeAPIError(w, http.StatusUnauthorized, "unauthorized", "valid bearer token or session cookie required")
+				return
 			}
 		}
 
@@ -756,10 +923,20 @@ func (e *Engine) protectHTTP(next http.Handler) http.Handler {
 	})
 }
 
-// isSecureRequest reports whether the request arrived over TLS directly or
-// behind an HTTPS-terminating reverse proxy (via X-Forwarded-Proto).
+// isSecureRequest reports direct TLS or an https entry in any X-Forwarded-Proto header.
+// Accepting the header from any peer is safe, since it can only add the Secure flag.
 func isSecureRequest(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	if r.TLS != nil {
+		return true
+	}
+	for _, value := range r.Header.Values("X-Forwarded-Proto") {
+		for proto := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(proto), "https") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
@@ -774,14 +951,13 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (e *Engine) handleSessionGet(w http.ResponseWriter, r *http.Request) {
-	tok := e.effectiveAPIToken()
-	if tok == "" {
+func (a *httpAuth) handleSessionGet(w http.ResponseWriter, r *http.Request) {
+	if a.token == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "required": false})
 		return
 	}
 
-	authenticated, handled := e.authenticateAPI(w, r, tok)
+	authenticated, handled := a.authenticateAPI(w, r)
 	if !handled {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": authenticated, "required": true})
 	}
@@ -789,9 +965,8 @@ func (e *Engine) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 
 // handleSessionCreate verifies the submitted Bearer or JSON API token under
 // the per-IP failure limiter and issues a persisted HttpOnly session cookie.
-func (e *Engine) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
-	tok := e.effectiveAPIToken()
-	if tok == "" {
+func (a *httpAuth) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
+	if a.token == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "required": false})
 		return
 	}
@@ -811,8 +986,8 @@ func (e *Engine) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	valid, retryAfter := e.authLimiter.verifyToken(clientRemoteIP(r), cand, tok)
-	if retryAfter > 0 {
+	valid := subtle.ConstantTimeCompare([]byte(cand), []byte(a.token)) == 1
+	if retryAfter := a.authLimiter.attempt(a.clientIP(r), valid); retryAfter > 0 {
 		writeAuthLockedResponse(w, retryAfter)
 		return
 	}
@@ -822,7 +997,7 @@ func (e *Engine) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionID, err := e.sessions.create(tok)
+	sessionID, err := a.sessions.create(a.token)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "session_error", "failed to create session")
 		return
@@ -840,14 +1015,15 @@ func (e *Engine) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "required": true})
 }
 
-func (e *Engine) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
+// handleSessionDelete clears the browser cookie even when persistent revocation fails.
+func (a *httpAuth) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w, r)
 	if ck, err := r.Cookie(sessionCookieName); err == nil && ck.Value != "" {
-		if _, err := e.sessions.lookup(ck.Value, e.effectiveAPIToken(), true); err != nil {
+		if _, err := a.sessions.lookup(ck.Value, a.token, true); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, "session_error", "failed to revoke session")
 			return
 		}
 	}
-	clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 }
 
@@ -895,6 +1071,8 @@ func (e *Engine) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+	w.Header().Set("X-Frame-Options", "DENY")
 	_, _ = w.Write(dashboardHTML)
 }
 

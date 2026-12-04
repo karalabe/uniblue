@@ -74,7 +74,7 @@ func TestOverrideRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.recomputeAndPublish(t.Context(), false, nil)
-	h := e.Handler()
+	h := e.testHandler(t)
 	events, unsubscribe := e.Subscribe()
 	defer unsubscribe()
 	state := func() *PresentationModel {
@@ -255,7 +255,7 @@ func TestDemoOverrideAPI(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	e := NewDemoEngineForTest(t)
-	h := e.Handler()
+	h := e.testHandler(t)
 	before := e.Snapshot()
 	var inventory OverridesView
 	getBlastJSON(t, h, "overrides", "", 200, &inventory)
@@ -290,7 +290,7 @@ func TestDeviceLocationInheritance(t *testing.T) {
 		{Device: sw, Port: 3, Zone: "unused"},
 	}
 	e.recomputeAndPublish(t.Context(), false, nil)
-	overrideRequest(t, e.Handler(), "PUT", "overrides/physical_locations", fmt.Sprintf(`{"device":%q,"location":"outdoor"}`, sw), 200, nil)
+	overrideRequest(t, e.testHandler(t), "PUT", "overrides/physical_locations", fmt.Sprintf(`{"device":%q,"location":"outdoor"}`, sw), 200, nil)
 
 	entities := e.Snapshot().View.Entities
 	for _, tc := range []struct {
@@ -319,7 +319,7 @@ func TestOverrideErrors(t *testing.T) {
 	e.cfg.Network.PhysicalPorts = []config.PhysicalPortRule{{Device: "Office 24 PoE Switch", Port: 24, Zone: "unused"}}
 	e.recomputeAndPublish(t.Context(), false, nil)
 	initialFromUI := e.Snapshot().View.Overrides.Counts.FromUI
-	h := e.Handler()
+	h := e.testHandler(t)
 	for _, tc := range []struct{ category, body, query string }{
 		{"risks", `{"id":"act:wan-pf:test"}`, "id=act:wan-pf:test"},
 		{"physical_locations", `{"device":"02:aa:bb:00:00:02","location":"outdoor"}`, "device=02:aa:bb:00:00:02"},
@@ -369,6 +369,7 @@ func TestOverrideErrors(t *testing.T) {
 		checkError("DELETE", path, "", 400, "invalid_parameter")
 	}
 	t.Setenv("UNIBLUE_API_TOKEN", "test-token")
+	h = e.testHandler(t)
 	overrideRequest(t, h, "PUT", "overrides/risks", "{}", 401, nil)
 	for header, value := range map[string]string{"Origin": "https://another.example", "Sec-Fetch-Site": "cross-site"} {
 		req := httptest.NewRequest("PUT", "http://localhost/api/v1/overrides/risks", strings.NewReader("{}"))
@@ -401,7 +402,7 @@ func TestOverrideSaveFailure(t *testing.T) {
 	e := &Engine{cfg: config.Default(), overrides: store, logger: slog.New(slog.NewTextHandler(&log, nil))}
 	e.cfg.State.Path = ""
 	var reply apiError
-	overrideRequest(t, e.Handler(), "PUT", "overrides/risks", `{"id":"act:wan-pf:test"}`, 500, &reply)
+	overrideRequest(t, e.testHandler(t), "PUT", "overrides/risks", `{"id":"act:wan-pf:test"}`, 500, &reply)
 	if reply.Error != "save_failed" || reply.Message != "failed to save override" || !strings.Contains(log.String(), path) {
 		t.Fatalf("unexpected save error %+v or log %q", reply, log.String())
 	}
@@ -423,7 +424,7 @@ func TestOverridesBeforeFirstScan(t *testing.T) {
 	}
 	e := &Engine{cfg: config.Default(), overrides: store}
 	e.cfg.State.Path = ""
-	h := e.Handler()
+	h := e.testHandler(t)
 	var view OverridesView
 	getBlastJSON(t, h, "overrides", "", 200, &view)
 	if !view.Writable || view.Counts.AssetTiers != overrides.MaxRulesPerCategory {
@@ -454,7 +455,7 @@ func TestOverridesBeforeFirstScan(t *testing.T) {
 // read-only export, indoor-on-outdoor jacks, IP CVE fallback, and ambiguous hosts.
 func TestOverrideRegressions(t *testing.T) {
 	e := NewDemoEngineForTest(t)
-	h := e.Handler()
+	h := e.testHandler(t)
 	snap := e.Snapshot()
 
 	// 1. Port forwards must NOT inflate host verdicts; they attach to WANFlows instead.
@@ -577,7 +578,7 @@ func TestOverrideRegressions(t *testing.T) {
 func TestOverrideLabelsBounded(t *testing.T) {
 	e := NewDemoEngineForTest(t)
 	label := strings.Repeat("€", 300)
-	overrideRequest(t, e.Handler(), "PUT", "overrides/risks", fmt.Sprintf(`{"id":"act:wan-pf:ghost","device_name":%q}`, label), 200, nil)
+	overrideRequest(t, e.testHandler(t), "PUT", "overrides/risks", fmt.Sprintf(`{"id":"act:wan-pf:ghost","device_name":%q}`, label), 200, nil)
 	if r, ok := e.lastMerged.FindRisk("act:wan-pf:ghost"); !ok || r.DeviceName == "" || len(r.DeviceName) > overrides.MaxAuditLabelLen || !utf8.ValidString(r.DeviceName) {
 		t.Fatalf("stored label has %d bytes (valid UTF-8: %v)", len(r.DeviceName), utf8.ValidString(r.DeviceName))
 	}

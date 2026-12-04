@@ -212,8 +212,7 @@ func TestPollDeltaTimeout(t *testing.T) {
 // error envelopes, and 503 queue-full responses.
 func TestHTTPProtectionHostOriginTokenAndRescanResponses(t *testing.T) {
 	eng := NewDemoEngineForTest(t)
-	eng.opts.ListenAddr = "127.0.0.1:8080"
-	h := eng.Handler()
+	h := eng.testHandler(t)
 
 	// 1. Spoofed Host header on loopback listener must be rejected (JSON 403).
 	req := httptest.NewRequest(http.MethodGet, "http://rebind.evil.example/api/v1/state", nil)
@@ -228,11 +227,13 @@ func TestHTTPProtectionHostOriginTokenAndRescanResponses(t *testing.T) {
 		t.Fatalf("expected JSON forbidden_host error, got %q (%v)", rec.Body.String(), err)
 	}
 
-	// 2. Non-loopback listener (0.0.0.0:8080) without a token must still reject
-	// external DNS-rebinding Host headers while allowing literal IPs and LAN names.
+	// 2. A non-loopback listener rejects external Host headers even with a valid token
 	engLAN := NewDemoEngineForTest(t)
-	engLAN.opts.ListenAddr = "0.0.0.0:8080"
-	hLAN := engLAN.Handler()
+	engLAN.opts.APIToken = "configured"
+	srv, err := engLAN.dashboardServer(t.Context(), net.IPv4zero)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -249,8 +250,9 @@ func TestHTTPProtectionHostOriginTokenAndRescanResponses(t *testing.T) {
 	} {
 		r := httptest.NewRequest(tc.method, "http://127.0.0.1"+tc.path, nil)
 		r.Host = tc.host
+		r.Header.Set("Authorization", "Bearer configured")
 		w := httptest.NewRecorder()
-		hLAN.ServeHTTP(w, r)
+		srv.Handler.ServeHTTP(w, r)
 		if w.Code != tc.want {
 			t.Fatalf("non-loopback %s %s Host=%q: got %d, want %d", tc.method, tc.path, tc.host, w.Code, tc.want)
 		}
@@ -280,12 +282,13 @@ func TestHTTPProtectionHostOriginTokenAndRescanResponses(t *testing.T) {
 	// Host-rewriting (nginx) proxies on loopback listeners while still rejecting
 	// unlisted origins.
 	engProxy := NewDemoEngineForTest(t)
-	engProxy.opts.ListenAddr = "127.0.0.1:8080"
 	engProxy.opts.AllowedHosts = []string{"uniblue.example.com"}
-	hProxy := engProxy.Handler()
+	engProxy.opts.APIToken = "configured"
+	hProxy := engProxy.testHandler(t)
 
 	reqCaddy := httptest.NewRequest(http.MethodGet, "http://uniblue.example.com/api/v1/state", nil)
 	reqCaddy.Host = "uniblue.example.com"
+	reqCaddy.Header.Set("Authorization", "Bearer configured")
 	reqCaddy.Header.Set("Origin", "https://uniblue.example.com")
 	recCaddy := httptest.NewRecorder()
 	hProxy.ServeHTTP(recCaddy, reqCaddy)
@@ -295,6 +298,7 @@ func TestHTTPProtectionHostOriginTokenAndRescanResponses(t *testing.T) {
 
 	reqNginx := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/scans", nil)
 	reqNginx.Host = "127.0.0.1:8080"
+	reqNginx.Header.Set("Authorization", "Bearer configured")
 	reqNginx.Header.Set("Origin", "https://uniblue.example.com")
 	recNginx := httptest.NewRecorder()
 	hProxy.ServeHTTP(recNginx, reqNginx)
@@ -313,7 +317,7 @@ func TestHTTPProtectionHostOriginTokenAndRescanResponses(t *testing.T) {
 
 	// 6. Optional Bearer token and POST /api/v1/session HttpOnly session cookie protect /api/v1/*.
 	eng.opts.APIToken = "secret-token"
-	hTok := eng.Handler()
+	hTok := eng.testHandler(t)
 	reqNoAuth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v1/state", nil)
 	reqNoAuth.Host = "127.0.0.1:8080"
 	recNoAuth := httptest.NewRecorder()
@@ -394,7 +398,7 @@ func TestHTTPProtectionHostOriginTokenAndRescanResponses(t *testing.T) {
 	}
 	liveEng.hostScanCh <- hostScanTask{} // fill queue
 	recFull := httptest.NewRecorder()
-	liveEng.Handler().ServeHTTP(recFull, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/hosts/192.0.2.10/scan", nil))
+	liveEng.testHandler(t).ServeHTTP(recFull, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/hosts/192.0.2.10/scan", nil))
 	if recFull.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when hostScanCh is full, got %d", recFull.Code)
 	}
@@ -1231,12 +1235,15 @@ func TestClientSkipReasonAndIPv6ClassLookup(t *testing.T) {
 // attempts while authenticated browser sessions continue to work.
 func TestHTTPAuthBruteForceLockout(t *testing.T) {
 	eng := NewDemoEngineForTest(t)
-	eng.opts.ListenAddr = "0.0.0.0:8080"
 	eng.opts.APIToken = "super-secret-token"
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	eng.authLimiter.nowFn = func() time.Time { return now }
 	eng.sessions.nowFn = func() time.Time { return now }
-	h := eng.Handler()
+	srv, err := eng.dashboardServer(t.Context(), net.IPv4zero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler
 
 	// Unauthenticated GET /api/v1/state without Authorization header never locks out.
 	for i := 0; i < 8; i++ {
@@ -1341,8 +1348,7 @@ func TestHTTPAuthBruteForceLockout(t *testing.T) {
 		t.Fatalf("after lockout expiry expected 200, got %d", recUnlock.Code)
 	}
 
-	// Bad Bearer tokens count toward lockout, and a valid Bearer token from a
-	// legitimate client on the same IP does NOT reset the failure counter.
+	// A valid Bearer token clears the address's earlier failures
 	for i := 0; i < authMaxFailedAttempts-1; i++ {
 		req := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8080/api/v1/state", nil)
 		req.RemoteAddr = "10.0.0.52:1000"
@@ -1361,14 +1367,14 @@ func TestHTTPAuthBruteForceLockout(t *testing.T) {
 	if recGood.Code != http.StatusOK {
 		t.Fatalf("valid bearer before threshold expected 200, got %d", recGood.Code)
 	}
-	// The 5th bad attempt MUST still trigger 429 (valid Bearer did not reset it).
+	// The next bad token then starts a new window and gets 401 rather than 429
 	reqFifthBad := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8080/api/v1/state", nil)
 	reqFifthBad.RemoteAddr = "10.0.0.52:1002"
 	reqFifthBad.Header.Set("Authorization", "Bearer bad-again")
 	recFifthBad := httptest.NewRecorder()
 	h.ServeHTTP(recFifthBad, reqFifthBad)
-	if recFifthBad.Code != http.StatusTooManyRequests {
-		t.Fatalf("5th bad bearer after valid bearer expected 429, got %d", recFifthBad.Code)
+	if recFifthBad.Code != http.StatusUnauthorized {
+		t.Fatalf("first bad bearer after valid bearer expected 401, got %d", recFifthBad.Code)
 	}
 
 	// Stale/invalid session cookies are cleared cleanly without triggering lockout
@@ -2416,11 +2422,10 @@ func TestPendingWebhooksSurviveRestartWithSameID(t *testing.T) {
 func TestRandomPerLoginSessionCookiesAndLogout(t *testing.T) {
 	eng := NewDemoEngineForTest(t)
 	eng.cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
-	eng.opts.ListenAddr = "127.0.0.1:8080"
 	eng.opts.APIToken = "session-secret-token"
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	eng.sessions.nowFn = func() time.Time { return now }
-	h := eng.Handler()
+	h := eng.testHandler(t)
 
 	login := func() *http.Cookie {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/session", strings.NewReader(`{"token":"session-secret-token"}`))
@@ -2456,14 +2461,13 @@ func TestRandomPerLoginSessionCookiesAndLogout(t *testing.T) {
 	// Stored sessions survive a server restart with the same API token.
 	engRestarted := NewDemoEngineForTest(t)
 	engRestarted.cfg.State.Path = eng.cfg.State.Path
-	engRestarted.opts.ListenAddr = "127.0.0.1:8080"
 	engRestarted.opts.APIToken = "session-secret-token"
 	engRestarted.sessions.nowFn = func() time.Time { return now }
 	reqRestart := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v1/state", nil)
 	reqRestart.Host = "127.0.0.1:8080"
 	reqRestart.AddCookie(ck2)
 	recRestart := httptest.NewRecorder()
-	h = engRestarted.Handler()
+	h = engRestarted.testHandler(t)
 	h.ServeHTTP(recRestart, reqRestart)
 	if recRestart.Code != http.StatusOK {
 		t.Fatalf("cookie after restart with same token status = %d, want 200", recRestart.Code)
@@ -2514,14 +2518,13 @@ func TestRandomPerLoginSessionCookiesAndLogout(t *testing.T) {
 	// Rotating the API token immediately invalidates prior sessions.
 	engRotated := NewDemoEngineForTest(t)
 	engRotated.cfg.State.Path = eng.cfg.State.Path
-	engRotated.opts.ListenAddr = "127.0.0.1:8080"
 	engRotated.opts.APIToken = "rotated-secret-token"
 	engRotated.sessions.nowFn = func() time.Time { return now }
 	reqRot := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v1/state", nil)
 	reqRot.Host = "127.0.0.1:8080"
 	reqRot.AddCookie(fresh)
 	recRot := httptest.NewRecorder()
-	engRotated.Handler().ServeHTTP(recRot, reqRot)
+	engRotated.testHandler(t).ServeHTTP(recRot, reqRot)
 	if recRot.Code != http.StatusUnauthorized {
 		t.Fatalf("cookie after token rotation status = %d, want 401", recRot.Code)
 	}

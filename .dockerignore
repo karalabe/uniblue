@@ -7,6 +7,10 @@ config.*.yaml
 !config.example.yaml
 uniblue
 uniblue-state*.json
+**/*.api-token
+**/*.tls-pin
+**/.uniblue-*.tmp
+**/*.sessions.json.corrupt-*
 AGENTS.md
 docs/demo
 /*.html

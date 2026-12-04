@@ -6,6 +6,9 @@ config.yaml
 config.*.yaml
 !config.example.yaml
 uniblue-state*.json
+**/*.api-token
+**/*.tls-pin
+**/*.sessions.json.corrupt-*
 *.tmp
 
 # Editor and OS files

@@ -10,17 +10,21 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,7 +86,7 @@ func newTestEngine() *Engine {
 // endpoint, offline HTML export, and full/single-host rescan endpoints.
 func TestHTTPHandlers(t *testing.T) {
 	eng := newTestEngine()
-	h := eng.Handler()
+	h := eng.testHandler(t)
 
 	// GET / serves the self-contained dashboard HTML.
 	t.Run("index", func(t *testing.T) {
@@ -93,6 +97,9 @@ func TestHTTPHandlers(t *testing.T) {
 		}
 		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
 			t.Fatalf("GET / content-type = %q, want text/html", ct)
+		}
+		if rec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+			t.Error("dashboard allows embedding in a frame")
 		}
 		if !strings.Contains(rec.Body.String(), "UniBlue") || !strings.Contains(rec.Body.String(), "/api/v1/events/stream") {
 			t.Fatalf("GET / missing expected dashboard markup")
@@ -241,7 +248,7 @@ func TestHTTPHandlers(t *testing.T) {
 // frame and streams live Engine events to subscribed clients.
 func TestEventsSSE(t *testing.T) {
 	eng := newTestEngine()
-	srv := httptest.NewServer(eng.Handler())
+	srv := httptest.NewServer(eng.testHandler(t))
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -665,6 +672,149 @@ func TestServeExitsImmediatelyWithActiveSSE(t *testing.T) {
 	}
 }
 
+// testHandler returns the handler Serve builds for a loopback listener.
+func (e *Engine) testHandler(t *testing.T) http.Handler {
+	t.Helper()
+	srv, err := e.dashboardServer(t.Context(), net.IPv6loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv.Handler
+}
+
+// TestServePersistsPollingEvents checks that shutdown persists a buffered event and the
+// alert of a poll that adopted a policy edit but has not queued it yet. A full scan
+// canceled before publication must leave the policy baseline alone.
+func TestServePersistsPollingEvents(t *testing.T) {
+	var edited atomic.Bool
+	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path := r.URL.Path; {
+		case path == "/hook":
+			t.Error("unexpected webhook delivery during shutdown")
+		case path == "/proxy/network/integration/v1/sites":
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+		case strings.HasSuffix(path, "/firewall/policies") && edited.Load():
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"rule","name":"Guest rule","enabled":false}]}`)
+		case strings.HasPrefix(path, "/proxy/network/v2/"):
+			io.WriteString(w, `[]`)
+		default:
+			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+		}
+	}))
+	defer ctrl.Close()
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.Notify.WebhookURL = ctrl.URL + "/hook"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{ListenAddr: "127.0.0.1:0", SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.webhookCoalesceWindow = time.Hour
+	e.pollDelta(t.Context())
+	e.recomputeAndPublish(t.Context(), true, nil)
+	baseline := e.policyBaseline
+	if !baseline.initialized {
+		t.Fatal("missing initial policy baseline")
+	}
+	// t.Context outlives the server and the window is 1h, so only shutdown can flush this
+	e.enqueueLiveEvents(t.Context(), "default", []risk.AlertEvent{{Type: "policy_changed", Summary: "earlier edit", Severity: checks.SeverityHigh}})
+
+	// Holding recomputeMu stops the poll after it adopts the edit and before it queues the alert
+	edited.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	served := make(chan error, 1)
+	go func() { served <- e.Serve(ctx) }()
+	e.recomputeMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		e.pollDelta(ctx)
+		close(done)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.mu.RLock()
+		adopted := e.policyBaseline != baseline
+		e.mu.RUnlock()
+		if adopted {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			e.recomputeMu.Unlock()
+			<-done
+			<-served
+			t.Fatal("poll did not adopt the policy edit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	e.recomputeMu.Unlock()
+	defer func() { <-done }()
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(e.pendingWebhooksPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outbox []persistedWebhook
+	if err := json.Unmarshal(raw, &outbox); err != nil {
+		t.Fatal(err)
+	}
+	if len(outbox) != 1 || len(outbox[0].Diff.Events) != 2 {
+		t.Fatalf("persisted policy edit = %+v", outbox)
+	}
+	events := outbox[0].Diff.Events
+	if events[0].Summary != "earlier edit" || events[1].Type != "policy_changed" || events[1].Summary != "UniFi firewall policies changed" {
+		t.Fatalf("unexpected persisted events: %+v", events)
+	}
+
+	// A full scan canceled while it waits for recomputeMu must leave the edit to the next scan
+	edited.Store(false)
+	baseline = e.policyBaseline
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	e.recomputeMu.Lock()
+	scanned := make(chan error, 1)
+	go func() { scanned <- e.runFullScan(ctx, "reconcile") }()
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := e.Snapshot().ScanProgress; p != nil && p.Phase == "evaluating" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	progress := e.Snapshot().ScanProgress
+	cancel()
+	e.recomputeMu.Unlock()
+	if err := <-scanned; progress == nil || progress.Phase != "evaluating" || !errors.Is(err, context.Canceled) || e.policyBaseline != baseline {
+		t.Fatalf("canceled scan: progress=%+v err=%v baseline changed=%t", progress, err, e.policyBaseline != baseline)
+	}
+}
+
+// TestServeBoundsPollWait checks that Serve stops waiting for a stalled poll after its
+// 1s shutdown budget and reports the missed deadline.
+func TestServeBoundsPollWait(t *testing.T) {
+	e := newTestEngine()
+	e.opts.ListenAddr, e.logger = "127.0.0.1:0", slog.Default()
+	e.pollMu.Lock()
+	defer e.pollMu.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.Serve(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown with a stalled poll: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not time out")
+	}
+}
+
 // TestScanProgressBroadcastWithoutActivitySpam verifies that live scan progress
 // updates are exposed in Snapshot().ScanProgress and pushed over SSE to wake UI
 // clients without cluttering the persisted Activity event history.
@@ -719,7 +869,7 @@ func TestAPIV1EndpointsAndSSEReplay(t *testing.T) {
 	eng.current.LastScanError = "unifi unreachable"
 	eng.mu.Unlock()
 
-	h := eng.Handler()
+	h := eng.testHandler(t)
 
 	// 1. GET /api/v1/health reflects degraded status on scan error.
 	recHealth := httptest.NewRecorder()
@@ -913,7 +1063,7 @@ func TestBlastAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := eng.Handler()
+	h := eng.testHandler(t)
 	snap := eng.Snapshot()
 	type response struct {
 		siteBlastResponse
@@ -1030,7 +1180,7 @@ func TestHostBlastAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := eng.Handler()
+	h := eng.testHandler(t)
 	type response struct {
 		// Site identifies the inventory that supplied these paths.
 		Site string `json:"site"`
@@ -1162,7 +1312,7 @@ func TestHostBlastWithoutMAC(t *testing.T) {
 	for _, cl := range clients {
 		eng.current.Clients = append(eng.current.Clients, ClientView{Client: cl})
 	}
-	h := eng.Handler()
+	h := eng.testHandler(t)
 	const drawerA, drawerB = "host:ip/2001:DB8::A", "host:ip/2001:DB8::B"
 	for _, tc := range []struct{ id, key, entity string }{
 		{"2001:db8::a", "client-A", drawerA}, {"2001:db8::1a", "client-A", drawerA},
@@ -1196,7 +1346,7 @@ func TestBlastOfflineForward(t *testing.T) {
 	}}
 	report := blast.Evaluate(in)
 	eng.current.View = &PresentationModel{Blast: &blast.Report{Exposures: report.Exposures}}
-	h := eng.Handler()
+	h := eng.testHandler(t)
 	get := func() blast.Report {
 		var got blast.Report
 		getBlastJSON(t, h, "blast?host=::ffff:192.0.2.42", "", http.StatusOK, &got)
@@ -1251,7 +1401,7 @@ func TestBlastAPIEgressTargets(t *testing.T) {
 		IsolationPolicy: config.IsolationIntent{IoTVLANs: []string{network}},
 	}})
 	eng.current.View = &PresentationModel{Blast: &report}
-	h := eng.Handler()
+	h := eng.testHandler(t)
 	var got blast.Report
 	getBlastJSON(t, h, "blast?host=192.0.2.7&lane=reduce-exposure", "", http.StatusOK, &got)
 	const cut = "act:vlan-egress:sensors->internet"
@@ -1281,7 +1431,7 @@ func TestBlastAPIEdgeless(t *testing.T) {
 	report.Simulation.Edges = nil
 	eng.current.View = &PresentationModel{Blast: &report}
 	var got blast.Report
-	getBlastJSON(t, eng.Handler(), "blast?include_simulation=TRUE", "", http.StatusOK, &got)
+	getBlastJSON(t, eng.testHandler(t), "blast?include_simulation=TRUE", "", http.StatusOK, &got)
 	if got.Simulation == nil || got.Simulation.Edges == nil || len(got.Simulation.Edges) != 0 || report.Simulation.Edges != nil {
 		t.Fatalf("edgeless graph = %+v, stored edges = %#v", got.Simulation, report.Simulation.Edges)
 	}
@@ -1295,7 +1445,7 @@ func TestHostBlastCloudKey(t *testing.T) {
 	eng := newTestEngine()
 	eng.current.View = BuildPresentationModel(in.Snapshot, risk.Report{}, in.NetCfg, nil, nil, nil, nil, nil)
 	AttachBlast(eng.current.View, blast.Evaluate(in), blast.EvaluateAllInfra(in))
-	h := eng.Handler()
+	h := eng.testHandler(t)
 	for _, id := range []string{d.ID, d.IP, d.MAC, devEntityID(d.MAC)} {
 		var got struct {
 			// InfraBlast includes the Network application hosted on this console.
