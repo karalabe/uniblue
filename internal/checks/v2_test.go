@@ -229,47 +229,52 @@ func TestExtendedReadOnlyProtocolProbes(t *testing.T) {
 		}
 	})
 
-	t.Run("snmp v2c get response", func(t *testing.T) {
-		pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-		if err != nil {
-			t.Fatalf("listen udp: %v", err)
-		}
-		defer pc.Close()
-		go func() {
-			buf := make([]byte, 1024)
-			n, addr, err := pc.ReadFromUDP(buf)
-			if err != nil || n < 16 {
-				return
+	const community = "synthetic-community"
+	for _, descr := range []string{"ExampleOS Switch 2.4", "", community} {
+		t.Run("snmp v2c get response/"+descr, func(t *testing.T) {
+			pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+			if err != nil {
+				t.Fatalf("listen udp: %v", err)
 			}
-			// Extract incoming request-id from the SNMPv2c GetRequest.
-			msg, ok := asn1Unwrap(buf[:n], 0x30)
-			if !ok {
-				return
+			defer pc.Close()
+			go func() {
+				buf := make([]byte, 1024)
+				n, addr, err := pc.ReadFromUDP(buf)
+				if err != nil || n < 16 {
+					return
+				}
+				// Extract incoming request-id from the SNMPv2c GetRequest.
+				msg, ok := asn1Unwrap(buf[:n], 0x30)
+				if !ok {
+					return
+				}
+				_, rest, _ := asn1Next(msg, 0x02)
+				_, rest, _ = asn1Next(rest, 0x04)
+				pdu, _, _ := asn1Next(rest, 0xa0)
+				reqBytes, _, _ := asn1Next(pdu, 0x02)
+				reqID := decodeASN1Int(reqBytes)
+
+				vb := asn1Seq(append([]byte{0x06, 0x08, 0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00}, asn1Wrap(0x04, []byte(descr))...))
+				var pduBody bytes.Buffer
+				pduBody.Write(asn1Int(reqID))
+				pduBody.Write(asn1Int(0))
+				pduBody.Write(asn1Int(0))
+				pduBody.Write(asn1Seq(vb))
+				var resp bytes.Buffer
+				resp.Write(asn1Int(1))
+				resp.Write(asn1Wrap(0x04, []byte(community)))
+				resp.Write(asn1Wrap(0xa2, pduBody.Bytes()))
+				_, _ = pc.WriteToUDP(asn1Seq(resp.Bytes()), addr)
+			}()
+
+			var obs Observation
+			ev, ok := probeSNMPReadOnly(t.Context(), "127.0.0.1", pc.LocalAddr().(*net.UDPAddr).Port, community, &obs)
+			value, present := obs.Fields["sys_descr"]
+			if !ok || present != (descr != "") || strings.Contains(ev, community) || strings.Contains(value, community) {
+				t.Fatal("expected an SNMP match without the configured community in evidence or fields")
 			}
-			_, rest, _ := asn1Next(msg, 0x02)
-			_, rest, _ = asn1Next(rest, 0x04)
-			pdu, _, _ := asn1Next(rest, 0xa0)
-			reqBytes, _, _ := asn1Next(pdu, 0x02)
-			reqID := decodeASN1Int(reqBytes)
-
-			vb := asn1Seq(append([]byte{0x06, 0x08, 0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00}, asn1Wrap(0x04, []byte("ExampleOS Switch 2.4"))...))
-			var pduBody bytes.Buffer
-			pduBody.Write(asn1Int(reqID))
-			pduBody.Write(asn1Int(0))
-			pduBody.Write(asn1Int(0))
-			pduBody.Write(asn1Seq(vb))
-			var resp bytes.Buffer
-			resp.Write(asn1Int(1))
-			resp.Write(asn1Wrap(0x04, []byte("public")))
-			resp.Write(asn1Wrap(0xa2, pduBody.Bytes()))
-			_, _ = pc.WriteToUDP(asn1Seq(resp.Bytes()), addr)
-		}()
-
-		ev, ok := probeSNMPReadOnly(context.Background(), "127.0.0.1", pc.LocalAddr().(*net.UDPAddr).Port, "public", &Observation{})
-		if !ok || !strings.Contains(ev, "ExampleOS Switch 2.4") {
-			t.Fatalf("expected SNMP match with sysDescr, got ok=%v ev=%q", ok, ev)
-		}
-	})
+		})
+	}
 
 	t.Run("coap and natpmp udp", func(t *testing.T) {
 		coapConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})

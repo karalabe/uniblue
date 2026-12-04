@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Jupyter returned a directory listing without authentication"
     headers_absent: ["WWW-Authenticate"]
     body_regex: '(?s)\A\s*\{.*(?:"content"\s*:\s*\[.*"type"\s*:\s*"(?:directory|notebook|file)"|"type"\s*:\s*"directory".*"content"\s*:\s*\[)'
     redact_body: true

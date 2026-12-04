@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Valetudo returned robot manufacturer and model information without authentication"
     headers_absent: ["WWW-Authenticate"]
     json_match:
       - path: "$.manufacturer"

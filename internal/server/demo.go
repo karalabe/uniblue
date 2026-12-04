@@ -862,7 +862,7 @@ func buildDemoDataset(now time.Time) (
 			ClaimKind: checks.ClaimConfirmedPermission, Property: "auth-anon", Transport: "tcp",
 			BaseSeverity: checks.SeverityHigh, EffectiveSeverity: checks.SeverityHigh,
 			Client: clLab, Port: 3000,
-			Evidence: "GET /api/org returned HTTP 200 without credentials (GF_AUTH_ANONYMOUS_ENABLED=true)",
+			Evidence: "Grafana returned organization address fields without authentication (GET returned HTTP 200)",
 			Remediation: checks.Remediation{
 				Summary:      "Disable anonymous authentication in grafana.ini unless dashboards are intentionally public on the LAN.",
 				UniFiActions: []string{"disable_anonymous_auth"},

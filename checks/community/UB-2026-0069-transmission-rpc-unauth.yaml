@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [409]
+    evidence_summary: "Transmission returned an RPC session challenge without requesting authentication"
     headers_present: ["X-Transmission-Session-Id"]
     headers_absent: ["WWW-Authenticate"]
     redact_body: true

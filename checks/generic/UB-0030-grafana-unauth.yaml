@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Grafana returned organization address fields without authentication"
     body_contains_all:
       - '"address":'
       - '"zipCode":'

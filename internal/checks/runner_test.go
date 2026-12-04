@@ -218,6 +218,40 @@ grants:
 	}
 }
 
+// TestHTTPQueryPrivacy checks that findings and errors omit configured request
+// targets and YAML values.
+func TestHTTPQueryPrivacy(t *testing.T) {
+	const key = "synthetic-query-value"
+	const path = "/api/" + key + "/status;session=" + key + "?key=" + key
+	chk := Check{ID: "UB-TEST", Title: "Status", Safety: "read-only", Claim: ClaimServiceObserved,
+		Preconditions: Preconditions{PortsAny: []int{80}},
+		Probe:         ProbeSpec{Type: "http", Path: path, Match: MatchSpec{Status: []int{200}}},
+	}
+	for _, summary := range []string{"", "Status endpoint available"} {
+		chk.Probe.Match.EvidenceSummary = summary
+		if err := chk.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		got := runBuiltinHTTP(t, 80, func(w http.ResponseWriter, r *http.Request) {
+			if r.RequestURI != path {
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}, &chk)
+		encoded, err := json.Marshal(got)
+		if err != nil || len(got) != 1 || !strings.Contains(got[0].Evidence, "GET") || !strings.Contains(got[0].Evidence, "200") ||
+			!strings.Contains(got[0].Evidence, summary) || bytes.Contains(encoded, []byte(key)) {
+			t.Error("expected method, status and summary without the configured request target")
+		}
+	}
+	chk.Probe.Path = "status?key=" + key
+	if err := chk.Validate(); err == nil || !strings.Contains(err.Error(), "relative path") || strings.Contains(err.Error(), key) {
+		t.Error("expected a relative path error without the query value")
+	}
+	if _, err := Parse([]byte("probe:\n  paths: /?key=xyz"), "custom.yaml"); err == nil || !strings.Contains(err.Error(), "line 2") || strings.Contains(err.Error(), "xyz") {
+		t.Error("expected a line number without the malformed scalar value")
+	}
+}
+
 // TestValidationSafetyGuardrails verifies that Validate rejects non-read-only
 // checks, mutating HTTP methods, external URLs, missing preconditions, and
 // oversized probe timeouts.

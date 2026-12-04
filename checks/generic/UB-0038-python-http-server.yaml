@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Python SimpleHTTP served a directory listing without authentication"
     header_contains:
       Server: "SimpleHTTP/"
     body_contains_all:

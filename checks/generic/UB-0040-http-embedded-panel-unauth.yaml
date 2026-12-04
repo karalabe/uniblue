@@ -31,6 +31,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "The page contained panel markup with no recognized login form or HTTP authentication challenge"
     headers_absent: ["WWW-Authenticate"]
     body_regex: '(?is)<(button|form|table|select|input|a\s+href)\b'
     body_not_regex: '(?is)(type\s*=\s*["'']?password\b|autocomplete\s*=\s*["'']?current-password|name\s*=\s*["'']?(password|passwd|passcode)\b|<form[^>]*(login|signin|sign-in|auth)|<div\s+id\s*=\s*["'']?(app|root)["'']?[^>]*>\s*</div>|<script[^>]+(login|auth|signin|bundle|chunk))'

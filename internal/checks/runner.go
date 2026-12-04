@@ -1016,16 +1016,11 @@ func (r *Runner) probeHTTPStep(ctx context.Context, endpoint string, step *HTTPS
 		if chk.Claim == ClaimConfirmedPermission && resp.StatusCode >= 200 && resp.StatusCode < 300 && step.verifiesRead() {
 			obs.Level = ObsPrivilegeVerified
 		}
+		evidence := fmt.Sprintf("%s returned HTTP %d", step.Method, resp.StatusCode)
 		if m.EvidenceSummary != "" {
-			return fmt.Sprintf("%s (%s %s -> HTTP %d)", m.EvidenceSummary, step.Method, path, resp.StatusCode), true
+			evidence = fmt.Sprintf("%s (%s)", m.EvidenceSummary, evidence)
 		}
-		if challenge {
-			return fmt.Sprintf("%s %s returned HTTP %d", step.Method, path, resp.StatusCode), true
-		}
-		if chk.Claim == ClaimServiceObserved || chk.Claim == ClaimAssetIdentity {
-			return fmt.Sprintf("%s %s returned HTTP %d (service observed)", step.Method, path, resp.StatusCode), true
-		}
-		return fmt.Sprintf("%s %s returned HTTP %d without required authentication", step.Method, path, resp.StatusCode), true
+		return evidence, true
 	}
 	return "", false
 }

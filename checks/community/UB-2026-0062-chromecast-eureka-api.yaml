@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Chromecast returned build and network interface information without authentication"
     body_contains_all:
       - '"cast_build_revision":'
       - '"mac_address":'

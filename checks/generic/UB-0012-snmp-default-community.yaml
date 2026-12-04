@@ -5,7 +5,7 @@
 # license that can be found in the LICENSE file.
 
 id: UB-0012
-title: 'SNMPv2c Default "public" Community Readable'
+title: SNMPv2c Default Community Accepted
 cve: null
 category: info-disclosure
 severity: medium
@@ -14,7 +14,7 @@ safety: read-only
 metadata:
   vendor: Generic
   product: SNMPv2c Agent (Router / Switch / Printer / NAS / UPS)
-  affected_versions: Devices configured with default "public" SNMP community
+  affected_versions: Devices using the default SNMPv2c community
   author: "@karalabe"
   references:
     - https://www.rfc-editor.org/rfc/rfc3416
@@ -33,14 +33,13 @@ grants:
   - effect: read
     basis: proven
     when_field: "sys_descr"
-    note: "SNMP returned system info using the default 'public' community string"
+    note: SNMP returned system information using the default community
 
 remediation:
   summary: >
-    Device answered a read-only SNMPv2c GET sysDescr.0 query using the default
-    "public" community string over unencrypted UDP 161. Disable SNMPv1/v2c if
-    unused, migrate to SNMPv3 (authPriv), or restrict UDP 161 to your
-    management monitoring host.
+    The device responded to an SNMPv2c request over UDP 161 using the default
+    community. Disable SNMPv1/v2c if unused, migrate to SNMPv3 (authPriv), or
+    restrict UDP 161 to your management monitoring host.
   unifi_actions:
     - disable_snmp_v1_v2c_or_change_community
     - restrict_snmp_to_mgmt_host

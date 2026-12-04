@@ -30,6 +30,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "The router returned ZynOS configuration archive markers without authentication"
     body_contains_any:
       - "spt.dat"
       - "dbgarea"

@@ -3490,7 +3490,7 @@ func compactCheckChip(f checks.Finding) string {
 	case "UB-0010":
 		return "Open DNS :53"
 	case "UB-0012":
-		return "SNMP public :161"
+		return fmt.Sprintf("SNMP :%d", f.Port)
 	case "UB-0019":
 		return "IPMI RMCP+ :623"
 	case "UB-0030":

@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Daikin returned power and temperature settings without authentication"
     body_contains_all:
       - "ret=OK"
       - "pow="

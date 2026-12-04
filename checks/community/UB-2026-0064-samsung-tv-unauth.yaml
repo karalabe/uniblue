@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Samsung Smart TV returned device information without authentication and reported no token authentication support"
     body_contains_all:
       - '"Samsung SmartTV"'
       - '"TokenAuthSupport":"false"'

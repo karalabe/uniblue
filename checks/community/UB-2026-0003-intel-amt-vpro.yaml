@@ -30,6 +30,7 @@ probe:
   timeout: 3s
   match:
     status: [200, 401]
+    evidence_summary: "The logon response identified Intel Active Management Technology"
     body_regex: "(?i)(Intel.{0,12}Active Management Technology|Intel\\(R\\) AMT)"
 
 grants:

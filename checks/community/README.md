@@ -16,8 +16,9 @@ Every check submitted here must satisfy the engine's guardrails (verified via
    devices that actually look like the target hardware.
 3. **Target-IP only**: Paths must be relative (e.g., `/api/status`). External
    URLs and callbacks are rejected by the runner.
-4. **Redact secrets**: Set `redact_body: true` when probing endpoints that may
-   expose credentials or tokens so secrets are never written to logs or alerts.
+4. **Keep evidence free of secrets**: HTTP evidence includes the method, status,
+   and optional `evidence_summary`. It never includes the request path or
+   response body. Keep credentials out of the summary.
 
 ## Testing a New Check Locally
 

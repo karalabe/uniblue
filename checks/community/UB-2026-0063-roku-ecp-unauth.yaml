@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Roku returned model and serial number information without authentication"
     body_contains_all:
       - "<device-info>"
       - "<model-name>"

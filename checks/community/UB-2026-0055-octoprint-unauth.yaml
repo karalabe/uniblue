@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "OctoPrint returned printer profile and serial settings without authentication"
     headers_absent: ["WWW-Authenticate"]
     body_contains_all:
       - '"appearance":'

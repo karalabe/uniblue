@@ -121,10 +121,14 @@ func probeSNMPReadOnly(ctx context.Context, ip string, port int, community strin
 	obs.Level = ObsService
 	if sysDescr != "" {
 		obs.Level = ObsPrivilegeVerified
+		// Grants can match sysDescr, so a value that echoes the community keeps only its presence
+		if strings.Contains(sysDescr, community) {
+			sysDescr = ""
+		}
 		obs.Fields = map[string]string{"sys_descr": sysDescr}
-		return fmt.Sprintf("SNMPv2c GET sysDescr.0 succeeded with community %q (%q)", community, compactASCII(sysDescr, 90)), true
+		return "SNMPv2c returned the system description using the configured community", true
 	}
-	return fmt.Sprintf("SNMPv2c GET sysDescr.0 succeeded with community %q", community), true
+	return "SNMPv2c accepted the configured community without returning a system description", true
 }
 
 // buildSNMPv2GetSysDescr constructs a minimal valid ASN.1 BER SNMPv2c

@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "HomeWizard returned power and cumulative energy readings without authentication"
     headers_absent: ["WWW-Authenticate"]
     body_contains_all:
       - '"active_power_w":'

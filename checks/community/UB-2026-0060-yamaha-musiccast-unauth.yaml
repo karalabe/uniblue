@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Yamaha MusicCast returned device model and API version information without authentication"
     body_contains_all:
       - '"response_code":0'
       - '"model_name":'

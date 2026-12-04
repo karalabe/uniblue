@@ -29,6 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [401, 405]
+    evidence_summary: "The HTTP management endpoint identified a Microsoft HTTP API listener"
     header_contains:
       Server: "Microsoft-HTTPAPI"
     redact_body: true

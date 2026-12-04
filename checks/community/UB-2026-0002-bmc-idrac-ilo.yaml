@@ -33,6 +33,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "The management response identified a Dell iDRAC or HPE iLO controller"
     body_regex: "(?i)(<RIMP>|<HSI>[^<]{0,200}iLO|Integrated Dell Remote Access Controller|iDRAC[0-9]|Hewlett-Packard[^<]{0,80}iLO)"
 
 grants:

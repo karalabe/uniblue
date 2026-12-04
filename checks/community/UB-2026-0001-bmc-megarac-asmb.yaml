@@ -36,6 +36,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "The page contained a vendor or software marker associated with a server management console"
     body_regex: "(?i)(MegaRAC|ASMB[0-9]|American Megatrends[^<]{0,80}(BMC|IPMI|SPX)|ATEN International|jviewer\\.jnlp|SMCIPMITool|Supermicro[^<]{0,80}(IPMI|BMC|ATEN)|webgui[^<]{0,40}ipmi)"
 
 grants:

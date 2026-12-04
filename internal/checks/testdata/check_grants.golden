@@ -9,7 +9,7 @@ UB-0008 -> [read/conditional requires the AFP share allows guest access or accep
 UB-0009 -> [secrets/conditional requires a client sends passwords or tokens over deprecated TLS 1.0/1.1]
 UB-0010 -> [read/proven (DNS server answered a recursive lookup without restriction)]
 UB-0011 -> [read/implied (NTP server answered a time request)]
-UB-0012 -> [read/proven when sys_descr (SNMP returned system info using the default 'public' community string)]
+UB-0012 -> [read/proven when sys_descr (SNMP returned system information using the default community)]
 UB-0013 -> [configure/conditional requires the gateway allows creating port forwards via NAT-PMP | read/proven (NAT-PMP returned the gateway's external IP address)]
 UB-0014 -> [configure/conditional requires the PCP service allows creating or editing port forwards]
 UB-0015 -> [configure/conditional requires the gateway accepts UPnP requests to open new WAN port forwards]

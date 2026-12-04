@@ -713,6 +713,14 @@ func Parse(raw []byte, source string) (*Check, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&chk); err != nil {
+		// A YAML type mismatch includes the rejected scalar, which can be a credential
+		if typed, ok := err.(*yaml.TypeError); ok {
+			for _, detail := range typed.Errors {
+				if line, _, found := strings.Cut(detail, ": cannot unmarshal "); found {
+					return nil, fmt.Errorf("parse check %q: %s: invalid YAML value type", source, line)
+				}
+			}
+		}
 		return nil, fmt.Errorf("parse check %q: %w", source, err)
 	}
 	chk.Source = source
@@ -1052,7 +1060,7 @@ func (s *HTTPStepSpec) validateHTTP() error {
 	}
 	for _, path := range paths {
 		if !strings.HasPrefix(path, "/") || strings.Contains(path, "://") || strings.HasPrefix(path, "//") {
-			return fmt.Errorf("http probe path %q must be a relative path starting with /", path)
+			return errors.New("http probe requires a relative path starting with /")
 		}
 	}
 	for name := range s.RequestHeaders {

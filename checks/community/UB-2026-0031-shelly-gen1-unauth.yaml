@@ -31,6 +31,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
+    evidence_summary: "Shelly Gen1 returned Wi-Fi settings without authentication and reported that login was disabled"
     headers_absent: ["WWW-Authenticate"]
     json_match:
       - path: "$.wifi_sta"
