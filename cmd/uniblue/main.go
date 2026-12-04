@@ -797,7 +797,7 @@ func (w *watchSession) adoptTelemetry(snap *unifi.Snapshot) {
 	w.lastSwitchPortsOK = snap.PreserveUnavailableDeviceEnrichment(w.lastSnap, w.lastSwitchPortsOK, now, w.cfg.Scan.Interval)
 	w.lastClientEnrichOK = snap.PreserveUnavailableClientEnrichment(w.lastSnap, w.lastClientEnrichOK, now, w.cfg.Scan.Interval)
 	w.lastACLOK = snap.PreserveUnavailableSwitchACLs(w.lastSnap, w.lastACLOK, now, w.cfg.Scan.Interval)
-	preserveUnavailableWatchTelemetry(w.lastSnap, snap)
+	preserveUnavailableWatchTelemetry(w.lastSnap, snap, w.cfg.Scan.Interval)
 	w.lastNetworkOK = snap.PreserveUnavailableNetworks(w.lastSnap, w.lastNetworkOK, now, w.cfg.Scan.Interval)
 	w.lastSnap = cloneWatchTelemetrySnapshot(snap)
 }
@@ -855,12 +855,12 @@ func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profi
 
 // preserveUnavailableWatchTelemetry carries forward last-known SecuritySettings,
 // LAN UPnP settings, WLANs and switch port profiles across controller outages.
-func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
+func preserveUnavailableWatchTelemetry(prevSnap, nextSnap *unifi.Snapshot, interval time.Duration) {
 	if prevSnap == nil || nextSnap == nil || nextSnap.Visibility == nil {
 		return
 	}
 	nextSnap.PreserveUnavailableUPnP(prevSnap)
-	nextSnap.PreserveUnavailablePolicySettings(prevSnap)
+	nextSnap.PreserveUnavailablePolicySettings(prevSnap, interval)
 	if !nextSnap.Visibility.WLANsAvailable && len(nextSnap.WLANs) == 0 && len(prevSnap.WLANs) > 0 {
 		nextSnap.WLANs = append([]unifi.WLANConfig(nil), prevSnap.WLANs...)
 	}
@@ -909,6 +909,7 @@ func cloneWatchTelemetrySnapshot(snap *unifi.Snapshot) *unifi.Snapshot {
 		return nil
 	}
 	cp := &unifi.Snapshot{
+		CollectedAt:       snap.CollectedAt,
 		Site:              snap.Site,
 		Clients:           slices.Clone(snap.Clients),
 		Networks:          slices.Clone(snap.Networks),

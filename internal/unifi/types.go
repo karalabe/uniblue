@@ -86,6 +86,9 @@ type Snapshot struct {
 
 	// SwitchACLs holds L2/L3 switch access control lists when exposed by the controller.
 	SwitchACLs []SwitchACL `json:"switch_acls,omitempty"`
+	// partialLiveACLs keeps the live custom rows of a partial table, so applying the
+	// site supplement again merges with the controller's rows rather than its own.
+	partialLiveACLs []SwitchACL
 
 	// SwitchACLCoverage reports whether switch ACL telemetry is complete, partial,
 	// unavailable from the controller API, or unsupported by a switch model.
@@ -110,6 +113,10 @@ type Snapshot struct {
 
 // SwitchACL describes one L2/L3 switch access control rule enforced on a UniFi switch.
 type SwitchACL struct {
+	// unreadableHeader prevents a supplement from certifying a row whose live
+	// priority, class, or enabled state is unknown.
+	unreadableHeader bool
+
 	// RuleType preserves the hardware ACL class ("MAC", "IPV4", or "IPV6") for MAC-before-IP evaluation.
 	RuleType string `json:"rule_type,omitempty" yaml:"rule_type,omitempty"`
 
@@ -154,14 +161,17 @@ type SwitchACLCoverage struct {
 
 	// Reason explains why switch ACL coverage is not complete, when applicable.
 	Reason string `json:"reason,omitempty" yaml:"reason,omitempty"`
+	// CustomTableComplete marks partial coverage whose custom rules are complete, so
+	// only the built-in isolation rules are unverified.
+	CustomTableComplete bool `json:"custom_table_complete,omitempty" yaml:"custom_table_complete,omitempty"`
 }
 
 // SiteVisibility tracks per-site telemetry completeness across controller feeds.
 type SiteVisibility struct {
 	// networkIDs preserves site-local aliases when legacy enrichment is temporarily unavailable.
 	networkIDs aliases
-	// deniedPolicyFeeds records optional tables whose last known counts should survive a role restriction.
-	deniedPolicyFeeds []string
+	// DeniedPolicyFeeds lists optional policy tables the controller refused to disclose.
+	DeniedPolicyFeeds []string `json:"denied_policy_feeds,omitempty" yaml:"denied_policy_feeds,omitempty"`
 	// ActiveTrafficRules counts enabled user Traffic Rules.
 	ActiveTrafficRules int `json:"active_traffic_rules,omitempty" yaml:"active_traffic_rules,omitempty"`
 	// ActiveTrafficAllowRules counts Traffic Rules that can permit traffic.
@@ -185,6 +195,8 @@ type SiteVisibility struct {
 	// SwitchACLsAvailable reports whether switch ACL visibility was obtained from
 	// the controller endpoint without error or from a complete site supplement.
 	SwitchACLsAvailable bool `json:"switch_acls_available" yaml:"switch_acls_available"`
+	// SwitchACLsSupplemented reports that the site supplement supplied ACL rows or coverage.
+	SwitchACLsSupplemented bool `json:"switch_acls_supplemented,omitempty" yaml:"switch_acls_supplemented,omitempty"`
 
 	// WLANsAvailable reports whether Wi-Fi SSID configuration was retrieved cleanly.
 	WLANsAvailable bool `json:"wlans_available" yaml:"wlans_available"`
@@ -1307,6 +1319,14 @@ type SiteSecuritySettings struct {
 	// GlobalSwitchSettingsUnknown marks an unreadable global_switch row so a
 	// supplement or a later settings outage cannot turn it into verified coverage.
 	GlobalSwitchSettingsUnknown bool `json:"global_switch_settings_unknown,omitempty"`
+	// SwitchIsolationUnavailable explains why the configured switch isolation cannot be verified.
+	SwitchIsolationUnavailable string `json:"switch_isolation_unavailable,omitempty"`
+	// policySettingsObservedAt records the last successful settings read, which starts
+	// the grace window for the carried guest and switch isolation settings.
+	policySettingsObservedAt time.Time
+	// guestAccessExpired marks carried settings that still describe guest posture but
+	// can no longer establish which guest policies apply.
+	guestAccessExpired bool
 	// DeviceIsolationNetworkIDs lists networks with built-in switch peer isolation.
 	DeviceIsolationNetworkIDs []string `json:"device_isolation_network_ids,omitempty"`
 	// SwitchACLExclusions lists the canonical MACs excluded from Global Switch Settings.
@@ -1355,6 +1375,11 @@ type SiteSecuritySettings struct {
 
 	// TeleportEnabled reports whether UniFi Teleport remote-access VPN is enabled.
 	TeleportEnabled bool `json:"teleport_enabled"`
+}
+
+// GuestAccessExpired reports whether guest access policies have outlived their settings grace window.
+func (s *SiteSecuritySettings) GuestAccessExpired() bool {
+	return s != nil && s.guestAccessExpired
 }
 
 // PortAuthenticationEnabled reports whether the controller confirmed site-wide 802.1X.

@@ -2694,6 +2694,7 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 		// Record schema and required-field errors on the rule even when
 		// disabled so aclCoverage marks switch ACL coverage partial instead of
 		// treating malformed rules as complete.
+		unreadableHeader := true
 		switch {
 		case rr.wireError != "":
 			source.UnsupportedSelector = rr.wireError
@@ -2705,22 +2706,26 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 			source.UnsupportedSelector = "acl.id"
 		case rr.Type != "IPV4" && rr.Type != "IPV6" && rr.Type != "MAC":
 			source.UnsupportedSelector = "acl.type"
-		case !supportedPolicyAction(rr.Action):
-			source.UnsupportedSelector = "acl.action"
+		default:
+			unreadableHeader = false
+			if !supportedPolicyAction(rr.Action) {
+				source.UnsupportedSelector = "acl.action"
+			}
 		}
 		out = append(out, SwitchACL{
-			RuleType:    rr.Type,
-			ID:          rr.ID,
-			Name:        rr.Name,
-			Enabled:     rr.Enabled != nil && *rr.Enabled,
-			Index:       idx,
-			Action:      strings.ToUpper(strings.TrimSpace(rr.Action)),
-			IPVersion:   ipVer,
-			Protocol:    proto,
-			Source:      source,
-			Destination: destination,
-			DeviceMACs:  devMACs,
-			NetworkIDs:  netIDs,
+			unreadableHeader: unreadableHeader,
+			RuleType:         rr.Type,
+			ID:               rr.ID,
+			Name:             rr.Name,
+			Enabled:          rr.Enabled != nil && *rr.Enabled,
+			Index:            idx,
+			Action:           strings.ToUpper(strings.TrimSpace(rr.Action)),
+			IPVersion:        ipVer,
+			Protocol:         proto,
+			Source:           source,
+			Destination:      destination,
+			DeviceMACs:       devMACs,
+			NetworkIDs:       netIDs,
 		})
 	}
 	return out
@@ -3023,6 +3028,9 @@ func convertPolicyEndpoint(ep integrationPolicyEndpoint, zoneNames map[string]st
 		} else {
 			out.AnyTarget = false
 			out.UnsupportedSelector = fmt.Sprintf("reference ipAddressFilter (%q)", firstNonEmpty(tf.IPAddressFilter.Type, "empty"))
+			if strings.TrimSpace(tf.IPAddressFilter.TrafficMatchingListID) != "" {
+				out.UnsupportedSelector = "unresolved traffic matching list"
+			}
 		}
 	}
 	if tf.NetworkFilter != nil {
@@ -3060,6 +3068,9 @@ func convertPolicyEndpoint(ep integrationPolicyEndpoint, zoneNames map[string]st
 		} else {
 			out.AnyTarget = false
 			out.UnsupportedSelector = "reference macAddressFilter (empty)"
+			if strings.TrimSpace(filter.TrafficMatchingListID) != "" {
+				out.UnsupportedSelector = "unresolved traffic matching list"
+			}
 		}
 	}
 	if tf.PortFilter != nil {
@@ -3147,6 +3158,9 @@ func convertPolicyEndpoint(ep integrationPolicyEndpoint, zoneNames map[string]st
 		} else {
 			out.AnyPort = false
 			out.UnsupportedSelector = fmt.Sprintf("reference portFilter (%q)", firstNonEmpty(tf.PortFilter.Type, "empty"))
+			if strings.TrimSpace(tf.PortFilter.TrafficMatchingListID) != "" {
+				out.UnsupportedSelector = "unresolved traffic matching list"
+			}
 		}
 	}
 	// If the controller supplied a non-empty trafficFilter type (e.g., REGION,

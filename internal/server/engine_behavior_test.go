@@ -1181,6 +1181,7 @@ func TestDot1XSettingsOutage(t *testing.T) {
 // full-scan adoption evicts clients that departed while in leave-grace.
 func TestPreserveUnavailableTelemetryAndFullScanGhostEviction(t *testing.T) {
 	prevSnap := &unifi.Snapshot{
+		CollectedAt:      time.Now(),
 		Site:             "default",
 		SecuritySettings: &unifi.SiteSecuritySettings{SSHEnabled: true, SSHPasswordAuth: true, UPnPEnabled: true, Dot1XEnabled: new(true), DeviceIsolationNetworkIDs: []string{"iot"}},
 		WLANs:            []unifi.WLANConfig{{ID: "w1", Name: "Home", Enabled: true, Security: "wpapsk"}},
@@ -3595,7 +3596,7 @@ func TestNetworkEnrichmentOutage(t *testing.T) {
 	prev := &unifi.Snapshot{Networks: []unifi.Network{{ID: "iot", UPnPLanEnabled: new(false)}, {ID: "office", Name: "Old name", UPnPLanEnabled: new(false)}}}
 	var e Engine
 	e.adoptSnapshotLocked(prev, time.Now())
-	next := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, MissingFeeds: []string{"network-enrichment (unavailable)"}},
+	next := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, MissingFeeds: []string{"network-enrichment (unavailable)"}},
 		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabled: true},
 		Networks:         []unifi.Network{{ID: "office", Name: "Office", ZoneName: "Internal"}, {ID: "iot", UPnPLanEnabled: new(false)}},
 		Clients:          []unifi.Client{cl}}
@@ -3632,21 +3633,45 @@ func TestGuestPolicyAndInventoryPolls(t *testing.T) {
 	}
 	initial := fresh()
 	initial.Visibility.SettingsAvailable = true
-	initial.SecuritySettings = &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPreAuthSubnets: []string{"192.0.2.1"}, GuestRestrictedSubnets: []string{"198.51.100.0/24"}}
+	initial.SecuritySettings = &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPortalEnabled: true, GuestPreAuthSubnets: []string{"192.168.0.0/16"}, GuestRestrictedSubnets: []string{"198.51.100.0/24"}}
 	initial.Visibility.ActiveTrafficRules, initial.Visibility.ActiveTrafficAllowRules = 3, 1
 	initial.Visibility.ActiveTrafficRoutes, initial.Visibility.ActiveObjectPolicies, initial.Visibility.ActiveLegacyFirewallRules = 2, 4, 5
 	unifi.SyncGuestAccessPolicies(initial)
 	now := time.Now()
+	initial.CollectedAt = now
 	e.adoptSnapshotLocked(initial, now)
 	e.anomalies.Seed(initial, nil, now)
 	e.updatePolicyBaseline(initial)
 	e.recomputeAndPublish(t.Context(), false, nil)
-	for range 2 {
+	report := e.Snapshot().Report
+	broad := func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-GUEST-PREAUTH-BROAD" }
+	i := slices.IndexFunc(report.Findings, broad)
+	if i < 0 {
+		t.Fatal("missing initial broad guest allowance")
+	}
+	key := risk.StateFindingKey(report.Findings[i])
+	baseline := risk.BuildState(initial, report, cfg.Network)
+	for _, elapsed := range []time.Duration{time.Minute, 15 * time.Minute, 72 * time.Hour} {
 		outage := fresh()
+		outage.CollectedAt = now.Add(elapsed)
 		outage.Visibility.MissingFeeds = []string{"trafficrules (HTTP 503)", "object-oriented-network-configs (HTTP 503)", "firewallrule (HTTP 503)"}
 		unifi.SyncGuestAccessPolicies(outage)
-		e.applySnapshotDelta(t.Context(), outage, now)
+		before := e.Snapshot().UpdatedAt
+		e.applySnapshotDelta(t.Context(), outage, outage.CollectedAt)
 		state := e.Snapshot()
+		if elapsed == 15*time.Minute && !state.UpdatedAt.After(before) {
+			t.Error("guest rules expired without a new report")
+		}
+		if stale := elapsed >= 15*time.Minute; (outage.FirewallPolicies[0].UnsupportedReason == "guest_access settings unavailable") != stale ||
+			(outage.FirewallPolicies[1].UnsupportedReason == "guest_access settings unavailable") != stale ||
+			slices.Contains(outage.FirewallPolicies[1].Destination.IPs, "198.51.100.0/24") == stale {
+			t.Errorf("elapsed %s: guest policies %+v", elapsed, outage.FirewallPolicies)
+		}
+		diff := risk.ComputeDiff(baseline, outage, state.Report, cfg.Network)
+		active, resolved := slices.ContainsFunc(state.Report.Findings, broad), slices.Contains(diff.ResolvedKeys, key)
+		if !active || resolved || !state.Report.UniFiPosture.Settings.GuestPortalEnabled {
+			t.Errorf("after %s without settings: broad guest allowance active=%t, resolved=%t, portal enabled=%t", elapsed, active, resolved, state.Report.UniFiPosture.Settings.GuestPortalEnabled)
+		}
 		v := state.View.Visibility
 		if v.ActiveTrafficRules != 3 || v.ActiveTrafficAllowRules != 1 || v.ActiveTrafficRoutes != 0 || v.ActiveObjectPolicies != 4 || v.ActiveLegacyFirewallRules != 5 {
 			t.Fatal(v)
@@ -4063,6 +4088,86 @@ func TestWebSocketDeltaTopics(t *testing.T) {
 	}
 }
 
+// TestPolicySelectorOutage pauses the firewall policy baseline while a missing inventory
+// leaves a referenced selector unresolved. Zone edits still raise events, and so do
+// policy edits when the only unsupported selector does not depend on the missing feed.
+func TestPolicySelectorOutage(t *testing.T) {
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{APIMode: "integration-v1", GatewayPoliciesAvailable: true,
+		MissingFeeds: []string{"network-enrichment (HTTP 403)"}}, FirewallPolicies: []unifi.FirewallPolicy{{ID: "zone-rule", Action: "BLOCK"},
+		{ID: "geo", Source: unifi.PolicyEndpoint{UnsupportedSelector: `traffic filter type "REGION"`}},
+		{ID: "network-rule", Destination: unifi.PolicyEndpoint{NetworkIDs: []string{"office"}}}}, Networks: []unifi.Network{{ID: "office"}}}
+	var baseline Engine
+	baseline.updatePolicyBaseline(s)
+	s.FirewallPolicies[0].Action = "ALLOW"
+	if ev := baseline.updatePolicyBaseline(s); ev == nil || ev.Summary != "UniFi firewall policies changed" {
+		t.Fatal("missed a zone-only action edit during a network enrichment outage")
+	}
+	for feed, reason := range map[string]string{"firewall-groups": "unresolved firewall group", "traffic-matching-lists": "unresolved traffic matching list", "network-enrichment": "unresolved networkIds"} {
+		t.Run(feed, func(t *testing.T) {
+			snapshot := func(source unifi.PolicyEndpoint, missing ...string) *unifi.Snapshot {
+				return &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, MissingFeeds: missing},
+					FirewallPolicies: []unifi.FirewallPolicy{{ID: "block", Source: source}}, Zones: []unifi.FirewallZone{{ID: "iot"}}}
+			}
+			var e Engine
+			s := snapshot(unifi.PolicyEndpoint{IPs: []string{"192.0.2.1"}})
+			e.adoptSnapshotLocked(s, time.Now())
+			e.updatePolicyBaseline(s)
+			baseline := e.policyBaseline
+			s = snapshot(unifi.PolicyEndpoint{UnsupportedSelector: reason}, feed+" (HTTP 503)")
+			if !e.adoptSnapshotLocked(s, time.Now()) {
+				t.Error("policy coverage changed without a new report")
+			}
+			s.Zones[0].Name = "IoT"
+			if ev := e.updatePolicyBaseline(s); ev == nil || ev.Summary != "UniFi firewall zones changed" || e.policyBaseline != baseline {
+				t.Fatalf("failed dependency changed the policy baseline: %+v", ev)
+			}
+			s.Visibility.MissingFeeds = nil
+			s.FirewallPolicies[0].Source = unifi.PolicyEndpoint{IPs: []string{"192.0.2.1"}}
+			if ev := e.updatePolicyBaseline(s); ev != nil {
+				t.Fatal("unchanged selector on recovery", ev)
+			}
+			s.FirewallPolicies[0].Source.IPs[0] = "192.0.2.2"
+			if ev := e.updatePolicyBaseline(s); ev == nil || ev.Summary != "UniFi firewall policies changed" {
+				t.Fatal("lost selector edit", ev)
+			}
+		})
+	}
+}
+
+// TestSwitchIsolationSettingsGrace keeps Device Isolation through 15m of failed settings
+// polls in serve mode, and refreshes the report when it expires or the settings return.
+func TestSwitchIsolationSettingsGrace(t *testing.T) {
+	var e Engine
+	var withoutLiveACL Engine
+	start := time.Now()
+	for _, minutes := range []int{0, 8, 14, 15, 72 * 60, 72*60 + 1} {
+		healthy := minutes == 0 || minutes > 72*60
+		s := &unifi.Snapshot{CollectedAt: start.Add(time.Duration(minutes) * time.Minute),
+			Visibility: &unifi.SiteVisibility{SettingsAvailable: healthy, SwitchACLsAvailable: true},
+			Devices:    []unifi.Device{{MAC: "02:00:00:00:00:a1", SupportsGlobalACLs: new(true)}},
+			SwitchACLs: []unifi.SwitchACL{{ID: "custom"}}, SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"}}
+		if healthy {
+			s.SecuritySettings = &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{"iot"}, HoneypotEnabled: true}
+			unifi.SyncGlobalSwitchACLs(s)
+		}
+		unavailable := *s
+		visibility := *s.Visibility
+		unavailable.Visibility = &visibility
+		visibility.SwitchACLsAvailable = false
+		unavailable.SwitchACLs, unavailable.SwitchACLCoverage = nil, &unifi.SwitchACLCoverage{Status: "unavailable"}
+		if changed := withoutLiveACL.adoptSnapshotLocked(&unavailable, s.CollectedAt); minutes == 15 && !changed {
+			t.Error("expired global settings did not refresh a report using supplemental ACLs")
+		}
+		changed := e.adoptSnapshotLocked(s, s.CollectedAt)
+		want := healthy || minutes < 15
+		if s.SecuritySettings.HasDeviceIsolation("iot") != want || slices.ContainsFunc(s.SwitchACLs, unifi.IsGlobalSwitchACL) != want ||
+			(s.SwitchACLCoverage.Status == "complete") != want || s.SwitchACLs[0].ID != "custom" || !s.SecuritySettings.HoneypotEnabled ||
+			(minutes == 15 || minutes > 72*60) && !changed {
+			t.Fatalf("minute %d: changed=%t, settings=%+v ACLs=%+v coverage=%+v", minutes, changed, s.SecuritySettings, s.SwitchACLs, s.SwitchACLCoverage)
+		}
+	}
+}
+
 // TestConfigurationPolls follows individual feed edits and cached observations through publication.
 func TestConfigurationPolls(t *testing.T) {
 	for feed, endpoint := range map[string]string{"switch-ports": "stat/device", "client-enrichment": "stat/sta"} {
@@ -4163,6 +4268,12 @@ func TestConfigurationPolls(t *testing.T) {
 			t.Fatal("device isolation feed outages generated a webhook")
 		}
 	})
+	for _, feed := range []string{"trafficrules", "object-oriented-network-configs"} {
+		denied := fresh()
+		denied.Visibility.DeniedPolicyFeeds = []string{feed}
+		poll(denied, true, 0)
+		poll(fresh(), true, 0)
+	}
 	detailOutage := fresh()
 	detailOutage.Visibility.MissingFeeds = []string{"network-details (HTTP 503)"}
 	detailOutage.Networks[0].IsolationEnabled = true

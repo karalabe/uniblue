@@ -1561,14 +1561,14 @@ func TestWatchSessionRiskOverrides(t *testing.T) {
 // TestWatchGlobalSwitchACLRefresh applies carried settings to the current
 // switch inventory after a settings outage, even as the custom table changes.
 func TestWatchGlobalSwitchACLRefresh(t *testing.T) {
-	prev := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{Dot1XEnabled: new(true), DeviceIsolationNetworkIDs: []string{"office"}}}
+	prev := &unifi.Snapshot{CollectedAt: time.Now(), SecuritySettings: &unifi.SiteSecuritySettings{Dot1XEnabled: new(true), DeviceIsolationNetworkIDs: []string{"office"}}}
 	next := &unifi.Snapshot{
 		Visibility:        &unifi.SiteVisibility{SwitchACLsAvailable: true},
 		Devices:           []unifi.Device{{MAC: "02:00:00:00:00:a1", SupportsGlobalACLs: new(true)}},
 		SwitchACLCoverage: &unifi.SwitchACLCoverage{Status: "complete"},
 		SwitchACLs:        []unifi.SwitchACL{{ID: "custom", Index: 20}},
 	}
-	preserveUnavailableWatchTelemetry(cloneWatchTelemetrySnapshot(prev), next)
+	preserveUnavailableWatchTelemetry(cloneWatchTelemetrySnapshot(prev), next, 0)
 	if len(next.SwitchACLs) != 2 ||
 		!unifi.IsGlobalSwitchACL(next.SwitchACLs[1]) || next.SwitchACLs[1].Index != 21 {
 		t.Fatalf("missing built-in after watch refresh: %+v", next.SwitchACLs)
@@ -1584,7 +1584,7 @@ func TestWatchDeviceLock(t *testing.T) {
 		PortIdx: 1, ProfileManaged: true, PortConfID: "profile", TrustedPortMAC: "00:00:5e:00:53:ab", TrustedPortStatus: "untrusted",
 	}}}}}
 	next := &unifi.Snapshot{Devices: []unifi.Device{{MAC: prev.Devices[0].MAC, Ports: []unifi.SwitchPort{{PortIdx: 1, ProfileManaged: true, PortConfID: "profile"}}}}, Visibility: &unifi.SiteVisibility{}}
-	preserveUnavailableWatchTelemetry(prev, next)
+	preserveUnavailableWatchTelemetry(prev, next, 0)
 	if port := next.Devices[0].Ports[0]; port.DeviceLocked() || port.TrustedPortStatus != "" {
 		t.Fatalf("watch restored device-lock telemetry during a profile outage: %+v", port)
 	}
@@ -1662,6 +1662,8 @@ func TestExecuteCycleNATGrace(t *testing.T) {
 			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"internal","name":"Internal","networkIds":["lan"]}]}`)
 		case strings.HasSuffix(r.URL.Path, "/stat/sta"):
 			io.WriteString(w, `{"data":[{"mac":"02:00:00:00:00:53","network_id":"lan"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/rest/setting"):
+			io.WriteString(w, `{"data":[{"key":"usg","upnp_enabled":false}]}`)
 		case strings.HasSuffix(r.URL.Path, "/rest/networkconf"):
 			if status.Load() == http.StatusServiceUnavailable {
 				http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -1839,20 +1841,29 @@ func TestWatchEnrichmentGrace(t *testing.T) {
 	}
 }
 
-// TestWatchGuestPolicyOutage checks the CLI's compact baseline across consecutive failures.
+// TestWatchGuestPolicyOutage keeps the CLI's guest allowances and Device Isolation
+// through failed polls until the next scheduled poll plus 15m, then drops both.
 func TestWatchGuestPolicyOutage(t *testing.T) {
 	w := &watchSession{cfg: config.Default()}
-	first := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true, ActiveObjectPolicies: 2},
-		SecuritySettings: &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPreAuthSubnets: []string{"192.0.2.3"}}}
+	w.cfg.Scan.Interval = 30 * time.Minute
+	first := &unifi.Snapshot{CollectedAt: time.Now(), Visibility: &unifi.SiteVisibility{SettingsAvailable: true, ActiveObjectPolicies: 2},
+		SecuritySettings: &unifi.SiteSecuritySettings{GuestAccessPresent: true, GuestPreAuthSubnets: []string{"192.0.2.3"}, DeviceIsolationNetworkIDs: []string{"iot"}}}
 	w.adoptTelemetry(first)
-	for range 2 {
-		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"object-oriented-network-configs (HTTP 503)"}},
+	for _, elapsed := range []time.Duration{time.Minute, 44 * time.Minute, 45 * time.Minute} {
+		s := &unifi.Snapshot{CollectedAt: first.CollectedAt.Add(elapsed), Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"object-oriented-network-configs (HTTP 503)"}},
 			FirewallPolicies: []unifi.FirewallPolicy{{Name: "Pre-Authorization Allowances", Origin: "SYSTEM_DEFINED", Action: "ALLOW", Enabled: true,
 				Source: unifi.PolicyEndpoint{ZoneName: "Hotspot"}, Destination: unifi.PolicyEndpoint{AnyTarget: true}}}}
 		unifi.SyncGuestAccessPolicies(s)
 		w.adoptTelemetry(s)
+		if s.SecuritySettings.HasDeviceIsolation("iot") != (elapsed < 45*time.Minute) {
+			t.Fatalf("after %s: Device Isolation %v", elapsed, s.SecuritySettings.DeviceIsolationNetworkIDs)
+		}
 		p := s.FirewallPolicies[0]
-		if s.Visibility.ActiveObjectPolicies != 2 || !slices.Equal(p.Destination.IPs, first.SecuritySettings.GuestPreAuthSubnets) || p.UnsupportedReason != "" || !p.Enabled || p.Destination.AnyTarget {
+		if elapsed == 45*time.Minute {
+			if p.UnsupportedReason != "guest_access settings unavailable" || len(p.Destination.IPs) != 0 {
+				t.Fatal("stale guest allowances", p)
+			}
+		} else if s.Visibility.ActiveObjectPolicies != 2 || !slices.Equal(p.Destination.IPs, first.SecuritySettings.GuestPreAuthSubnets) || p.UnsupportedReason != "" || !p.Enabled || p.Destination.AnyTarget {
 			t.Fatal(s.Visibility, p)
 		}
 	}
@@ -1921,7 +1932,7 @@ func TestCLIHoneypotExclusion(t *testing.T) {
 	prev := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true, ControllerVersion: "11.0.104"},
 		SecuritySettings: &unifi.SiteSecuritySettings{HoneypotEnabled: true, HoneypotIPs: []string{"2001:db8::1"}, MDNSEnabledFor: "none", IGMPSnoopingFor: "all"}}
 	next := &unifi.Snapshot{Visibility: new(unifi.SiteVisibility), Networks: []unifi.Network{{ID: "net"}}}
-	preserveUnavailableWatchTelemetry(cloneWatchTelemetrySnapshot(prev), next)
+	preserveUnavailableWatchTelemetry(cloneWatchTelemetrySnapshot(prev), next, 0)
 	if next.Visibility.ControllerVersion != "11.0.104" || next.Networks[0].MDNSReflectorEnabled == nil || *next.Networks[0].MDNSReflectorEnabled || next.Networks[0].IGMPSnooping == nil || !*next.Networks[0].IGMPSnooping {
 		t.Fatal(next)
 	}

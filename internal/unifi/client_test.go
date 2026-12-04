@@ -2210,6 +2210,109 @@ func TestGlobalSwitchACLGuards(t *testing.T) {
 	}
 }
 
+// TestGlobalSwitchExclusionOutage applies Device Isolation only when every switch
+// exclusion resolves to one switch, including after a switch-ports outage.
+func TestGlobalSwitchExclusionOutage(t *testing.T) {
+	const a, b = "02:00:00:00:00:a1", "02:00:00:00:00:a2"
+	gs := rawGlobalSwitch{DeviceIsolation: []string{"iot"}, SwitchExclusions: []string{"legacy-b"}}
+	snapshot := func(supported *bool) *Snapshot {
+		return &Snapshot{Devices: []Device{{MAC: a, SupportsGlobalACLs: supported}, {MAC: b, SupportsGlobalACLs: supported}}, Visibility: &SiteVisibility{SettingsAvailable: true},
+			SwitchACLCoverage: &SwitchACLCoverage{Status: "complete"}, SwitchACLs: []SwitchACL{{ID: "custom"}}}
+	}
+	clean := snapshot(new(true))
+	applyGlobalSwitchACLs(clean, &gs, nil, aliases{"legacy-b": b})
+	if len(clean.SwitchACLs) != 2 || !slices.Equal(clean.SwitchACLs[1].DeviceMACs, []string{a}) {
+		t.Fatal(clean.SwitchACLs)
+	}
+	ambiguous := snapshot(new(true))
+	ids := make(aliases)
+	ids.add(a, "legacy-b")
+	ids.add(b, "legacy-b")
+	applyGlobalSwitchACLs(ambiguous, &gs, nil, ids)
+	if len(ambiguous.SwitchACLs) != 1 || ambiguous.SwitchACLCoverage.Status != "partial" {
+		t.Error("ambiguous switch exclusion broadened the global rule")
+	}
+	outage := snapshot(nil)
+	outage.Visibility.MissingFeeds = []string{"switch-ports (HTTP 503)"}
+	applyGlobalSwitchACLs(outage, &gs, nil, nil)
+	now := time.Now()
+	outage.PreserveUnavailableDeviceEnrichment(clean, now.Add(-time.Minute), now, 0)
+	if len(outage.SwitchACLs) != 1 || outage.SwitchACLs[0].ID != "custom" || outage.SwitchACLCoverage.Status != "partial" {
+		t.Fatalf("unresolved exclusion accepted: %+v, %+v", outage.SwitchACLs, outage.SwitchACLCoverage)
+	}
+}
+
+// TestSupplementKeepsCompleteLiveACLs ignores supplemental ACLs while the live custom
+// table is complete, and merges them by rule ID into an unavailable or partial table.
+func TestSupplementKeepsCompleteLiveACLs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "supplement.json")
+	if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"exported-block","enabled":true,"action":"BLOCK"}],"backup_status":{"backup_healthy":true}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(s *Snapshot) {
+		t.Helper()
+		if err := ApplySiteSupplement(s, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rows := range [][]SwitchACL{nil, {{ID: "live-allow", Action: "ALLOW"}}} {
+		s := &Snapshot{SwitchACLCoverage: &SwitchACLCoverage{Status: "complete"}, SwitchACLs: rows}
+		apply(s)
+		if !reflect.DeepEqual(rows, s.SwitchACLs) || s.SwitchACLCoverage.Status != "complete" || s.BackupStatus == nil || !s.BackupStatus.BackupHealthy || s.Visibility != nil {
+			t.Errorf("complete live ACL table changed: %+v, %+v", s.SwitchACLs, s.Visibility)
+		}
+		s.SecuritySettings = &SiteSecuritySettings{GlobalSwitchSettingsUnknown: true}
+		SyncGlobalSwitchACLs(s)
+		apply(s)
+		if !reflect.DeepEqual(rows, s.SwitchACLs) || s.SwitchACLCoverage.Status != "partial" || s.Visibility.SwitchACLsSupplemented {
+			t.Errorf("supplement replaced a complete custom table during a global settings outage: %+v", s)
+		}
+	}
+	s := &Snapshot{SwitchACLCoverage: &SwitchACLCoverage{Status: "unavailable"}, Visibility: &SiteVisibility{MissingFeeds: []string{"switch-acls (HTTP 503)", "switch-ports (HTTP 503)"}}}
+	apply(s)
+	if !s.Visibility.SwitchACLsSupplemented || !s.Visibility.SwitchACLsAvailable ||
+		!slices.Equal(s.Visibility.MissingFeeds, []string{"switch-ports (HTTP 503)"}) || len(s.SwitchACLs) != 1 || s.SwitchACLs[0].ID != "exported-block" {
+		t.Fatalf("missing supplement or its provenance: %+v, %+v", s.Visibility, s.SwitchACLs)
+	}
+	live := SwitchACL{ID: "live-allow", Name: "Live allow", RuleType: "IPV4", Index: 5, Action: "ALLOW", Enabled: true}
+	for id, want := range map[string]string{"unknown": "partial", "exported-block": "complete"} {
+		rows := []SwitchACL{live, {ID: id, RuleType: "IPV4", Index: 7, Enabled: true, Source: PolicyEndpoint{UnsupportedSelector: "acl.protocolFilter"}}}
+		s := &Snapshot{SwitchACLs: rows, SwitchACLCoverage: aclCoverage(rows, nil)}
+		apply(s)
+		if s.SwitchACLCoverage.Status != want || !slices.ContainsFunc(s.SwitchACLs, func(r SwitchACL) bool { return reflect.DeepEqual(r, live) }) {
+			t.Errorf("partial table with %q: %+v, coverage %+v", id, s.SwitchACLs, s.SwitchACLCoverage)
+		}
+		if want == "complete" && !slices.ContainsFunc(s.SwitchACLs, func(r SwitchACL) bool {
+			return r.ID == id && r.RuleType == "IPV4" && r.Index == 7 && r.Enabled && r.Action == "BLOCK"
+		}) {
+			t.Errorf("replacement lost live priority: %+v", s.SwitchACLs)
+		}
+	}
+	var v1 integrationACLRule
+	if err := json.Unmarshal([]byte(`{"id":"exported-block","enabled":true,"type":"IPV4","action":"BLOCK","sourceFilter":{"type":"ANY"},"destinationFilter":{"type":"ANY"}}`), &v1); err != nil {
+		t.Fatal(err)
+	}
+	v2 := decodeV2ACL(json.RawMessage(`{"_id":"exported-block","enabled":true,"type":"IPV4","action":"BLOCK","ip_acl_protocol":"ALL","traffic_source":{"type":"ANY"},"traffic_destination":{"type":"ANY"}}`), nil, nil)
+	for _, row := range append(convertIntegrationACLs([]integrationACLRule{v1}, nil), v2) {
+		s := &Snapshot{SwitchACLs: []SwitchACL{live, row}, SwitchACLCoverage: &SwitchACLCoverage{Status: "partial"}}
+		apply(s)
+		if s.SwitchACLCoverage.Status != "partial" || !strings.Contains(s.SwitchACLCoverage.Reason, "index") {
+			t.Errorf("missing live index accepted: %+v", s.SwitchACLCoverage)
+		}
+	}
+	for _, conflict := range []string{`"rule_type":"MAC"`, `"ip_version":"ipv6"`} {
+		if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"rule","enabled":true,"action":"BLOCK",`+conflict+`}]}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rows := []SwitchACL{{ID: "rule", RuleType: "IPV4", IPVersion: "ipv4", Index: 7, Enabled: true, Source: PolicyEndpoint{UnsupportedSelector: "acl.protocolFilter"}}}
+		s := &Snapshot{SwitchACLs: rows, SwitchACLCoverage: aclCoverage(rows, nil)}
+		apply(s)
+		if s.SwitchACLCoverage.Status != "partial" || s.SwitchACLCoverage.Reason != "acl.protocolFilter" {
+			t.Errorf("conflicting export %s certified: %+v", conflict, s.SwitchACLCoverage)
+		}
+	}
+}
+
 // TestGlobalSwitchACLSupplement refreshes built-ins after each change to the
 // custom table or its coverage and keeps borrowed custom priorities intact.
 func TestGlobalSwitchACLSupplement(t *testing.T) {
@@ -3437,6 +3540,12 @@ func TestOptionalPolicyFeedAvailability(t *testing.T) {
 				c.controllerType = mode
 				vis := new(SiteVisibility)
 				c.startPolicyInventory(t.Context()).apply(vis)
+				unavailable := tc.wantMissing != 0 || tc.status == 401 || tc.status == 403
+				for _, name := range []string{"trafficrules", "object-oriented-network-configs"} {
+					if vis.PolicyInventoryUnavailable(name) != unavailable {
+						t.Fatalf("%s unavailable = %t, want %t", name, !unavailable, unavailable)
+					}
+				}
 				prev := &SiteVisibility{ActiveTrafficRules: 3, ActiveTrafficAllowRules: 2, ActiveTrafficRoutes: 4, ActiveObjectPolicies: 5, ActiveLegacyFirewallRules: 6}
 				vis.preservePolicyCounts(prev)
 				got := [5]int{vis.ActiveTrafficRules, vis.ActiveTrafficAllowRules, vis.ActiveTrafficRoutes, vis.ActiveObjectPolicies, vis.ActiveLegacyFirewallRules}
@@ -3607,7 +3716,7 @@ func TestSyncSiteNetworkSettings(t *testing.T) {
 	}
 	next := &Snapshot{Visibility: new(SiteVisibility), Networks: []Network{{ID: "net"}, {ID: "new"}}, globalNetwork: &globalNetworkConfig{IGMP: "all"}}
 	SyncSiteNetworkSettings(next)
-	next.PreserveUnavailablePolicySettings(prev)
+	next.PreserveUnavailablePolicySettings(prev, 0)
 	if next.Visibility.ControllerVersion != "v1" || !*next.Networks[0].MDNSReflectorEnabled || *next.Networks[1].MDNSReflectorEnabled ||
 		next.Networks[1].IGMPSnooping == nil || !*next.Networks[1].IGMPSnooping || prev.SecuritySettings.IGMPSnoopingFor != "some" || !slices.Equal(next.SecuritySettings.IPSEnabledNetworkIDs, []string{"net", "other"}) {
 		t.Fatal(next)
@@ -3616,7 +3725,7 @@ func TestSyncSiteNetworkSettings(t *testing.T) {
 	// rest/setting still reports a fresh selection using the legacy IDs.
 	partial := &Snapshot{globalNetworkUnavailable: true, Visibility: &SiteVisibility{SettingsAvailable: true, networkIDs: aliases{"net": "net"}, MissingFeeds: []string{"network-enrichment (HTTP 503)"}},
 		Networks: []Network{{ID: "net"}}, SecuritySettings: &SiteSecuritySettings{IPSEnabledNetworkIDs: []string{"old"}, IGMPSnoopingFor: "none"}}
-	partial.PreserveUnavailablePolicySettings(prev)
+	partial.PreserveUnavailablePolicySettings(prev, 0)
 	if !slices.Equal(partial.SecuritySettings.IPSEnabledNetworkIDs, []string{"net"}) || !*partial.Networks[0].MDNSReflectorEnabled || partial.Networks[0].IGMPSnooping == nil || *partial.Networks[0].IGMPSnooping {
 		t.Fatal(partial.SecuritySettings, partial.Networks)
 	}

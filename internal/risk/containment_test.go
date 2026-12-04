@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -584,6 +586,43 @@ func wiredPeerSite(count int) *unifi.Snapshot {
 		})
 	}
 	return s
+}
+
+// TestSupplementedPeerACLs checks whether an exported rule changes the decision
+// for two wired peers when part of the live custom ACL table is unreadable.
+func TestSupplementedPeerACLs(t *testing.T) {
+	s := wiredPeerSite(2)
+	any := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+	s.SwitchACLs = []unifi.SwitchACL{
+		{ID: "permit", Name: "Live allow", Enabled: true, RuleType: "IPV4", Index: 5, Action: "ALLOW", Source: any, Destination: any},
+		{ID: "block", Enabled: true, RuleType: "IPV4", Index: 7, Action: "BLOCK", Source: unifi.PolicyEndpoint{UnsupportedSelector: "acl.protocolFilter"}, Destination: any},
+	}
+	s.SwitchACLCoverage = &unifi.SwitchACLCoverage{Status: "partial", Reason: "acl.protocolFilter"}
+	path := filepath.Join(t.TempDir(), "supplement.json")
+	const block = `{"id":"block","enabled":true,"action":"BLOCK","source":{"any_target":true,"any_port":true},"destination":{"any_target":true,"any_port":true}}`
+	if err := os.WriteFile(path, []byte(`{"switch_acls":[`+block+`]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unifi.ApplySiteSupplement(s, path); err != nil {
+		t.Fatal(err)
+	}
+	o := NewOracle(s, config.NetworkConfig{})
+	c := o.Service(PositionForClient(s.Clients[0]), s.Clients[1], "tcp", 443, "ipv4")
+	if c.Verdict != IsolationViolation || c.DecisiveRuleName != "Live allow" {
+		t.Fatalf("peer verdict %s via %q, want violation via Live allow", c.Verdict, c.DecisiveRuleName)
+	}
+	const deleted = `{"id":"deleted","name":"Deleted MAC block","rule_type":"MAC","enabled":true,"action":"BLOCK","source":{"any_target":true,"any_port":true},"destination":{"any_target":true,"any_port":true}}`
+	if err := os.WriteFile(path, []byte(`{"switch_acls":[`+block+`,`+deleted+`]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unifi.ApplySiteSupplement(s, path); err != nil {
+		t.Fatal(err)
+	}
+	o = NewOracle(s, config.NetworkConfig{})
+	c = o.Service(PositionForClient(s.Clients[0]), s.Clients[1], "tcp", 443, "ipv4")
+	if s.SwitchACLCoverage.Status != "partial" || c.Verdict != IsolationUnknown {
+		t.Fatalf("export with a deleted MAC rule: %s coverage, %s via %q", s.SwitchACLCoverage.Status, c.Verdict, c.DecisiveRuleName)
+	}
 }
 
 // TestWiredPeerAttributionAndSummary reproduces the five-camera faceplate case.

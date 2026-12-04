@@ -611,6 +611,9 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		}
 		if len(out.IPs) == 0 {
 			out.UnsupportedSelector = "ips/ip_group_id"
+			if e.Subtype == "OBJECT" && len(ipIDs) > 0 {
+				out.UnsupportedSelector = "unresolved firewall group"
+			}
 		}
 	case "NETWORK":
 		if e.Subtype != "" && e.Subtype != "SPECIFIC" {
@@ -619,6 +622,9 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		out.NetworkIDs, _ = nets.resolveIDs(netIDs)
 		if len(out.NetworkIDs) == 0 {
 			out.UnsupportedSelector = "network_ids"
+			if len(netIDs) > 0 {
+				out.UnsupportedSelector = "unresolved networkIds"
+			}
 		}
 		out.NegateTarget = e.OppositeNetworks
 	case "CLIENT", "MAC":
@@ -637,6 +643,9 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		}
 		if len(out.MACs) == 0 {
 			out.UnsupportedSelector = "mac selector"
+			if e.Subtype == "OBJECT" && len(macIDs) > 0 {
+				out.UnsupportedSelector = "unresolved firewall group"
+			}
 		}
 	default:
 		out.UnsupportedSelector = "matching_target"
@@ -676,6 +685,9 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		out.AnyPort = false
 		if len(specs) == 0 {
 			out.UnsupportedSelector = "port_group_id"
+			if e.PortType == "OBJECT" && len(portIDs) > 0 {
+				out.UnsupportedSelector = "unresolved firewall group"
+			}
 		}
 		for _, spec := range specs {
 			p, r, bad := parsePolicyPortSpec(spec)
@@ -860,11 +872,13 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 	if w.Enabled != nil {
 		a.Enabled = *w.Enabled
 	} else {
+		a.unreadableHeader = true
 		a.Source.UnsupportedSelector = "acl.enabled"
 	}
 	if w.Index != nil && *w.Index >= 0 {
 		a.Index = *w.Index
 	} else {
+		a.unreadableHeader = true
 		a.Source.UnsupportedSelector = "acl.acl_index"
 	}
 	if w.ID == "" {
@@ -878,6 +892,7 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 		a.IPVersion = strings.ToLower(w.Type)
 	case "MAC":
 	default:
+		a.unreadableHeader = true
 		a.Source.UnsupportedSelector = "acl.type"
 	}
 	protocol := strings.ToUpper(w.Protocol)
@@ -1003,6 +1018,8 @@ func SyncGuestAccessPolicies(snap *Snapshot) {
 		p.Enabled, p.UnsupportedReason = *p.GuestRuleEnabled, ""
 		p.Destination.AnyTarget, p.Destination.IPs = true, nil
 		switch {
+		case s != nil && s.guestAccessExpired:
+			p.UnsupportedReason = "guest_access settings unavailable"
 		case post:
 			if s != nil && s.GuestRestrictionsInvalid {
 				p.UnsupportedReason = "invalid guest_access restricted subnet"

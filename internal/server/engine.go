@@ -2087,7 +2087,9 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	for i, hp := range profiles {
 		enriched[i] = hp.Clone()
 	}
-	attachConfiguredEnrichments(snap, enriched, netCfg)
+	// Checks read only profile enrichment. Each report applies the site supplement to
+	// its own copy, since this snapshot becomes the baseline for grace and drift checks.
+	attachConfiguredEnrichments(nil, enriched, netCfg)
 	runner := checks.NewRunner(e.checkList, e.cfg.Scan.Concurrency)
 	runner.SetProgressFunc(func(done, total int, host string) {
 		pct := 68
@@ -3604,7 +3606,11 @@ func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) bool {
 	// Expiry or first recovery can change port and peer findings even if every
 	// Integration inventory row still has the same identity and device state.
 	changed := e.snap != nil && (switchPortsOK.IsZero() != e.lastSwitchPortsOK.IsZero() || clientEnrichOK.IsZero() != e.lastClientEnrichOK.IsZero() ||
-		next.SwitchACLTableAvailable() != e.snap.SwitchACLTableAvailable() || hadNetworks != hasNetworks)
+		next.SwitchACLTableAvailable() != e.snap.SwitchACLTableAvailable() || hadNetworks != hasNetworks ||
+		next.PolicySelectorsAvailable() != e.snap.PolicySelectorsAvailable() ||
+		next.SecuritySettings.GuestAccessExpired() != e.snap.SecuritySettings.GuestAccessExpired() ||
+		next.SecuritySettings != nil && e.snap.SecuritySettings != nil && next.SecuritySettings.SwitchIsolationUnavailable != e.snap.SecuritySettings.SwitchIsolationUnavailable ||
+		next.SwitchACLCoverage != nil && e.snap.SwitchACLCoverage != nil && *next.SwitchACLCoverage != *e.snap.SwitchACLCoverage)
 	e.lastSwitchPortsOK, e.lastClientEnrichOK = switchPortsOK, clientEnrichOK
 	if next.NetworkConfigAvailable() {
 		changed = e.networkBaseline.update(networksConfigSignature(next.Networks)) || changed
@@ -3642,7 +3648,7 @@ func preserveUnavailableTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 		return
 	}
 	nextSnap.PreserveUnavailableUPnP(prevSnap)
-	nextSnap.PreserveUnavailablePolicySettings(prevSnap)
+	nextSnap.PreserveUnavailablePolicySettings(prevSnap, 0)
 	if !nextSnap.Visibility.WLANsAvailable {
 		nextSnap.WLANs = slices.Clone(prevSnap.WLANs)
 	}
@@ -4052,7 +4058,8 @@ func (b *signatureBaseline) update(value string) bool {
 func (e *Engine) updatePolicyBaseline(s *unifi.Snapshot) *LiveEvent {
 	var edits []string
 	if s.Visibility == nil || s.Visibility.GatewayPoliciesAvailable {
-		if e.policyBaseline.update(firewallPolicySignature(s.FirewallPolicies)) {
+		observed := s.Visibility == nil || !slices.ContainsFunc(s.Visibility.MissingFeeds, unifi.IsGatewayPolicyFeed)
+		if observed && s.PolicySelectorsAvailable() && e.policyBaseline.update(firewallPolicySignature(s.FirewallPolicies)) {
 			edits = append(edits, "firewall policies")
 		}
 		if e.zoneBaseline.update(zonesSignature(s.Zones)) {
@@ -4103,6 +4110,8 @@ func siteVisibilityChanged(prev, next *unifi.SiteVisibility) bool {
 		next = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
 	}
 	return prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
+		prev.PolicyInventoryUnavailable("trafficrules") != next.PolicyInventoryUnavailable("trafficrules") ||
+		prev.PolicyInventoryUnavailable("object-oriented-network-configs") != next.PolicyInventoryUnavailable("object-oriented-network-configs") ||
 		prev.ControllerVersion != next.ControllerVersion || prev.ActiveTrafficRules != next.ActiveTrafficRules || prev.ActiveTrafficAllowRules != next.ActiveTrafficAllowRules ||
 		prev.ActiveTrafficRoutes != next.ActiveTrafficRoutes || prev.ActiveObjectPolicies != next.ActiveObjectPolicies ||
 		prev.ActiveLegacyFirewallRules != next.ActiveLegacyFirewallRules ||

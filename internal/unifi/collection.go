@@ -264,7 +264,18 @@ func (gs *rawGlobalSwitch) resolve(snap *Snapshot, netIDs, devMACByID aliases) {
 	settings.DeviceIsolationNetworkIDs = resolve(gs.DeviceIsolation, networkID)
 	settings.SwitchACLExclusions = resolve(gs.SwitchExclusions, func(raw string) string {
 		id := strings.TrimSpace(raw)
-		return canonicalMAC(firstNonEmpty(devMACByID[id], id))
+		resolved, known := devMACByID[id]
+		mac := canonicalMAC(firstNonEmpty(resolved, id))
+		if id != "" && (known && resolved == "" || mac == "" && snap.Visibility.missingFeed("switch-ports")) {
+			if len(gs.DeviceIsolation)+len(gs.L3Isolation) > 0 {
+				settings.SwitchIsolationUnavailable = "the switch inventory does not identify every excluded switch"
+			}
+			if snap.Visibility != nil {
+				snap.Visibility.SiteSettingsIncomplete = true
+			}
+			return ""
+		}
+		return mac
 	})
 	// Multiple rows for one source describe a single directed block with a
 	// union of destinations, regardless of controller response order.
@@ -295,16 +306,23 @@ func SyncGlobalSwitchACLs(snap *Snapshot) {
 	// Refreshes can share a custom rule slice with the previous snapshot.
 	// Keep its order, indices, and backing array intact.
 	snap.SwitchACLs = slices.DeleteFunc(slices.Clone(snap.SwitchACLs), IsGlobalSwitchACL)
+	if cov := snap.SwitchACLCoverage; cov != nil && cov.CustomTableComplete {
+		snap.SwitchACLCoverage = &SwitchACLCoverage{Status: "complete"}
+	}
 	settings := snap.SecuritySettings
 	if settings == nil {
 		return
 	}
 	complete := snap.SwitchACLCoverage != nil && strings.EqualFold(snap.SwitchACLCoverage.Status, "complete")
+	gap := settings.SwitchIsolationUnavailable
 	if settings.GlobalSwitchSettingsUnknown {
 		// Supplements can restore the custom table, but cannot supply global settings.
 		recordMissingFeed(snap, malformedGlobalSwitchFeed)
+		gap = malformedGlobalSwitchFeed
+	}
+	if gap != "" {
 		if complete {
-			snap.SwitchACLCoverage = &SwitchACLCoverage{Status: "partial", Reason: malformedGlobalSwitchFeed}
+			snap.SwitchACLCoverage = &SwitchACLCoverage{Status: "partial", Reason: gap, CustomTableComplete: true}
 		}
 		return
 	}
@@ -792,7 +810,7 @@ func (feeds policyInventory) apply(vis *SiteVisibility) {
 	for _, f := range feeds {
 		res := <-f.rows
 		if errors.Is(res.err, errPolicyInventoryDenied) {
-			vis.deniedPolicyFeeds = append(vis.deniedPolicyFeeds, f.name)
+			vis.DeniedPolicyFeeds = append(vis.DeniedPolicyFeeds, f.name)
 			continue
 		}
 		if res.err != nil {
@@ -819,6 +837,12 @@ func (v *SiteVisibility) NetworkEnrichmentUnavailable() bool {
 	return v.missingFeed("network-enrichment")
 }
 
+// PolicyInventoryUnavailable reports whether the named policy table failed or was
+// denied on this poll.
+func (v *SiteVisibility) PolicyInventoryUnavailable(name string) bool {
+	return v.missingFeed(name) || slices.Contains(v.DeniedPolicyFeeds, name)
+}
+
 // missingFeed matches the feed name independently of the reported error.
 func (v *SiteVisibility) missingFeed(name string) bool {
 	return v != nil && slices.ContainsFunc(v.MissingFeeds, func(feed string) bool {
@@ -827,8 +851,10 @@ func (v *SiteVisibility) missingFeed(name string) bool {
 }
 
 // PreserveUnavailablePolicySettings carries controller identity, site settings and policy
-// counts through partial polls before watch modes evaluate the new inventory.
-func (s *Snapshot) PreserveUnavailablePolicySettings(prev *Snapshot) {
+// counts through partial polls. One polling interval plus 15m after the last settings
+// read, guest rules and switch isolation are unverified. Guest posture keeps the last
+// observation so the outage does not resolve a finding.
+func (s *Snapshot) PreserveUnavailablePolicySettings(prev *Snapshot, interval time.Duration) {
 	if prev == nil || s.Visibility == nil {
 		return
 	}
@@ -850,6 +876,17 @@ func (s *Snapshot) PreserveUnavailablePolicySettings(prev *Snapshot) {
 	}
 	if !s.Visibility.SettingsAvailable && (s.SecuritySettings == nil || s.globalNetwork != nil) && prev.SecuritySettings != nil {
 		settings := *prev.SecuritySettings
+		if prev.Visibility == nil || prev.Visibility.SettingsAvailable {
+			settings.policySettingsObservedAt = prev.CollectedAt
+		}
+		now := cmp.Or(s.CollectedAt, time.Now())
+		if settings.policySettingsObservedAt.IsZero() || !now.Before(settings.policySettingsObservedAt.Add(max(interval, 0)).Add(15*time.Minute)) {
+			if len(settings.DeviceIsolationNetworkIDs)+len(settings.L3Isolation) > 0 {
+				settings.DeviceIsolationNetworkIDs, settings.L3Isolation, settings.SwitchACLExclusions = nil, nil, nil
+				settings.SwitchIsolationUnavailable = "switch isolation settings are no longer current"
+			}
+			settings.guestAccessExpired = settings.GuestAccessPresent
+		}
 		s.SecuritySettings = &settings
 		SyncSiteNetworkSettings(s)
 		SyncGlobalSwitchACLs(s)
@@ -878,7 +915,7 @@ func (vis *SiteVisibility) preservePolicyCounts(prev *SiteVisibility) {
 	if prev == nil {
 		return
 	}
-	for _, missing := range slices.Concat(vis.MissingFeeds, vis.deniedPolicyFeeds) {
+	for _, missing := range slices.Concat(vis.MissingFeeds, vis.DeniedPolicyFeeds) {
 		name, _, _ := strings.Cut(missing, " (")
 		switch name {
 		case "trafficrules":
@@ -1063,6 +1100,30 @@ func (s *Snapshot) PreserveUnavailableSwitchACLs(prev *Snapshot, lastOK, now tim
 func IsGatewayPolicyFeed(feed string) bool {
 	name, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(feed)), " (")
 	return name == "firewall-policies" || name == "firewall-zones" || name == "gateway-policies"
+}
+
+// PolicySelectorsAvailable reports whether the policy table can be compared with its
+// baseline. A missing network, traffic matching list, or legacy firewall group
+// inventory matters only when a policy selector references it.
+func (s *Snapshot) PolicySelectorsAvailable() bool {
+	v := s.Visibility
+	if v == nil {
+		return true
+	}
+	networksMissing := v.missingFeed("networks") || v.NetworkEnrichmentUnavailable()
+	listsMissing := v.missingFeed("traffic-matching-lists")
+	groupsMissing := v.APIMode != controllerIntegrationV1 && v.missingFeed("firewall-groups")
+	if !networksMissing && !listsMissing && !groupsMissing {
+		return true
+	}
+	return !slices.ContainsFunc(s.FirewallPolicies, func(p FirewallPolicy) bool {
+		for _, reason := range [...]string{p.Source.UnsupportedSelector, p.Destination.UnsupportedSelector} {
+			if networksMissing && reason == "unresolved networkIds" || listsMissing && reason == "unresolved traffic matching list" || groupsMissing && reason == "unresolved firewall group" {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // PreserveUnavailableGatewayPolicies keeps a complete zone and policy observation usable for a short outage.
