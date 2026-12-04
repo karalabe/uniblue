@@ -2015,3 +2015,11 @@ assert.match(indoorSwitch, /Unused indoor switch ports are still active \(port 1
 assert.match(indoorSwitch, /Indoor port marked unused has an active link \(port 2\)/);
 `)
 }
+
+// TestDashboardAuthOverlayCopy keeps UNIBLUE_API_TOKEN out of the dashboard, since the
+// token can also come from the generated token file.
+func TestDashboardAuthOverlayCopy(t *testing.T) {
+	if strings.Contains(string(dashboardHTML), "UNIBLUE_API_TOKEN") {
+		t.Error("dashboard sign-in overlay must not name UNIBLUE_API_TOKEN")
+	}
+}

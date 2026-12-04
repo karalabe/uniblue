@@ -1925,7 +1925,7 @@
 <div id="auth-overlay" class="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-title">
   <div class="auth-card">
     <h2 id="auth-title">Sign in to UniBlue</h2>
-    <p>This dashboard is protected by an API token (<span class="mono">UNIBLUE_API_TOKEN</span>). Enter your token to establish an HttpOnly session cookie.</p>
+    <p>Enter the dashboard API token. Use the configured token or read the token file named in the startup log.</p>
     <form id="auth-form">
       <div id="auth-err" class="auth-err"></div>
       <input id="auth-token-input" class="auth-input" type="password" autocomplete="current-password" placeholder="API token" required>
@@ -6515,7 +6515,7 @@ if (authForm) {
           const waitText = retrySecs >= 60 ? `${Math.ceil(retrySecs / 60)} minutes` : "a few minutes";
           showAuthOverlay(`Too many failed attempts. Please wait ${waitText} and try again.`);
         } else {
-          showAuthOverlay("Invalid API token. Check UNIBLUE_API_TOKEN and try again.");
+          showAuthOverlay("Invalid API token. Check the token and try again.");
         }
         return;
       }
