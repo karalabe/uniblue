@@ -3,8 +3,11 @@
 .idea
 .DS_Store
 config.yaml
+config.*.yaml
+!config.example.yaml
 uniblue
-uniblue-state.json
+uniblue-state*.json
+AGENTS.md
 docs/demo
 /*.html
 *.log
