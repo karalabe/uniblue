@@ -573,44 +573,8 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 		matchedPorts = append(matchedPorts, chk.Preconditions.PortsAll...)
 	}
 
-	// Match identity preconditions (MAC prefix, OUI vendor, or hostname). When
-	// multiple identity hints are present on a community check, treat MAC prefix
-	// or hostname as independent ways to identify the same device when OUI is empty.
-	if len(chk.Preconditions.MACPrefix) > 0 || chk.compiled.hostname != nil {
-		macMatched := false
-		if len(chk.Preconditions.MACPrefix) > 0 && hp.Client.MAC != "" {
-			macLower := strings.ToLower(hp.Client.MAC)
-			for _, pfx := range chk.Preconditions.MACPrefix {
-				if strings.HasPrefix(macLower, strings.ToLower(strings.TrimSpace(pfx))) {
-					macMatched = true
-					break
-				}
-			}
-		}
-		hostMatched := false
-		if chk.compiled.hostname != nil {
-			hostMatched = chk.compiled.hostname.MatchString(hp.Client.Hostname) || chk.compiled.hostname.MatchString(hp.Client.Name)
-		}
-		// Require whichever identity matcher(s) were supplied to match (logical OR
-		// between MACPrefix and HostnameRegex so a renamed device still matches by
-		// MAC OUI, and a single-IP `check test` without MAC still matches by name).
-		if !macMatched && !hostMatched {
-			return nil, false
-		}
-	}
-
-	if len(chk.Preconditions.OUIContains) > 0 {
-		ouiLower := strings.ToLower(hp.Client.OUI)
-		matched := false
-		for _, needle := range chk.Preconditions.OUIContains {
-			if strings.Contains(ouiLower, strings.ToLower(needle)) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return nil, false
-		}
+	if !matchesClientIdentity(chk, hp.Client) {
+		return nil, false
 	}
 
 	// Match passive mDNS / DNS-SD service preconditions.

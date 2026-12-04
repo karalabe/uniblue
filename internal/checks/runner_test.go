@@ -102,8 +102,12 @@ func TestGrantValidation(t *testing.T) {
 			chk := Check{
 				ID: "UB-TEST", Title: "Grant test", Severity: SeverityHigh, Safety: "read-only",
 				Preconditions: Preconditions{PortsAny: []int{80}},
-				Probe:         ProbeSpec{Type: tc.probe, Path: "/", Match: MatchSpec{Status: []int{200}}},
+				Probe:         ProbeSpec{Type: tc.probe},
 				Grants:        tc.grants,
+			}
+			if tc.probe == "http" {
+				chk.Probe.Path = "/"
+				chk.Probe.Match.Status = []int{200}
 			}
 			if err := chk.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("Validate() = %v, want %q", err, tc.want)
@@ -155,6 +159,34 @@ func TestSupersededGrants(t *testing.T) {
 	}}
 	if _, err := Merge([]*Check{narrow, generic}); err == nil || !strings.Contains(err.Error(), "unconditional") {
 		t.Fatalf("conditional grant should not cover unconditional superseded grant: %v", err)
+	}
+	if _, err := Merge([]*Check{specific}); err == nil || !strings.Contains(err.Error(), "UB-SPECIFIC supersedes unknown check UB-GENERIC") {
+		t.Errorf("missing superseded check: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		prior GrantBasis
+		next  GrantSpec
+		ok    bool
+	}{
+		{"weaker evidence", BasisImplied, GrantSpec{Basis: BasisAssumed}, false},
+		{"loss of proof", BasisProven, GrantSpec{Basis: BasisImplied}, false},
+		{"proof requires privilege verification", BasisImplied, GrantSpec{Basis: BasisProven}, false},
+		{"new prerequisite", BasisImplied, GrantSpec{Basis: BasisImplied, Requires: "login"}, false},
+		{"narrower network", BasisImplied, GrantSpec{Basis: BasisImplied, SameNetwork: true}, false},
+		{"equal evidence", BasisProven, GrantSpec{Basis: BasisProven}, true},
+		{"stronger evidence", BasisAssumed, GrantSpec{Basis: BasisImplied}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			generic.Grants = []GrantSpec{{Effect: GrantRead, Basis: tc.prior}}
+			tc.next.Effect = GrantRead
+			specific.Grants = []GrantSpec{tc.next}
+			_, err := Merge([]*Check{specific}, []*Check{generic})
+			want := fmt.Sprintf("does not preserve unconditional %s/%s grant", GrantRead, tc.prior)
+			if (tc.ok && err != nil) || (!tc.ok && (err == nil || !strings.Contains(err.Error(), want))) {
+				t.Fatalf("Merge() = %v, want ok=%v", err, tc.ok)
+			}
+		})
 	}
 }
 

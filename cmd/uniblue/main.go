@@ -1091,33 +1091,13 @@ func runCheckTest(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		list = filtered
 	}
 
-	// Build a port list covering every precondition port (PortsAny, PortsAll,
-	// Probe.Port) across the selected checks plus UniBlue's default ports.
-	portSet := make(map[int]struct{})
-	for _, p := range config.DefaultPorts {
-		portSet[p] = struct{}{}
-	}
-	for _, chk := range list {
-		for _, p := range chk.Preconditions.PortsAny {
-			portSet[p] = struct{}{}
-		}
-		for _, p := range chk.Preconditions.PortsAll {
-			portSet[p] = struct{}{}
-		}
-		if chk.Probe.Port > 0 {
-			portSet[chk.Probe.Port] = struct{}{}
-		}
-	}
-	ports := make([]int, 0, len(portSet))
-	for p := range portSet {
-		ports = append(ports, p)
-	}
-
 	targetCl := buildCheckTestClient(*target, *hostname, *mac, *ouiVendor)
+	ports := checks.PlanGlobalPorts(config.DefaultPorts, list)
 	fp, err := checkTestFingerprinter(ctx, *cfgPath, flagPassed(fs, "config"), ports, *timeout, targetCl)
 	if err != nil {
 		return err
 	}
+	fp.SetHostPortHints(checks.PlanHostPorts([]unifi.Client{targetCl}, list, nil))
 	profiles := fp.FingerprintAll(ctx, []unifi.Client{targetCl})
 	if err := ctx.Err(); err != nil {
 		return err

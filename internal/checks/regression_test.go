@@ -634,6 +634,43 @@ probe:
 	}
 }
 
+// TestCheckAuthoringValidation checks that each configured selector and matcher can
+// constrain the check and that the loader consumes the entire file.
+func TestCheckAuthoringValidation(t *testing.T) {
+	const header = "id: UB-TEST\ntitle: Service\nsafety: read-only\nclaim: service-observed\n"
+	const ports = "{ports_any: [80]}"
+	const tcp = "{type: tcp}"
+	const httpPorts = "HTTP fingerprint preconditions require ports_any or ports_all"
+	for _, tc := range []struct{ name, pre, probe, tail, want string }{
+		{"second document", ports, tcp, "---\n{}\n", "expected one YAML document"},
+		{"empty second document", ports, tcp, "---\n", "expected one YAML document"},
+		{"malformed second document", ports, tcp, "---\n*fixture-private-alias\n", `parse check "service.yaml": invalid YAML document`},
+		{"end marker and comment", ports, tcp, "...\n# end\n", ""},
+		{"TCP body matcher", ports, "{type: tcp, match: {body_regex: foo}}", "", "tcp probe supports only match.banner_regex"},
+		{"TCP empty HTTP matcher", ports, "{type: tcp, match: {body_regex: ''}}", "", "tcp probe supports only match.banner_regex"},
+		{"TCP banner", ports, "{type: tcp, match: {banner_regex: foo}}", "", ""},
+		{"positive all", ports, "{type: http, path: /, match: {body_contains_all: ['']}}", "", "match.body_contains_all[0] must not be empty"},
+		{"positive any", ports, "{type: http, path: /, match: {body_contains_any: [ok, '']}}", "", "match.body_contains_any[1] must not be empty"},
+		{"negative in step", ports, "{type: http, steps: [{path: /, match: {status: [200], body_not_contains: ['']}}]}", "", "probe.steps[0]: match.body_not_contains[0] must not be empty"},
+		{"empty header substring", ports, "{type: http, path: /, match: {header_contains: {Server: ''}}}", "", `match.header_contains["Server"] must not be empty`},
+		{"literal space", ports, "{type: http, path: /, match: {body_contains_all: [' ']}}", "", ""},
+		{"title before discovery", "{mdns_type_any: [_http._tcp], http_title_regex: ui}", "{type: observe, port: 80}", "", httpPorts},
+		{"server before discovery", "{service_proto_any: [http], http_server_regex: api}", tcp, "", httpPorts},
+		{"status before discovery", "{upnp_device_regex: device, http_status_any: [200]}", tcp, "", httpPorts},
+		{"title with ports_all", "{ports_all: [80], http_title_regex: ui}", tcp, "", ""},
+		{"blank MAC prefix", "{ports_any: [80], mac_prefix: ['00:11:22', '  ']}", tcp, "", "preconditions.mac_prefix[1] must not be blank"},
+		{"empty vendor substring", "{ports_any: [80], oui_contains: ['']}", tcp, "", "preconditions.oui_contains[0] must not be empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := header + "preconditions: " + tc.pre + "\nprobe: " + tc.probe + "\n" + tc.tail
+			_, err := Parse([]byte(raw), "service.yaml")
+			if (tc.want == "" && err != nil) || (tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want))) {
+				t.Errorf("Parse() = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 // TestMPDStatusAuthCheck verifies probeMPD sends a read-only status command
 // and does not flag password-protected MPD daemons that return an ACK error.
 func TestMPDStatusAuthCheck(t *testing.T) {

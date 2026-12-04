@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -666,7 +667,7 @@ func Merge(groups ...[]*Check) ([]*Check, error) {
 				return fmt.Errorf("check %s cannot supersede itself", id)
 			}
 			if seen[next] == nil {
-				continue
+				return fmt.Errorf("check %s supersedes unknown check %s", id, next)
 			}
 			if state[next] == 1 {
 				return fmt.Errorf("supersedes cycle involving %s and %s", id, next)
@@ -688,19 +689,16 @@ func Merge(groups ...[]*Check) ([]*Check, error) {
 		}
 		for _, id := range chk.Supersedes {
 			prior := seen[id]
-			if prior == nil {
-				continue
-			}
-			// Every grant effect declared by a superseded check must remain covered
-			// unconditionally by the superseding check, and a non-proven grant cannot
-			// be replaced solely by BasisProven (which EffectiveGrants drops unless
-			// privilege verification succeeds at runtime).
+			// Preserve evidence strength and scope. A proven grant cannot cover a weaker
+			// basis because EffectiveGrants can withhold it at runtime.
 			for _, grant := range prior.Grants {
 				covered := slices.ContainsFunc(chk.Grants, func(g GrantSpec) bool {
-					return g.Effect == grant.Effect && g.WhenField == "" && (g.Basis != BasisProven || grant.Basis == BasisProven)
+					return g.Effect == grant.Effect && g.WhenField == "" &&
+						g.Basis.strength() >= grant.Basis.strength() && (g.Basis != BasisProven || grant.Basis == BasisProven) &&
+						(g.Requires == "" || grant.Requires != "") && (!g.SameNetwork || grant.SameNetwork)
 				})
 				if !covered {
-					return nil, fmt.Errorf("check %s supersedes %s but omits unconditional grant effect %q", chk.ID, id, grant.Effect)
+					return nil, fmt.Errorf("check %s supersedes %s but does not preserve unconditional %s/%s grant", chk.ID, id, grant.Effect, grant.Basis)
 				}
 			}
 		}
@@ -716,32 +714,56 @@ func Parse(raw []byte, source string) (*Check, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&chk); err != nil {
-		// YAML errors can quote both keys and values, including credentials
-		detail := strings.TrimPrefix(err.Error(), "yaml: ")
-		if typed, ok := err.(*yaml.TypeError); ok && len(typed.Errors) > 0 {
-			detail = typed.Errors[0]
-		}
-		var line int
-		if n, _ := fmt.Sscanf(detail, "line %d:", &line); n == 1 {
-			if _, message, ok := strings.Cut(detail, ": field "); ok {
-				const marker = " not found in type checks."
-				if i := strings.LastIndex(message, marker); i >= 0 {
-					sections := map[string]string{"Check": "check", "Metadata": "metadata", "Preconditions": "preconditions", "GrantSpec": "grants",
-						"ProbeSpec": "probe", "HTTPStepSpec": "steps", "MatchSpec": "match", "JSONPredicate": "json_match", "Remediation": "remediation"}
-					if section := sections[message[i+len(marker):]]; section != "" {
-						return nil, fmt.Errorf("parse check %q: line %d: unknown field in %s", source, line, section)
-					}
-				}
-			}
-			return nil, fmt.Errorf("parse check %q: line %d: invalid YAML document", source, line)
-		}
-		return nil, fmt.Errorf("parse check %q: invalid YAML document", source)
+		return nil, checkYAMLError(source, err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err == nil {
+		return nil, fmt.Errorf("parse check %q: expected one YAML document", source)
+	} else if err != io.EOF {
+		return nil, checkYAMLError(source, err)
 	}
 	chk.Source = source
 	if err := chk.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid check %q: %w", source, err)
 	}
+	if chk.Probe.Type == "tcp" {
+		// Check authored keys too since an explicitly empty matcher has the same Go
+		// value as an omitted one
+		var keys struct {
+			Probe struct{ Match map[string]yaml.Node }
+		}
+		if err := yaml.Unmarshal(raw, &keys); err != nil {
+			return nil, checkYAMLError(source, err)
+		}
+		delete(keys.Probe.Match, "banner_regex")
+		if len(keys.Probe.Match) != 0 {
+			return nil, fmt.Errorf("invalid check %q: tcp probe supports only match.banner_regex", source)
+		}
+	}
 	return &chk, nil
+}
+
+// checkYAMLError keeps the decoder's line number without quoting a key or value.
+func checkYAMLError(source string, err error) error {
+	detail := strings.TrimPrefix(err.Error(), "yaml: ")
+	if typed, ok := err.(*yaml.TypeError); ok && len(typed.Errors) > 0 {
+		detail = typed.Errors[0]
+	}
+	var line int
+	if n, _ := fmt.Sscanf(detail, "line %d:", &line); n == 1 {
+		if _, message, ok := strings.Cut(detail, ": field "); ok {
+			const marker = " not found in type checks."
+			if i := strings.LastIndex(message, marker); i >= 0 {
+				sections := map[string]string{"Check": "check", "Metadata": "metadata", "Preconditions": "preconditions", "GrantSpec": "grants",
+					"ProbeSpec": "probe", "HTTPStepSpec": "steps", "MatchSpec": "match", "JSONPredicate": "json_match", "Remediation": "remediation"}
+				if section := sections[message[i+len(marker):]]; section != "" {
+					return fmt.Errorf("parse check %q: line %d: unknown field in %s", source, line, section)
+				}
+			}
+		}
+		return fmt.Errorf("parse check %q: line %d: invalid YAML document", source, line)
+	}
+	return fmt.Errorf("parse check %q: invalid YAML document", source)
 }
 
 // Validate enforces schema completeness and safety invariants on a Check and
@@ -765,8 +787,11 @@ func (c *Check) Validate() error {
 	} else {
 		c.Claim = inferDefaultClaim(c)
 	}
-	hasSelector := len(c.Preconditions.PortsAny) > 0 ||
-		len(c.Preconditions.PortsAll) > 0 ||
+	hasPorts := len(c.Preconditions.PortsAny) > 0 || len(c.Preconditions.PortsAll) > 0
+	if !hasPorts && (c.Preconditions.HTTPTitleRegex != "" || c.Preconditions.HTTPServerRegex != "" || len(c.Preconditions.HTTPStatusAny) > 0) {
+		return errors.New("HTTP fingerprint preconditions require ports_any or ports_all")
+	}
+	hasSelector := hasPorts ||
 		len(c.Preconditions.MDNSTypeAny) > 0 ||
 		c.Preconditions.UPnPDeviceRegex != "" ||
 		c.Preconditions.UPnPServiceRegex != "" ||
@@ -784,6 +809,14 @@ func (c *Check) Validate() error {
 		if p < 1 || p > 65535 {
 			return fmt.Errorf("invalid precondition ports_all port %d", p)
 		}
+	}
+	for i, prefix := range c.Preconditions.MACPrefix {
+		if strings.TrimSpace(prefix) == "" {
+			return fmt.Errorf("preconditions.mac_prefix[%d] must not be blank", i)
+		}
+	}
+	if i := slices.Index(c.Preconditions.OUIContains, ""); i >= 0 {
+		return fmt.Errorf("preconditions.oui_contains[%d] must not be empty", i)
 	}
 
 	// Normalize and validate probe settings, enforcing strict read-only and
@@ -1082,6 +1115,23 @@ func (s *HTTPStepSpec) validateHTTP() error {
 		case "accept", "accept-language", "cache-control":
 		default:
 			return fmt.Errorf("http probe request header %q is not in the read-only allowlist (Accept, Accept-Language, Cache-Control)", name)
+		}
+	}
+	for _, field := range []struct {
+		name    string
+		needles []string
+	}{
+		{"body_contains_all", s.Match.BodyContainsAll},
+		{"body_contains_any", s.Match.BodyContainsAny},
+		{"body_not_contains", s.Match.BodyNotContains},
+	} {
+		if i := slices.Index(field.needles, ""); i >= 0 {
+			return fmt.Errorf("match.%s[%d] must not be empty", field.name, i)
+		}
+	}
+	for name, needle := range s.Match.HeaderContains {
+		if needle == "" {
+			return fmt.Errorf("match.header_contains[%q] must not be empty", name)
 		}
 	}
 	if !s.Match.hasHTTPMatcher() {

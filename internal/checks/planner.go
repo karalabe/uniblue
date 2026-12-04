@@ -7,20 +7,16 @@
 package checks
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
-// PlanGlobalPorts computes the bounded baseline TCP port list to sweep across
-// all eligible hosts. It intentionally excludes ports belonging to checks that
-// are passive (`observe`), UDP-only (such as `snmp`, `coap`, `natpmp`, `ipmi`,
-// `nbns`, `pcp`, `dns-recursion`, `ntp`, `stun`, and `lifx`), explicitly
-// `discovery_only`, or gated by host identity / passive discovery
-// (`mdns_type_any`, `upnp_*`, `ws_type_regex`, `mac_prefix`, `hostname_regex`),
-// so adding hundreds of device-specific rules adds zero TCP dials on unrelated
-// LAN hosts.
+// PlanGlobalPorts combines configured baseline ports with ports from active TCP
+// checks that do not require client identity, mDNS, UPnP, or WS-Discovery and
+// are not marked discovery_only.
 func PlanGlobalPorts(basePorts []int, list []*Check) []int {
 	seen := make(map[int]struct{}, len(basePorts))
 	merged := make([]int, 0, len(basePorts))
@@ -52,10 +48,8 @@ func PlanGlobalPorts(basePorts []int, list []*Check) []int {
 	return merged
 }
 
-// PlanHostPorts returns per-host specialty TCP port hints for checks gated by
-// MAC prefix or hostname regex (e.g., Zehnder ComfoConnect port 56747 only on
-// hosts matching 14:4f:d7 or a ventilation hostname), merging seamlessly with
-// UniFi's own PortHintsByIP().
+// PlanHostPorts combines baseHints with ports from active TCP checks whose
+// MAC prefix, hostname, and OUI vendor selectors match the client.
 func PlanHostPorts(clients []unifi.Client, list []*Check, baseHints map[string][]int) map[string][]int {
 	out := make(map[string][]int, len(baseHints))
 	sets := make(map[string]map[int]struct{}, len(baseHints))
@@ -75,12 +69,7 @@ func PlanHostPorts(clients []unifi.Client, list []*Check, baseHints map[string][
 	}
 
 	for _, chk := range list {
-		if isGlobalBaselineCheck(chk) || isNonTCPProbe(chk.Probe.Type) {
-			continue
-		}
-		// Only schedule identity-gated checks (MAC prefix or hostname regex)
-		// onto hosts that actually match that identity.
-		if len(chk.Preconditions.MACPrefix) == 0 && chk.compiled.hostname == nil {
+		if chk == nil || !chk.Preconditions.hasClientIdentity() || isNonTCPProbe(chk.Probe.Type) {
 			continue
 		}
 		for _, cl := range clients {
@@ -124,10 +113,12 @@ func isGlobalBaselineCheck(chk *Check) bool {
 	if len(p.MDNSTypeAny) > 0 || p.UPnPDeviceRegex != "" || p.UPnPServiceRegex != "" || p.WSTypeRegex != "" {
 		return false
 	}
-	if len(p.MACPrefix) > 0 || p.HostnameRegex != "" {
-		return false
-	}
-	return true
+	return !p.hasClientIdentity()
+}
+
+// hasClientIdentity reports whether a check selects clients by MAC, name, or vendor.
+func (p *Preconditions) hasClientIdentity() bool {
+	return len(p.MACPrefix) > 0 || p.HostnameRegex != "" || len(p.OUIContains) > 0
 }
 
 // isNonTCPProbe reports whether probeType is passive ("observe") or UDP-only so
@@ -142,9 +133,20 @@ func isNonTCPProbe(probeType string) bool {
 	}
 }
 
-// matchesClientIdentity reports whether cl matches either chk's MACPrefix or
-// HostnameRegex preconditions so specialty TCP port hints target matching hosts.
+// matchesClientIdentity requires a configured OUI selector to match the vendor.
+// A MAC prefix or a hostname match satisfies the separate MAC and name gate.
 func matchesClientIdentity(chk *Check, cl unifi.Client) bool {
+	if len(chk.Preconditions.OUIContains) > 0 {
+		vendor := strings.ToLower(cl.OUI)
+		if !slices.ContainsFunc(chk.Preconditions.OUIContains, func(s string) bool {
+			return strings.Contains(vendor, strings.ToLower(s))
+		}) {
+			return false
+		}
+	}
+	if len(chk.Preconditions.MACPrefix) == 0 && chk.Preconditions.HostnameRegex == "" {
+		return true
+	}
 	if len(chk.Preconditions.MACPrefix) > 0 && cl.MAC != "" {
 		macLower := strings.ToLower(cl.MAC)
 		for _, pfx := range chk.Preconditions.MACPrefix {
@@ -153,10 +155,5 @@ func matchesClientIdentity(chk *Check, cl unifi.Client) bool {
 			}
 		}
 	}
-	if chk.compiled.hostname != nil {
-		if chk.compiled.hostname.MatchString(cl.Hostname) || chk.compiled.hostname.MatchString(cl.Name) {
-			return true
-		}
-	}
-	return false
+	return chk.compiled.hostname != nil && (chk.compiled.hostname.MatchString(cl.Hostname) || chk.compiled.hostname.MatchString(cl.Name))
 }

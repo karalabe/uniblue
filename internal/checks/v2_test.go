@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -67,6 +68,47 @@ probe:
 	}
 	if len(hints["192.0.2.20"]) == 0 || hints["192.0.2.20"][0] != 10005 {
 		t.Fatalf("matching host did not receive expected port 10005: %v", hints["192.0.2.20"])
+	}
+}
+
+// TestVendorPortHints verifies that vendor checks add ports only to matching
+// clients without removing explicitly configured ports or per-host hints.
+func TestVendorPortHints(t *testing.T) {
+	const header = "id: UB-VENDOR\ntitle: Vendor service\nsafety: read-only\nclaim: service-observed\nprobe: {type: tcp}\n"
+	var rules []*Check
+	for _, pre := range []string{
+		"{ports_any: [8443, 56747], oui_contains: [acme, zehnder]}",
+		"{ports_all: [56748], oui_contains: [zehnder], mac_prefix: ['00:11:22'], hostname_regex: '^vent$'}",
+	} {
+		chk, err := Parse([]byte(header+"preconditions: "+pre), "vendor.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules = append(rules, chk)
+	}
+	if got := PlanGlobalPorts([]int{80, 8443}, rules); !slices.Equal(got, []int{80, 8443}) {
+		t.Errorf("global ports = %v, want [80 8443]", got)
+	}
+	clients := []unifi.Client{
+		{IP: "192.0.2.1", OUI: "Zehnder Group", MAC: "00:11:22:aa:bb:cc"},
+		{IP: "192.0.2.2", OUI: "ZEHNDER", Name: "vent"},
+		{IP: "192.0.2.3", OUI: "Other ACME Industries"},
+		{IP: "192.0.2.4", OUI: "Other", Hostname: "vent"},
+		{IP: "192.0.2.5", MAC: "00:11:22:aa:bb:dd"},
+		{IP: "192.0.2.6", OUI: "Zehnder"},
+	}
+	hints := PlanHostPorts(clients, rules, map[string][]int{"192.0.2.4": {8080}})
+	for ip, want := range map[string][]int{
+		"192.0.2.1": {8443, 56747, 56748},
+		"192.0.2.2": {8443, 56747, 56748},
+		"192.0.2.3": {8443, 56747},
+		"192.0.2.4": {8080},
+		"192.0.2.5": nil,
+		"192.0.2.6": {8443, 56747},
+	} {
+		if !slices.Equal(hints[ip], want) {
+			t.Errorf("host hints for %s = %v, want %v", ip, hints[ip], want)
+		}
 	}
 }
 
