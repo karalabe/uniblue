@@ -247,6 +247,9 @@ type SiteVisibility struct {
 	// SettingsAvailable reports whether site security settings (/rest/setting) were retrieved.
 	SettingsAvailable bool `json:"settings_available" yaml:"settings_available"`
 
+	// SettingsFetchOutage distinguishes a failed request from denied or missing settings.
+	SettingsFetchOutage bool `json:"-" yaml:"-"`
+
 	// NetworkEnrichmentOutage reports a transient failure to retrieve legacy network aliases.
 	NetworkEnrichmentOutage bool `json:"-" yaml:"-"`
 
@@ -1412,6 +1415,11 @@ type SiteSecuritySettings struct {
 
 	// HoneypotEnabled reports whether UniFi's internal LAN honeypot is enabled.
 	HoneypotEnabled bool `json:"honeypot_enabled"`
+
+	// HoneypotExclusionsKnown reports whether a single IPS row disables the honeypot
+	// or enables it with a usable address for every assignment. Feed availability
+	// is not part of the serialized configuration drift signature.
+	HoneypotExclusionsKnown bool `json:"-" yaml:"-"`
 
 	// HoneypotIPs lists sorted internal IP addresses assigned to the UniFi honeypot.
 	HoneypotIPs []string `json:"honeypot_ips,omitempty"`

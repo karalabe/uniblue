@@ -187,6 +187,17 @@ func (f Finding) IsInventoryOnly() bool {
 	}
 }
 
+// ObservationChecks selects checks that run without contacting the host.
+func ObservationChecks(list []*Check) []*Check {
+	var passive []*Check
+	for _, c := range list {
+		if c.Probe.Type == "observe" {
+			passive = append(passive, c)
+		}
+	}
+	return passive
+}
+
 // Runner executes validated declarative Checks against HostProfiles using a
 // bounded channel worker pool.
 type Runner struct {
@@ -455,7 +466,7 @@ func (a HostAssessment) missingCheck(k checkPort, key string, hp probe.HostProfi
 	if !ok || len(s.ports) > 0 && !slices.Contains(s.ports, k.port) {
 		return nil
 	}
-	if s.check.DefaultTransport() == "tcp" && !hp.ScannedAt.IsZero() && !hp.HasPort(k.port) && !hp.UnverifiedTCPPorts[k.port] {
+	if s.check.DefaultTransport() == "tcp" && hp.SweepComplete && !hp.HasPort(k.port) && !hp.UnverifiedTCPPorts[k.port] {
 		return nil
 	}
 	if key != s.check.findingKey(hp.Client, k.port) {
@@ -493,7 +504,7 @@ func (a HostAssessment) WithPrevious(previous []Finding, stored map[string]bool,
 			if v.probeVerdict != inconclusive {
 				continue
 			}
-		} else if chk = a.missingCheck(k, f.Key(), hp); chk == nil && !hp.ScannedAt.IsZero() {
+		} else if chk = a.missingCheck(k, f.Key(), hp); chk == nil && hp.SweepComplete {
 			protected := hp.HasPort(f.Port) && (hp.IsRawPrintPort(f.Port) || hp.IsActiveProbeOptedOut(f.EffectiveTransport(), f.Port))
 			if !protected && !slices.Contains(hp.ConnectOnlyPorts, f.Port) {
 				continue

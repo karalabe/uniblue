@@ -43,6 +43,18 @@ func TestFirmwareCoverage(t *testing.T) {
 	}
 }
 
+// TestCleanClientsRequiresCompleteAssessment excludes inventory-only and absent profiles.
+func TestCleanClientsRequiresCompleteAssessment(t *testing.T) {
+	snap := &unifi.Snapshot{Clients: []unifi.Client{{IP: "192.0.2.1"}, {IP: "192.0.2.2"}, {IP: "192.0.2.3"}}}
+	profiles := []probe.HostProfile{
+		{Client: snap.Clients[0], ScannedAt: time.Now(), AssessmentComplete: true},
+		{Client: snap.Clients[1]},
+	}
+	if got := Evaluate(snap, nil, config.NetworkConfig{}, profiles...).CleanClients; got != 1 {
+		t.Fatalf("clean clients = %d, want 1 completed assessment", got)
+	}
+}
+
 // TestEvaluateBlastRadiusScoring checks that only a matching WAN forward raises the
 // severity of a service finding.
 func TestEvaluateBlastRadiusScoring(t *testing.T) {
@@ -643,8 +655,8 @@ func TestOnlineUnprobedHostCarryForwardTTL(t *testing.T) {
 		{CheckID: "UB-0001", BaseSeverity: checks.SeverityHigh, Client: host, Port: 23},
 	}
 	profiles := []probe.HostProfile{
-		{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()},
-		{Client: other, ProbeIP: other.IP, ScannedAt: time.Now()},
+		{Client: host, ProbeIP: host.IP, ScannedAt: time.Now(), SweepComplete: true},
+		{Client: other, ProbeIP: other.IP, ScannedAt: time.Now(), SweepComplete: true},
 	}
 	probedAll := ProbedHosts(snap.Clients, profiles)
 	probedWithoutHost := ProbedHosts(snap.Clients, profiles[1:])
@@ -707,7 +719,7 @@ func TestOnlineUnprobedHostCarryForwardTTL(t *testing.T) {
 func TestInconclusiveFindingKeys(t *testing.T) {
 	host := unifi.Client{MAC: "02:00:00:00:00:01", IP: "192.0.2.1"}
 	snap := &unifi.Snapshot{Clients: []unifi.Client{host}}
-	probed := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()}})
+	probed := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now(), SweepComplete: true}})
 	key := "status|" + host.MAC + "|80|ready"
 	expired, negative := key+"|udp", "status|"+host.MAC+"|443|ready"
 	seen := time.Now().UTC().Add(-time.Hour)
@@ -738,11 +750,11 @@ func TestInconclusiveFindingKeys(t *testing.T) {
 	if prev.RecentFindingKeys([]string{key}, "192.0.2.3", time.Now())[key] || !prev.RecentFindingKeys([]string{key}, host.IP, time.Now())[key] {
 		t.Error("a fresh finding at another address changed eligibility here")
 	}
-	partial := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP}})
+	partial := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()}})
 	if diff := ComputeDiffWithProbed(prev, snap, Report{}, config.NetworkConfig{}, partial); slices.Contains(diff.ResolvedKeys, negative) {
 		t.Error("an unfinished scan resolved a finding")
 	}
-	coverage := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()}, {Client: sibling, ProbeIP: sibling.IP, ScannedAt: time.Now()}})
+	coverage := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now(), SweepComplete: true}, {Client: sibling, ProbeIP: sibling.IP, ScannedAt: time.Now(), SweepComplete: true}})
 	next = BuildStateWithPrev(prev, snap, report, config.NetworkConfig{}, coverage)
 	if next.Findings[key] != checks.SeverityMedium || !next.FindingLastSeen[key].Equal(seen) || len(next.FindingEndpoints[key]) != 1 || next.FindingEndpoints[key][host.IP].Seen != seen {
 		t.Fatalf("an inconclusive check retained a clean sibling: %+v", next.FindingEndpoints[key])
@@ -771,7 +783,7 @@ func TestFindingAfterLeaseChange(t *testing.T) {
 		{"inconclusive", checks.SeverityCritical}, {"clean", checks.SeverityInfo},
 		{"new", checks.SeverityMedium}, {"escalated", checks.SeverityCritical},
 	} {
-		hp := probe.HostProfile{Client: snap.Clients[0], ProbeIP: snap.Clients[0].IP, ScannedAt: time.Now()}
+		hp := probe.HostProfile{Client: snap.Clients[0], ProbeIP: snap.Clients[0].IP, ScannedAt: time.Now(), SweepComplete: true}
 		report := Report{}
 		switch tc.stage {
 		case "inconclusive":
@@ -833,7 +845,7 @@ func TestLegacyThreePartStateKeyMigration(t *testing.T) {
 	}
 
 	// BuildStateWithPrev replaces the legacy 3-part key with the 4-part key.
-	next := BuildStateWithPrev(prev, snap, rep, netCfg, ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()}}))
+	next := BuildStateWithPrev(prev, snap, rep, netCfg, ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now(), SweepComplete: true}}))
 	if _, hasNew := next.Findings[newKey]; !hasNew {
 		t.Fatalf("expected migrated 4-part key %q in next state, got %+v", newKey, next.Findings)
 	}

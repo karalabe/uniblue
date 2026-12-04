@@ -219,9 +219,9 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	}
 
 	prev, _ := risk.LoadState(cfg.State.Path)
-	activeChecks := list
 	var profiles []probe.HostProfile
-	if !*noProbe {
+	var probed int
+	if !*noProbe && probeSettingsAvailable(snap, stderr) {
 		fp := newSiteFingerprinter(mergePorts(cfg.Scan.Ports, list), cfg.Scan, netCfg.ExcludedSet(), snap, merged)
 		if err := fp.SetSSHKeyAudit(cfg.Scan.SSHKeyAudit); err != nil {
 			return err
@@ -231,17 +231,9 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		}
 		fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, list, snap.PortHintsByIP()))
 		profiles = fp.FingerprintAll(ctx, snap.Clients)
+		probed = len(profiles)
 	} else {
-		// In -no-probe mode, skip active host probes and only run passive observation checks.
-		activeChecks = nil
-		for _, c := range list {
-			if c.Probe.Type == "observe" {
-				activeChecks = append(activeChecks, c)
-			}
-		}
-		for _, cl := range snap.Clients {
-			profiles = append(profiles, probe.HostProfile{Client: cl})
-		}
+		profiles = inventoryProfiles(snap.Clients)
 	}
 	children := enrichSiteAndProfiles(snap, profiles, netCfg)
 	profiles = server.AppendDeviceChildProfiles(snap, profiles, children)
@@ -265,16 +257,12 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return nil
 	}
 	prev.CompareSSHHostKeys(profiles)
-	// Owner-supplied bridge inventories can add infrastructure profiles after
-	// fingerprinting. Apply the same exclusions before running active checks.
-	checkProfiles := profiles
-	if !*noProbe && len(children) > 0 {
-		excluded, honeypots := netCfg.ExcludedSet(), snap.ActiveHoneypotIPs()
-		checkProfiles = slices.DeleteFunc(slices.Clone(profiles), func(hp probe.HostProfile) bool {
-			return probe.ClientExclusionReason(hp.Client, excluded, honeypots) != ""
-		})
+	findings := checks.NewRunner(list, cfg.Scan.Concurrency).RunAll(ctx, profiles[:probed])
+	// Inventory-only clients and bridge parents qualify only for passive checks
+	if inventory := profiles[probed:]; len(inventory) > 0 {
+		passive := checks.NewRunner(checks.ObservationChecks(list), cfg.Scan.Concurrency)
+		findings = append(findings, passive.RunAll(ctx, inventory)...)
 	}
-	findings := checks.NewRunner(activeChecks, cfg.Scan.Concurrency).RunAll(ctx, checkProfiles)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1053,7 +1041,7 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 
 	var profiles []probe.HostProfile
-	if *withProbe {
+	if *withProbe && probeSettingsAvailable(snap, stderr) {
 		checkList, err := loadAllChecks(cfg.Scan.ChecksDir)
 		if err != nil {
 			return err
@@ -1063,11 +1051,7 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fp.SetHostPortHints(snap.PortHintsByIP())
 		profiles = fp.FingerprintAll(ctx, snap.Clients)
 	} else {
-		// Create stub profiles for configured bridge/flow enrichment even without active probing.
-		profiles = make([]probe.HostProfile, len(snap.Clients))
-		for i, cl := range snap.Clients {
-			profiles[i] = probe.HostProfile{Client: cl}
-		}
+		profiles = inventoryProfiles(snap.Clients)
 	}
 	enrichSiteAndProfiles(snap, profiles, netCfg)
 
@@ -1136,7 +1120,7 @@ func runCheckValidate(args []string, stdout, stderr io.Writer) error {
 func runCheckTest(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("check test", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cfgPath := fs.String("config", "config.yaml", "path to scan settings (an explicit controller config also supplies active honeypot IPs)")
+	cfgPath := fs.String("config", "config.yaml", "path to scan settings (a configured controller must supply honeypot settings before probing)")
 	target := fs.String("target", "", "target LAN IP address to test")
 	hostname := fs.String("hostname", "", "optional target hostname for hostname-gated checks")
 	mac := fs.String("mac", "", "optional target MAC address for MAC/OUI-gated checks")
@@ -1215,14 +1199,17 @@ func runCheckTest(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return nil
 }
 
-// checkTestFingerprinter applies standalone scan settings and per-port probe
-// opt-outs. An explicit controller config also supplies active honeypot addresses.
+// checkTestFingerprinter applies standalone scan settings and per-port opt-outs.
+// A configured controller must supply current honeypot settings before probing.
 func checkTestFingerprinter(ctx context.Context, cfgPath string, configExplicit bool, ports []int, timeout time.Duration, target unifi.Client) (*probe.Fingerprinter, error) {
 	cfg := config.Default()
 	raw, err := os.ReadFile(cfgPath)
 	if err == nil {
 		if err := cfg.DecodeYAML(raw); err != nil {
 			return nil, fmt.Errorf("parse scan settings: %w", err)
+		}
+		if err := cfg.Network.ValidateExcludeIPs(); err != nil {
+			return nil, err
 		}
 		if err := cfg.Overrides.Validate(cfg.Network); err != nil {
 			return nil, err
@@ -1237,8 +1224,8 @@ func checkTestFingerprinter(ctx context.Context, cfgPath string, configExplicit 
 		return nil, err
 	}
 	var honeypots []string
-	if configExplicit && cfg.UniFi.URL != "" {
-		cfg, err = config.Load(cfgPath, true)
+	if cfg.UniFi.URL != "" || os.Getenv("UNIBLUE_UNIFI_URL") != "" {
+		cfg, err = config.Load(cfgPath, configExplicit)
 		if err != nil {
 			return nil, err
 		}
@@ -1444,24 +1431,31 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 		return nil, err
 	}
 
-	// Union configured default ports with any specialty ports required by loaded
-	// community checks so dropping a YAML check into checks/ works automatically.
-	scanPorts := mergePorts(cfg.Scan.Ports, checkList)
-
-	fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
-	if err := fp.SetSSHKeyAudit(cfg.Scan.SSHKeyAudit); err != nil {
-		return nil, fmt.Errorf("%w: %w", errScanSetup, err)
+	var profiles []probe.HostProfile
+	runnable := checkList
+	if snap.HoneypotSettingsAvailable() {
+		scanPorts := mergePorts(cfg.Scan.Ports, checkList)
+		fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
+		if err := fp.SetSSHKeyAudit(cfg.Scan.SSHKeyAudit); err != nil {
+			return nil, fmt.Errorf("%w: %w", errScanSetup, err)
+		}
+		if prev != nil {
+			fp.SetPreviousSSHHostKeys(prev.SSHHostKeys)
+		}
+		fp.SetAuditedSSHHostKeys(watchAuditedSSHHostKeys)
+		fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, checkList, snap.PortHintsByIP()))
+		fp.CheckPortHints = prev.CheckPortHints(checkList, time.Now())
+		profiles = fp.FingerprintAll(ctx, snap.Clients)
+	} else {
+		excluded, honeypots := netCfg.ExcludedSet(), snap.ActiveHoneypotIPs()
+		profiles = make([]probe.HostProfile, 0, len(snap.Clients))
+		for _, cl := range snap.Clients {
+			if probe.ClientExclusionReason(cl, excluded, honeypots) == "" {
+				profiles = append(profiles, probe.HostProfile{Client: cl})
+			}
+		}
+		runnable = checks.ObservationChecks(checkList)
 	}
-	if prev != nil {
-		fp.SetPreviousSSHHostKeys(prev.SSHHostKeys)
-	}
-	fp.SetAuditedSSHHostKeys(watchAuditedSSHHostKeys)
-	// Seed per-host port hints from UniFi port forwards, firewall policies, and
-	// identity-gated checks (MAC/hostname) so specialty ports are only dialed on
-	// matching hosts instead of every host on the LAN.
-	fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, checkList, snap.PortHintsByIP()))
-	fp.CheckPortHints = prev.CheckPortHints(checkList, time.Now())
-	profiles := fp.FingerprintAll(ctx, snap.Clients)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1470,7 +1464,7 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	// service/flow records through the same helper used across all CLI modes.
 	devChildren := enrichSiteAndProfiles(snap, profiles, netCfg)
 
-	runner := checks.NewRunner(checkList, cfg.Scan.Concurrency)
+	runner := checks.NewRunner(runnable, cfg.Scan.Concurrency)
 	var rawFindings []checks.Finding
 	var unresolved risk.InconclusiveEndpoints
 	if watch == nil {
@@ -1539,6 +1533,25 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 		snap: snap, netCfg: netCfg, profiles: profiles, report: report, blast: &blastRep, merged: merged, riskEval: riskEval,
 		cveMatches: rawCVEMatches, exactCVEs: exactCVEs, potentialCVEs: potentialCVEs, cveLoaded: cveLoaded,
 	}, nil
+}
+
+// inventoryProfiles keeps controller clients available for passive enrichment
+// without marking them as scanned.
+func inventoryProfiles(clients []unifi.Client) []probe.HostProfile {
+	profiles := make([]probe.HostProfile, len(clients))
+	for i, cl := range clients {
+		profiles[i].Client = cl
+	}
+	return profiles
+}
+
+// probeSettingsAvailable warns when a command must use inventory instead of active probes.
+func probeSettingsAvailable(snap *unifi.Snapshot, stderr io.Writer) bool {
+	if !snap.HoneypotSettingsAvailable() {
+		fmt.Fprintln(stderr, "Warning: UniFi honeypot settings are unavailable. Using inventory only.")
+		return false
+	}
+	return true
 }
 
 // siteSubnets parses all configured IPv4 and IPv6 network prefixes from snap so
@@ -1960,62 +1973,25 @@ func printReport(w io.Writer, snap *unifi.Snapshot, report risk.Report, blastRep
 	default:
 		fmt.Fprintf(w, "  - UniFi Infrastructure: %d/%d device(s) up to date, %d with an update available, %d with unknown status\n", clean, total, total-clean-unknown, unknown)
 	}
-	probedCount := len(profiles)
-	skippedCount := report.ClientCount - probedCount
-	if skippedCount < 0 {
-		skippedCount = 0
+	probedCount, partial := 0, 0
+	for _, hp := range profiles {
+		if hp.AssessmentComplete {
+			probedCount++
+		} else if !hp.ScannedAt.IsZero() {
+			partial++
+		}
 	}
-	if skippedCount > 0 {
-		cleanProbed := countCleanProbedHosts(profiles, report.Findings)
-		fmt.Fprintf(w, "  - [OK] LAN Clients:          %d/%d probed host(s) passed (%d skipped/excluded)\n", cleanProbed, probedCount, skippedCount)
+	skippedCount := max(0, report.ClientCount-probedCount-partial)
+	if partial > 0 || (skippedCount > 0 && probedCount == 0) {
+		fmt.Fprintf(w, "  - [INCOMPLETE] LAN Clients: %d of %d active hosts passed; %d partially assessed, %d skipped or excluded\n", report.CleanClients, report.ClientCount, partial, skippedCount)
+	} else if skippedCount > 0 {
+		fmt.Fprintf(w, "  - [OK] LAN Clients:          %d/%d probed host(s) passed (%d skipped/excluded)\n", report.CleanClients, probedCount, skippedCount)
 	} else {
 		fmt.Fprintf(w, "  - [OK] LAN Clients:          %d/%d active host(s) passed with zero unauthenticated services exposed\n", report.CleanClients, report.ClientCount)
 	}
 	if !cveLoaded {
 		fmt.Fprintln(w, "  - [TIP] Run `uniblue cve sync` once to include offline NVD+KEV correlation in `uniblue scan`.")
 	}
-}
-
-// countCleanProbedHosts counts how many actually probed hosts in profiles have
-// zero non-inventory findings in findings, avoiding distortion when skipped or
-// excluded hosts carry UniFi-derived findings such as WAN port forwards.
-func countCleanProbedHosts(profiles []probe.HostProfile, findings []checks.Finding) int {
-	affectedIPs := make(map[string]struct{})
-	affectedMACs := make(map[string]struct{})
-	for _, f := range findings {
-		if f.IsInventoryOnly() {
-			continue
-		}
-		for _, ip := range f.Client.AllIPs() {
-			affectedIPs[strings.ToLower(strings.TrimSpace(ip))] = struct{}{}
-		}
-		// Skip synthetic fw:/gw: identifiers used by firewall and gateway findings
-		// so they never collide with real probed client MAC addresses.
-		if m := strings.ToLower(strings.TrimSpace(f.Client.MAC)); m != "" && !strings.HasPrefix(m, "fw:") && !strings.HasPrefix(m, "gw:") {
-			affectedMACs[m] = struct{}{}
-		}
-	}
-	clean := 0
-	for _, hp := range profiles {
-		bad := false
-		for _, ip := range hp.Client.AllIPs() {
-			if _, ok := affectedIPs[strings.ToLower(strings.TrimSpace(ip))]; ok {
-				bad = true
-				break
-			}
-		}
-		if !bad {
-			if m := strings.ToLower(strings.TrimSpace(hp.Client.MAC)); m != "" {
-				if _, ok := affectedMACs[m]; ok {
-					bad = true
-				}
-			}
-		}
-		if !bad {
-			clean++
-		}
-	}
-	return clean
 }
 
 // printInventory renders the UniFi snapshot tables cleanly for `uniblue inventory`.
@@ -2268,8 +2244,13 @@ func runCVEExplore(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return err
 	}
 
-	fp := newSiteFingerprinter(cfg.Scan.Ports, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
-	profiles := fp.FingerprintAll(ctx, snap.Clients)
+	var profiles []probe.HostProfile
+	if probeSettingsAvailable(snap, stderr) {
+		fp := newSiteFingerprinter(cfg.Scan.Ports, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
+		profiles = fp.FingerprintAll(ctx, snap.Clients)
+	} else {
+		profiles = inventoryProfiles(snap.Clients)
+	}
 
 	identifier, err := cve.LoadFingerprinter(fingerprints.BuiltinFS)
 	if err != nil {
@@ -2672,7 +2653,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	if !*noProbe {
+	if !*noProbe && probeSettingsAvailable(snap, stderr) {
 		scanPorts := mergePorts(cfg.Scan.Ports, checkList)
 		fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
 		fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, checkList, snap.PortHintsByIP()))
@@ -2688,21 +2669,9 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		}
 		rawFindings = append(rawFindings, checks.FindingsFromProfiles(profiles, rawFindings)...)
 	} else {
-		// In -no-probe mode, skip active LAN port probing: build stub profiles
-		// from UniFi inventory, apply configured site/bridge/flow enrichments,
-		// and run only passive observation checks.
-		profiles = make([]probe.HostProfile, len(snap.Clients))
-		for i, cl := range snap.Clients {
-			profiles[i] = probe.HostProfile{Client: cl}
-		}
+		profiles = inventoryProfiles(snap.Clients)
 		devChildren = enrichSiteAndProfiles(snap, profiles, netCfg)
-		var observeChecks []*checks.Check
-		for _, c := range checkList {
-			if c.Probe.Type == "observe" {
-				observeChecks = append(observeChecks, c)
-			}
-		}
-		runner := checks.NewRunner(observeChecks, cfg.Scan.Concurrency)
+		runner := checks.NewRunner(checks.ObservationChecks(checkList), cfg.Scan.Concurrency)
 		rawFindings = runner.RunAll(ctx, profiles)
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2772,6 +2741,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 				cv.Skipped, cv.SkipReason = true, reason
 			} else if hp, ok := profileByMAC[k]; ok {
 				cv.OpenPorts = hp.OpenPorts
+				cv.AssessmentComplete = hp.AssessmentComplete
 				if !hp.ScannedAt.IsZero() {
 					ts := hp.ScannedAt
 					cv.LastScannedAt = &ts

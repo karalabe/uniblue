@@ -1287,6 +1287,7 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 			SwitchACLsAvailable:      ar.err == nil,
 			WLANsAvailable:           telem.wlansOK,
 			SettingsAvailable:        telem.settingsOK,
+			SettingsFetchOutage:      telem.settingsOutage,
 			NetworkEnrichmentOutage:  optionalSiteError(ln.err) != nil,
 			VPNAvailable:             telem.vpnOK,
 			HealthAvailable:          telem.healthOK,
@@ -1609,6 +1610,7 @@ func (c *Controller) fetchLegacySnapshot(ctx context.Context) (*Snapshot, error)
 			SwitchACLsAvailable:      false,
 			WLANsAvailable:           telem.wlansOK,
 			SettingsAvailable:        telem.settingsOK,
+			SettingsFetchOutage:      telem.settingsOutage,
 			VPNAvailable:             telem.vpnOK,
 			HealthAvailable:          telem.healthOK,
 			PortForwardsAvailable:    fr.err == nil,
@@ -3727,6 +3729,9 @@ func (c *Controller) getJSON(ctx context.Context, fullPath string, dst any) erro
 	return c.queryJSON(ctx, http.MethodGet, fullPath, nil, dst, nil)
 }
 
+// errRelogin marks a failed session renewal, before the controller can retry the feed.
+var errRelogin = errors.New("re-authentication failed")
+
 // queryJSON retries read-only queries after throttling, a transient failure, or
 // cookie expiry. An explicit login starts a new session and clears cached denials.
 func (c *Controller) queryJSON(ctx context.Context, method, fullPath string, raw []byte, dst any, bytesLeft *int64) error {
@@ -3753,7 +3758,7 @@ func (c *Controller) queryJSON(ctx context.Context, method, fullPath string, raw
 		if err != nil && !relogged && c.canRelogin() && isSessionExpiredError(err) && !c.isPathUnauthorized(fullPath) {
 			relogged = true
 			if loginErr := c.relogin(ctx, epoch); loginErr != nil {
-				return fmt.Errorf("re-authentication failed: %w (after %w)", loginErr, err)
+				return fmt.Errorf("%w: %w (after %w)", errRelogin, loginErr, err)
 			}
 			// Replaying with the new cookie does not consume a transient retry.
 			err = c.queryJSONOnce(ctx, method, fullPath, raw, dst, bytesLeft)

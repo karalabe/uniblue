@@ -1496,7 +1496,7 @@ func TestMissingHTTPFingerprint(t *testing.T) {
 		{"gateway unavailable", map[int]probe.HTTPBanner{80: {StatusCode: 503, Title: "Service Unavailable"}}, true},
 		{"contradicting status", map[int]probe.HTTPBanner{80: {StatusCode: 401}}, false},
 	} {
-		hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 8080}, HTTP: tc.banner, ScannedAt: time.Now()}
+		hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 8080}, HTTP: tc.banner, ScannedAt: time.Now(), SweepComplete: true}
 		if hp.HTTP == nil {
 			hp.HTTP = make(map[int]probe.HTTPBanner)
 		}
@@ -1519,7 +1519,7 @@ func TestMissingPassiveSelector(t *testing.T) {
 		t.Fatalf("unexpected request to %s", req.URL)
 		return nil, nil
 	})
-	hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{8080}, ScannedAt: time.Now()}
+	hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{8080}, ScannedAt: time.Now(), SweepComplete: true}
 	old := Finding{CheckID: id, Client: hp.Client, Port: 8080, Evidence: "previous capabilities", ConfirmedAt: time.Now().Add(-time.Hour)}
 	closed := old
 	closed.Port = 80

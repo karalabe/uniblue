@@ -192,6 +192,9 @@ type ClientView struct {
 	// LastScannedAt records when this host was last actively probed.
 	LastScannedAt *time.Time `json:"last_scanned_at,omitempty"`
 
+	// AssessmentComplete reports whether the current evidence supports a completed assessment.
+	AssessmentComplete bool `json:"assessment_complete"`
+
 	// Skipped is true when this host is intentionally excluded or unprobeable
 	// (e.g., in network.exclude_ips, no IP, or public non-local IP) so the UI
 	// never treats it as permanently pending assessment.
@@ -544,6 +547,14 @@ type Engine struct {
 	hostScanCh         chan hostScanTask
 	subMu              sync.Mutex
 	subscribers        map[chan LiveEvent]struct{}
+
+	// lastProbeGap marks the last controller observation that could not authorize probes.
+	lastProbeGap time.Time
+
+	// probeBlocked suspends queued scans until a fresh controller read authorizes them.
+	probeBlocked bool
+	// parkedScans holds one rescan per client while workers lack probe authority.
+	parkedScans map[string]hostScanTask
 }
 
 // NewEngine initializes all UniBlue components (UniFi client, checks, IEEE OUI
@@ -1220,6 +1231,7 @@ func (e *Engine) pollDelta(ctx context.Context) {
 
 	snap, err := e.ctrl.FetchSnapshot(pollCtx)
 	if err != nil {
+		e.controllerUnavailable()
 		if ctx.Err() == nil {
 			e.logger.Warn("unifi delta poll failed", "err", err)
 		}
@@ -1246,6 +1258,33 @@ func (e *Engine) pollDelta(ctx context.Context) {
 			}
 		}(toScan)
 	}
+}
+
+// controllerUnavailable retains the last inventory for display but revokes its probe
+// authority. Advancing deltaGen prevents an overlapping full scan from restoring it.
+func (e *Engine) controllerUnavailable() {
+	e.mu.Lock()
+	e.deltaGen++
+	e.probeBlocked = true
+	e.lastProbeGap = time.Now()
+	e.mu.Unlock()
+}
+
+// missingProbeSettingsLocked blocks scans and reports whether a settings observation
+// invalidated completed sweeps. A failed fetch cannot invalidate a previous result.
+func (e *Engine) missingProbeSettingsLocked(snap *unifi.Snapshot, now time.Time) bool {
+	e.probeBlocked = true
+	e.lastProbeGap = now
+	if snap.Visibility != nil && snap.Visibility.SettingsFetchOutage {
+		return false
+	}
+	changed := false
+	for k, hp := range e.profilesByMAC {
+		changed = changed || hp.AssessmentComplete || hp.SweepComplete
+		hp.AssessmentComplete, hp.SweepComplete = false, false
+		e.profilesByMAC[k] = hp
+	}
+	return changed
 }
 
 // applySnapshotDelta diffs a newly fetched UniFi snapshot against the engine's
@@ -1343,6 +1382,10 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		delete(e.missingClients, k)
 	}
 
+	maps.DeleteFunc(e.parkedScans, func(k string, _ hostScanTask) bool {
+		_, present := seenNow[k]
+		return !present
+	})
 	// Evict wired clients immediately on disconnect (they do not Wi-Fi sleep);
 	// hold wireless clients briefly in missingClients to avoid sleep/roam flapping.
 	for k, prev := range prevClients {
@@ -1524,6 +1567,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		}
 		changed = deviceInventoryChanged(prevSnap.Devices, snap.Devices) || missingPolicyFeed(prevSnap.Visibility) != missingPolicyFeed(snap.Visibility) ||
 			siteVisibilityChanged(prevSnap.Visibility, snap.Visibility) || hadNAT != hasNAT || wanScopeChanged(prevSnap, snap) || hadSettings != hasSettings || vpnTelemetryChanged(prevSnap, snap) ||
+			prevSnap.HoneypotSettingsAvailable() != snap.HoneypotSettingsAvailable() ||
 			!slices.Equal(prevSnap.ScannerIPs, snap.ScannerIPs) || risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
 	}
 	e.deltaGen++
@@ -1565,19 +1609,94 @@ func (e *Engine) hostScanWorker(ctx context.Context) {
 	}
 }
 
+// resumeParkedScansLocked fills available queue slots on recovery and as workers drain them.
+func (e *Engine) resumeParkedScansLocked() {
+	for k, task := range e.parkedScans {
+		select {
+		case e.hostScanCh <- task:
+			delete(e.parkedScans, k)
+		default:
+			return
+		}
+	}
+}
+
+// currentScanClient resolves a queued identity and rejects addresses claimed by another row.
+func currentScanClient(snap *unifi.Snapshot, queued unifi.Client) (unifi.Client, bool) {
+	var current unifi.Client
+	key := clientKey(queued)
+	if !snap.HoneypotSettingsAvailable() || key == "" || queued.PrimaryIP() == "" || queued.ID == "" && queued.MAC == "" {
+		return current, false
+	}
+	// Station enrichment can carry both attachment and secondary addresses from the cache
+	if slices.ContainsFunc(snap.Visibility.MissingFeeds, func(f string) bool { return strings.HasPrefix(f, "client-enrichment (") }) {
+		return current, false
+	}
+	found := false
+	for _, cl := range snap.Clients {
+		if clientKey(cl) == key {
+			if found || cl.ID != queued.ID {
+				return unifi.Client{}, false
+			}
+			current, found = cl, true
+		} else if cl.ID != "" && cl.ID == queued.ID {
+			return unifi.Client{}, false
+		}
+	}
+	if !found {
+		return unifi.Client{}, false
+	}
+	addresses := append(queued.AllIPs(), current.AllIPs()...)
+	owned := make(map[netip.Addr]bool, len(addresses))
+	for _, ip := range addresses {
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			return unifi.Client{}, false
+		}
+		owned[addr.Unmap()] = true
+	}
+	for _, cl := range snap.Clients {
+		if clientKey(cl) == key {
+			continue
+		}
+		for _, ip := range cl.AllIPs() {
+			addr, _ := netip.ParseAddr(ip)
+			if owned[addr.Unmap()] {
+				return unifi.Client{}, false
+			}
+		}
+	}
+	return current, true
+}
+
 // scanSingleHost runs gentle port probing + Nerva + YAML checks against a single
 // host and updates the live state snapshot immediately.
 func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
-	cl := task.client
-	if cl.PrimaryIP() == "" {
-		return
-	}
-
 	e.activeScans.Add(1)
 	defer e.activeScans.Add(-1)
 
-	e.mu.RLock()
+	e.mu.Lock()
+	if e.probeBlocked {
+		if e.parkedScans == nil {
+			e.parkedScans = make(map[string]hostScanTask)
+		}
+		k := clientKey(task.client)
+		if prior, ok := e.parkedScans[k]; ok && prior.client.ID == task.client.ID {
+			task.retryOnEmpty = task.retryOnEmpty || prior.retryOnEmpty
+			task.quietOnEmpty = task.quietOnEmpty && prior.quietOnEmpty
+		}
+		e.parkedScans[k] = task
+		e.mu.Unlock()
+		return
+	}
+	e.resumeParkedScansLocked()
 	snap := e.snap
+	cl, ok := currentScanClient(snap, task.client)
+	if !ok {
+		e.mu.Unlock()
+		return
+	}
+	gap := e.lastProbeGap
 	hints := snap.PortHintsByIP()
 	checkHints := e.prevRiskState.CheckPortHints(e.checkList, time.Now())
 	sitePrefixes := snapshotSubnets(snap)
@@ -1587,10 +1706,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 		prevSSHKeys = e.prevRiskState.SSHHostKeys
 		prevFindings = e.prevRiskState.Findings
 	}
-	var devices []unifi.Device
-	if snap != nil {
-		devices = snap.Devices
-	}
+	devices := snap.Devices
 	reflectorIPs := snapshotReflectorIPs(snap)
 	cacheTTL := e.opts.ReconcileInterval
 	if cacheTTL <= 0 {
@@ -1600,7 +1716,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	if e.lastDiscovery != nil && time.Since(e.lastDiscoveryAt) < cacheTTL {
 		cachedDisc = e.lastDiscovery
 	}
-	e.mu.RUnlock()
+	e.mu.Unlock()
 
 	netCfg, merged := e.effectiveNetworkConfig(snap)
 	excluded := netCfg.ExcludedSet()
@@ -1625,14 +1741,6 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	fp.SetHostPortHints(checks.PlanHostPorts([]unifi.Client{cl}, e.checkList, hints))
 	fp.CheckPortHints = checkHints
 	profiles := fp.FingerprintAll(ctx, []unifi.Client{cl})
-	if cachedDisc == nil {
-		if disc := fp.Discovery(); disc != nil {
-			e.mu.Lock()
-			e.lastDiscovery = disc
-			e.lastDiscoveryAt = time.Now().UTC()
-			e.mu.Unlock()
-		}
-	}
 	if len(profiles) == 0 {
 		return
 	}
@@ -1649,12 +1757,15 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	k := clientKey(cl)
 	e.mu.Lock()
 	stored, selected := false, false
-	if e.snap != nil {
+	if e.snap != nil && e.lastProbeGap == gap {
 		now := time.Now()
 		for _, cur := range e.snap.Clients {
 			if clientKey(cur) == k && e.storeHostScan(k, cur, hp, assessment, now) {
 				stored = true
 				selected = hp.ProbeIP == e.profilesByMAC[k].ProbeIP
+				if disc := fp.Discovery(); cachedDisc == nil && disc != nil {
+					e.lastDiscovery, e.lastDiscoveryAt = disc, now.UTC()
+				}
 				break
 			}
 		}
@@ -1699,6 +1810,8 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 		case hostFindings > 0:
 			summary = fmt.Sprintf("Scanned %s (%s): %d open port(s), %d exposure(s) detected!",
 				cl.DisplayName(), clIP, len(hp.OpenPorts), hostFindings)
+		case !hp.AssessmentComplete:
+			summary = fmt.Sprintf("Scanned %s (%s): partially assessed", cl.DisplayName(), clIP)
 		}
 		e.emit(LiveEvent{
 			Type:      "host_scanned",
@@ -1721,21 +1834,6 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 				timer.Stop()
 				return
 			case <-timer.C:
-			}
-			e.mu.RLock()
-			active := false
-			if e.snap != nil {
-				for _, cur := range e.snap.Clients {
-					if clientKey(cur) == clientKey(target) && cur.PrimaryIP() == target.PrimaryIP() {
-						active = true
-						target = cur
-						break
-					}
-				}
-			}
-			e.mu.RUnlock()
-			if !active {
-				return
 			}
 			select {
 			case e.hostScanCh <- hostScanTask{client: target, quietOnEmpty: true}:
@@ -1871,7 +1969,7 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 		}
 		if existing.ProbeIP != hp.ProbeIP && len(e.findingsByMAC[k]) > 0 &&
 			e.hasSibling(k, attachment, hp.ProbeIP, existing.ProbeIP, now) {
-			if hp.ScannedAt.IsZero() || len(hp.ConnectOnlyPorts) > 0 {
+			if !hp.SweepComplete || len(hp.ConnectOnlyPorts) > 0 {
 				return false
 			}
 			if len(assessment.Findings) == 0 && len(checks.FindingsFromProfiles([]probe.HostProfile{hp}, nil)) == 0 {
@@ -1894,7 +1992,11 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 			}
 		}
 		if ip := hp.EffectiveProbeIP(); ip != "" && ip == existing.EffectiveProbeIP() && sameNetwork(hp.Client, existing.Client) {
-			previous = slices.DeleteFunc(slices.Clone(e.findingsByMAC[k]), func(f checks.Finding) bool {
+			previous = slices.Clone(e.findingsByMAC[k])
+			if !hp.SweepComplete {
+				previous = mergeHostFindings(previous, checks.FindingsFromProfiles([]probe.HostProfile{existing}, previous))
+			}
+			previous = slices.DeleteFunc(previous, func(f checks.Finding) bool {
 				return risk.FindingExpired(f.ConfirmedAt, now)
 			})
 			// The last accepted scan may have resolved a key before its baseline was published
@@ -1924,6 +2026,18 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 		e.inconclusiveByMAC[k] = unresolved
 	}
 	return true
+}
+
+// mergeHostFindings retains previous positives that an incomplete assessment cannot resolve.
+func mergeHostFindings(prior, current []checks.Finding) []checks.Finding {
+	for _, f := range current {
+		if i := slices.IndexFunc(prior, func(p checks.Finding) bool { return p.Key() == f.Key() }); i >= 0 {
+			prior[i] = f
+		} else {
+			prior = append(prior, f)
+		}
+	}
+	return prior
 }
 
 // sameClientStableIP reports whether a and b have the same primary routing
@@ -2005,6 +2119,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 
 	e.mu.RLock()
 	startGen := e.deltaGen
+	gap := e.lastProbeGap
 	prevSnapHint := e.snap
 	checkHints := e.prevRiskState.CheckPortHints(e.checkList, time.Now())
 	missingClients := e.missingClientHistoryLocked()
@@ -2020,10 +2135,19 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	e.logger.Info("starting full scan", "reason", reason)
 	snap, err := e.ctrl.FetchSnapshot(ctx)
 	if err != nil {
+		e.controllerUnavailable()
 		e.setScanProgress(nil)
 		return err
 	}
 	observedAt := time.Now().UTC()
+	if !snap.HoneypotSettingsAvailable() {
+		e.mu.Lock()
+		changed := e.deltaGen == startGen && e.missingProbeSettingsLocked(snap, observedAt)
+		e.mu.Unlock()
+		if changed {
+			e.recomputeAndPublish(ctx, false, nil)
+		}
+	}
 	// Retain known NAT targets for probe planning. Adoption evaluates coverage
 	// under the lock against the latest committed poll.
 	if prevSnapHint != nil && snap.Visibility != nil && !snap.Visibility.NATRulesAvailable {
@@ -2039,82 +2163,104 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 	totalClients := len(snap.Clients)
 
-	fp := probe.NewFingerprinter(e.scanPorts, e.cfg.Scan.Concurrency, e.cfg.Scan.Timeout, netCfg.ExcludedSet(), snap.ActiveHoneypotIPs()...)
-	fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
-	if err := fp.SetSSHKeyAudit(e.cfg.Scan.SSHKeyAudit); err != nil {
-		e.logger.Warn("ssh key audit disabled due to key load error", "err", err)
+	var profiles []probe.HostProfile
+	var discovery *probe.LANDiscovery
+	e.mu.RLock()
+	active := snap.HoneypotSettingsAvailable() && e.lastProbeGap == gap
+	honeypots := snap.ActiveHoneypotIPs()
+	if active && e.deltaGen != startGen {
+		honeypots = append(honeypots, e.snap.ActiveHoneypotIPs()...)
 	}
-	fp.SetPreviousSSHHostKeys(prevSSHKeys)
-	fp.SetAuditedSSHHostKeys(e.auditedSSHHosts)
-	fp.DisableSSHAuthProbe = e.cfg.Scan.DisableSSHAuthProbe
-	fp.SetInfrastructure(snap.Devices)
-	fp.SetAllowedSubnets(snapshotSubnets(snap))
-	fp.SetTrustedReflectors(snapshotReflectorIPs(snap))
-	fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, e.checkList, snap.PortHintsByIP()))
-	fp.CheckPortHints = checkHints
-	fp.SetProgressFunc(func(phase string, done, total int, host string) {
-		switch phase {
-		case "discovery":
-			e.setScanProgress(&ScanProgress{
-				Phase:   "discovery",
-				Label:   "Listening for local service announcements (mDNS & UPnP)…",
-				Total:   total,
-				Percent: 10,
-				Initial: isInitial,
-			})
-		case "probing":
-			pct := 14
-			if total > 0 {
-				pct = 14 + (done*32)/total
-			}
-			e.setScanProgress(&ScanProgress{
-				Phase:       "probing",
-				Label:       fmt.Sprintf("Probing devices for open ports (%d of %d)…", done, total),
-				Completed:   done,
-				Total:       total,
-				CurrentHost: host,
-				Percent:     pct,
-				Initial:     isInitial,
-			})
-		case "fingerprinting":
-			pct := 46
-			label := "Identifying services across discovered ports…"
-			if total > 0 {
-				pct = 46 + (done*18)/total
-				label = fmt.Sprintf("Identifying services across discovered ports (%d of %d)…", done, total)
-			}
-			e.setScanProgress(&ScanProgress{
-				Phase:       "fingerprinting",
-				Label:       label,
-				Completed:   done,
-				Total:       total,
-				CurrentHost: host,
-				Percent:     pct,
-				Initial:     isInitial,
-			})
-		case "fingerprinting-fallback":
-			pct := 64
-			label := "Checking unclassified open ports…"
-			if total > 0 {
-				pct = 64 + (done*4)/total
-				label = fmt.Sprintf("Checking unclassified open ports (%d of %d)…", done, total)
-			}
-			e.setScanProgress(&ScanProgress{
-				Phase:       "fingerprinting-fallback",
-				Label:       label,
-				Completed:   done,
-				Total:       total,
-				CurrentHost: host,
-				Percent:     pct,
-				Initial:     isInitial,
-			})
+	e.mu.RUnlock()
+	if active {
+		fp := probe.NewFingerprinter(e.scanPorts, e.cfg.Scan.Concurrency, e.cfg.Scan.Timeout, netCfg.ExcludedSet(), honeypots...)
+		fp.SetProbeOptOuts(merged.ProbeOptOutLookup())
+		if err := fp.SetSSHKeyAudit(e.cfg.Scan.SSHKeyAudit); err != nil {
+			e.logger.Warn("ssh key audit disabled due to key load error", "err", err)
 		}
-	})
-	profiles := fp.FingerprintAll(ctx, snap.Clients)
+		fp.SetPreviousSSHHostKeys(prevSSHKeys)
+		fp.SetAuditedSSHHostKeys(e.auditedSSHHosts)
+		fp.DisableSSHAuthProbe = e.cfg.Scan.DisableSSHAuthProbe
+		fp.SetInfrastructure(snap.Devices)
+		fp.SetAllowedSubnets(snapshotSubnets(snap))
+		fp.SetTrustedReflectors(snapshotReflectorIPs(snap))
+		fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, e.checkList, snap.PortHintsByIP()))
+		fp.CheckPortHints = checkHints
+		fp.SetProgressFunc(func(phase string, done, total int, host string) {
+			switch phase {
+			case "discovery":
+				e.setScanProgress(&ScanProgress{
+					Phase:   "discovery",
+					Label:   "Listening for local service announcements (mDNS & UPnP)…",
+					Total:   total,
+					Percent: 10,
+					Initial: isInitial,
+				})
+			case "probing":
+				pct := 14
+				if total > 0 {
+					pct = 14 + (done*32)/total
+				}
+				e.setScanProgress(&ScanProgress{
+					Phase:       "probing",
+					Label:       fmt.Sprintf("Probing devices for open ports (%d of %d)…", done, total),
+					Completed:   done,
+					Total:       total,
+					CurrentHost: host,
+					Percent:     pct,
+					Initial:     isInitial,
+				})
+			case "fingerprinting":
+				pct := 46
+				label := "Identifying services across discovered ports…"
+				if total > 0 {
+					pct = 46 + (done*18)/total
+					label = fmt.Sprintf("Identifying services across discovered ports (%d of %d)…", done, total)
+				}
+				e.setScanProgress(&ScanProgress{
+					Phase:       "fingerprinting",
+					Label:       label,
+					Completed:   done,
+					Total:       total,
+					CurrentHost: host,
+					Percent:     pct,
+					Initial:     isInitial,
+				})
+			case "fingerprinting-fallback":
+				pct := 64
+				label := "Checking unclassified open ports…"
+				if total > 0 {
+					pct = 64 + (done*4)/total
+					label = fmt.Sprintf("Checking unclassified open ports (%d of %d)…", done, total)
+				}
+				e.setScanProgress(&ScanProgress{
+					Phase:       "fingerprinting-fallback",
+					Label:       label,
+					Completed:   done,
+					Total:       total,
+					CurrentHost: host,
+					Percent:     pct,
+					Initial:     isInitial,
+				})
+			}
+		})
+		profiles = fp.FingerprintAll(ctx, snap.Clients)
+		discovery = fp.Discovery()
+	}
 
 	// Run active and passive checks once per full scan on deep-cloned enriched
 	// profiles and cache per-host results so subsequent topology/policy-only
 	// recomputations require ZERO device network I/O.
+	checkList := e.checkList
+	if !active {
+		checkList = checks.ObservationChecks(checkList)
+		excluded, honeypots := netCfg.ExcludedSet(), snap.ActiveHoneypotIPs()
+		for _, cl := range snap.Clients {
+			if probe.ClientExclusionReason(cl, excluded, honeypots) == "" {
+				profiles = append(profiles, probe.HostProfile{Client: cl})
+			}
+		}
+	}
 	enriched := make([]probe.HostProfile, len(profiles))
 	for i, hp := range profiles {
 		enriched[i] = hp.Clone()
@@ -2122,7 +2268,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	// Checks read only profile enrichment. Each report applies the site supplement to
 	// its own copy, since this snapshot becomes the baseline for grace and drift checks.
 	attachConfiguredEnrichments(nil, enriched, netCfg)
-	runner := checks.NewRunner(e.checkList, e.cfg.Scan.Concurrency)
+	runner := checks.NewRunner(checkList, e.cfg.Scan.Concurrency)
 	runner.SetPreviousFindings(prevFindings)
 	runner.SetProgressFunc(func(done, total int, host string) {
 		pct := 68
@@ -2171,7 +2317,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	}
 	var scanExtraEvents []LiveEvent
 	e.mu.Lock()
-	adopted := e.deltaGen == startGen || e.snap == nil
+	adopted := e.deltaGen == startGen
 	if adopted {
 		// No live delta arrived while the full scan ran; preserve any telemetry
 		// feeds that transiently failed and adopt the full snapshot cleanly.
@@ -2258,14 +2404,24 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	}
 	for i, hp := range profiles {
 		k := clientKey(hp.Client)
-		if cur, active := activeByKey[k]; active {
+		cur, present := activeByKey[k]
+		if !present {
+			continue
+		}
+		if active && gap == e.lastProbeGap {
 			e.storeHostScan(k, cur, hp, assessments[i], now)
+		} else if !active && adopted && cur.PrimaryIP() == hp.Client.PrimaryIP() && sameNetwork(cur, hp.Client) {
+			// An inventory observation can add positive evidence, not clear an active finding
+			if _, ok := e.profilesByMAC[k]; !ok {
+				e.profilesByMAC[k] = hp
+			}
+			e.findingsByMAC[k] = mergeHostFindings(e.findingsByMAC[k], assessments[i].Findings)
 		}
 	}
 	e.baselineComplete = true
 	e.lastScanError = ""
-	if disc := fp.Discovery(); disc != nil {
-		e.lastDiscovery = disc
+	if discovery != nil && gap == e.lastProbeGap {
+		e.lastDiscovery = discovery
 		e.lastDiscoveryAt = time.Now().UTC()
 	}
 	e.mu.Unlock()
@@ -2596,11 +2752,13 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 			MaxSeverity: "clean",
 		}
 		hp, cached := profileByKey[k]
-		if reason := clientSkipReason(cl, excludedSet, sitePrefixes, cached, honeypots...); reason != "" {
+		hasScan := cached && (hp.ProbeIP != "" || !hp.ScannedAt.IsZero())
+		if reason := clientSkipReason(cl, excludedSet, sitePrefixes, hasScan, honeypots...); reason != "" {
 			cv.Skipped = true
 			cv.SkipReason = reason
 		} else if cached {
 			cv.OpenPorts = hp.OpenPorts
+			cv.AssessmentComplete = hp.AssessmentComplete
 			if !hp.ScannedAt.IsZero() {
 				ts := hp.ScannedAt
 				cv.LastScannedAt = &ts
@@ -3701,6 +3859,12 @@ func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) bool {
 		e.lastCompleteVPNAt = now
 	} else if now.Sub(e.lastCompleteVPNAt) < 15*time.Minute {
 		preserveVPNHealth(e.lastCompleteVPN, next)
+	}
+	if next.HoneypotSettingsAvailable() {
+		e.probeBlocked = false
+		e.resumeParkedScansLocked()
+	} else {
+		changed = e.missingProbeSettingsLocked(next, now) || changed
 	}
 	e.snap = next
 	return changed

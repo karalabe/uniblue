@@ -70,7 +70,7 @@ type Report struct {
 	// ClientCount is the number of active LAN clients observed in UniFi.
 	ClientCount int `json:"client_count"`
 
-	// CleanClients is the number of active clients with zero confirmed check findings.
+	// CleanClients counts fully assessed clients without confirmed check findings.
 	CleanClients int `json:"clean_clients"`
 
 	// UniFiDeviceCount is the total number of UniFi infrastructure devices.
@@ -697,8 +697,8 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 		if f.IsInventoryOnly() {
 			continue
 		}
-		if f.Client.IP != "" {
-			affectedClientIPs[f.Client.IP] = struct{}{}
+		for _, ip := range f.Client.AllIPs() {
+			affectedClientIPs[canonicalIsolationIP(ip)] = struct{}{}
 		}
 		if m := strings.ToLower(strings.TrimSpace(f.Client.MAC)); m != "" && !strings.HasPrefix(m, "fw:") && !strings.HasPrefix(m, "gw:") {
 			affectedClientMACs[m] = struct{}{}
@@ -706,10 +706,15 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 	}
 
 	cleanClients := 0
-	for _, cl := range snap.Clients {
-		_, badIP := affectedClientIPs[cl.IP]
-		_, badMAC := affectedClientMACs[strings.ToLower(strings.TrimSpace(cl.MAC))]
-		if !badIP && !badMAC {
+	for _, hp := range profiles {
+		if !hp.AssessmentComplete {
+			continue
+		}
+		_, badMAC := affectedClientMACs[strings.ToLower(strings.TrimSpace(hp.Client.MAC))]
+		if !badMAC && !slices.ContainsFunc(hp.Client.AllIPs(), func(ip string) bool {
+			_, bad := affectedClientIPs[canonicalIsolationIP(ip)]
+			return bad
+		}) {
 			cleanClients++
 		}
 	}
@@ -1158,7 +1163,7 @@ func ProbedHosts(clients []unifi.Client, profiles []probe.HostProfile) *ProbeCov
 	}
 	for _, hp := range profiles {
 		ip, err := netip.ParseAddr(hp.ProbeIP)
-		if err != nil || hp.ScannedAt.IsZero() {
+		if err != nil || hp.ScannedAt.IsZero() || !hp.SweepComplete {
 			continue
 		}
 		p.ObserveEndpoint(hp.Client, ip, hp.ScannedAt)

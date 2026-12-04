@@ -780,6 +780,9 @@ func (c *Config) Validate() error {
 			return errors.New("config: notify.webhook_url must be a valid http(s) URL")
 		}
 	}
+	if err := c.Network.ValidateExcludeIPs(); err != nil {
+		return err
+	}
 	for _, pr := range c.Network.PhysicalPorts {
 		if strings.TrimSpace(pr.Device) == "" || pr.Port < 1 {
 			return fmt.Errorf("config: physical_ports entry requires device and port >= 1 (got device=%q port=%d)", pr.Device, pr.Port)
@@ -1139,6 +1142,19 @@ func validateAssets(assets []AssetOverride) error {
 				targets[j] = target
 			}
 		}
+	}
+	return nil
+}
+
+// ValidateExcludeIPs normalizes IP literals and rejects exclusions that cannot match a host.
+func (n *NetworkConfig) ValidateExcludeIPs() error {
+	for i, raw := range n.ExcludeIPs {
+		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		host := addr.Unmap()
+		if err != nil || addr.Zone() != "" || !(host.IsGlobalUnicast() || host.IsLoopback() || host.IsLinkLocalUnicast()) {
+			return fmt.Errorf("config: network.exclude_ips[%d] must be a unicast IPv4 or IPv6 address without a zone", i)
+		}
+		n.ExcludeIPs[i] = host.String()
 	}
 	return nil
 }

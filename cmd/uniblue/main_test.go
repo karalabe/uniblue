@@ -128,8 +128,11 @@ func TestCLIHelpNegativeLimitCacheDirStateCheckAndReportCounts(t *testing.T) {
 	// printReport reports probed vs skipped hosts separately.
 	var repBuf bytes.Buffer
 	snap := &unifi.Snapshot{Site: "default", ControllerType: "integration-v1"}
-	rep := risk.Report{ClientCount: 10, CleanClients: 10}
+	rep := risk.Report{ClientCount: 10, CleanClients: 7}
 	profiles := make([]probe.HostProfile, 7)
+	for i := range profiles {
+		profiles[i] = probe.HostProfile{ScannedAt: time.Now(), SweepComplete: true, AssessmentComplete: true}
+	}
 	printReport(&repBuf, snap, rep, nil, profiles, nil, nil, false)
 	if !strings.Contains(repBuf.String(), "7/7 probed host(s) passed (3 skipped/excluded)") {
 		t.Fatalf("expected probed vs skipped count in report, got:\n%s", repBuf.String())
@@ -229,6 +232,8 @@ func TestSavedScanRecheck(t *testing.T) {
 			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
 		case strings.HasSuffix(r.URL.Path, "/clients"):
 			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"sensor","ipAddress":"127.0.0.19","type":"WIRED"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/rest/setting"):
+			io.WriteString(w, `{"data":[{"key":"ips","honeypot_enabled":false}]}`)
 		default:
 			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
 		}
@@ -269,7 +274,7 @@ func TestSavedScanRecheck(t *testing.T) {
 // host has a more recent confirmation.
 func TestWatchCheckExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		hp := probe.HostProfile{Client: unifi.Client{IP: "192.0.2.1"}, ProbeIP: "192.0.2.1", OpenPorts: []int{80, 81}, ScannedAt: time.Now()}
+		hp := probe.HostProfile{Client: unifi.Client{IP: "192.0.2.1"}, ProbeIP: "192.0.2.1", OpenPorts: []int{80, 81}, ScannedAt: time.Now(), SweepComplete: true}
 		chk := &checks.Check{ID: "status", Preconditions: checks.Preconditions{PortsAny: []int{80, 81}}, Probe: checks.ProbeSpec{Type: "observe"}}
 		r := checks.NewRunner([]*checks.Check{chk}, 1)
 		var w watchSession
@@ -280,8 +285,8 @@ func TestWatchCheckExpiry(t *testing.T) {
 		if got := assess(); len(got) != 2 {
 			t.Fatalf("initial matches: %v", got)
 		}
-		hp.OpenPorts, hp.ScannedAt = []int{81}, time.Time{}
 		time.Sleep(6 * 24 * time.Hour)
+		hp.OpenPorts, hp.ScannedAt, hp.SweepComplete = []int{81}, time.Now(), false
 		if got := assess(); len(got) != 2 {
 			t.Fatalf("incomplete scan before expiry: %v", got)
 		}
@@ -314,7 +319,7 @@ func TestWatchCheckRetryAndRestart(t *testing.T) {
 	defer srv.Close()
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
 	cl := unifi.Client{IP: "127.0.0.1", MAC: "02:00:00:00:00:01"}
-	profiles := []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{port}, ScannedAt: time.Now()}}
+	profiles := []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{port}, ScannedAt: time.Now(), SweepComplete: true}}
 	advert := []probe.MDNSService{{Type: "_http._tcp", Port: port, TargetIPs: []string{cl.IP}}}
 	profiles[0].MDNSServices = advert
 	panel := &checks.Check{ID: "panel", Severity: checks.SeverityMedium, Preconditions: checks.Preconditions{MDNSTypeAny: []string{"_http._tcp"}}, Probe: checks.ProbeSpec{Type: "observe"}}
@@ -416,7 +421,7 @@ func TestWatchQueueRecovery(t *testing.T) {
 				for i := range findings {
 					findings[i].ConfirmedAt = at
 				}
-				return &scanResult{snap: snap, profiles: []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, ScannedAt: at}}, report: risk.Report{Findings: findings}}, nil
+				return &scanResult{snap: snap, profiles: []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, ScannedAt: at, SweepComplete: true}}, report: risk.Report{Findings: findings}}, nil
 			}, sendWithIDFn: func(_ context.Context, id, _ string, d risk.Diff) error {
 				ids = append(ids, id)
 				if len(d.NewFindings) != 1 || d.NewFindings[0].Key() != f.Key() {
@@ -810,34 +815,30 @@ func TestWANReportCoverage(t *testing.T) {
 	}
 }
 
-// TestPrintReportCleanProbedExcludesSkippedHostFindings verifies that
-// printReport counts clean probed hosts directly from profiles so a finding on
-// a skipped/excluded host (such as a WAN port forward to an excluded NAS) does
-// not decrement the clean count of actually probed hosts.
+// TestPrintReportCleanProbedExcludesSkippedHostFindings checks that the report counts
+// completed, partial and skipped hosts separately.
 func TestPrintReportCleanProbedExcludesSkippedHostFindings(t *testing.T) {
 	snap := &unifi.Snapshot{Site: "default", ControllerType: "integration-v1"}
 	probedClient := unifi.Client{IP: "192.168.1.50", MAC: "aa:bb:cc:00:00:50", Name: "clean-host"}
 	excludedNAS := unifi.Client{IP: "192.168.1.20", MAC: "aa:bb:cc:00:00:20", Name: "excluded-nas"}
 
-	rep := risk.Report{
-		ClientCount:  4, // 1 probed + 3 skipped/excluded
-		CleanClients: 3, // excluded-nas has a port-forward finding; probed host is clean
-		Findings: []checks.Finding{
-			{
-				CheckID:           "UB-UNIFI-PORTFWD",
-				EffectiveSeverity: checks.SeverityHigh,
-				Client:            excludedNAS,
-			},
-			{
-				CheckID:           "UB-INV-INFO",
-				ClaimKind:         checks.ClaimServiceObserved,
-				BaseSeverity:      checks.SeverityInfo,
-				EffectiveSeverity: checks.SeverityInfo,
-				Client:            probedClient,
-			},
+	snap.Clients = []unifi.Client{probedClient, excludedNAS, {IP: "192.0.2.3"}, {IP: "192.0.2.4"}}
+	findings := []checks.Finding{
+		{
+			CheckID:           "UB-UNIFI-PORTFWD",
+			EffectiveSeverity: checks.SeverityHigh,
+			Client:            excludedNAS,
+		},
+		{
+			CheckID:           "UB-INV-INFO",
+			ClaimKind:         checks.ClaimServiceObserved,
+			BaseSeverity:      checks.SeverityInfo,
+			EffectiveSeverity: checks.SeverityInfo,
+			Client:            probedClient,
 		},
 	}
-	profiles := []probe.HostProfile{{Client: probedClient}}
+	profiles := []probe.HostProfile{{Client: probedClient, ScannedAt: time.Now(), SweepComplete: true, AssessmentComplete: true}}
+	rep := risk.Evaluate(snap, findings, config.NetworkConfig{}, profiles...)
 
 	var buf bytes.Buffer
 	printReport(&buf, snap, rep, nil, profiles, nil, nil, false)
@@ -846,15 +847,32 @@ func TestPrintReportCleanProbedExcludesSkippedHostFindings(t *testing.T) {
 	}
 
 	// When the probed host itself has a non-inventory finding, count drops to 0/1.
-	rep.Findings = append(rep.Findings, checks.Finding{
+	findings = append(findings, checks.Finding{
 		CheckID:           "UB-0001",
 		EffectiveSeverity: checks.SeverityHigh,
 		Client:            probedClient,
 	})
+	rep = risk.Evaluate(snap, findings, config.NetworkConfig{}, profiles...)
 	buf.Reset()
 	printReport(&buf, snap, rep, nil, profiles, nil, nil, false)
 	if !strings.Contains(buf.String(), "0/1 probed host(s) passed (3 skipped/excluded)") {
 		t.Fatalf("expected 0/1 clean probed hosts when probed host has finding, got:\n%s", buf.String())
+	}
+	profiles = append(profiles,
+		probe.HostProfile{Client: snap.Clients[2], ProbeIP: snap.Clients[2].IP, ScannedAt: time.Now()},
+		probe.HostProfile{Client: snap.Clients[3], ProbeIP: snap.Clients[3].IP, ScannedAt: time.Now(), SweepComplete: true, UnassessedPorts: []int{9100}},
+	)
+	buf.Reset()
+	printReport(&buf, snap, rep, nil, profiles, nil, nil, false)
+	if !strings.Contains(buf.String(), "0 of 4 active hosts passed; 2 partially assessed, 1 skipped or excluded") {
+		t.Fatalf("missing partial assessment in report:\n%s", buf.String())
+	}
+	keys := risk.ProbedHosts(snap.Clients, profiles).HostKeys()
+	if _, found := keys[snap.Clients[2].IP]; found {
+		t.Fatal("incomplete sweep can resolve previous findings")
+	}
+	if _, found := keys[snap.Clients[3].IP]; !found {
+		t.Fatal("finished sweep cannot resolve previous findings on a partially assessed host")
 	}
 }
 
@@ -1133,10 +1151,20 @@ func TestServiceSettingQueue(t *testing.T) {
 	}
 }
 
-// inventoryConfig points the CLI at a controller that returns inventory but
-// withholds firewall rules, with a separate state directory for each test.
+// inventoryConfig provides incomplete honeypot settings, a probe-eligible sensor
+// and an empty CVE cache. The controller withholds firewall rules.
 func inventoryConfig(t *testing.T) (string, string) {
 	t.Helper()
+	t.Setenv("UNIBLUE_UNIFI_URL", "")
+	sensor := httptest.NewUnstartedServer(http.NotFoundHandler())
+	sensor.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			t.Error("sensor received a connection without usable honeypot settings")
+		}
+	}
+	sensor.Start()
+	t.Cleanup(sensor.Close)
+	addr := sensor.Listener.Addr().(*net.TCPAddr)
 	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" && !(r.Method == "POST" && strings.Contains(r.URL.Path, "/system-log/")) {
 			t.Errorf("unexpected controller write: %s %s", r.Method, r.URL.Path)
@@ -1145,7 +1173,11 @@ func inventoryConfig(t *testing.T) (string, string) {
 		case r.URL.Path == "/proxy/network/integration/v1/sites":
 			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","name":"Default","internalReference":"default"}]}`)
 		case strings.HasSuffix(r.URL.Path, "/clients"):
-			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"sensor","name":"Sensor","ipAddress":"192.0.2.9","networkId":"iot","type":"WIRED"}]}`)
+			fmt.Fprintf(w, `{"count":3,"totalCount":3,"data":[
+				{"id":"sensor","name":"Sensor","ipAddress":%q,"networkId":"iot","type":"WIRED"},
+				{"id":"honeypot","ipAddress":"192.0.2.10"},{"id":"excluded","ipAddress":"192.0.2.11"}]}`, addr.IP.String())
+		case strings.HasSuffix(r.URL.Path, "/rest/setting"):
+			io.WriteString(w, `{"data":[{"key":"ips","honeypot_enabled":true,"honeypot":[{"ip_address":"192.0.2.10"},{"network_id":"iot"}]}]}`)
 		case strings.HasSuffix(r.URL.Path, "/networks"):
 			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"iot","name":"IoT"}]}`)
 		case strings.HasSuffix(r.URL.Path, "/firewall/policies"):
@@ -1160,7 +1192,15 @@ func inventoryConfig(t *testing.T) (string, string) {
 	state := filepath.Join(dir, "state.json")
 	cfg := "unifi:\n  url: " + ctrl.URL + "\n  api_key: example\n  insecure_skip_verify: true\nstate:\n  path: " + state + "\n"
 	cfg += "cve:\n  cache_dir: " + filepath.Join(dir, "cve") + "\n"
+	cfg += fmt.Sprintf("scan:\n  ports: [%d]\n", addr.Port)
+	cfg += "network:\n  exclude_ips: [192.0.2.11]\n"
 	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "cve", "vendors"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cve", "stats.json"), []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	return path, state
@@ -1170,14 +1210,7 @@ func inventoryConfig(t *testing.T) (string, string) {
 // and that topology can skip correlation even when a local index is available.
 func TestStaticHTMLStdout(t *testing.T) {
 	path, _ := inventoryConfig(t)
-	dir := filepath.Dir(path)
-	t.Chdir(dir)
-	if err := os.MkdirAll(filepath.Join(dir, "cve", "vendors"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "cve", "stats.json"), []byte("{}"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(filepath.Dir(path))
 	for _, tc := range []struct {
 		args      []string
 		cveLoaded bool
@@ -1199,7 +1232,7 @@ func TestStaticHTMLStdout(t *testing.T) {
 	if _, err := os.Stat("-"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected file for stdout destination: %v", err)
 	}
-	export := filepath.Join(dir, "topology.html")
+	export := filepath.Join(filepath.Dir(path), "topology.html")
 	if err := run([]string{"topology", "-config", path, "-no-probe", "-no-cve", "-out", export}, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -1230,6 +1263,8 @@ func TestCanceledProbeReports(t *testing.T) {
 					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
 				case strings.HasSuffix(r.URL.Path, "/clients"):
 					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"local","ipAddress":"127.0.0.1","type":"WIRED"}]}`)
+				case strings.HasSuffix(r.URL.Path, "/rest/setting"):
+					io.WriteString(w, `{"data":[{"key":"ips","honeypot_enabled":false}]}`)
 				default:
 					io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
 				}
@@ -1429,13 +1464,13 @@ func TestWatchFindingProbeAddress(t *testing.T) {
 			service := func(level string) []probe.Service {
 				return []probe.Service{{Port: 445, Protocol: "smb", Transport: "tcp", Findings: []probe.ServiceFinding{{ID: "smb-v1-enabled", Severity: level}}}}
 			}
-			hp := probe.HostProfile{Client: cl, ProbeIP: ip, ScannedAt: at}
+			hp := probe.HostProfile{Client: cl, ProbeIP: ip, ScannedAt: at, SweepComplete: true}
 			if severity != "" {
 				hp.Services = service(severity)
 			}
 			older := hp
 			older.ScannedAt, older.Services = at.Add(-time.Hour), service("high")
-			cycle.profiles = []probe.HostProfile{hp, older, {Client: other, ProbeIP: a, ScannedAt: time.Now()}}
+			cycle.profiles = []probe.HostProfile{hp, older, {Client: other, ProbeIP: a, ScannedAt: time.Now(), SweepComplete: true}}
 			var cached []checks.Finding
 			if len(sent) == 0 {
 				check := &checks.Check{ID: "cached-smb", Property: "smb-v1", Severity: checks.SeverityHigh,
@@ -1776,22 +1811,96 @@ overrides:
 	}
 }
 
-// TestCheckTestImplicitController keeps standalone checks offline even when
-// both the default config and the environment point at a controller.
-func TestCheckTestImplicitController(t *testing.T) {
-	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		t.Error("standalone check contacted the controller")
-		w.WriteHeader(http.StatusServiceUnavailable)
+// TestCheckTestControllerSettings checks authorization to construct a fingerprinter
+// without probing a host. The default file and environment select a controller too.
+func TestCheckTestControllerSettings(t *testing.T) {
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/proxy/network/integration/v1/sites":
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+		case "/proxy/network/api/s/default/rest/setting":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			t.Errorf("unexpected controller request: %s", r.URL.Path)
+		}
 	}))
 	defer ctrl.Close()
-	t.Setenv("UNIBLUE_UNIFI_URL", ctrl.URL)
 	t.Chdir(t.TempDir())
+	t.Setenv("UNIBLUE_UNIFI_URL", "")
+	t.Setenv("UNIBLUE_UNIFI_API_KEY", "fixture")
+	t.Setenv("UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY", "true")
 	if err := os.WriteFile("config.yaml", []byte("unifi: {url: "+ctrl.URL+"}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	err := runCheckTest(t.Context(), []string{"-target", "203.0.113.1"}, io.Discard, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "not an allowed local/private IP") {
-		t.Fatalf("expected the local address guard to refuse the target, got %v", err)
+	for _, source := range []string{"explicit", "implicit", "environment"} {
+		if source == "environment" {
+			t.Chdir(t.TempDir())
+			t.Setenv("UNIBLUE_UNIFI_URL", ctrl.URL)
+		}
+		fp, err := checkTestFingerprinter(t.Context(), "config.yaml", source == "explicit", nil, time.Second, unifi.Client{IP: "192.0.2.9"})
+		if fp != nil || err == nil || !strings.Contains(err.Error(), "403") {
+			t.Errorf("%s: want settings denial without a fingerprinter, got %v, %v", source, fp != nil, err)
+		}
+	}
+}
+
+// TestCLIInventoryFallback verifies that commands warn on stderr only when they
+// skip requested probes and keep the inventory report on stdout.
+func TestCLIInventoryFallback(t *testing.T) {
+	path, _ := inventoryConfig(t)
+	for _, tc := range []struct {
+		args []string
+		key  string
+		warn bool
+	}{
+		{[]string{"inventory", "-probe"}, "profiles", true}, {[]string{"inventory"}, "profiles", false},
+		{[]string{"blast"}, "actions", true}, {[]string{"blast", "-no-probe"}, "actions", false},
+		{[]string{"topology"}, "vlans", true}, {[]string{"topology", "-no-probe"}, "vlans", false},
+		{[]string{"cve", "explore"}, "products", true},
+	} {
+		var out, stderr bytes.Buffer
+		if err := run(append(tc.args, "-config", path, "-json"), &out, &stderr); err != nil {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+		var result map[string]json.RawMessage
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil || result[tc.key] == nil {
+			t.Errorf("%v: missing %s in JSON output: %v", tc.args, tc.key, err)
+		}
+		if strings.Contains(stderr.String(), "honeypot settings are unavailable. Using inventory only.") != tc.warn {
+			t.Errorf("%v: want inventory warning %v, got %q", tc.args, tc.warn, &stderr)
+		}
+	}
+}
+
+// TestInventoryWhenProbeSettingsUnavailable keeps passive findings and omits
+// excluded clients and known honeypots from scan profiles, not from inventory.
+func TestInventoryWhenProbeSettingsUnavailable(t *testing.T) {
+	path, _ := inventoryConfig(t)
+	var out bytes.Buffer
+	if err := runScan(t.Context(), []string{"-json", "-config", path}, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var scan struct {
+		Report   risk.Report
+		Profiles []probe.HostProfile
+	}
+	if err := json.Unmarshal(out.Bytes(), &scan); err != nil {
+		t.Fatal(err)
+	}
+	if scan.Report.ClientCount != 3 || len(scan.Profiles) != 1 || scan.Profiles[0].Client.ID != "sensor" || !scan.Profiles[0].ScannedAt.IsZero() || scan.Profiles[0].AssessmentComplete {
+		t.Fatalf("want 3 inventory clients and one unassessed profile, got %d, %+v", scan.Report.ClientCount, scan.Profiles)
+	}
+	cfg, err := config.Load(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe := &checks.Check{ID: "fixture-observation", Claim: checks.ClaimAssetIdentity, Probe: checks.ProbeSpec{Type: "observe"}}
+	cycle, err := executeCycle(t.Context(), cfg, []*checks.Check{observe}, &watchSession{cfg: cfg}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(cycle.report.Findings, func(f checks.Finding) bool { return f.CheckID == observe.ID && f.Client.ID == "sensor" }) {
+		t.Fatal("inventory-only watch omitted the passive observation")
 	}
 }
 
@@ -2103,7 +2212,7 @@ func TestExecuteCycleNATGrace(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/stat/sta"):
 			io.WriteString(w, `{"data":[{"mac":"02:00:00:00:00:53","network_id":"lan"}]}`)
 		case strings.HasSuffix(r.URL.Path, "/rest/setting"):
-			io.WriteString(w, `{"data":[{"key":"usg","upnp_enabled":false}]}`)
+			io.WriteString(w, `{"data":[{"key":"usg","upnp_enabled":false},{"key":"ips","honeypot_enabled":false}]}`)
 		case strings.HasSuffix(r.URL.Path, "/rest/networkconf"):
 			if status.Load() == http.StatusServiceUnavailable {
 				http.Error(w, "unavailable", http.StatusServiceUnavailable)

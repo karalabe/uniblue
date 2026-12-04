@@ -72,6 +72,7 @@ func runFullPipelineForTest(t *testing.T, snap *unifi.Snapshot, profiles []probe
 			cv.OpenPorts = hp.OpenPorts
 			ts := now
 			cv.LastScannedAt = &ts
+			cv.AssessmentComplete = hp.AssessmentComplete
 		}
 		clientViews = append(clientViews, cv)
 	}
@@ -273,9 +274,10 @@ func TestBMCRedfishGuestIPv4DeniedIPv6Allowed(t *testing.T) {
 	now := time.Now().UTC()
 	profiles := []probe.HostProfile{
 		{
-			Client:    snap.Clients[0],
-			OpenPorts: []int{port},
-			ScannedAt: now,
+			Client:             snap.Clients[0],
+			OpenPorts:          []int{port},
+			ScannedAt:          now,
+			AssessmentComplete: true,
 		},
 	}
 

@@ -20,6 +20,25 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// TestExcludeIPsRequiresAddresses verifies that every configured exclusion can match an IP.
+func TestExcludeIPsRequiresAddresses(t *testing.T) {
+	cfg := Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.test", "test-key"
+	for _, raw := range []string{"", "camera.local", "192.0.2.1:443", "192.0.2.0/24", "fe80::1%eth0", "::", "::ffff:0.0.0.0", "ff02::1", "255.255.255.255"} {
+		cfg.Network.ExcludeIPs = []string{raw}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "network.exclude_ips[0]") {
+			t.Errorf("exclude_ips %q: got %v, want an address validation error", raw, err)
+		}
+	}
+	cfg.Network.ExcludeIPs = []string{" ::ffff:192.0.2.2 ", "2001:DB8::1"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Network.ExcludedSet(); !reflect.DeepEqual(got, map[string]struct{}{"192.0.2.2": {}, "2001:db8::1": {}}) {
+		t.Errorf("unexpected exclusion keys %v", got)
+	}
+}
+
 // TestLoadZeroConfigFromEnv verifies that only an optional missing file permits
 // a configuration built solely from environment variables.
 func TestLoadZeroConfigFromEnv(t *testing.T) {

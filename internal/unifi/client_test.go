@@ -677,10 +677,13 @@ func TestSnapshotCachesUnsupportedLegacyFeeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, feed := range []string{"client-enrichment (HTTP 401)", "port-profiles (HTTP 404)", "port-forwards (HTTP 403)", "system-logs (HTTP 403)", "vpn-connections (HTTP 403)"} {
+	for _, feed := range []string{"client-enrichment (HTTP 401)", "port-profiles (HTTP 404)", "port-forwards (HTTP 403)", "system-logs (HTTP 403)", "vpn-connections (HTTP 403)", "security-settings (unavailable)"} {
 		if !slices.Contains(first.Visibility.MissingFeeds, feed) {
 			t.Errorf("missing %q in %v", feed, first.Visibility.MissingFeeds)
 		}
+	}
+	if slices.Contains(first.Visibility.MissingFeeds, "honeypot-settings (unavailable)") {
+		t.Error("one denied settings feed counted as two missing feeds")
 	}
 	before := deniedLegacy.Load()
 	second, err := c.FetchSnapshot(t.Context())
@@ -2312,6 +2315,9 @@ func TestGlobalSwitchSnapshots(t *testing.T) {
 			wantNets := []string{one, two, "stale"}
 			wantL3 := []L3IsolationRule{{one, []string{two, "stale"}}, {two, []string{one}}}
 			settings := s.SecuritySettings
+			if !slices.Contains(s.Visibility.MissingFeeds, "honeypot-settings (unavailable)") || slices.Contains(s.Visibility.MissingFeeds, "security-settings (unavailable)") {
+				t.Errorf("missing IPS section with readable settings: %v", s.Visibility.MissingFeeds)
+			}
 			if settings == nil || !settings.PortAuthenticationEnabled() || settings.Dot1XFallbackNetworkID != one || settings.Dot1XFallbackNetworkName != "Guest" ||
 				settings.DHCPSnooping == nil || *settings.DHCPSnooping || settings.STPVersion != "rstp" {
 				t.Fatalf("switch port authentication and loop settings: %+v", settings)
@@ -3949,6 +3955,39 @@ func TestOptionalPolicyFeedAvailability(t *testing.T) {
 					t.Fatalf("counts %v, missing %v", got, vis.MissingFeeds)
 				}
 			})
+		}
+	}
+}
+
+// TestFetchActiveHoneypotIPs checks that only a complete IPS section authorizes probing.
+func TestFetchActiveHoneypotIPs(t *testing.T) {
+	c, err := New(config.UniFiConfig{URL: "https://unifi", APIKey: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.controllerType = controllerIntegrationV1
+	const unknown = "honeypot settings unavailable"
+	for _, tc := range []struct {
+		rows, wantErr string
+		wantIPs       []string
+	}{
+		{`[]`, "site security settings unavailable", nil},
+		{`[{"key":"mgmt"}]`, unknown, nil},
+		{`[{"key":"ips"}]`, unknown, nil},
+		{`[{"key":"ips","honeypot_enabled":true}]`, unknown, nil},
+		{`[{"key":"ips","honeypot_enabled":true,"honeypot":[]}]`, unknown, nil},
+		{`[{"key":"ips","honeypot_enabled":true,"honeypot":[{"ip_address":"unknown"}]}]`, unknown, nil},
+		{`[{"key":"ips","honeypot_enabled":true,"honeypot":[{"ip_address":"192.0.2.1"},{"network_id":"iot"}]}]`, unknown, nil},
+		{`[{"key":"ips","honeypot_enabled":true,"honeypot":[{"ip_address":"192.0.2.1"},null]}]`, unknown, nil},
+		{`[{"key":"ips","honeypot_enabled":true,"honeypot":[{"ip_address":"::"}]}]`, unknown, nil},
+		{`[{"key":"ips","honeypot_enabled":true},{"key":"ips","honeypot_enabled":false}]`, unknown, nil},
+		{`[{"key":"ips","honeypot_enabled":false}]`, "", nil},
+		{`[{"key":"ips","honeypot_enabled":true,"honeypot":[{"ip_address":"::ffff:192.0.2.9"}]}]`, "", []string{"192.0.2.9"}},
+	} {
+		c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintf(w, `{"data":%s}`, tc.rows) })
+		ips, err := c.FetchActiveHoneypotIPs(t.Context())
+		if !slices.Equal(ips, tc.wantIPs) || (err == nil) != (tc.wantErr == "") || (err != nil && err.Error() != tc.wantErr) {
+			t.Errorf("%s: got %v, %v; want %v, %q", tc.rows, ips, err, tc.wantIPs, tc.wantErr)
 		}
 	}
 }

@@ -204,6 +204,8 @@ type Entity struct {
 	PinNumber int `json:"pin_number,omitempty"`
 	// ScannedAt records when this host was last actively probed, or nil if unscanned.
 	ScannedAt *time.Time `json:"scanned_at,omitempty"`
+	// AssessmentComplete reports whether the latest sweep covers this host.
+	AssessmentComplete bool `json:"assessment_complete,omitempty"`
 	// Skipped is true when active probing was intentionally skipped for this host.
 	Skipped bool `json:"skipped,omitempty"`
 	// SkipReason explains why active probing was skipped.
@@ -254,6 +256,8 @@ type Entity struct {
 	Services []ServiceView `json:"services,omitempty"`
 	// ConnectOnlyPorts lists protected print or serial sink TCP ports where probing deliberately stopped after TCP connect.
 	ConnectOnlyPorts []int `json:"connect_only_ports,omitempty"`
+	// UnassessedPorts lists guarded listeners not explained by the endpoint's own evidence.
+	UnassessedPorts []int `json:"unassessed_ports,omitempty"`
 	// ExactCVEs holds the rolled-up exact-version CVE summaries attached to this entity.
 	ExactCVEs []cve.ProductSummary `json:"exact_cves,omitempty"`
 	// PotentialCVEs holds the rolled-up non-exact CVE verification summaries attached to this entity (including known versions with ambiguous vendor backports).
@@ -1456,6 +1460,7 @@ func BuildPresentationModel(
 			MaxSeverity:              "ok",
 			StateLabel:               "No findings",
 			ScannedAt:                scannedAt,
+			AssessmentComplete:       cv.AssessmentComplete,
 			Skipped:                  cv.Skipped,
 			SkipReason:               cv.SkipReason,
 			DeviceID:                 devID,
@@ -1537,6 +1542,7 @@ func BuildPresentationModel(
 		ent.Services = buildHostServices(cv, hp, lookupWANForIPs(cl.AllIPs()), netIsolated[strings.ToLower(cl.NetworkName)], snap)
 		if len(hp.ConnectOnlyPorts) > 0 {
 			ent.ConnectOnlyPorts = append([]int(nil), hp.ConnectOnlyPorts...)
+			ent.UnassessedPorts = slices.Clone(hp.UnassessedPorts)
 		}
 		if len(hp.OutboundDependencies) > 0 {
 			ent.OutboundDependencies = hp.OutboundDependencies
@@ -2365,7 +2371,7 @@ func (pm *PresentationModel) refreshPosture() {
 			if ent.IsBMC {
 				pm.Census.BMCCount++
 			}
-			if !ent.Skipped && ent.ScannedAt == nil {
+			if !ent.Skipped && !ent.AssessmentComplete {
 				pm.Census.UnassessedCount++
 			}
 		}
@@ -2501,7 +2507,7 @@ func finalizeEntityVerdict(ent *Entity) {
 		return a.Ref == "UB-UNIFI-PORT-UNTRUSTED-DEVICE" && b.Ref != a.Ref
 	})
 
-	isUnscannedHost := ent.Kind == "host" && (ent.ScannedAt == nil || ent.ScannedAt.IsZero())
+	isUnscannedHost := ent.Kind == "host" && !ent.AssessmentComplete
 
 	for i := range ent.Services {
 		svc := &ent.Services[i]

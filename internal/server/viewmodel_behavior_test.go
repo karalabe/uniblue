@@ -50,7 +50,7 @@ func TestSkippedHostAndZeroScannedAt(t *testing.T) {
 	clientViews := []ClientView{
 		{Client: snap.Clients[0], Skipped: true, SkipReason: "IP excluded by network.exclude_ips"},
 		{Client: snap.Clients[1], LastScannedAt: &zeroTime},
-		{Client: snap.Clients[2], LastScannedAt: &now},
+		{Client: snap.Clients[2], LastScannedAt: &now, AssessmentComplete: true},
 	}
 
 	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, clientViews, nil, nil, nil)
@@ -659,7 +659,7 @@ func TestHeadlineNotAllClearWhenUnassessedOrUnexpectedWAN(t *testing.T) {
 	}
 
 	// Case 1: unassessed host with empty queue.
-	pmUnassessed := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: snap.Clients[0]}}, nil, nil, nil)
+	pmUnassessed := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: snap.Clients[0], LastScannedAt: &now}}, nil, nil, nil)
 	if strings.HasPrefix(pmUnassessed.Headline, "All clear") {
 		t.Fatalf("headline must not say All clear while hosts are unassessed: %q", pmUnassessed.Headline)
 	}
@@ -674,7 +674,7 @@ func TestHeadlineNotAllClearWhenUnassessedOrUnexpectedWAN(t *testing.T) {
 			},
 		},
 	}
-	pmWAN := BuildPresentationModel(snap, repWAN, config.NetworkConfig{}, nil, []ClientView{{Client: snap.Clients[0], LastScannedAt: &now}}, nil, nil, nil)
+	pmWAN := BuildPresentationModel(snap, repWAN, config.NetworkConfig{}, nil, []ClientView{{Client: snap.Clients[0], LastScannedAt: &now, AssessmentComplete: true}}, nil, nil, nil)
 	if strings.HasPrefix(pmWAN.Headline, "All clear") {
 		t.Fatalf("headline must not say All clear with unexpected WAN forward: %q", pmWAN.Headline)
 	}
@@ -775,6 +775,7 @@ assert.match(page(), /Indoor Switch Port Alerts \(1\)/);
 assert.match(page(), /2 unused ports left enabled/);
 assert.equal(physicalSocketAlerts(vm).length, 2);
 const port = vm.entities[vm.physical[0].port_ids[0]];
+assert.equal("assessment_complete" in port, false);
 port.side = "outside";
 assert.match(page(), /Cables Going Outside Your House \(1\)/);
 assert.match(page(), /Closet Switch <span class="tag warn">Fix<\/span>/);
@@ -1885,7 +1886,7 @@ func TestPostOverridePosture(t *testing.T) {
 	for i := range potential {
 		potential[i].ClientOnly, potential[i].TotalCVEs = true, 2
 	}
-	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, []ClientView{{Client: cl, LastScannedAt: &now}}, []cve.ProductSummary{exact, v6}, potential, nil)
+	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, []ClientView{{Client: cl, LastScannedAt: &now, AssessmentComplete: true}}, []cve.ProductSummary{exact, v6}, potential, nil)
 	host, socket := pm.Entities[hostEntityID(cl)], pm.Entities[portEntityID(sw.MAC, 2)]
 	if host.ExactCVECount != 1 || host.PotCVECount != 2 || len(host.ExactCVEs) != 1 || len(host.PotentialCVEs) != 1 {
 		t.Fatalf("dual-stack product counted twice: %+v", host)
@@ -1938,7 +1939,7 @@ func TestIndividualPatchRollup(t *testing.T) {
 	alias.Product.HostIP = cl.IPv6[0]
 	input := overrides.EvaluateInput{Snapshot: snap, CVEMatches: []cve.Match{first, second, alias}}
 	exact := cve.RollupMatches([]cve.Match{first, second})
-	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: cl, LastScannedAt: &now}}, exact, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: cl, LastScannedAt: &now, AssessmentComplete: true}}, exact, nil, nil)
 	host := pm.Entities[hostEntityID(cl)]
 	apply := func(wantCount int, wantState VerdictState) {
 		t.Helper()

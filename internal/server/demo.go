@@ -836,6 +836,10 @@ func buildDemoDataset(now time.Time) (
 		{Client: clGuestPhone, ScannedAt: now},
 		{Client: clGuestLaptop, ScannedAt: now},
 	}
+	for i := range profiles {
+		profiles[i].SweepComplete = !profiles[i].ScannedAt.IsZero()
+		profiles[i].AssessmentComplete = profiles[i].SweepComplete
+	}
 
 	rawFindings := []checks.Finding{
 		{

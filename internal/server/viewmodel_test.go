@@ -81,7 +81,7 @@ func TestBridgeChildCoverage(t *testing.T) {
 	for _, reach := range []string{"routed", "Unknown", "non-ip-radio"} {
 		s := &unifi.Snapshot{Clients: []unifi.Client{parent}, Networks: []unifi.Network{{Name: "IoT"}}}
 		p := probe.HostProfile{Client: parent, Children: []probe.ChildDevice{{ID: "sensor", DirectLANReachability: reach}}}
-		pm := BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: parent, LastScannedAt: &now}}, nil, nil, []probe.HostProfile{p})
+		pm := BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: parent, LastScannedAt: &now, AssessmentComplete: true}}, nil, nil, []probe.HostProfile{p})
 		child := pm.Entities["child:"+hostEntityID(parent)+"/sensor"]
 		if child.State == VerdictOK || strings.HasPrefix(pm.Headline, "All clear") != (reach == "non-ip-radio") {
 			t.Errorf("reach %q: %s, %s", reach, child.State, pm.Headline)
@@ -295,10 +295,10 @@ func TestBuildPresentationModelInvariants(t *testing.T) {
 	}
 
 	clientViews := []ClientView{
-		{Client: snap.Clients[0], Class: classes[0], MaxSeverity: "clean", LastScannedAt: &now},
+		{Client: snap.Clients[0], Class: classes[0], MaxSeverity: "clean", LastScannedAt: &now, AssessmentComplete: true},
 		{Client: snap.Clients[1], Class: classes[1], MaxSeverity: "clean", LastScannedAt: nil},
-		{Client: snap.Clients[2], Class: classes[2], MaxSeverity: "clean", LastScannedAt: &now},
-		{Client: snap.Clients[3], Class: classes[3], MaxSeverity: "clean", LastScannedAt: &now},
+		{Client: snap.Clients[2], Class: classes[2], MaxSeverity: "clean", LastScannedAt: &now, AssessmentComplete: true},
+		{Client: snap.Clients[3], Class: classes[3], MaxSeverity: "clean", LastScannedAt: &now, AssessmentComplete: true},
 	}
 
 	exactCVEs := []cve.ProductSummary{

@@ -220,23 +220,24 @@ type rawAdminActivityEntry struct {
 // siteTelemetry bundles best-effort security posture & event data fetched
 // concurrently alongside core topology.
 type siteTelemetry struct {
-	missing      []string
-	wlans        []rawWLAN
-	wlansOK      bool
-	wlansErr     error
-	apGroups     []rawAPGroup
-	rogueAPs     []rawRogueAP
-	settings     *SiteSecuritySettings
-	globalSwitch *rawGlobalSwitch
-	settingsOK   bool
-	health       *SystemHealth
-	healthOK     bool
-	vpnOK        bool
-	knownUsers   []rawHistoricalUser
-	recentLogs   []ControllerLogEvent
-	portConfs    []rawPortConf
-	portConfsOK  bool
-	portConfsErr error
+	missing        []string
+	wlans          []rawWLAN
+	wlansOK        bool
+	wlansErr       error
+	apGroups       []rawAPGroup
+	rogueAPs       []rawRogueAP
+	settings       *SiteSecuritySettings
+	globalSwitch   *rawGlobalSwitch
+	settingsOK     bool
+	settingsOutage bool
+	health         *SystemHealth
+	healthOK       bool
+	vpnOK          bool
+	knownUsers     []rawHistoricalUser
+	recentLogs     []ControllerLogEvent
+	portConfs      []rawPortConf
+	portConfsOK    bool
+	portConfsErr   error
 }
 
 // fetchSiteTelemetry concurrently retrieves Wi-Fi configs, neighboring rogue APs,
@@ -286,6 +287,7 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 		t.missing = appendFeedError(t.missing, "remote-user-vpn", rv.err)
 	}
 	t.missing = appendFeedError(t.missing, "system-logs", l.err)
+	t.settingsOutage = errors.Is(s.err, errRelogin) || s.err != nil && !isOptionalEndpointUnsupported(s.err) && !isSessionExpiredError(s.err)
 	// Require at least one setting section alongside a nil error: an empty
 	// rest/setting array indicates insufficient permissions or an incomplete
 	// response rather than all security features being disabled.
@@ -296,6 +298,9 @@ func (c *Controller) fetchSiteTelemetry(ctx context.Context) siteTelemetry {
 		t.globalSwitch, err = readGlobalSwitch(s.items)
 		if err != nil {
 			t.settings.GlobalSwitchSettingsUnknown = true
+		}
+		if !t.settings.HoneypotExclusionsKnown {
+			t.missing = append(t.missing, "honeypot-settings (unavailable)")
 		}
 	}
 	if len(h.items) > 0 || v2OK || rvOK {
@@ -678,6 +683,9 @@ func (c *Controller) FetchActiveHoneypotIPs(ctx context.Context) ([]string, erro
 		return nil, errors.New("site security settings unavailable")
 	}
 	snap := Snapshot{SecuritySettings: parseSecuritySettings(rows)}
+	if !snap.SecuritySettings.HoneypotExclusionsKnown {
+		return nil, errors.New("honeypot settings unavailable")
+	}
 	return snap.ActiveHoneypotIPs(), nil
 }
 
@@ -686,6 +694,7 @@ func (c *Controller) FetchActiveHoneypotIPs(ctx context.Context) ([]string, erro
 func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 	s := &SiteSecuritySettings{}
 	var suppression map[string]any
+	var ipsSeen bool
 	for _, m := range items {
 		key, _ := m["key"].(string)
 		switch strings.ToLower(key) {
@@ -748,21 +757,28 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 				suppression, _ = m["suppression"].(map[string]any)
 			}
 			s.IPSMode = strings.ToLower(mapString(m, "ips_mode"))
-			s.HoneypotEnabled = mapBool(m, "honeypot_enabled")
+			enabled, known := m["honeypot_enabled"].(bool)
+			hps := settingList(m, "honeypot")
+			s.HoneypotEnabled = enabled
+			s.HoneypotExclusionsKnown = !ipsSeen && known && (!enabled || len(hps) > 0)
+			ipsSeen = true
 			s.IPSEnabledNetworksPresent = settingList(m, "enabled_networks") != nil
 			s.IPSEnabledNetworkIDs = settingIDs(m, "enabled_networks")
 			s.DNSFiltering = dnsFilteringActive(m)
-			if hps, ok := m["honeypot"].([]any); ok {
+			if len(hps) > 0 {
 				for _, hp := range hps {
-					hm, ok := hp.(map[string]any)
-					if !ok {
-						continue
+					hm, _ := hp.(map[string]any)
+					ip := mapString(hm, "ip_address")
+					addr, _ := netip.ParseAddr(ip)
+					addr = addr.Unmap()
+					if enabled && (addr.Zone() != "" || !(addr.IsGlobalUnicast() || addr.IsLinkLocalUnicast() || addr.IsLoopback())) {
+						s.HoneypotExclusionsKnown = false
 					}
 					// Keep addresses from both families for host identification.
 					// Only IPv4 assignments establish honeypot coverage on a LAN.
-					if ip := mapString(hm, "ip_address"); ip != "" {
+					if ip != "" {
 						s.HoneypotIPs = append(s.HoneypotIPs, ip)
-						if addr, err := netip.ParseAddr(ip); err != nil || !addr.Unmap().Is4() {
+						if !addr.Is4() {
 							continue
 						}
 					}

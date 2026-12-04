@@ -177,6 +177,13 @@ func SyncSiteNetworkSettings(s *Snapshot) {
 	}
 }
 
+// HoneypotSettingsAvailable reports whether this poll established the probe exclusions.
+// Cached settings can describe the site but cannot authorize active probes.
+func (s *Snapshot) HoneypotSettingsAvailable() bool {
+	return s != nil && s.Visibility != nil && s.Visibility.SettingsAvailable &&
+		s.SecuritySettings != nil && s.SecuritySettings.HoneypotExclusionsKnown
+}
+
 // ActiveHoneypotIPs returns the canonical addresses that active probes must skip.
 func (s *Snapshot) ActiveHoneypotIPs() []string {
 	if s == nil || s.SecuritySettings == nil || !s.SecuritySettings.HoneypotEnabled {

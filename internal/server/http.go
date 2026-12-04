@@ -1274,26 +1274,27 @@ func collectHostEntities(snap StateSnapshot) []Entity {
 			state := VerdictOK
 			if cv.FindingCount > 0 {
 				state = VerdictExposed
-			} else if cv.LastScannedAt == nil && !cv.Skipped {
+			} else if !cv.AssessmentComplete && !cv.Skipped {
 				state = VerdictUnknown
 			}
 			hosts = append(hosts, Entity{
-				ID:          hostEntityID(cv.Client),
-				Kind:        "host",
-				Label:       cv.Client.DisplayName(),
-				Role:        string(cv.Class.Category),
-				State:       state,
-				MaxSeverity: cv.MaxSeverity,
-				ScannedAt:   cv.LastScannedAt,
-				Skipped:     cv.Skipped,
-				SkipReason:  cv.SkipReason,
-				NetworkID:   cv.Client.NetworkID,
-				NetworkName: cv.Client.NetworkName,
-				IP:          cv.Client.IP,
-				IPv6:        cv.Client.IPv6,
-				MAC:         cv.Client.MAC,
-				Vendor:      cv.Class.Vendor,
-				IsWired:     cv.Client.IsWired,
+				ID:                 hostEntityID(cv.Client),
+				Kind:               "host",
+				Label:              cv.Client.DisplayName(),
+				Role:               string(cv.Class.Category),
+				State:              state,
+				MaxSeverity:        cv.MaxSeverity,
+				ScannedAt:          cv.LastScannedAt,
+				AssessmentComplete: cv.AssessmentComplete,
+				Skipped:            cv.Skipped,
+				SkipReason:         cv.SkipReason,
+				NetworkID:          cv.Client.NetworkID,
+				NetworkName:        cv.Client.NetworkName,
+				IP:                 cv.Client.IP,
+				IPv6:               cv.Client.IPv6,
+				MAC:                cv.Client.MAC,
+				Vendor:             cv.Class.Vendor,
+				IsWired:            cv.Client.IsWired,
 			})
 		}
 	}
