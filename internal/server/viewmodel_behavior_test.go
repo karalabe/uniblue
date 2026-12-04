@@ -2001,6 +2001,97 @@ assert.match(map(), /1 false positive rule<\/strong> excluded/);
 assert.doesNotMatch(map(), /70 false positive/);`)
 }
 
+// TestDashboardBlastUnknownFrontierAndWANEntry checks that control-capable
+// unknown edges propagate a separate unknown frontier without inflating proven
+// reach or critical counts, and that wan_entry_unknown stays visible alongside
+// surviving WAN routes and after cutting the last known public leg.
+func TestDashboardBlastUnknownFrontierAndWANEntry(t *testing.T) {
+	runDashboardScript(t, `
+const nodes = [
+  {id: "a", entity_id: "host:a", name: "Alpha", ip: "192.0.2.10", role: "iot", tier: "low", vlan: "Guest", zone: "Guest", entry_exposure: "Local LAN (WAN unverified)", local_exposure: "Local LAN", wan_entry_unknown: true},
+  {id: "b", entity_id: "host:b", name: "Beta", ip: "192.0.2.20", role: "server", tier: "high", vlan: "Work", zone: "Internal", entry_exposure: "WAN TCP/443 (WAN unverified)", local_exposure: "Local LAN", wan_entry_unknown: true},
+  {id: "c", entity_id: "host:c", name: "Crown", ip: "192.0.2.30", role: "server", tier: "crown", vlan: "Work", zone: "Internal", entry_exposure: "Local LAN", local_exposure: "Local LAN"},
+  {id: "d", entity_id: "host:d", name: "Leaf", ip: "192.0.2.40", role: "server", tier: "crown", vlan: "Work", zone: "Internal", entry_exposure: "Local LAN", local_exposure: "Local LAN"}
+];
+const wanEdge = {from: "internet", to: "b", tier: "wan", label: "WAN TCP/443", cut_ids: ["cut-wan"]};
+
+// 1. unknown-takeover propagates through downstream takeover without adding proven reach or critical threats.
+const simTakeover = {nodes, edges: [
+  wanEdge,
+  {from: "a", to: "b", tier: "unknown-takeover"},
+  {from: "b", to: "c", tier: "takeover"}
+]};
+blastMode = "proven";
+let g = blastGraph(simTakeover);
+let r = blastReach(g, 0);
+assert.equal(r.total, 0);
+assert.equal(r.order.length, 0);
+assert.equal(r.critical.length, 0);
+assert.deepEqual([...r.unknown].sort(), [1, 2]);
+
+// 2. Plain unknown into B is terminal.
+const simPlain = {nodes, edges: [
+  {from: "a", to: "b", tier: "unknown"},
+  {from: "b", to: "c", tier: "takeover"}
+]};
+blastMode = "worst";
+r = blastReach(blastGraph(simPlain), 0);
+assert.equal(r.total, 0);
+assert.deepEqual([...r.unknown].sort(), [1]);
+
+// 3. unknown-worst is active only in Worst-Case.
+const simWorst = {nodes, edges: [
+  {from: "a", to: "b", tier: "unknown-worst"},
+  {from: "b", to: "c", tier: "takeover"}
+]};
+for (const mode of ["proven", "realistic"]) {
+  blastMode = mode;
+  r = blastReach(blastGraph(simWorst), 0);
+  assert.equal(r.unknown.size, 0, mode);
+}
+blastMode = "worst";
+r = blastReach(blastGraph(simWorst), 0);
+assert.equal(r.total, 0);
+assert.deepEqual([...r.unknown].sort(), [1, 2]);
+
+// 4. Verified path to C keeps C reached and out of unknown.
+const simVerified = {nodes, edges: [
+  {from: "a", to: "b", tier: "unknown-takeover"},
+  {from: "b", to: "c", tier: "takeover"},
+  {from: "a", to: "c", tier: "takeover"}
+]};
+blastMode = "proven";
+r = blastReach(blastGraph(simVerified), 0);
+assert.equal(r.total, 1);
+assert.deepEqual(r.order, [2]);
+assert.deepEqual([...r.unknown], [1]);
+
+// 5. WAN unverified stays visible alongside a surviving known WAN route and after cutting the last known public leg.
+const viewEl = document.getElementById("view-blast");
+viewEl.querySelector = () => ({dataset: {}, scrollTop: 0});
+blastMapObserver.observe = () => {};
+blastMapObserver.disconnect = () => {};
+globalThis.requestAnimationFrame = () => 0;
+globalThis.cancelAnimationFrame = () => {};
+const actions = [{id: "cut-wan", lane: "fix-now", title: "Close WAN 443", reason: "Stop inbound traffic"}];
+state = {view: {entities: {}, blast: {actions, simulation: simTakeover}}};
+blastPatient = "b";
+blastAppliedFixes.clear();
+renderBlast();
+let html = viewEl.innerHTML;
+assert.match(html, /Initial Entry Exposure[\s\S]*WAN TCP\/443[\s\S]*WAN unverified/);
+assert.match(html, /WAN TCP\/443<\/span> <span class="tag warn">WAN unverified/);
+
+blastAppliedFixes.add("cut-wan");
+renderBlast();
+html = viewEl.innerHTML;
+assert.match(html, /Initial Entry Exposure[\s\S]*Local LAN[\s\S]*WAN unverified/);
+assert.match(html, /Local LAN<\/span> <span class="tag warn">WAN unverified/);
+const crownRow = html.match(/<tr[^>]*>\s*<td><strong>Crown<\/strong>[\s\S]*?<\/tr>/)?.[0] || "";
+assert.ok(crownRow, "missing Crown table row");
+assert.doesNotMatch(crownRow, /WAN unverified/);`)
+}
+
 // TestPhysicalWirelessBroadcasts checks per-AP rows for observed, scoped,
 // unavailable and explicitly empty radio inventories.
 func TestPhysicalWirelessBroadcasts(t *testing.T) {

@@ -3908,7 +3908,7 @@ const blastTiers = {
 const blastModeTiers = {
   proven: new Set(["takeover", "unknown-takeover"]),
   realistic: new Set(["takeover", "likely", "unknown-takeover", "unknown-likely"]),
-  worst: new Set(["takeover", "likely", "pivot", "worst", "l2", "unknown-takeover", "unknown-likely", "unknown"])
+  worst: new Set(["takeover", "likely", "pivot", "worst", "l2", "unknown-takeover", "unknown-likely", "unknown-worst", "unknown"])
 };
 
 function blastTag(tone, label) {
@@ -3953,6 +3953,7 @@ function blastGraph(sim, applied = blastAppliedFixes) {
   const indices = new Map(nodes.map((n, i) => [n.id, i]));
   const outgoing = nodes.map(() => new Map());
   const unknown = nodes.map(() => new Set());
+  const unknownControl = nodes.map(() => new Set());
   const wan = new Map();
   for (const edge of sim?.edges || []) {
     if (edge.cut_ids?.some(id => applied.has(id))) continue;
@@ -3972,6 +3973,7 @@ function blastGraph(sim, applied = blastAppliedFixes) {
     if (from === undefined || !blastModeTiers[blastMode].has(edge.tier)) continue;
     if (edge.tier.startsWith("unknown")) {
       unknown[from].add(to);
+      if (edge.tier !== "unknown") unknownControl[from].add(to);
       continue;
     }
     const prev = outgoing[from].get(to);
@@ -3983,13 +3985,14 @@ function blastGraph(sim, applied = blastAppliedFixes) {
   }
   // Inventory order breaks ties between shortest paths in both the UI and API.
   const adjacency = outgoing.map(row => Array.from(row, ([to, edge]) => ({to, edge})).sort((a, b) => a.to - b.to));
-  return {nodes, wan, unknown, adjacency};
+  return {nodes, wan, unknown, unknownControl, adjacency};
 }
 
 // Compute reachability from root in two phases: first BFS over cascading tiers
 // (takeover/likely/pivot) so cascading paths take precedence even over shorter
-// L2 paths, then append terminal same-VLAN L2 peers to order and collect
-// unverified neighbors separately in unknown without counting them toward total.
+// L2 paths, then append terminal same-VLAN L2 peers to order and propagate a
+// separate hypothetical frontier behind control-capable unknown edges without
+// counting unverified nodes toward total reach, paths, or critical threats.
 // Dense numeric indices bound traversal to the inventory size even in cyclic graphs.
 function blastReach(graph, root) {
   const {nodes, adjacency} = graph;
@@ -4021,7 +4024,31 @@ function blastReach(graph, root) {
   const l2Count = order.length - (queue.length - 1);
   const critical = order.map(i => nodes[i]).filter(n => n.tier === "crown" || n.tier === "high");
   const unknown = new Set();
-  for (const i of queue) for (const to of graph.unknown[i]) if (to !== root && !hops[to]) unknown.add(to);
+  const possible = queue.slice();
+  const queued = new Uint8Array(nodes.length);
+  for (const i of queue) queued[i] = 1;
+  for (let head = 0; head < possible.length && possible.length <= nodes.length; head++) {
+    const from = possible[head];
+    const hypothetical = head >= queue.length;
+    for (const to of graph.unknown[from]) {
+      if (to !== root && !hops[to]) unknown.add(to);
+    }
+    for (const to of graph.unknownControl[from]) {
+      if (!queued[to]) {
+        queued[to] = 1;
+        possible.push(to);
+      }
+    }
+    if (hypothetical) {
+      for (const {to, edge} of adjacency[from]) {
+        if (to !== root && !hops[to]) unknown.add(to);
+        if (!queued[to] && edge.tier !== "l2") {
+          queued[to] = 1;
+          possible.push(to);
+        }
+      }
+    }
+  }
   return {root, hops, via, unknown, order, total: order.length, direct, l2Count, critical};
 }
 
@@ -4033,10 +4060,11 @@ function blastRanking(graph) {
   const rows = graph.nodes.map((node, i) => {
     const reach = blastReach(graph, i);
     const wan = graph.wan.get(i);
-    const exposure = wan?.label || node.local_exposure || node.entry_exposure;
+    const exposure = wan?.label || node.local_exposure || (node.entry_exposure || "").replace(/ \(WAN unverified\)$/, "");
+    const wanUnknown = Boolean(node.wan_entry_unknown);
     const weight = wan ? (exposure.includes("(") ? 3 : 5)
       : (["Outdoor cable", "Open / guest Wi-Fi", "Guest network", "IoT / appliance"].includes(exposure) ? 2 : 1);
-    return {node, reach, exposure, weight, score: weight * (1 + reach.total)};
+    return {node, reach, exposure, wanUnknown, weight, score: weight * (1 + reach.total)};
   });
   return rows.sort((a, b) => b.score - a.score || b.weight - a.weight || b.reach.critical.length - a.reach.critical.length
     || a.node.name.localeCompare(b.node.name) || a.node.id.localeCompare(b.node.id));
@@ -4295,10 +4323,10 @@ function blastTable(rows, peers, inventory) {
     <p class="br-sub">Ranked by remaining entry exposure and the number of peers reached under the selected fixes.</p></div>
     <div class="br-table-wrap"><table><thead><tr><th>Patient Zero Candidate</th><th>VLAN / Zone</th><th>Entry Exposure</th>
     <th>Direct Reach</th><th>Total Blast Radius</th><th>Critical Devices Threatened</th><th>Simulate</th></tr></thead><tbody>
-    ${visible.map(({node, reach, weight, exposure}) => `<tr aria-current="${esc(node.id === blastPatient)}">
+    ${visible.map(({node, reach, weight, exposure, wanUnknown}) => `<tr aria-current="${esc(node.id === blastPatient)}">
       <td><strong>${esc(node.name)}</strong><span class="br-address">${esc(node.ip)}</span></td>
       <td>${esc(node.vlan).replace(/\(VLAN (\d+)\)$/, '<span style="white-space:nowrap">(VLAN $1)</span>')}<span class="br-address">${esc(node.zone)}</span></td>
-      <td>${blastTag(weight > 2 ? "crit" : "neutral", exposure)}</td><td>${esc(reach.direct)}</td>
+      <td>${blastTag(weight > 2 ? "crit" : "neutral", exposure)}${wanUnknown ? " " + blastTag("warn", "WAN unverified") : ""}</td><td>${esc(reach.direct)}</td>
       <td><div class="br-radius br-${esc(reach.total ? "crit" : "ok")}"><meter min="0" max="${esc(Math.max(1, peers))}" value="${esc(reach.total)}"></meter>${esc(reach.total)} / ${esc(peers)}</div></td>
       <td><div class="br-threats">${reach.critical.length ? reach.critical.slice(0, 3).map(n => `<span class="tag warn" title="${esc(n.name)}">${esc(n.name)}</span>`).join("") : blastTag("ok", "None")}
         ${reach.critical.length > 3 ? blastTag("neutral", "+" + (reach.critical.length - 3) + " more") : ""}</div></td>
@@ -4336,18 +4364,21 @@ function renderBlast() {
   const inventory = sim?.total_devices ?? sim?.inventory_count ?? rows.length;
   blastDrawEdges = [];
   if (row) {
-    const {node, reach, exposure, weight} = row;
+    const {node, reach, exposure, wanUnknown, weight} = row;
     const pct = peers ? Math.round(reach.total * 100 / peers) : 0;
     const baseline = blastEgress.get(node.internet_state) || blastEgress.get("unknown");
     const blocked = node.egress_cut_ids?.length && node.egress_cut_ids.every(id => blastAppliedFixes.has(id));
     const egress = blocked ? blastEgress.get("local-only (policy)") : baseline;
     const counts = [reach.direct + " direct", (reach.total - reach.direct - reach.l2Count) + " cascaded"];
     if (reach.l2Count) counts.push(reach.l2Count + " L2 exposed");
+    if (reach.unknown.size) counts.push(reach.unknown.size + " unverified");
     html += `<div class="br-kpis">` +
       blastKPI("Blast Radius", reach.total, inventory > rows.length ? `/ ${peers} mapped peers (of ${inventory} devices)` : `/ ${peers} peers (${pct}%)`, counts.join(" · "), reach.total ? (pct >= 50 ? "crit" : "warn") : "ok") +
       blastKPI("Critical Devices Threatened", reach.critical.length, "", reach.critical.slice(0, 2).map(n => n.name).join(" · ") || "No high-value peers reached", reach.critical.length ? "crit" : "ok", reach.critical.slice(2).map(n => n.name)) +
       (node.role === "gateway" ? blastKPI("Internet Egress", "WAN Gateway", "", "Primary internet router", "neutral") : blastKPI("Internet Egress", egress.short, "", blocked ? "Simulated outbound block · Baseline: " + baseline.short : egress.detail, egress.tone)) +
-      blastKPI("Initial Entry Exposure", exposure, "", [node.vlan, node.ip].filter(Boolean).join(" · "), weight > 2 ? "crit" : weight === 2 ? "warn" : "neutral") + "</div>";
+      blastKPI("Initial Entry Exposure", exposure, wanUnknown ? "· WAN unverified" : "",
+        [wanUnknown ? "Public ingress unverified" : "", node.vlan, node.ip].filter(Boolean).join(" · "),
+        weight > 2 ? "crit" : (weight === 2 || wanUnknown) ? "warn" : "neutral") + "</div>";
     map = blastMap(graph, row, sim);
     if (graph.wan.has(reach.root)) blastDrawEdges.push(graph.wan.get(reach.root));
     blastDrawEdges.push(...reach.order.map(i => reach.via[i]));
