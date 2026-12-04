@@ -743,6 +743,7 @@ func TestCoveragePolls(t *testing.T) {
 		{0, "", "Home", true}, {1, "rogue-aps (unavailable)", "", true},
 		{14, "rogue-aps (HTTP 503)", "", true}, {15, "rogue-aps (HTTP 503)", "", false},
 		{16, "", "Home", true}, {17, "rogue-aps (HTTP 503)", "", true},
+		{18, "port-profiles (HTTP 503)", "", false}, {19, "switch-ports (HTTP 503)", "", false},
 		{20, "", "Home", true}, {21, "", "Cafe", false}, {22, "", "Home", true}, {23, "", "Home", true},
 	} {
 		gap := tc.gap
@@ -763,9 +764,31 @@ func TestCoveragePolls(t *testing.T) {
 		if (tc.minute == 14 || tc.minute == 23) && before != s.View {
 			t.Errorf("minute %d: unchanged coverage and radio identities republished the assessment", tc.minute)
 		}
-		if s.Report.UniFiPosture == nil || s.Report.UniFiPosture.EvilTwinKnown != (gap == "") || s.View.Census.CoverageIncomplete != (gap != "") {
+		wantRadio := !strings.HasPrefix(gap, "rogue-aps")
+		wantCableGap := strings.HasPrefix(gap, "port-profiles") || strings.HasPrefix(gap, "switch-ports")
+		if s.Report.UniFiPosture == nil || s.Report.UniFiPosture.EvilTwinKnown != wantRadio ||
+			s.View.Census.CoverageIncomplete != (gap != "") || s.View.Census.CableCoverageIncomplete != wantCableGap {
 			t.Fatalf("gap %q: posture %+v, census %+v", gap, s.Report.UniFiPosture, s.View.Census)
 		}
+	}
+}
+
+// TestIPv6OnlyScanOwnership keeps probe evidence separate for clients without MACs.
+func TestIPv6OnlyScanOwnership(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := unifi.Client{IPv6: []string{"2001:db8::51"}}
+	b := unifi.Client{IPv6: []string{"2001:db8::52"}}
+	e.snap = &unifi.Snapshot{Clients: []unifi.Client{a, b}}
+	e.storeHostScan(clientKey(a), a, probe.HostProfile{Client: a}, checks.HostAssessment{Findings: []checks.Finding{{CheckID: "UB-0002", Client: a}}}, time.Now())
+	e.storeHostScan(clientKey(b), b, probe.HostProfile{Client: b}, checks.HostAssessment{}, time.Now())
+	got := e.collectScanEvidence()
+	if len(got.profiles) != 2 || !slices.ContainsFunc(got.findings, func(f checks.Finding) bool { return f.CheckID == "UB-0002" && f.Client.PrimaryIP() == a.PrimaryIP() }) {
+		t.Fatalf("got %d profiles, findings %+v", len(got.profiles), got.findings)
 	}
 }
 
@@ -1072,6 +1095,27 @@ func TestEngineBaselinePreservationFirstForwardDetectionAndConcurrency(t *testin
 	}
 }
 
+// TestJoinWithControllerHistory compares a joining client with the controller's history
+// when the tracker holds no current baseline for it, as after local retention expires.
+func TestJoinWithControllerHistory(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	cl := unifi.Client{MAC: "00:00:5e:00:53:01"}
+	history := unifi.HistoricalClient{MAC: cl.MAC, IsWired: true, LastSeen: now.Add(-92 * 24 * time.Hour).Unix()}
+	e.applySnapshotDelta(t.Context(), &unifi.Snapshot{Clients: []unifi.Client{cl}, KnownClients: []unifi.HistoricalClient{history}}, now)
+	for _, kind := range []string{"client_medium_swap", "client_dormant_wakeup"} {
+		if !slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool { return ev.Type == kind }) {
+			t.Errorf("missing %s", kind)
+		}
+	}
+}
+
 // TestAnomalyTrackerTransientFeedHistoryRefreshAndPortBaseline verifies that
 // transient settings/VPN unavailability does not emit false config_drift or VPN
 // disconnect alerts, knownHistory refreshes to avoid 30-day false wakeups and
@@ -1117,7 +1161,7 @@ func TestAnomalyTrackerTransientFeedHistoryRefreshAndPortBaseline(t *testing.T) 
 		Clients: []unifi.Client{{MAC: "02:aa:00:00:00:01", Name: "desktop", IsWired: true, LastSeen: later.Unix()}},
 	}
 	at.EvaluateSiteTelemetry(snapLater, nil)
-	if evs := at.EvaluateClientJoinAnomalies(snapLater.Clients[0], later.Add(time.Minute)); len(evs) != 0 {
+	if evs := at.EvaluateClientJoinAnomalies(snapLater.Clients[0], later.Add(time.Minute), nil); len(evs) != 0 {
 		t.Fatalf("expected 0 dormant wakeup events after history refresh, got %+v", evs)
 	}
 
@@ -4334,10 +4378,9 @@ func TestGatewayPolicyOutage(t *testing.T) {
 				s.Networks[0].ZoneID, s.Networks[0].ZoneName = "", ""
 			}
 		}
-		before := e.Snapshot().UpdatedAt
 		at := now.Add(time.Duration(i+1) * time.Minute)
 		e.applySnapshotDelta(t.Context(), s, at)
-		if !e.Snapshot().UpdatedAt.Equal(before) || !s.Visibility.GatewayPoliciesAvailable || len(s.Zones) != 1 ||
+		if !slices.Equal(e.Snapshot().View.Visibility.MissingFeeds, s.Visibility.MissingFeeds) || !s.Visibility.GatewayPoliciesAvailable || len(s.Zones) != 1 ||
 			!risk.IsolatedZones(s)["workshop"] || risk.IsClientOnTrustedVLAN(s, s.Clients[0], cfg.Network) {
 			t.Fatalf("poll %d changed coverage or tier: %+v, %+v", i, s.Visibility, s.Networks)
 		}
@@ -4881,8 +4924,8 @@ func TestConfigurationPolls(t *testing.T) {
 	detailOutage := fresh()
 	detailOutage.Visibility.MissingFeeds = []string{"network-details (HTTP 503)"}
 	detailOutage.Networks[0].IsolationEnabled = true
-	poll(detailOutage, false, 0)
-	poll(fresh(), false, 0)
+	poll(detailOutage, true, 0)
+	poll(fresh(), true, 0)
 	churn := fresh()
 	churn.Networks[0].ActiveLeases = 12
 	slices.Reverse(churn.Networks[0].DHCPGuardServers)
@@ -4903,7 +4946,10 @@ func TestConfigurationPolls(t *testing.T) {
 	netOutage := fresh()
 	netOutage.Networks = nil
 	netOutage.Visibility.MissingFeeds = []string{"networks (HTTP 404)"}
-	poll(netOutage, false, 2)
+	poll(netOutage, true, 2)
+	if !e.Snapshot().View.Visibility.MissingFeed("networks") {
+		t.Fatal("published visibility omitted the networks outage")
+	}
 	if len(netOutage.Networks) != 2 || !hasWeak() {
 		t.Fatal("missing networks feed dropped the cached VPN finding")
 	}
@@ -4914,7 +4960,7 @@ func TestConfigurationPolls(t *testing.T) {
 		outage.Visibility.SwitchACLsAvailable, outage.Visibility.GatewayPoliciesAvailable = false, false
 		outage.Visibility.NetworkEnrichmentOutage = true
 		outage.Visibility.MissingFeeds = []string{"firewall-zones (HTTP 503)", "network-enrichment (HTTP 503)", "switch-acls (HTTP 503)"}
-		poll(outage, false, 2)
+		poll(outage, status == "unknown", 2)
 		if len(outage.SwitchACLs) != 1 || outage.SwitchACLs[0].Action != "BLOCK" || !outage.Visibility.SwitchACLsAvailable ||
 			len(outage.Zones) != 1 || outage.Zones[0].Name != zoneName || len(outage.Networks) != 2 {
 			t.Fatal("cached configuration lost")
@@ -4924,7 +4970,7 @@ func TestConfigurationPolls(t *testing.T) {
 			t.Fatal("unrelated recompute lost VPN finding")
 		}
 	}
-	poll(fresh(), false, 2)
+	poll(fresh(), true, 2)
 	// After the ACL grace period, publish unknown coverage once and retain the
 	// last successful signature so an edit made during the outage is visible.
 	now = now.Add(15 * time.Minute)
@@ -5039,15 +5085,15 @@ func testEnrichmentPolls(t *testing.T, feed, endpoint string) {
 		station := start.Clients[0]
 		sleeping.Clients = slices.DeleteFunc(sleeping.Clients, func(cl unifi.Client) bool { return cl.MAC == station.MAC })
 		eng.applySnapshotDelta(t.Context(), sleeping, sleeping.CollectedAt)
-		if _, held := eng.missingClients[clientKey(station)]; !held || eng.Snapshot().View != baseline.View {
-			t.Fatal("sleeping station should enter leave grace without refreshing the view")
+		if _, held := eng.missingClients[clientKey(station)]; !held || !slices.ContainsFunc(eng.Snapshot().Clients, func(cv ClientView) bool { return cv.Client.MAC == station.MAC }) {
+			t.Fatal("sleeping station left the view during leave grace")
 		}
 	}
 	for _, failed := range []bool{true, false} {
 		next := fetch(failed)
 		eng.applySnapshotDelta(t.Context(), next, next.CollectedAt)
-		if eng.Snapshot().View != baseline.View {
-			t.Fatalf("outage=%t refreshed the published view", failed)
+		if !slices.Equal(eng.Snapshot().View.Visibility.MissingFeeds, next.Visibility.MissingFeeds) {
+			t.Fatalf("outage=%t did not publish the current coverage", failed)
 		}
 		wantClients := slices.Clone(start.Clients)
 		if failed && feed == "client-enrichment" {
@@ -5071,7 +5117,7 @@ func testEnrichmentPolls(t *testing.T, feed, endpoint string) {
 			next := fetch(true)
 			next.CollectedAt = lastOK.Add(time.Duration(minute) * time.Minute)
 			eng.applySnapshotDelta(t.Context(), next, next.CollectedAt)
-			if refreshed := eng.Snapshot().View != before; refreshed != (minute == 15) || (len(next.Devices[0].Ports) > 0) != (minute < 15) {
+			if refreshed := eng.Snapshot().View != before; refreshed != (minute <= 15) || (len(next.Devices[0].Ports) > 0) != (minute < 15) {
 				t.Fatalf("minute %d: refreshed=%t, ports=%v", minute, refreshed, next.Devices[0].Ports)
 			}
 		}

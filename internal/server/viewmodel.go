@@ -1625,7 +1625,8 @@ func BuildPresentationModel(
 				STPState:             p.STPState,
 				PeerIDs:              peerIDs,
 			}
-			if (p.Zone == "external" || p.Zone == "external_uplink") && p.Status == "warn" && (p.TaggedPolicy == "unknown" || p.PortSecurityUnknown) {
+			externalAccess := p.OpMode != "mirror" && (p.Zone == "external_uplink" || p.Zone == "external" && !p.IsLAGMember)
+			if p.Enabled && externalAccess && (p.TaggedPolicy == "unknown" || p.PortSecurityUnknown || p.VLANCoverageUnknown) {
 				ent.Reasons = append(ent.Reasons, Reason{ID: "port-coverage:" + pid, Kind: "coverage", State: VerdictUnknown,
 					Severity: "unknown", Title: "Port settings unverified", Evidence: strings.Join(p.Issues, "; "), Source: "unifi-port"})
 			}
@@ -3032,6 +3033,9 @@ func (pm *PresentationModel) groupLogicalHosts() {
 		lane.BMCIDs, lane.PinnedHostIDs, lane.UnknownHostIDs, lane.CleanHostIDs = nil, nil, nil, nil
 		if network := pm.Entities[lane.NetworkID]; network != nil {
 			lane.ValveState = network.State
+			if network.State == VerdictOK && lane.Containment != nil && lane.Containment.Peers.State == "unknown" {
+				lane.ValveState = VerdictUnknown
+			}
 		}
 		sort.Slice(hosts, func(i, j int) bool {
 			if verdictRank(hosts[i].State) != verdictRank(hosts[j].State) {

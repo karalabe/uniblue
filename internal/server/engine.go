@@ -1286,6 +1286,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		}
 	}
 
+	var history map[string]unifi.HistoricalClient
 	seenNow := make(map[string]struct{}, len(snap.Clients))
 	for _, cl := range snap.Clients {
 		k := clientKey(cl)
@@ -1315,7 +1316,13 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 				Summary:   summary,
 			})
 			if e.anomalies != nil {
-				pendingEvents = append(pendingEvents, e.anomalies.EvaluateClientJoinAnomalies(cl, now)...)
+				if history == nil && len(snap.KnownClients) != 0 {
+					history = make(map[string]unifi.HistoricalClient, len(snap.KnownClients))
+					for _, hc := range snap.KnownClients {
+						history[hc.MAC] = hc
+					}
+				}
+				pendingEvents = append(pendingEvents, e.anomalies.EvaluateClientJoinAnomalies(cl, now, history)...)
 			}
 			queueScan(cl, true)
 		} else if ev := e.updateClientAddress(k, prev, cl, now); ev != nil {
@@ -3927,13 +3934,17 @@ func (e *Engine) emitLocked(ev LiveEvent) {
 	e.subMu.Unlock()
 }
 
-// clientKey keeps host evidence attached across address changes and falls back
-// to the reported IP for inventory records without a MAC.
+// clientKey keeps host evidence attached across address changes. A record without a MAC
+// falls back to its canonical primary address, so IPv6-only clients keep separate keys.
 func clientKey(cl unifi.Client) string {
 	if cl.MAC != "" {
 		return config.CanonicalMAC(cl.MAC)
 	}
-	return cl.IP
+	ip := cl.PrimaryIP()
+	if addr := serviceAddr(ip); addr.IsValid() {
+		return addr.String()
+	}
+	return ip
 }
 
 // attachConfiguredEnrichments merges any owner-provided read-only bridge/NVR
@@ -4204,7 +4215,7 @@ func firewallPolicySignature(pols []unifi.FirewallPolicy) string {
 	return strings.Join(parts, "\n")
 }
 
-// siteVisibilityChanged detects controller upgrades and changes in policy engine coverage.
+// siteVisibilityChanged detects controller upgrades and changes in feed or policy engine coverage.
 func siteVisibilityChanged(prev, next *unifi.SiteVisibility) bool {
 	if prev == nil {
 		prev = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
@@ -4212,7 +4223,14 @@ func siteVisibilityChanged(prev, next *unifi.SiteVisibility) bool {
 	if next == nil {
 		next = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
 	}
-	return prev.MissingFeed("system-logs") != next.MissingFeed("system-logs") || prev.EvilTwinCoverageAvailable() != next.EvilTwinCoverageAvailable() || prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
+	feedNames := func(feeds []string) map[string]bool {
+		names := make(map[string]bool, len(feeds))
+		for _, feed := range feeds {
+			names[unifi.FeedName(feed)] = true
+		}
+		return names
+	}
+	return !maps.Equal(feedNames(prev.MissingFeeds), feedNames(next.MissingFeeds)) || prev.EvilTwinCoverageAvailable() != next.EvilTwinCoverageAvailable() || prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
 		prev.PortForwardsAvailable != next.PortForwardsAvailable ||
 		prev.PolicyInventoryUnavailable("trafficrules") != next.PolicyInventoryUnavailable("trafficrules") ||
 		prev.PolicyInventoryUnavailable("object-oriented-network-configs") != next.PolicyInventoryUnavailable("object-oriented-network-configs") ||

@@ -253,19 +253,22 @@ func (a *anomalyTracker) EvaluatePortAnomalies(prevPorts, currPorts map[string]p
 // EvaluateClientJoinAnomalies checks newly joined clients against UniFi's
 // historical /rest/user records for dormant-device wakeups (>30d offline) and
 // unexpected wired <-> Wi-Fi medium swaps.
-func (a *anomalyTracker) EvaluateClientJoinAnomalies(cl unifi.Client, now time.Time) []LiveEvent {
+func (a *anomalyTracker) EvaluateClientJoinAnomalies(cl unifi.Client, now time.Time, history map[string]unifi.HistoricalClient) []LiveEvent {
 	var events []LiveEvent
-	entry := a.knownHistory[clientKey(cl)]
-	if entry == nil {
-		return nil
-	}
-	hc := entry.Value.(*clientHistory)
-	if now.Sub(hc.observedAt) > clientHistoryRetention {
+	key := clientKey(cl)
+	var lastSeen int64
+	var wired bool
+	if entry := a.knownHistory[key]; entry != nil && now.Sub(entry.Value.(*clientHistory).observedAt) <= clientHistoryRetention {
+		hc := entry.Value.(*clientHistory)
+		lastSeen, wired = hc.lastSeen, hc.isWired
+	} else if hc, ok := history[key]; ok && hc.LastSeen > 0 && hc.LastSeen < now.Unix() {
+		lastSeen, wired = hc.LastSeen, hc.IsWired
+	} else {
 		return nil
 	}
 
-	if hc.lastSeen > 0 {
-		lastTime := time.Unix(hc.lastSeen, 0).UTC()
+	if lastSeen > 0 {
+		lastTime := time.Unix(lastSeen, 0).UTC()
 		if gap := now.Sub(lastTime); gap >= dormantWakeupThreshold {
 			days := int(gap.Hours() / 24)
 			events = append(events, LiveEvent{
@@ -279,9 +282,9 @@ func (a *anomalyTracker) EvaluateClientJoinAnomalies(cl unifi.Client, now time.T
 		}
 	}
 
-	if hc.isWired != cl.IsWired {
+	if wired != cl.IsWired {
 		prevMed, currMed := "Wi-Fi", "Wired"
-		if hc.isWired {
+		if wired {
 			prevMed, currMed = "Wired", "Wi-Fi"
 		}
 		events = append(events, LiveEvent{

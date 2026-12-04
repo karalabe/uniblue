@@ -330,7 +330,7 @@ func TestAnomalyTrackerPortTamperAndBehavioralSignals(t *testing.T) {
 		Name:        "Old Tablet",
 		IsWired:     true,
 		NetworkName: "Default",
-	}, now)
+	}, now, nil)
 	joinTypes := map[string]bool{}
 	for _, ev := range joinEvs {
 		joinTypes[ev.Type] = true
@@ -481,7 +481,7 @@ func TestClientHistoryRetention(t *testing.T) {
 		a.EvaluateSiteTelemetry(&unifi.Snapshot{CollectedAt: at, KnownClients: []unifi.HistoricalClient{old}}, nil)
 		for _, mac := range []string{local.MAC, old.MAC} {
 			var kinds []string
-			for _, ev := range a.EvaluateClientJoinAnomalies(unifi.Client{MAC: mac}, at) {
+			for _, ev := range a.EvaluateClientJoinAnomalies(unifi.Client{MAC: mac}, at, nil) {
 				kinds = append(kinds, ev.Type)
 			}
 			want := []string{"client_dormant_wakeup", "client_medium_swap"}
@@ -513,7 +513,7 @@ func TestClientHistoryInventoryLimit(t *testing.T) {
 	}
 	at := now.Add(time.Minute)
 	a.EvaluateSiteTelemetry(&unifi.Snapshot{CollectedAt: at, Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"known-clients (HTTP 503)"}}}, nil)
-	if events := a.EvaluateClientJoinAnomalies(unifi.Client{MAC: history[0].MAC}, at); len(events) != 1 || events[0].Type != "client_medium_swap" {
+	if events := a.EvaluateClientJoinAnomalies(unifi.Client{MAC: history[0].MAC}, at, nil); len(events) != 1 || events[0].Type != "client_medium_swap" {
 		t.Errorf("early client returning during the inventory outage: %v", events)
 	}
 	a.EvaluateSiteTelemetry(&unifi.Snapshot{CollectedAt: at, KnownClients: history[:1]}, nil)
@@ -521,7 +521,7 @@ func TestClientHistoryInventoryLimit(t *testing.T) {
 		t.Fatalf("retained %d histories after inventory shrank, want %d", len(a.knownHistory), clientHistoryLimit)
 	}
 	for i, want := range []int{1, 0, 1} {
-		events := a.EvaluateClientJoinAnomalies(unifi.Client{MAC: history[i].MAC}, at)
+		events := a.EvaluateClientJoinAnomalies(unifi.Client{MAC: history[i].MAC}, at, nil)
 		if len(events) != want || want == 1 && events[0].Type != "client_medium_swap" {
 			t.Errorf("client %d emitted %v, want %d medium swaps", i, events, want)
 		}

@@ -8,6 +8,7 @@ package server
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -55,8 +56,10 @@ func TestIncompleteCheckup(t *testing.T) {
 func TestPortCoverageVerdict(t *testing.T) {
 	const mac = "02:00:00:00:00:01"
 	for _, p := range []risk.SwitchPortView{
-		{PortIdx: 2, Zone: "external_uplink", Status: "warn", TaggedPolicy: "unknown"},
-		{PortIdx: 2, Zone: "external", Status: "warn", PortSecurityUnknown: true},
+		{PortIdx: 2, Enabled: true, Zone: "external_uplink", Status: "warn", TaggedPolicy: "unknown"},
+		{PortIdx: 2, Enabled: true, Zone: "external", Status: "warn", PortSecurityUnknown: true},
+		{PortIdx: 2, Enabled: true, Zone: "external", Status: "critical", TaggedPolicy: "all", PortSecurityUnknown: true},
+		{PortIdx: 2, Enabled: true, Zone: "external", Status: "warn", TaggedPolicy: "block_all", PortSecurity: true, VLANCoverageUnknown: true},
 	} {
 		report := risk.Report{SwitchPorts: []risk.SwitchDeviceView{{MAC: mac, Ports: []risk.SwitchPortView{p}}}}
 		pm := BuildPresentationModel(&unifi.Snapshot{Devices: []unifi.Device{{MAC: mac, Type: "usw"}}}, report, config.NetworkConfig{}, nil, nil, nil, nil, nil)
@@ -91,7 +94,9 @@ func TestUnplacedTopology(t *testing.T) {
 	s := &unifi.Snapshot{Devices: []unifi.Device{{MAC: "leaf", UplinkMAC: "b"}, {MAC: "a", UplinkMAC: "b"}, {MAC: "b", UplinkMAC: "a"}}}
 	for _, typ := range []string{"usw", "udm"} {
 		s.Devices[1].Type = typ
-		pm := BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: unifi.Client{MAC: "c", NetworkName: "Office"}}}, nil, nil, nil)
+		report := risk.Report{Isolation: &risk.IsolationMatrix{Containment: []risk.NetworkContainment{{NetworkName: "IoT", Peers: risk.ContainmentAxis{State: "unknown"}}}}}
+		s.Networks = []unifi.Network{{ID: "iot", Name: "IoT"}}
+		pm := BuildPresentationModel(s, report, config.NetworkConfig{}, nil, []ClientView{{Client: unifi.Client{MAC: "c", NetworkName: "Office"}}}, nil, nil, nil)
 		if len(pm.Physical) != 3 {
 			t.Fatalf("%s cycle: %+v", typ, pm.Physical)
 		}
@@ -107,7 +112,7 @@ func TestUnplacedTopology(t *testing.T) {
 			}
 			depths[row.DeviceID] = row.Depth
 		}
-		if len(pm.Logical) != 1 || pm.Logical[0].ValveState != VerdictUnknown {
+		if len(pm.Logical) != 2 || slices.ContainsFunc(pm.Logical, func(l LogicalLane) bool { return l.ValveState != VerdictUnknown }) {
 			t.Errorf("lanes: %+v", pm.Logical)
 		}
 	}
