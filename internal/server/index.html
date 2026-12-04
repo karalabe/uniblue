@@ -2454,9 +2454,9 @@ function humanReason(r, ent) {
       fix: r.remediation || "Block TCP 443 and SSH (22) from this zone to the Gateway while keeping DNS (53) and DHCP (67) allowed."
     },
     "UB-UNIFI-ISO-TRUSTED-TRANSIT": {
-      title: "Isolated network can initiate connections into your main home network",
-      why: "A firewall or L3 switch rule lets devices on an isolated network reach your trusted devices directly.",
-      fix: r.remediation || "Block new connections from this isolated network into your main network (keep return traffic allowed)."
+      title: "Isolated network can initiate connections into a protected network",
+      why: "A firewall or L3 switch rule lets devices on an isolated network reach your trusted or management network directly.",
+      fix: r.remediation || "Block new connections from this isolated network into your protected networks (keep return traffic allowed)."
     },
     "UB-UNIFI-ISO-SAME-VLAN": {
       title: "Devices on this isolated network can talk directly to each other",
@@ -4693,7 +4693,7 @@ function renderDevices() {
       (peerState === "unknown" && netEnt?.reasons?.some(r => r.id === "peer-coverage:" + netEnt.id));
     const zoneExplain = peerIssue ? cont.peers.detail
       : (lane.isolated ? "Inter-network isolation configured." : "Shared network.");
-    const axisChip = (label, axis, openIsOK) => {
+    const axisChip = (label, axis, openIsOK, fallbackTitles) => {
       if (!axis || !axis.state) return "";
       const st = axis.state;
       let tone = "neutral";
@@ -4701,12 +4701,19 @@ function renderDevices() {
       else if (st === "isolated" || st === "blocked" || st === "restricted" || (openIsOK && st === "open")) tone = "ok";
       else if (st === "unknown" || st === "partial") tone = "warn";
       else if (st === "open") tone = "warn";
-      return `<span class="tag ${tone}" title="${esc(axis.detail || "")}">${esc(label)}: ${esc(st)}</span>`;
+      const detail = axis.detail || (fallbackTitles && fallbackTitles[st]) || "";
+      return `<span class="tag ${tone}" title="${esc(detail)}">${esc(label)}: ${esc(st)}</span>`;
+    };
+    const protectedLanTitles = {
+      blocked: "Blocked from protected LANs and gateway admin.",
+      open: "Permits access to a protected LAN or gateway admin.",
+      restricted: "Blocked from protected LANs and gateway admin except approved pinholes.",
+      unknown: "Protected LAN and gateway admin policy telemetry is incomplete."
     };
     const contStrip = cont
       ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
           ${axisChip("Peers", cont.peers, false)}
-          ${axisChip("LAN egress", cont.lan_egress, false)}
+          ${axisChip("Protected LANs & admin", cont.lan_egress, false, protectedLanTitles)}
           ${axisChip("Internet", cont.internet_egress, cont.archetype === "guest")}
           ${axisChip("LAN inbound", cont.lan_inbound, false)}
         </div>`
@@ -6255,7 +6262,7 @@ function renderIsolationPanelDrawer(vm, filter) {
     "printer-admin-shared-ipp": "CUPS Admin (Shared Port)",
     "bmc-redfish-admin": "Server Hardware Control (Redfish)",
     "bmc-ipmi": "Server Hardware Control (IPMI)",
-    "trusted-lan-transit": "Trusted Home Network",
+    "trusted-lan-transit": "Protected Network",
     "gateway-admin": "Gateway Admin",
     "gateway-dns": "Router DNS",
     "gateway-dhcp": "Router DHCP",

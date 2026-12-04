@@ -1748,11 +1748,35 @@ const feed = document.getElementById("view-activity").innerHTML;
 assert.match(feed, /Admin login<[^]*?class="act-msg">User logged in</);
 assert.match(feed, /Admin change<[^]*?class="act-msg">Updated loginless profile</);
 const cell = {dest_function: "gateway-admin", decisive_rule_name: "Gateway rule", decisive_reason: "Gateway rule", verdict: "violation"};
-renderIsolationPanelDrawer({isolation: {cells: [cell, {...cell, decisive_rule_name: "Cross-AP rule", decisive_reason: "AP A → AP <B>"}]}}, "all");
+renderIsolationPanelDrawer({isolation: {cells: [cell, {...cell, dest_function: "trusted-lan-transit", source_network: "Guest", dest_network: "Management", decisive_rule_name: "Cross-AP rule", decisive_reason: "AP A → AP <B>"}]}}, "all");
 const panel = document.getElementById("drawer-body").innerHTML;
 assert.match(panel, />Gateway Admin</);
+assert.match(panel, />Protected Network</);
+assert.doesNotMatch(panel, /Trusted Home Network/);
 assert.equal(panel.split("Gateway rule").length - 1, 1);
-assert.match(panel, /Cross-AP rule<\/div>\s*<div[^>]*>AP A → AP &lt;B&gt;<\/div>/);`)
+assert.match(panel, /Cross-AP rule<\/div>\s*<div[^>]*>AP A → AP &lt;B&gt;<\/div>/);
+const transit = humanReason({ref: "UB-UNIFI-ISO-TRUSTED-TRANSIT"}, {});
+assert.equal(transit.title, "Isolated network can initiate connections into a protected network");
+assert.match(transit.why, /trusted or management network/);
+assert.match(transit.fix, /protected networks/);
+state = {
+  view: {
+    entities: {},
+    logical: [
+      {name: "Guest", isolated: true, containment: {archetype: "guest", lan_egress: {state: "blocked", detail: "Blocked from protected LANs and gateway administration"}}},
+      {name: "IoT", isolated: true, containment: {archetype: "iot", lan_egress: {state: "open", violation: true, detail: "\"Allow All\" permits access to a protected LAN or gateway administration"}}},
+      {name: "Printers", isolated: true, containment: {archetype: "isolated", lan_egress: {state: "restricted"}}},
+      {name: "Cameras", isolated: true, containment: {archetype: "camera", lan_egress: {state: "unknown"}}}
+    ]
+  }
+};
+renderDevices();
+const devices = document.getElementById("view-devices").innerHTML;
+assert.doesNotMatch(devices, /LAN egress:/);
+assert.match(devices, /class="tag ok" title="Blocked from protected LANs and gateway administration">Protected LANs &amp; admin: blocked</);
+assert.match(devices, /class="tag crit" title="&quot;Allow All&quot; permits access to a protected LAN or gateway administration">Protected LANs &amp; admin: open</);
+assert.match(devices, /class="tag ok" title="Blocked from protected LANs and gateway admin except approved pinholes\.">Protected LANs &amp; admin: restricted</);
+assert.match(devices, /class="tag warn" title="Protected LAN and gateway admin policy telemetry is incomplete\.">Protected LANs &amp; admin: unknown</);`)
 }
 
 // TestDashboardPriorityPages checks the range shown for a partial last page.
