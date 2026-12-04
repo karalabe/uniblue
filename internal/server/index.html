@@ -2222,12 +2222,33 @@ function isOutdoorEntity(ent, r) {
 
 function humanReason(r, ent) {
   const ref = r.ref || "";
-  if (ref === "UB-UNIFI-PORT-EXT-UNUSED-OPEN" && !isOutdoorEntity(ent, r)) {
-    return {
-      title: "Unused indoor switch ports are still active",
-      why: "Unused sockets on this indoor switch are left enabled. Disabling unused ports stops someone from plugging into an empty jack.",
-      fix: r.remediation || "In UniFi → Ports, select each unused port on this switch and set its Operation to 'Disabled'."
-    };
+  if (ref === "UB-UNIFI-PORT-EXT-UNUSED-OPEN") {
+    const targetPort = ent?.kind === "port" ? ent
+      : (ent?.kind === "device" && r?.port && state?.view?.entities
+        ? Object.values(state.view.entities).find(p => p.kind === "port" && p.device_id === ent.id && p.port_idx === r.port)
+        : null);
+    const activeMarkedUnused = Boolean(
+      (targetPort && targetPort.port_zone === "unused" && targetPort.port_state === "active")
+      || /\bactive link\b/i.test(r.title || "")
+      || /\bactive link\b/i.test(r.observed || "")
+    );
+    const outdoor = isOutdoorEntity(targetPort || ent, r);
+    if (activeMarkedUnused) {
+      return {
+        title: outdoor ? "Outdoor port marked unused has an active link" : "Indoor port marked unused has an active link",
+        why: outdoor
+          ? "This outdoor switch port is marked unused, but a device is currently linked on it. Verify what is plugged in, or disable the port."
+          : "This indoor switch port is marked unused, but a device is currently linked on it. Verify what is plugged in, or disable the port.",
+        fix: "Verify what is connected to this port. Unplug unexpected devices and set Operation to 'Disabled' in UniFi → Ports, or update the port's location if the connection is intentional."
+      };
+    }
+    if (!outdoor) {
+      return {
+        title: "Unused indoor switch ports are still active",
+        why: "Unused sockets on this indoor switch are left enabled. Disabling unused ports stops someone from plugging into an empty jack.",
+        fix: r.remediation || "In UniFi → Ports, select each unused port on this switch and set its Operation to 'Disabled'."
+      };
+    }
   }
   const map = {
     "UB-0019": {

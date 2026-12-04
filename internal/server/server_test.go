@@ -1808,3 +1808,60 @@ assert.match(html, /Intruder Trap[\s\S]*?Decoy address catches scans[\s\S]*?chk-
 assert.match(html, /Good to know \(1 note\)<\/span><\/summary>/);
 `)
 }
+
+// TestDashboardUnusedLinkedPort checks that a port marked unused with an active
+// link uses active-link copy rather than empty-jack copy on port and mixed switch
+// drawers, while empty jacks keep empty-jack copy.
+func TestDashboardUnusedLinkedPort(t *testing.T) {
+	const garageMAC = "00:00:5e:00:53:02"
+	const officeMAC = "00:00:5e:00:53:03"
+	cfg := config.NetworkConfig{PhysicalPorts: []config.PhysicalPortRule{
+		{Device: garageMAC, Port: 2, Zone: "unused"},
+		{Device: officeMAC, Port: 1, Zone: "unused"},
+		{Device: officeMAC, Port: 2, Zone: "unused"},
+	}}
+	snap := &unifi.Snapshot{Devices: []unifi.Device{
+		{Name: "Garage Switch", MAC: garageMAC, Type: "usw", Ports: []unifi.SwitchPort{
+			{PortIdx: 1, Enabled: true, TaggedVLANMgmt: "block_all"},
+			{PortIdx: 2, Enabled: true, Up: true, TaggedVLANMgmt: "block_all"},
+		}},
+		{Name: "Office Switch", MAC: officeMAC, Type: "usw", Ports: []unifi.SwitchPort{
+			{PortIdx: 1, Enabled: true, TaggedVLANMgmt: "block_all"},
+			{PortIdx: 2, Enabled: true, Up: true, TaggedVLANMgmt: "block_all"},
+		}},
+	}}
+	ports, findings, _ := risk.AnalyzeSwitchPorts(snap, cfg, nil, nil)
+	pm := BuildPresentationModel(snap, risk.Report{SwitchPorts: ports, Findings: findings}, cfg, nil, nil, nil, nil, nil)
+	payload, err := json.Marshal(pm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runDashboardScript(t, "state = {view: "+string(payload)+"};"+`
+const openBody = id => { drawerStack = [id]; renderDrawer(); return document.getElementById("drawer-body").innerHTML; };
+
+const outdoorEmpty = openBody("port:00:00:5e:00:53:02/1");
+assert.match(outdoorEmpty, /Empty sockets on an outdoor switch are still active/);
+assert.match(outdoorEmpty, /plug an Ethernet cable straight into an empty socket/);
+
+const outdoorLinked = openBody("port:00:00:5e:00:53:02/2");
+assert.match(outdoorLinked, /Outdoor port marked unused has an active link/);
+assert.match(outdoorLinked, /marked unused, but a device is currently linked on it/);
+assert.doesNotMatch(outdoorLinked, /empty socket|empty jack/i);
+
+const outdoorSwitch = openBody("dev:00:00:5e:00:53:02");
+assert.match(outdoorSwitch, /Empty sockets on an outdoor switch are still active \(port 1\)/);
+assert.match(outdoorSwitch, /Outdoor port marked unused has an active link \(port 2\)/);
+
+const indoorEmpty = openBody("port:00:00:5e:00:53:03/1");
+assert.match(indoorEmpty, /Unused indoor switch ports are still active/);
+assert.match(indoorEmpty, /plugging into an empty jack/);
+
+const indoorLinked = openBody("port:00:00:5e:00:53:03/2");
+assert.match(indoorLinked, /Indoor port marked unused has an active link/);
+assert.doesNotMatch(indoorLinked, /empty socket|empty jack/i);
+
+const indoorSwitch = openBody("dev:00:00:5e:00:53:03");
+assert.match(indoorSwitch, /Unused indoor switch ports are still active \(port 1\)/);
+assert.match(indoorSwitch, /Indoor port marked unused has an active link \(port 2\)/);
+`)
+}
