@@ -238,8 +238,9 @@ func TestSnapshotKeepsSinkGuardsBeforeDisplaySelection(t *testing.T) {
 	} {
 		cache.mdnsInst[row.responder] = &cachedMDNSInst{
 			createdBy: row.responder,
+			srv:       mdnsLifetime{observed: now, ttl: 60},
 			svc: MDNSService{Type: "_slzb-06._tcp", Instance: "Bridge", TargetHost: host,
-				Port: row.port, Transport: "tcp", ResponderIP: row.responder, ExpiresAt: &expiry},
+				Port: row.port, Transport: "tcp", ResponderIP: row.responder},
 		}
 	}
 	snap := cache.Snapshot(now)

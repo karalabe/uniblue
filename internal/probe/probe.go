@@ -748,11 +748,10 @@ func (f *Fingerprinter) SetTrustedReflectors(ips []string) {
 	f.trustedReflectors = append([]string(nil), ips...)
 }
 
-// SetCachedDiscovery injects a previously collected LANDiscovery snapshot so
-// single-host rescans can reuse cached discovery without sending a new
-// LAN-wide multicast sweep.
+// SetCachedDiscovery reuses discovery without a new multicast sweep. It checks
+// mDNS lifetimes at reuse and preserves the sweep's zero-byte guards.
 func (f *Fingerprinter) SetCachedDiscovery(d *LANDiscovery) {
-	f.discovery = d
+	f.discovery = d.at(time.Now())
 	if d != nil {
 		f.skipDiscovery = true
 	}

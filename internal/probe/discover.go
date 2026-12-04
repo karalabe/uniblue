@@ -10,9 +10,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/xml"
 	"fmt"
+	"iter"
 	"maps"
 	"net"
 	"net/netip"
@@ -34,6 +36,9 @@ const (
 
 	// wsDiscoveryAddr is the IPv4 WS-Discovery multicast group (ONVIF & WSD).
 	wsDiscoveryAddr = "239.255.255.250:3702"
+
+	// maxWSDPacketBytes bounds one WS-Discovery reply before XML parsing.
+	maxWSDPacketBytes = 8192
 
 	// discoveryWindow bounds the one-shot multicast collection window per scan.
 	discoveryWindow = 1400 * time.Millisecond
@@ -212,10 +217,10 @@ type MDNSService struct {
 	// ObserverVLAN names the VLAN or zone of the observing interface.
 	ObserverVLAN string `json:"observer_vlan,omitempty"`
 
-	// ObservedAt records when this advertisement was last received.
+	// ObservedAt records receipt of the SRV, or the PTR for a browse-only instance.
 	ObservedAt *time.Time `json:"observed_at,omitempty"`
 
-	// TTLSeconds is the DNS record TTL from the advertisement.
+	// TTLSeconds is the TTL of the record identified by ObservedAt.
 	TTLSeconds uint32 `json:"ttl_seconds,omitempty"`
 
 	// ExpiresAt records when this cached advertisement expires.
@@ -323,6 +328,59 @@ type LANDiscovery struct {
 	// Unavailable maps an observer VLAN or discovery family label to the reason
 	// discovery could not run there.
 	Unavailable map[string]string
+
+	// nextExpiry is the earliest dependency that can change the materialized mDNS view.
+	nextExpiry time.Time
+}
+
+// noteExpiry records the first deadline that may invalidate a displayed field.
+func (d *LANDiscovery) noteExpiry(at time.Time) {
+	if d.nextExpiry.IsZero() || at.Before(d.nextExpiry) {
+		d.nextExpiry = at
+	}
+}
+
+// at returns the still-supported observations without mutating the shared sweep.
+// Its safety guards remain in force even when the corresponding positive evidence expires.
+func (d *LANDiscovery) at(now time.Time) *LANDiscovery {
+	if d == nil || d.nextExpiry.IsZero() || now.Before(d.nextExpiry) {
+		return d
+	}
+	view := *d
+	view.MDNS = nil
+	view.nextExpiry = time.Time{}
+	view.collectPortHints()
+	return &view
+}
+
+// collectPortHints merges the admitted records. A port supported by multiple
+// sources remains a hint while any eligible source advertises it.
+func (d *LANDiscovery) collectPortHints() {
+	ports := make(map[string][]int)
+	add := func(ip string, port int) {
+		if ip != "" && port > 0 && port <= 65535 && !isRawPrintSinkPort(port, d, ip) {
+			ports[ip] = append(ports[ip], port)
+		}
+	}
+	for ip, list := range d.MDNS {
+		for _, svc := range list {
+			if svc.Transport == "tcp" && !svc.Reflected && !isMDNSZeroByteSink(svc.Type) {
+				add(ip, svc.Port)
+			}
+		}
+	}
+	for ip, list := range d.WSDiscovery {
+		for _, rec := range list {
+			for _, p := range rec.Ports {
+				add(ip, p)
+			}
+		}
+	}
+	for ip, list := range ports {
+		sort.Ints(list)
+		ports[ip] = slices.Compact(list)
+	}
+	d.PortsByIP = ports
 }
 
 // senderBuckets tracks per-sender entry counts with O(1) amortized updates and
@@ -454,18 +512,39 @@ type DiscoveryCache struct {
 // A/AAAA record to that claim's expiration timestamp so sources expire independently.
 type cachedHostIP map[string]time.Time
 
-// supports reports whether an address record authorizes binding ip to a service
-// from responder: either responder itself holds an unexpired claim or ip
-// self-announced an unexpired claim, blocking cross-responder address spoofing.
-func (sources cachedHostIP) supports(ip, responder string, now time.Time) bool {
-	return now.Before(sources[responder]) || now.Before(sources[ip])
+// supportedUntil returns the later of the responder's claim and the target's
+// own claim. A different responder cannot extend the address binding.
+func (sources cachedHostIP) supportedUntil(ip, responder string) time.Time {
+	until := sources[responder]
+	if self := sources[ip]; self.After(until) {
+		return self
+	}
+	return until
+}
+
+// mdnsLifetime tracks one resource record independently of its siblings.
+type mdnsLifetime struct {
+	observed time.Time
+	ttl      uint32
+}
+
+// expires reports the end of the record's validity window.
+func (r mdnsLifetime) expires() time.Time {
+	return r.observed.Add(time.Duration(r.ttl) * time.Second)
+}
+
+// live reports whether the record is present, positive, and unexpired.
+func (r mdnsLifetime) live(now time.Time) bool {
+	return r.ttl > 0 && now.Before(r.expires())
 }
 
 // cachedMDNSInst wraps a cached MDNSService with the exact accounting state
 // recorded at insertion so promotion or deletion reverses every index cleanly.
 type cachedMDNSInst struct {
 	svc               MDNSService
-	hasPTR            bool     // true once a PTR record observed this instance (distinguishes from standalone TXT)
+	ptr, srv, txt     mdnsLifetime
+	srvPriorityWeight uint32
+	txtDigest         [sha256.Size]byte
 	createdBy         string   // responderIP charged in per-responder counts and buckets
 	reflectedIndexed  bool     // whether currently indexed in reflInstBuckets and reflected key sets
 	reflectedSink     bool     // whether indexed under respReflSinkKeys instead of respReflNonSinkKeys
@@ -606,7 +685,7 @@ func (c *DiscoveryCache) IngestMDNSPacket(pkt []byte, responderIP, observerIface
 		}
 		var out []string
 		for ip, entry := range c.hostIPs[th] {
-			if !entry.supports(ip, normResp, now) {
+			if !now.Before(entry.supportedUntil(ip, normResp)) {
 				continue
 			}
 			out = appendUniqueString(out, ip)
@@ -624,6 +703,7 @@ func (c *DiscoveryCache) IngestMDNSPacket(pkt []byte, responderIP, observerIface
 		return strings.ToLower(observerVLAN + "|" + fullName + "|" + normResp)
 	}
 	for _, rr := range recs {
+		life := mdnsLifetime{observed: now.UTC(), ttl: rr.ttl}
 		switch rr.rrType {
 		case 12: // PTR
 			svcType := normalizeMDNSType(rr.name)
@@ -639,12 +719,11 @@ func (c *DiscoveryCache) IngestMDNSPacket(pkt []byte, responderIP, observerIface
 			}
 			key := instanceKey(rr.target)
 			targetIPs := resolveTargetIPs(rr.target, "")
-			inst := c.ensureMDNSInstLocked(key, svcType, extractMDNSInstance(rr.target, svcType), normResp, observerIface, observerVLAN, targetIPs, now)
+			inst := c.ensureMDNSInstLocked(key, svcType, extractMDNSInstance(rr.target, svcType), normResp, observerIface, observerVLAN, targetIPs, rr.ttl)
 			if inst == nil {
 				continue
 			}
-			inst.hasPTR = true
-			applyMDNSTTL(&inst.svc, rr.ttl, now)
+			inst.ptr = life
 		case 33: // SRV
 			svcType := extractMDNSTypeFromFull(rr.name)
 			if svcType == "" {
@@ -653,16 +732,20 @@ func (c *DiscoveryCache) IngestMDNSPacket(pkt []byte, responderIP, observerIface
 			key := instanceKey(rr.name)
 			targetHost := strings.ToLower(rr.target)
 			targetIPs := resolveTargetIPs(rr.name, targetHost)
-			inst := c.ensureMDNSInstLocked(key, svcType, extractMDNSInstance(rr.name, svcType), normResp, observerIface, observerVLAN, targetIPs, now)
+			inst := c.ensureMDNSInstLocked(key, svcType, extractMDNSInstance(rr.name, svcType), normResp, observerIface, observerVLAN, targetIPs, rr.ttl)
 			if inst == nil {
 				continue
 			}
+			if rr.ttl == 0 && (inst.svc.TargetHost != targetHost || inst.svc.Port != rr.port || inst.srvPriorityWeight != rr.srvPriorityWeight) {
+				continue // a goodbye for another endpoint does not revoke this one
+			}
+			inst.srv = life
+			inst.srvPriorityWeight = rr.srvPriorityWeight
 			inst.svc.Port = rr.port
 			inst.svc.TargetHost = targetHost
-			if containsString(targetIPs, normResp) {
+			if rr.ttl > 0 && containsString(targetIPs, normResp) {
 				c.unindexReflectedInstLocked(key, inst)
 			}
-			applyMDNSTTL(&inst.svc, rr.ttl, now)
 		case 16: // TXT
 			svcType := extractMDNSTypeFromFull(rr.name)
 			if svcType == "" {
@@ -670,12 +753,19 @@ func (c *DiscoveryCache) IngestMDNSPacket(pkt []byte, responderIP, observerIface
 			}
 			key := instanceKey(rr.name)
 			targetIPs := resolveTargetIPs(rr.name, "")
-			inst := c.ensureMDNSInstLocked(key, svcType, extractMDNSInstance(rr.name, svcType), normResp, observerIface, observerVLAN, targetIPs, now)
+			inst := c.ensureMDNSInstLocked(key, svcType, extractMDNSInstance(rr.name, svcType), normResp, observerIface, observerVLAN, targetIPs, rr.ttl)
 			if inst == nil {
 				continue
 			}
-			inst.svc.TXT = mergeSafeTXT(inst.svc.TXT, rr.txt)
-			applyMDNSTTL(&inst.svc, rr.ttl, now)
+			if rr.ttl == 0 && inst.txtDigest != rr.txtDigest {
+				continue
+			}
+			inst.txt = life
+			inst.txtDigest = rr.txtDigest
+			inst.svc.TXT = nil
+			if rr.ttl > 0 {
+				inst.svc.TXT = filterMDNSTXT(rr.txt)
+			}
 		}
 	}
 }
@@ -1176,9 +1266,12 @@ func (c *DiscoveryCache) removeHostIPSourceLocked(host, ip, responderIP string) 
 // ensureMDNSInstLocked looks up or admits a cached service instance under key,
 // enforcing per-responder, unresolved, per-target, and global anti-DoS caps and
 // updating all secondary accounting indexes on insertion.
-func (c *DiscoveryCache) ensureMDNSInstLocked(key, svcType, instance, responderIP, observerIface, observerVLAN string, targetIPs []string, now time.Time) *cachedMDNSInst {
+func (c *DiscoveryCache) ensureMDNSInstLocked(key, svcType, instance, responderIP, observerIface, observerVLAN string, targetIPs []string, ttl uint32) *cachedMDNSInst {
 	inst := c.mdnsInst[key]
 	if inst == nil {
+		if ttl == 0 {
+			return nil
+		}
 		incomingIsTrusted := c.isTrustedReflectorLocked(responderIP)
 		maxPerResp := maxMDNSServicesPerResponder
 		if incomingIsTrusted {
@@ -1227,7 +1320,6 @@ func (c *DiscoveryCache) ensureMDNSInstLocked(key, svcType, instance, responderI
 				return nil
 			}
 		}
-		ts := now.UTC()
 		inst = &cachedMDNSInst{
 			svc: MDNSService{
 				Type:              svcType,
@@ -1236,7 +1328,6 @@ func (c *DiscoveryCache) ensureMDNSInstLocked(key, svcType, instance, responderI
 				ResponderIP:       responderIP,
 				ObserverInterface: observerIface,
 				ObserverVLAN:      observerVLAN,
-				ObservedAt:        &ts,
 			},
 			createdBy: responderIP,
 		}
@@ -1261,8 +1352,6 @@ func (c *DiscoveryCache) ensureMDNSInstLocked(key, svcType, instance, responderI
 			c.indexReflectedInstLocked(key, inst)
 		}
 	} else {
-		ts := now.UTC()
-		inst.svc.ObservedAt = &ts
 		if inst.svc.Type == "" {
 			inst.svc.Type = svcType
 			inst.svc.Transport = mdnsRealTransport(svcType)
@@ -1272,22 +1361,6 @@ func (c *DiscoveryCache) ensureMDNSInstLocked(key, svcType, instance, responderI
 		}
 	}
 	return inst
-}
-
-// applyMDNSTTL updates svc's freshness window or marks it Withdrawn on an
-// RFC 6762 TTL=0 goodbye packet.
-func applyMDNSTTL(svc *MDNSService, ttl uint32, now time.Time) {
-	if ttl == 0 {
-		svc.TTLSeconds = 0
-		svc.Withdrawn = true
-		exp := now.UTC()
-		svc.ExpiresAt = &exp
-		return
-	}
-	svc.Withdrawn = false
-	svc.TTLSeconds = ttl
-	exp := now.UTC().Add(time.Duration(ttl) * time.Second)
-	svc.ExpiresAt = &exp
 }
 
 // mdnsRealTransport returns the actual L4 transport for a DNS-SD service type.
@@ -1348,12 +1421,12 @@ func shouldProtectMDNSSinkPort(svcType string, port int, authoritative, trustedR
 	return authoritative || trustedReflector && (isMDNSRawSerialSink(svcType) || (port >= 9100 && port <= 9107))
 }
 
-// PruneExpired drops expired or withdrawn mDNS records (including A/AAAA entries) as of now.
+// PruneExpired drops expired address claims and service instances with no live records.
 func (c *DiscoveryCache) PruneExpired(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for k, inst := range c.mdnsInst {
-		if inst.svc.Withdrawn || (inst.svc.ExpiresAt != nil && now.After(*inst.svc.ExpiresAt)) {
+		if !inst.ptr.live(now) && !inst.srv.live(now) && !inst.txt.live(now) {
 			c.deleteMDNSInstLocked(k)
 		}
 	}
@@ -1386,60 +1459,64 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 		res.Unavailable[k] = v
 	}
 
-	portSet := make(map[string]map[int]struct{})
-	addPort := func(ip string, port int) {
-		if ip == "" || port < 1 || port > 65535 {
-			return
-		}
-		if portSet[ip] == nil {
-			portSet[ip] = make(map[int]struct{})
-		}
-		portSet[ip][port] = struct{}{}
-	}
-
 	byIP := make(map[string][]MDNSService)
 	seenIdx := make(map[string]int)
 
 	for _, inst := range c.mdnsInst {
 		svc := inst.svc
-		if svc.Withdrawn || (svc.ExpiresAt != nil && now.After(*svc.ExpiresAt)) {
+		ptrLive, srvLive, txtLive := inst.ptr.live(now), inst.srv.live(now), inst.txt.live(now)
+		if !ptrLive && !srvLive && !txtLive {
 			continue
 		}
 		var ips []string
-		if svc.TargetHost == "" {
-			// Keep standalone TXT for later assembly. Only a PTR or SRV
-			// advertises a service instance.
-			if !inst.hasPTR {
+		for ip, sources := range c.hostIPs[svc.TargetHost] {
+			until := sources.supportedUntil(ip, inst.createdBy)
+			if !now.Before(until) {
 				continue
 			}
-			ips = []string{inst.createdBy}
-		} else {
-			for ip, sources := range c.hostIPs[svc.TargetHost] {
-				if sources.supports(ip, inst.createdBy, now) {
-					ips = append(ips, ip)
-				}
-			}
-			sort.Strings(ips)
-		}
-		svc.TargetIPs = ips
-		svc.AddressFamily = IPFamily(ips)
-		for _, ip := range ips {
-			svc.Reflected = inst.createdBy != ip
-			svc.TrustedReflector = svc.Reflected && c.isTrustedReflectorLocked(inst.createdBy)
-			// Keep every supported sink port from the bounded cache, not just the
-			// port on the display record. A link-local reply can describe the sender's
-			// routable IPv6 socket without proving ownership of that address.
-			if svc.Port > 0 && isMDNSZeroByteSink(svc.Type) {
-				source, _ := netip.ParseAddr(svc.ResponderIP)
+			res.noteExpiry(until)
+			ips = append(ips, ip)
+			// A timed-out sink SRV can still suppress writes while the instance and
+			// address have supporting records. Only a live SRV advertises a port.
+			if inst.srv.ttl != 0 && svc.Port > 0 && isMDNSZeroByteSink(svc.Type) {
+				source, _ := netip.ParseAddr(inst.createdBy)
 				target, _ := netip.ParseAddr(ip)
 				uncertainSink := source.Is6() && source.IsLinkLocalUnicast() && target.Is6() && !target.IsLinkLocalUnicast()
-				if uncertainSink || shouldProtectMDNSSinkPort(svc.Type, svc.Port, !svc.Reflected, svc.TrustedReflector) {
+				if uncertainSink || shouldProtectMDNSSinkPort(svc.Type, svc.Port, ip == inst.createdBy, c.isTrustedReflectorLocked(inst.createdBy)) {
 					if res.RawPrintIPs[ip] == nil {
 						res.RawPrintIPs[ip] = make(map[int]struct{})
 					}
 					res.RawPrintIPs[ip][svc.Port] = struct{}{}
 				}
 			}
+		}
+		life := inst.srv
+		if !srvLive {
+			// A browse PTR identifies an instance, not its port or a reflector's host
+			if !ptrLive || (svc.TargetHost != "" && !containsString(ips, inst.createdBy)) {
+				continue
+			}
+			life = inst.ptr
+			svc.Port, svc.TargetHost = 0, ""
+			ips = []string{inst.createdBy}
+		}
+		if !txtLive {
+			svc.TXT = nil
+		} else if len(svc.TXT) > 0 {
+			res.noteExpiry(inst.txt.expires())
+		}
+		if ptrLive {
+			res.noteExpiry(inst.ptr.expires())
+		}
+		expiry := life.expires()
+		res.noteExpiry(expiry)
+		svc.ObservedAt, svc.TTLSeconds, svc.ExpiresAt = &life.observed, life.ttl, &expiry
+		sort.Strings(ips)
+		svc.TargetIPs = ips
+		svc.AddressFamily = IPFamily(ips)
+		for _, ip := range ips {
+			svc.Reflected = inst.createdBy != ip
+			svc.TrustedReflector = svc.Reflected && c.isTrustedReflectorLocked(inst.createdBy)
 			key := strings.ToLower(ip + "|" + svc.ObserverVLAN + "|" + svc.Type + "|" + svc.Instance)
 			if idx, ok := seenIdx[key]; ok {
 				if preferMDNSService(svc, byIP[ip][idx]) {
@@ -1477,17 +1554,7 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 		if len(list) > maxMDNSServicesPerHost {
 			list = list[:maxMDNSServicesPerHost]
 		}
-		for _, svcForIP := range list {
-			res.MDNS[ip] = append(res.MDNS[ip], svcForIP)
-
-			if isMDNSZeroByteSink(svcForIP.Type) {
-				continue
-			}
-			// Never dial Matter operational (_matter._tcp uses UDP) or any UDP service via TCP.
-			if svcForIP.Transport == "tcp" && svcForIP.Port > 0 && !svcForIP.Reflected {
-				addPort(ip, svcForIP.Port)
-			}
-		}
+		res.MDNS[ip] = slices.Clone(list)
 		sort.Slice(res.MDNS[ip], func(i, j int) bool {
 			if res.MDNS[ip][i].Type != res.MDNS[ip][j].Type {
 				return res.MDNS[ip][i].Type < res.MDNS[ip][j].Type
@@ -1498,14 +1565,7 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 			return res.MDNS[ip][i].Instance < res.MDNS[ip][j].Instance
 		})
 	}
-	for ip, pset := range portSet {
-		list := make([]int, 0, len(pset))
-		for p := range pset {
-			list = append(list, p)
-		}
-		sort.Ints(list)
-		res.PortsByIP[ip] = list
-	}
+	res.collectPortHints()
 	return res
 }
 
@@ -1611,22 +1671,12 @@ func discoverLAN(ctx context.Context, excluded map[string]struct{}, allowedSubne
 	}()
 	go func() {
 		defer wg.Done()
-		wsdRes = discoverWSD(listenCtx)
+		wsdRes = discoverWSD(listenCtx, allowedSubnets, excluded)
 	}()
 	wg.Wait()
 
-	portSet := make(map[string]map[int]struct{})
-	addPort := func(ip string, port int) {
-		if ip == "" || port < 1 || port > 65535 || isExcludedIP(ip, excluded) {
-			return
-		}
-		if portSet[ip] == nil {
-			portSet[ip] = make(map[int]struct{})
-		}
-		portSet[ip][port] = struct{}{}
-	}
-
 	if mdnsSnap != nil {
+		res.nextExpiry = mdnsSnap.nextExpiry
 		for k, v := range mdnsSnap.Unavailable {
 			res.Unavailable[k] = v
 		}
@@ -1642,14 +1692,6 @@ func discoverLAN(ctx context.Context, excluded map[string]struct{}, allowedSubne
 			}
 			res.RawPrintIPs[ip] = rps
 		}
-		for ip, ports := range mdnsSnap.PortsByIP {
-			if isExcludedIP(ip, excluded) {
-				continue
-			}
-			for _, p := range ports {
-				addPort(ip, p)
-			}
-		}
 	}
 
 	for ip, recs := range wsdRes {
@@ -1657,24 +1699,10 @@ func discoverLAN(ctx context.Context, excluded map[string]struct{}, allowedSubne
 			continue
 		}
 		res.WSDiscovery[ip] = recs
-		for _, r := range recs {
-			for _, p := range r.Ports {
-				if !isRawPrintSinkPort(p, res, ip) {
-					addPort(ip, p)
-				}
-			}
-		}
 	}
 
-	for ip, pset := range portSet {
-		list := make([]int, 0, len(pset))
-		for p := range pset {
-			list = append(list, p)
-		}
-		sort.Ints(list)
-		res.PortsByIP[ip] = list
-	}
-	return res
+	res.collectPortHints()
+	return res.at(time.Now())
 }
 
 // discoverMDNS sends bounded RFC 6762 DNS-SD PTR queries over IPv4 (224.0.0.251:5353)
@@ -1792,21 +1820,23 @@ func buildMDNSQuery(names []string) []byte {
 }
 
 type dnsRecord struct {
-	name   string
-	rrType uint16
-	ttl    uint32
-	port   int
-	target string
-	ipv4   string
-	ipv6   string
-	txt    []string
+	name              string
+	rrType            uint16
+	ttl               uint32
+	port              int
+	target            string
+	ipv4              string
+	ipv6              string
+	txt               []string
+	srvPriorityWeight uint32
+	txtDigest         [sha256.Size]byte
 }
 
 // parseDNSPacket decodes Answer and Additional resource records from a raw
 // DNS/mDNS UDP datagram with full RFC 1035 name pointer decompression, TTL,
 // IPv4 A, and IPv6 AAAA extraction.
 func parseDNSPacket(pkt []byte) []dnsRecord {
-	if len(pkt) < 12 {
+	if len(pkt) < 12 || len(pkt) > 65535 {
 		return nil
 	}
 	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
@@ -1863,9 +1893,10 @@ func parseDNSPacket(pkt []byte) []dnsRecord {
 			}
 		case 33: // SRV
 			if rdLen >= 7 {
+				priorityWeight := binary.BigEndian.Uint32(pkt[rdataOff : rdataOff+4])
 				port := int(binary.BigEndian.Uint16(pkt[rdataOff+4 : rdataOff+6]))
 				if target, _, ok := readDNSName(pkt, rdataOff+6); ok {
-					out = append(out, dnsRecord{name: name, rrType: 33, ttl: ttl, port: port, target: target})
+					out = append(out, dnsRecord{name: name, rrType: 33, ttl: ttl, port: port, target: target, srvPriorityWeight: priorityWeight})
 				}
 			}
 		case 16: // TXT
@@ -1881,7 +1912,8 @@ func parseDNSPacket(pkt []byte) []dnsRecord {
 				pairs = append(pairs, string(pkt[pos:pos+l]))
 				pos += l
 			}
-			out = append(out, dnsRecord{name: name, rrType: 16, ttl: ttl, txt: pairs})
+			// Match goodbyes against the entire wire RDATA without retaining private TXT values
+			out = append(out, dnsRecord{name: name, rrType: 16, ttl: ttl, txt: pairs, txtDigest: sha256.Sum256(pkt[rdataOff:end])})
 		}
 	}
 	return out
@@ -1991,15 +2023,9 @@ func extractMDNSInstance(full, svcType string) string {
 	return trimmed
 }
 
-// mergeSafeTXT updates allowlisted DNS-SD TXT attributes by key so a refreshed
-// record (e.g. Matter cm=0 replacing cm=1) never leaves stale values behind.
-func mergeSafeTXT(existing, incoming []string) []string {
-	byKey := make(map[string]string, len(existing)+len(incoming))
-	for _, kv := range existing {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			byKey[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
-		}
-	}
+// filterMDNSTXT retains bounded, allowlisted key-value pairs from one TXT record.
+func filterMDNSTXT(incoming []string) []string {
+	byKey := make(map[string]string, len(incoming))
 	for _, raw := range incoming {
 		k, v, ok := strings.Cut(raw, "=")
 		if !ok {
@@ -2429,7 +2455,7 @@ func buildWSDProbeXML() string {
 // discoverWSD sends one bounded WS-Discovery SOAP Probe to UDP 3702 to detect
 // ONVIF NetworkVideoTransmitter cameras and WSD printers/hosts without probing
 // arbitrary ports.
-func discoverWSD(ctx context.Context) map[string][]WSDiscoveryRecord {
+func discoverWSD(ctx context.Context, allowedSubnets []netip.Prefix, excluded map[string]struct{}) map[string][]WSDiscoveryRecord {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
 		return nil
@@ -2447,88 +2473,129 @@ func discoverWSD(ctx context.Context) map[string][]WSDiscoveryRecord {
 		deadline = dl
 	}
 	_ = conn.SetReadDeadline(deadline)
+	return collectWSD(conn.ReadFromUDPAddrPort, allowedSubnets, excluded)
+}
 
+// collectWSD admits one match per site responder. Without configured prefixes it
+// uses the default LAN probe ranges. Rejected datagrams count toward the read budget.
+func collectWSD(read func([]byte) (int, netip.AddrPort, error), allowedSubnets []netip.Prefix, excluded map[string]struct{}) map[string][]WSDiscoveryRecord {
 	out := make(map[string][]WSDiscoveryRecord)
-	seenIP := make(map[string]struct{})
-	buf := make([]byte, 8192)
-	for {
-		n, src, err := conn.ReadFromUDP(buf)
+	tries := make(map[netip.Addr]uint8)
+	buf := make([]byte, maxWSDPacketBytes+1) // distinguish a full packet from an oversized prefix
+	for packets := 0; packets < 512 && len(out) < 128; packets++ {
+		n, src, err := read(buf)
 		if err != nil {
 			break
 		}
-		if src == nil || src.IP == nil || n == 0 {
+		addr := src.Addr().Unmap()
+		if n == 0 || n > maxWSDPacketBytes || !addr.Is4() {
 			continue
 		}
-		ip := src.IP.String()
-		if _, dup := seenIP[ip]; dup {
+		if !addr.IsGlobalUnicast() && !addr.IsLinkLocalUnicast() && !addr.IsLoopback() {
 			continue
 		}
+		ip := addr.String()
+		if out[ip] != nil || tries[addr] >= 2 {
+			continue
+		}
+		if len(allowedSubnets) == 0 {
+			if !isAllowedProbeIPWithSubnets(ip, nil) {
+				continue
+			}
+		} else if !slices.ContainsFunc(allowedSubnets, func(p netip.Prefix) bool { return p.Contains(addr) }) {
+			continue
+		}
+		if isExcludedIP(ip, excluded) {
+			continue
+		}
+		tries[addr]++
 		if rec, ok := parseWSDProbeMatch(buf[:n], ip); ok {
-			seenIP[ip] = struct{}{}
-			rec.AddressFamily = ipFamilyOf(ip)
-			out[ip] = append(out[ip], rec)
+			rec.AddressFamily = "ipv4"
+			out[ip] = []WSDiscoveryRecord{rec}
 		}
 	}
 	return out
 }
 
-// parseWSDProbeMatch extracts Types, non-sensitive Scopes, and same-host XAddr
-// ports from a WS-Discovery SOAP ProbeMatches datagram.
+// parseWSDProbeMatch extracts bounded metadata and same-host ports from the
+// first complete ProbeMatch of an admitted responder. Budgets span repeated elements.
 func parseWSDProbeMatch(raw []byte, responderIP string) (WSDiscoveryRecord, bool) {
+	if len(raw) > maxWSDPacketBytes {
+		return WSDiscoveryRecord{}, false
+	}
 	dec := xml.NewDecoder(bytes.NewReader(raw))
-	dec.Strict = false
 	var rec WSDiscoveryRecord
-	var curTag string
-	portSeen := make(map[int]struct{})
-
-	for {
+	var path []string
+	var matchDepth int
+	types, scopes, addrs := 8, 8, 4
+	for range 256 {
 		tok, err := dec.Token()
 		if err != nil {
 			break
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			curTag = strings.ToLower(t.Name.Local)
+			path = append(path, t.Name.Local)
+			n := len(path)
+			if matchDepth == 0 && n >= 2 && path[n-2] == "ProbeMatches" && path[n-1] == "ProbeMatch" {
+				matchDepth = n
+			}
 		case xml.EndElement:
-			curTag = ""
+			n := len(path)
+			if n == matchDepth {
+				sort.Strings(rec.Types)
+				sort.Strings(rec.Scopes)
+				sort.Ints(rec.Ports)
+				return rec, len(rec.Types)+len(rec.Scopes)+len(rec.Ports) > 0
+			}
+			path = path[:n-1]
 		case xml.CharData:
-			val := strings.TrimSpace(string(t))
-			if val == "" {
+			n := len(path)
+			if matchDepth == 0 || n != matchDepth+1 {
 				continue
 			}
-			switch curTag {
-			case "types":
-				for _, field := range strings.Fields(val) {
-					// Strip arbitrary XML namespace prefix (e.g., "dn:NetworkVideoTransmitter" -> "NetworkVideoTransmitter").
+			switch path[n-1] {
+			case "Types":
+				for field := range wsdFields(t, &types, 128) {
 					if _, local, ok := strings.Cut(field, ":"); ok {
 						field = local
 					}
-					if field != "" {
-						rec.Types = append(rec.Types, field)
-					}
+					rec.Types = appendUniqueString(rec.Types, field)
 				}
-			case "scopes":
-				for _, sc := range strings.Fields(val) {
-					low := strings.ToLower(sc)
-					// Keep only standard ONVIF/WSD capability scopes (never room/location/serial names).
+			case "Scopes":
+				for field := range wsdFields(t, &scopes, 256) {
+					low := strings.ToLower(field)
 					if strings.Contains(low, "onvif.org/type/") || strings.Contains(low, "onvif.org/profile/") || strings.Contains(low, "onvif.org/hardware/") {
-						rec.Scopes = append(rec.Scopes, sc)
+						rec.Scopes = appendUniqueString(rec.Scopes, field)
 					}
 				}
-			case "xaddrs":
-				for _, addr := range strings.Fields(val) {
-					if port := sameHostURLPort(addr, responderIP); port != 0 {
-						if _, dup := portSeen[port]; !dup {
-							portSeen[port] = struct{}{}
-							rec.Ports = append(rec.Ports, port)
-						}
+			case "XAddrs":
+				for field := range wsdFields(t, &addrs, 512) {
+					if port := sameHostURLPort(field, responderIP); port != 0 && !slices.Contains(rec.Ports, port) {
+						rec.Ports = append(rec.Ports, port)
 					}
 				}
 			}
 		}
 	}
-	sort.Strings(rec.Types)
-	sort.Strings(rec.Scopes)
-	sort.Ints(rec.Ports)
-	return rec, len(rec.Types) > 0 || len(rec.Scopes) > 0 || len(rec.Ports) > 0
+	return WSDiscoveryRecord{}, false
+}
+
+// wsdFields charges each candidate before copying or yielding it. Oversized
+// candidates consume a slot but are never truncated into valid identifiers or URLs.
+func wsdFields(data []byte, remaining *int, maxBytes int) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if *remaining == 0 {
+			return
+		}
+		for token := range bytes.FieldsSeq(data) {
+			*remaining--
+			if len(token) <= maxBytes && !yield(string(token)) {
+				return
+			}
+			if *remaining == 0 {
+				return
+			}
+		}
+	}
 }
