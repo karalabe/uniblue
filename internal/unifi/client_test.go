@@ -10,7 +10,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -31,6 +39,208 @@ import (
 
 	"github.com/karalabe/uniblue/internal/config"
 )
+
+// TestControllerCertificateTrust loads every setting from YAML as the CLI does. It
+// covers the first-use pin in a world-writable directory, a writable record, a pin
+// mismatch on REST and WebSocket, the opt-out, and a CA file that must keep the pin.
+func TestControllerCertificateTrust(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.yaml")
+	open := func(options string) *Controller {
+		t.Helper()
+		raw := "unifi:\n  url: " + srv.URL + "\n  username: reader\n  password: fixture\n" + options
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := New(cfg.UniFi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.httpClient.CloseIdleConnections)
+		return c
+	}
+	get := func(c *Controller) error {
+		resp, err := c.httpClient.Get(srv.URL)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	if err := get(open("")); err != nil {
+		t.Fatal(err)
+	}
+	pin := filepath.Join(dir, "uniblue-state.json.tls-pin")
+	raw, err := os.ReadFile(pin)
+	want := fmt.Sprintf("%x\n", sha256.Sum256(srv.Certificate().RawSubjectPublicKeyInfo))
+	if err != nil || string(raw) != want {
+		t.Fatalf("first-use pin missing or incorrect: %v", err)
+	}
+	if err := get(open("")); err != nil {
+		t.Fatalf("matching pin: %v", err)
+	}
+	if err := os.Chmod(pin, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := get(open("")); !errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "create controller trust record") {
+		t.Fatalf("writable trust file: %v", err)
+	}
+	if err := os.Chmod(pin, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pin, []byte(strings.Repeat("0", 64)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := open("")
+	if err := get(c); err == nil || !strings.Contains(err.Error(), pin) || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
+		t.Fatalf("REST pin mismatch: %v", err)
+	}
+	c.controllerType = controllerClassic
+	if err := c.SubscribeEvents(t.Context(), nil); err == nil || !strings.Contains(err.Error(), pin) {
+		t.Fatalf("WebSocket pin mismatch: %v", err)
+	}
+	if err := get(open("  insecure_skip_verify: true\n")); err != nil {
+		t.Fatalf("explicit opt-out: %v", err)
+	}
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(filepath.Join(dir, "console.pem"), ca, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := get(open("  ca_file: console.pem\n")); err == nil || !strings.Contains(err.Error(), pin) || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
+		t.Fatalf("configured CA silently replaced an existing pin: %v", err)
+	}
+	if err := os.Remove(pin); err != nil {
+		t.Fatal(err)
+	}
+	if err := get(open("  ca_file: console.pem\n")); err != nil {
+		t.Fatalf("configured CA: %v", err)
+	}
+	t.Run("read-only state directory", func(t *testing.T) {
+		if os.Geteuid() <= 0 {
+			t.Skip("requires an unprivileged Unix user")
+		}
+		c := open("")
+		if err := os.Remove(pin); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0700) })
+		if err := get(c); !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), pin) || !strings.Contains(err.Error(), "set state.path") {
+			t.Fatalf("read-only directory: want the pin path and remedy, got %v", err)
+		}
+	})
+}
+
+// TestLocalConsoleCertificateIdentity pins a self-signed certificate outside its validity
+// period. A trusted certificate for another name permits a pin only without a CA file.
+func TestLocalConsoleCertificateIdentity(t *testing.T) {
+	seed := httptest.NewTLSServer(http.NotFoundHandler())
+	defer seed.Close()
+	for _, tc := range []string{"expired", "future", "expired matching CA file", "expired mismatched CA file", "CA file", "system roots"} {
+		t.Run(tc, func(t *testing.T) {
+			if tc == "system roots" {
+				// SetFallbackRoots changes every TLS client in the process
+				if os.Getenv("UNIBLUE_TEST_SYSTEM_ROOTS") == "" {
+					cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+					cmd.Env = append(os.Environ(), "UNIBLUE_TEST_SYSTEM_ROOTS=1", "GODEBUG=x509usefallbackroots=1")
+					if out, err := cmd.CombinedOutput(); err != nil {
+						t.Fatalf("system roots: %v\n%s", err, out)
+					}
+					return
+				}
+				pool := x509.NewCertPool()
+				pool.AddCert(seed.Certificate())
+				x509.SetFallbackRoots(pool)
+			}
+			cert := *seed.Certificate()
+			key := seed.TLS.Certificates[0].PrivateKey
+			issuer := &cert
+			cert.IPAddresses = nil
+			cert.DNSNames = []string{"xn--bcher-kva.lan"}
+			switch tc {
+			case "expired", "expired matching CA file", "expired mismatched CA file":
+				cert.NotAfter = time.Now().Add(-time.Hour)
+			case "future":
+				cert.NotBefore = time.Now().Add(time.Hour)
+			default:
+				issuer = seed.Certificate()
+				leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cert.RawSubject, cert.Subject.CommonName, cert.IsCA = nil, "console", false
+				cert.PublicKey, key = &leafKey.PublicKey, leafKey
+			}
+			der, err := x509.CreateCertificate(rand.Reader, &cert, issuer, cert.PublicKey, seed.TLS.Certificates[0].PrivateKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+			srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+			srv.StartTLS()
+			defer srv.Close()
+			dir := t.TempDir()
+			cfg := config.UniFiConfig{URL: srv.URL, PinPath: filepath.Join(dir, "console.tls-pin")}
+			if strings.HasSuffix(tc, "CA file") {
+				ca := issuer.Raw
+				if issuer == &cert {
+					ca = der
+				}
+				if tc == "expired matching CA file" {
+					cfg.URL = "https://bücher.lan"
+				}
+				cfg.CAFile = filepath.Join(dir, "ca.pem")
+				if err := os.WriteFile(cfg.CAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca}), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc == "system roots" {
+				if _, err := srv.Certificate().Verify(x509.VerifyOptions{DNSName: "xn--bcher-kva.lan"}); err != nil {
+					t.Fatalf("fixture must chain to a system root: %v", err)
+				}
+			}
+			for range 2 {
+				c, err := New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := c.httpClient.Get(srv.URL)
+				if tc == "CA file" || tc == "expired mismatched CA file" {
+					if resp != nil {
+						resp.Body.Close()
+					}
+					c.httpClient.CloseIdleConnections()
+					if _, ok := errors.AsType[x509.HostnameError](err); !ok {
+						t.Fatalf("CA file with wrong name: want hostname error, got %v", err)
+					}
+					if _, err := os.Stat(cfg.PinPath); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("unexpected trust record: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				c.httpClient.CloseIdleConnections()
+			}
+			if b, err := os.ReadFile(cfg.PinPath); err != nil || string(b) != fmt.Sprintf("%x\n", sha256.Sum256(srv.Certificate().RawSubjectPublicKeyInfo)) {
+				t.Fatalf("missing or wrong key pin: %v", err)
+			}
+		})
+	}
+}
 
 // TestFetchSnapshotUniFiOS verifies UniFi OS cookie login with CSRF propagation
 // and legacy REST snapshot assembly under /proxy/network.

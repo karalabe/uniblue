@@ -30,9 +30,14 @@ unifi:
   # or set UNIBLUE_UNIFI_REQUEST_DELAY):
   # request_delay: 750ms
 
-  # Skip TLS certificate verification. Defaults to true for local consoles
-  # (private IPs and LAN hostnames) and false for public hosts like api.ui.com
-  # (or set UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY):
+  # TLS verification uses system roots or the PEM bundle in ca_file (relative to this config).
+  # For a local console, UniBlue can pin a self-signed certificate's key outside its
+  # validity period. Without ca_file, a name mismatch or unknown issuer also permits
+  # pinning. With ca_file, the certificate must match the console name. Make the first
+  # connection on a trusted network and protect <state>.tls-pin from deletion. After a
+  # verified first connection, the CA and hostname checks remain mandatory. Set
+  # insecure_skip_verify to disable verification.
+  # ca_file: ""
   # insecure_skip_verify: false
 
 # --- Optional Network Hints (derived from UniFi topology when omitted) ---

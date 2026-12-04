@@ -91,9 +91,16 @@ type UniFiConfig struct {
 	// When set, session login with username/password is skipped.
 	APIKey string `yaml:"api_key"`
 
-	// InsecureSkipVerify disables TLS certificate verification. Load enables
-	// it by default only for local consoles, which commonly use self-signed certificates.
+	// InsecureSkipVerify disables certificate verification, CAFile, and the trust record.
 	InsecureSkipVerify bool `yaml:"insecure_skip_verify"`
+
+	// CAFile names a PEM bundle that replaces the system roots. Load resolves a
+	// relative path against the config file's directory.
+	CAFile string `yaml:"ca_file"`
+
+	// PinPath names the trust record beside the state file. Validate sets it only for
+	// HTTPS local consoles with a state path, so a public host is never pinned.
+	PinPath string `yaml:"-"`
 
 	// Timeout bounds each HTTP request made to the UniFi controller.
 	Timeout time.Duration `yaml:"timeout"`
@@ -441,9 +448,8 @@ func Default() *Config {
 
 	return &Config{
 		UniFi: UniFiConfig{
-			Site:               "default",
-			InsecureSkipVerify: true,
-			Timeout:            10 * time.Second,
+			Site:    "default",
+			Timeout: 10 * time.Second,
 		},
 		Scan: ScanConfig{
 			Concurrency: 8,
@@ -469,13 +475,6 @@ func Default() *Config {
 func Load(path string) (*Config, error) {
 	cfg := Default()
 
-	// Keep the public bool field while distinguishing an omitted YAML setting
-	// from an explicit false, including settings inherited through YAML merges.
-	var overrides struct {
-		UniFi struct {
-			InsecureSkipVerify *bool `yaml:"insecure_skip_verify"`
-		} `yaml:"unifi"`
-	}
 	loadedFromFile := false
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -494,8 +493,8 @@ func Load(path string) (*Config, error) {
 		if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("parse config %q: %w", path, err)
 		}
-		if err := yaml.Unmarshal(raw, &overrides); err != nil {
-			return nil, fmt.Errorf("parse config %q: %w", path, err)
+		if cfg.UniFi.CAFile != "" && !filepath.IsAbs(cfg.UniFi.CAFile) {
+			cfg.UniFi.CAFile = filepath.Join(filepath.Dir(path), cfg.UniFi.CAFile)
 		}
 		cfg.State.ExplicitPath = cfg.State.Path != ""
 	}
@@ -510,9 +509,6 @@ func Load(path string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("config: UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY: %w", err)
 		}
-	} else if overrides.UniFi.InsecureSkipVerify == nil {
-		controller, err := url.Parse(cfg.UniFi.URL)
-		cfg.UniFi.InsecureSkipVerify = err == nil && localConsoleHost(controller.Hostname())
 	}
 	if v := os.Getenv("UNIBLUE_UNIFI_REQUEST_DELAY"); v != "" {
 		cfg.UniFi.RequestDelay, err = time.ParseDuration(v)
@@ -722,8 +718,12 @@ func (c *Config) Validate() error {
 		return errors.New("config: unifi.url is required")
 	}
 	parsed, err := url.Parse(c.UniFi.URL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("config: unifi.url %q must be a valid http(s) URL", c.UniFi.URL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return errors.New("config: unifi.url must be an HTTP or HTTPS URL without embedded credentials")
+	}
+	c.UniFi.PinPath = ""
+	if parsed.Scheme == "https" && localConsoleHost(parsed.Hostname()) && c.State.Path != "" {
+		c.UniFi.PinPath = c.State.Path + ".tls-pin"
 	}
 	if c.UniFi.RequestDelay < 0 {
 		return errors.New("config: unifi.request_delay must be non-negative")

@@ -11,6 +11,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"net/http/cookiejar"
 	"net/netip"
 	"net/url"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -107,8 +109,8 @@ type Controller struct {
 	// apiKey is sent via X-API-Key when token-based authentication is configured.
 	apiKey string
 
-	// insecureSkipVerify mirrors unifi.insecure_skip_verify for both REST and WebSocket TLS.
-	insecureSkipVerify bool
+	// dialTLS applies one trust policy to REST and WebSocket before either sends credentials.
+	dialTLS func(context.Context, string, string) (net.Conn, error)
 
 	// httpClient carries TLS configuration, timeouts, and the session cookie jar.
 	httpClient *http.Client
@@ -186,30 +188,55 @@ func New(cfg config.UniFiConfig) (*Controller, error) {
 	baseURL := strings.TrimRight(cfg.URL, "/")
 	parsedBase, err := url.Parse(baseURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse controller url: %w", err)
+		return nil, errors.New("invalid controller URL")
 	}
 
+	policy := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify}
+	if cfg.CAFile != "" && !cfg.InsecureSkipVerify {
+		pem, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, err
+		}
+		policy.RootCAs = x509.NewCertPool()
+		if !policy.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("no CA certificates in %q", cfg.CAFile)
+		}
+	}
+	d := &tls.Dialer{Config: policy, NetDialer: &net.Dialer{Timeout: 10 * time.Second}}
+	dialTLS := d.DialContext
+	if cfg.PinPath != "" && !cfg.InsecureSkipVerify {
+		policy.InsecureSkipVerify = true // verifyConsoleTrust checks the chain or pin instead
+		dialTLS = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := d.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if err := verifyConsoleTrust(cfg.PinPath, parsedBase.Hostname(), conn.(*tls.Conn).ConnectionState(), policy.RootCAs); err != nil {
+				conn.Close()
+				return nil, &ControllerTrustError{err}
+			}
+			return conn, nil
+		}
+	}
 	transport := &http.Transport{
 		MaxIdleConnsPerHost: maxControllerConns,
 		MaxConnsPerHost:     maxControllerConns,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: cfg.InsecureSkipVerify, //nolint:gosec // local gateways typically serve self-signed certs
-		},
+		DialTLSContext:      dialTLS,
 	}
 
 	return &Controller{
-		baseURL:            baseURL,
-		site:               cfg.Site,
-		displaySite:        strings.TrimSpace(cfg.Site),
-		username:           cfg.Username,
-		password:           cfg.Password,
-		apiKey:             cfg.APIKey,
-		requestDelay:       cfg.RequestDelay,
-		paceSlot:           make(chan struct{}, 1),
-		inFlight:           make(chan struct{}, maxControllerConns),
-		rateLimitBase:      defaultRateLimitBase,
-		rateLimitMax:       defaultRateLimitMax,
-		insecureSkipVerify: cfg.InsecureSkipVerify,
+		baseURL:       baseURL,
+		site:          cfg.Site,
+		displaySite:   strings.TrimSpace(cfg.Site),
+		username:      cfg.Username,
+		password:      cfg.Password,
+		apiKey:        cfg.APIKey,
+		requestDelay:  cfg.RequestDelay,
+		paceSlot:      make(chan struct{}, 1),
+		inFlight:      make(chan struct{}, maxControllerConns),
+		rateLimitBase: defaultRateLimitBase,
+		rateLimitMax:  defaultRateLimitMax,
+		dialTLS:       dialTLS,
 		httpClient: &http.Client{
 			Timeout:   cfg.Timeout,
 			Jar:       jar,
@@ -465,10 +492,6 @@ func (c *Controller) Login(ctx context.Context) error {
 	c.loginMu.Lock()
 	defer c.loginMu.Unlock()
 	if err := c.loginLocked(ctx); err != nil {
-		var certErr *tls.CertificateVerificationError
-		if errors.As(err, &certErr) {
-			err = fmt.Errorf("%w (set unifi.insecure_skip_verify: true if this console uses a self-signed certificate)", err)
-		}
 		return err
 	}
 	c.lastLoginErr = nil

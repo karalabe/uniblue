@@ -62,8 +62,11 @@ func TestControllerTLSDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.UniFi.InsecureSkipVerify != tc.local {
-				t.Errorf("InsecureSkipVerify = %t, want %t", cfg.UniFi.InsecureSkipVerify, tc.local)
+			if cfg.UniFi.InsecureSkipVerify {
+				t.Error("certificate verification disabled by default")
+			}
+			if (cfg.UniFi.PinPath != "") != tc.local {
+				t.Errorf("pin path %q for local=%t", cfg.UniFi.PinPath, tc.local)
 			}
 		})
 	}
@@ -102,6 +105,20 @@ func TestControllerTLSDefaults(t *testing.T) {
 	t.Setenv("UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY", "sometimes")
 	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY") {
 		t.Errorf("invalid TLS override: %v", err)
+	}
+}
+
+// TestControllerURLDiagnostics rejects malformed URLs and URLs carrying credentials,
+// queries, or fragments without echoing any part of them in the error.
+func TestControllerURLDiagnostics(t *testing.T) {
+	cfg := Default()
+	cfg.UniFi.APIKey = "fixture"
+	for _, address := range []string{"bad://console/?key=marker", "https://reader:marker@console", "https://console:%marker/", "https://console/?key=marker", "https://console/#marker"} {
+		cfg.UniFi.URL = address
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "unifi.url") || strings.Contains(err.Error(), "marker") {
+			t.Error("expected an error naming only the controller URL setting and its requirements")
+		}
 	}
 }
 

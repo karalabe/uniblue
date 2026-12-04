@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -97,14 +96,7 @@ func (c *Controller) SubscribeEvents(ctx context.Context, out chan<- Event) erro
 	if parsed.Scheme == "http" {
 		conn, err = dialer.DialContext(ctx, "tcp", dialAddr)
 	} else {
-		tlsDialer := &tls.Dialer{
-			NetDialer: dialer,
-			Config: &tls.Config{
-				InsecureSkipVerify: c.insecureSkipVerify, //nolint:gosec // controlled by unifi.insecure_skip_verify
-				ServerName:         parsed.Hostname(),
-			},
-		}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", dialAddr)
+		conn, err = c.dialTLS(ctx, "tcp", dialAddr)
 	}
 	if err != nil {
 		return fmt.Errorf("dial unifi websocket %s: %w", dialAddr, err)
