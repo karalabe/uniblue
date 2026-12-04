@@ -10,6 +10,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1268,6 +1269,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 
 	e.mu.Lock()
 	prevSnap := e.snap
+	freshLogs := snap.RecentLogs // before adoption merges in retained rows
 	// An 802.1X fallback VLAN's tier depends on its gateway policy. Resolve port
 	// locks and live client attachments from the same observation as the report.
 	changed = e.adoptSnapshotLocked(snap, now)
@@ -1521,7 +1523,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 			changed = true
 			pendingEvents = append(pendingEvents, aev)
 		}
-		for _, aev := range e.anomalies.EvaluateSiteTelemetry(snap, snap.RecentLogs) {
+		for _, aev := range e.anomalies.EvaluateSiteTelemetry(snap, freshLogs) {
 			if aev.Type != "firewall_block" && aev.Type != "scanner_ips_blocked" {
 				changed = true
 			}
@@ -3715,7 +3717,17 @@ func preserveVPNHealth(prev *unifi.SystemHealth, next *unifi.Snapshot) {
 // preserveUnavailableTelemetry retains classic port forwards, settings, WLANs, logs
 // and profile-governed switch port fields across outages. Direct port changes stay visible.
 func preserveUnavailableTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
-	if prevSnap == nil || nextSnap == nil || nextSnap.Visibility == nil {
+	if nextSnap == nil || nextSnap.Visibility == nil {
+		return
+	}
+	if nextSnap.Visibility.MissingFeed("system-logs") {
+		var retained []unifi.ControllerLogEvent
+		if prevSnap != nil {
+			retained = prevSnap.RecentLogs
+		}
+		nextSnap.RecentLogs = mergePartialSystemLogs(nextSnap.RecentLogs, retained, cmp.Or(nextSnap.CollectedAt, time.Now()))
+	}
+	if prevSnap == nil {
 		return
 	}
 	nextSnap.PreserveUnavailablePortForwards(prevSnap)
@@ -3724,17 +3736,38 @@ func preserveUnavailableTelemetry(prevSnap, nextSnap *unifi.Snapshot) {
 	if !nextSnap.Visibility.WLANsAvailable {
 		nextSnap.WLANs = slices.Clone(prevSnap.WLANs)
 	}
-	// A failed or partial log fetch is not evidence that older alerts left the
-	// controller window, so keep the last complete window until it ages out.
-	if len(prevSnap.RecentLogs) > 0 && slices.ContainsFunc(nextSnap.Visibility.MissingFeeds, func(f string) bool {
-		return strings.HasPrefix(f, "system-logs")
-	}) {
-		cutoff := time.Now().UTC().Add(-24 * time.Hour)
-		nextSnap.RecentLogs = slices.DeleteFunc(slices.Clone(prevSnap.RecentLogs), func(ev unifi.ControllerLogEvent) bool {
-			return ev.Timestamp.Before(cutoff)
-		})
-	}
 	preserveUnavailablePortProfiles(prevSnap, nextSnap)
+}
+
+// systemLogLimit covers two endpoints of ten 50-row pages each.
+const systemLogLimit = 1000
+
+// mergePartialSystemLogs keeps the last rows of a failed log endpoint beside the rows a
+// partial poll returned, since a failed fetch does not show that older alerts expired.
+// Fresh details win for a repeated event ID, rows without an ID or older than 24h drop,
+// and the newest systemLogLimit rows remain.
+func mergePartialSystemLogs(fresh, retained []unifi.ControllerLogEvent, now time.Time) []unifi.ControllerLogEvent {
+	cutoff := now.Add(-24 * time.Hour)
+	seen := make(map[string]bool)
+	var merged []unifi.ControllerLogEvent
+	for _, window := range [][]unifi.ControllerLogEvent{fresh, retained} {
+		start := len(merged)
+		for _, ev := range window {
+			if ev.ID == "" || seen[ev.ID] || ev.Timestamp.Before(cutoff) {
+				continue
+			}
+			seen[ev.ID] = true
+			merged = append(merged, ev)
+			if len(merged)-start == systemLogLimit {
+				break
+			}
+		}
+	}
+	slices.SortStableFunc(merged, func(a, b unifi.ControllerLogEvent) int { return b.Timestamp.Compare(a.Timestamp) })
+	if len(merged) > systemLogLimit {
+		merged = slices.Delete(merged, systemLogLimit, len(merged))
+	}
+	return merged
 }
 
 // preserveUnavailablePortProfiles fills missing profile fields before switch
@@ -4149,7 +4182,8 @@ func siteVisibilityChanged(prev, next *unifi.SiteVisibility) bool {
 	if next == nil {
 		next = &unifi.SiteVisibility{GatewayPoliciesAvailable: true}
 	}
-	return prev.PortForwardsAvailable != next.PortForwardsAvailable || prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
+	return prev.MissingFeed("system-logs") != next.MissingFeed("system-logs") || prev.SiteSettingsIncomplete != next.SiteSettingsIncomplete ||
+		prev.PortForwardsAvailable != next.PortForwardsAvailable ||
 		prev.PolicyInventoryUnavailable("trafficrules") != next.PolicyInventoryUnavailable("trafficrules") ||
 		prev.PolicyInventoryUnavailable("object-oriented-network-configs") != next.PolicyInventoryUnavailable("object-oriented-network-configs") ||
 		prev.ControllerVersion != next.ControllerVersion || prev.ActiveTrafficRules != next.ActiveTrafficRules || prev.ActiveTrafficAllowRules != next.ActiveTrafficAllowRules ||

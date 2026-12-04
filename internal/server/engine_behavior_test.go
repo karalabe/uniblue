@@ -725,6 +725,101 @@ func TestFirewallBlockPolls(t *testing.T) {
 	}
 }
 
+// TestPartialSystemLogPolls checks the published log window and live alerts across
+// partial polls, expiry during a total outage, and an authoritative empty recovery.
+func TestPartialSystemLogPolls(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://192.0.2.1", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	old := unifi.ControllerLogEvent{ID: "admin:login", Category: "ADMIN", Timestamp: now.Add(-23 * time.Hour)}
+	shared := unifi.ControllerLogEvent{ID: "ips", Event: "THREAT_BLOCKED", Timestamp: now.Add(-time.Hour)}
+	start := &unifi.Snapshot{RecentLogs: []unifi.ControllerLogEvent{shared, old}}
+	e.adoptSnapshotLocked(start, now)
+	e.anomalies.Seed(start, nil, now)
+	fresh := unifi.ControllerLogEvent{ID: "new", Event: "THREAT_BLOCKED", Timestamp: now.Add(time.Minute)}
+	shared.Message = "Updated controller detail"
+	const gap = "system-logs (HTTP 503)"
+	poll := func(at time.Time, feeds []string, input, want []unifi.ControllerLogEvent) {
+		t.Helper()
+		snap := &unifi.Snapshot{CollectedAt: at, Visibility: &unifi.SiteVisibility{MissingFeeds: slices.Clone(feeds)}, RecentLogs: input}
+		e.applySnapshotDelta(t.Context(), snap, at)
+		state := e.Snapshot()
+		if got := state.Report.UniFiPosture.RecentLogs; !slices.Equal(got, want) {
+			t.Errorf("at %s, posture logs = %+v, want %+v", at, got, want)
+		}
+		if got := state.View.Visibility.MissingFeeds; !slices.Equal(got, feeds) {
+			t.Errorf("published missing feeds = %v, want %v", got, feeds)
+		}
+		var ids []string
+		for _, event := range state.Events {
+			if event.LogID != "" {
+				ids = append(ids, event.LogID)
+			}
+		}
+		if !slices.Equal(ids, []string{"new"}) {
+			t.Errorf("at %s, live log IDs = %v, want [new]", at, ids)
+		}
+	}
+	for _, delay := range []time.Duration{time.Minute, 2 * time.Minute} {
+		poll(now.Add(delay), []string{gap}, []unifi.ControllerLogEvent{fresh, shared}, []unifi.ControllerLogEvent{fresh, shared, old})
+	}
+	poll(now.Add(2*time.Hour), []string{gap}, nil, []unifi.ControllerLogEvent{fresh, shared})
+	poll(now.Add(3*time.Hour), nil, nil, nil)
+	poll(now.Add(4*time.Hour), []string{gap}, nil, nil)
+	poll(now.Add(5*time.Hour), nil, nil, nil)
+}
+
+// TestPartialSystemLogLimit checks that the merged window keeps the newest rows of both
+// sources within systemLogLimit, and that a fresh row it leaves out raises one live event.
+func TestPartialSystemLogLimit(t *testing.T) {
+	now := time.Now().UTC()
+	prev := &unifi.Snapshot{}
+	next := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"system-logs (HTTP 403)"}}}
+	for i := range systemLogLimit + 2 {
+		ev := unifi.ControllerLogEvent{ID: strconv.Itoa(i), Timestamp: now.Add(-time.Duration(i) * time.Second)}
+		if i%2 == 0 {
+			prev.RecentLogs = append(prev.RecentLogs, ev)
+		} else {
+			next.RecentLogs = append(next.RecentLogs, ev)
+		}
+	}
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.snap = prev
+	e.anomalies.Seed(prev, nil, now)
+	admin := unifi.ControllerLogEvent{ID: "admin:older", Category: "ADMIN", Timestamp: now.Add(-time.Hour)}
+	next.RecentLogs = append(next.RecentLogs, admin)
+	e.applySnapshotDelta(t.Context(), next, now)
+	if len(next.RecentLogs) != systemLogLimit {
+		t.Fatalf("got %d rows, want %d", len(next.RecentLogs), systemLogLimit)
+	}
+	for i, ev := range next.RecentLogs {
+		if ev.ID != strconv.Itoa(i) {
+			t.Fatalf("row %d has ID %s", i, ev.ID)
+		}
+	}
+	e.applySnapshotDelta(t.Context(), &unifi.Snapshot{Visibility: next.Visibility, RecentLogs: []unifi.ControllerLogEvent{admin}}, now)
+	var seen int
+	for _, ev := range e.Snapshot().Events {
+		if ev.LogID == admin.ID {
+			seen++
+		}
+	}
+	if seen != 1 {
+		t.Errorf("fresh admin event outside the displayed window appeared %d times", seen)
+	}
+}
+
 // TestScannerIPSPolls keeps scanner notices and external threats distinct across overlapping polls.
 func TestScannerIPSPolls(t *testing.T) {
 	cfg := config.Default()

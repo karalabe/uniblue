@@ -484,7 +484,11 @@ func TestFetchSnapshotIntegrationV1(t *testing.T) {
 		]}`)
 	})
 
-	srv := httptest.NewTLSServer(mux)
+	controllerTime := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", controllerTime.Format(http.TimeFormat))
+		mux.ServeHTTP(w, r)
+	}))
 	defer srv.Close()
 
 	ctrl, err := New(config.UniFiConfig{
@@ -504,6 +508,9 @@ func TestFetchSnapshotIntegrationV1(t *testing.T) {
 	}
 	if snap.ControllerType != controllerIntegrationV1 {
 		t.Fatalf("controller type = %q, want %q", snap.ControllerType, controllerIntegrationV1)
+	}
+	if !snap.ControllerTime.Equal(controllerTime) {
+		t.Errorf("controller time = %v, want %v", snap.ControllerTime, controllerTime)
 	}
 	path := filepath.Join(t.TempDir(), "export.json")
 	if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"unresolved","action":"BLOCK"},{"id":"mixed","action":"BLOCK","network_ids":["n1"]}]}`), 0600); err != nil {

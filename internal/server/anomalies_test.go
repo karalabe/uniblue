@@ -7,6 +7,7 @@
 package server
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -395,6 +396,134 @@ func TestAnomalyTrackerPortTamperAndBehavioralSignals(t *testing.T) {
 	for _, wantType := range []string{"ids_threat", "firewall_block", "controller_log", "admin_activity", "wifi_evil_twin", "wan_ip_changed", "vpn_connected", "config_drift"} {
 		if !siteTypes[wantType] {
 			t.Errorf("missing expected live event %q; got %+v", wantType, siteEvs)
+		}
+	}
+}
+
+// TestSystemLogStartupCutoff distinguishes history omitted at startup from events
+// that occur while either log endpoint is unavailable.
+func TestSystemLogStartupCutoff(t *testing.T) {
+	now := time.Now().UTC()
+	old := unifi.ControllerLogEvent{ID: "admin:old", Timestamp: now.Add(-time.Hour), Category: "ADMIN"}
+	boundary := unifi.ControllerLogEvent{ID: "boundary", Timestamp: now, Event: "THREAT_DETECTED"}
+	first := unifi.ControllerLogEvent{ID: "first", Timestamp: now.Add(time.Second), Event: "THREAT_DETECTED"}
+	second := unifi.ControllerLogEvent{ID: "admin:second", Timestamp: now.Add(time.Minute), Category: "ADMIN"}
+	partial := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"system-logs (HTTP 503)"}}}
+	stale := unifi.ControllerLogEvent{ID: "admin:previous", Timestamp: now.Add(-3 * time.Hour), Category: "ADMIN"}
+	for _, tc := range []struct {
+		seed       []unifi.ControllerLogEvent
+		date, host time.Time
+	}{
+		{nil, now, now.Add(time.Hour)},
+		{[]unifi.ControllerLogEvent{old}, now, now.Add(time.Hour)},
+		{[]unifi.ControllerLogEvent{stale}, time.Time{}, now},
+	} {
+		partial.RecentLogs, partial.ControllerTime = tc.seed, tc.date
+		a := newAnomalyTracker()
+		a.Seed(partial, nil, tc.host)
+		for _, step := range []struct {
+			snap *unifi.Snapshot
+			logs []unifi.ControllerLogEvent
+			want []string
+		}{
+			{partial, nil, nil},
+			{partial, []unifi.ControllerLogEvent{first, boundary}, []string{first.ID}},
+			{&unifi.Snapshot{}, []unifi.ControllerLogEvent{second, first, old}, []string{second.ID}},
+			{&unifi.Snapshot{}, []unifi.ControllerLogEvent{second, first, boundary, old}, nil},
+		} {
+			var ids []string
+			for _, ev := range a.EvaluateSiteTelemetry(step.snap, step.logs) {
+				ids = append(ids, ev.LogID)
+			}
+			if !slices.Equal(ids, step.want) {
+				t.Errorf("seed %v: live IDs = %v, want %v", tc.seed, ids, step.want)
+			}
+		}
+	}
+}
+
+// TestUploadSampleRetention keeps useful counter samples and alert cooldowns
+// through short gaps, then releases them once neither can affect a comparison.
+func TestUploadSampleRetention(t *testing.T) {
+	now := time.Now()
+	camera := unifi.Client{MAC: "02:00:00:00:00:01", TxBytes: 1 << 20}
+	classes := map[string]classify.Result{camera.MAC: {Category: classify.CategoryCamera}}
+	a := newAnomalyTracker()
+	a.Seed(&unifi.Snapshot{Clients: []unifi.Client{camera}}, nil, now)
+	a.EvaluateIoTUploadSpikes(nil, classes, now.Add(2*time.Minute))
+	camera.TxBytes += 60 << 20
+	if ev := a.EvaluateIoTUploadSpikes([]unifi.Client{camera}, classes, now.Add(5*time.Minute)); len(ev) != 1 || ev[0].Type != "iot_upload_spike" {
+		t.Fatalf("spike across a short gap = %+v", ev)
+	}
+	a.EvaluateIoTUploadSpikes(nil, classes, now.Add(20*time.Minute))
+	camera.TxBytes = 1 << 20
+	a.EvaluateIoTUploadSpikes([]unifi.Client{camera}, classes, now.Add(21*time.Minute))
+	camera.TxBytes += 60 << 20
+	if ev := a.EvaluateIoTUploadSpikes([]unifi.Client{camera}, classes, now.Add(22*time.Minute)); len(ev) != 0 {
+		t.Fatalf("alert during cooldown: %+v", ev)
+	}
+	a.EvaluateIoTUploadSpikes(nil, classes, now.Add(36*time.Minute))
+	if len(a.clientTx) != 0 {
+		t.Fatalf("retained %d expired upload samples", len(a.clientTx))
+	}
+}
+
+// TestClientHistoryRetention preserves dormant and medium comparisons for returning
+// clients and controller history rows, but eventually forgets unreported clients.
+func TestClientHistoryRetention(t *testing.T) {
+	now := time.Now().UTC()
+	local := unifi.Client{MAC: "02:00:00:00:00:01", IsWired: true}
+	old := unifi.HistoricalClient{MAC: "02:00:00:00:00:02", IsWired: true, LastSeen: now.Add(-180 * 24 * time.Hour).Unix()}
+	a := newAnomalyTracker()
+	a.Seed(&unifi.Snapshot{Clients: []unifi.Client{local}, KnownClients: []unifi.HistoricalClient{old}}, nil, now)
+	for _, days := range []int{31, 91} {
+		at := now.Add(time.Duration(days) * 24 * time.Hour)
+		a.EvaluateSiteTelemetry(&unifi.Snapshot{CollectedAt: at, KnownClients: []unifi.HistoricalClient{old}}, nil)
+		for _, mac := range []string{local.MAC, old.MAC} {
+			var kinds []string
+			for _, ev := range a.EvaluateClientJoinAnomalies(unifi.Client{MAC: mac}, at) {
+				kinds = append(kinds, ev.Type)
+			}
+			want := []string{"client_dormant_wakeup", "client_medium_swap"}
+			if days == 91 && mac == local.MAC {
+				want = nil
+			}
+			if !slices.Equal(kinds, want) {
+				t.Errorf("%s after %dd: events %v, want %v", mac, days, kinds, want)
+			}
+		}
+	}
+	if len(a.knownHistory) != 1 {
+		t.Fatalf("retained %d client histories, want the controller row only", len(a.knownHistory))
+	}
+}
+
+// TestClientHistoryInventoryLimit keeps a large current inventory intact, then
+// drops the least recently reported identity when the inventory shrinks.
+func TestClientHistoryInventoryLimit(t *testing.T) {
+	now := time.Now().UTC()
+	var history []unifi.HistoricalClient
+	for i := range clientHistoryLimit + 1 {
+		history = append(history, unifi.HistoricalClient{MAC: fmt.Sprintf("02:00:00:00:%02x:%02x", i>>8, i&255), IsWired: true})
+	}
+	a := newAnomalyTracker()
+	a.Seed(&unifi.Snapshot{KnownClients: history}, nil, now)
+	if len(a.knownHistory) != len(history) {
+		t.Fatalf("retained %d of %d current clients", len(a.knownHistory), len(history))
+	}
+	at := now.Add(time.Minute)
+	a.EvaluateSiteTelemetry(&unifi.Snapshot{CollectedAt: at, Visibility: &unifi.SiteVisibility{MissingFeeds: []string{"known-clients (HTTP 503)"}}}, nil)
+	if events := a.EvaluateClientJoinAnomalies(unifi.Client{MAC: history[0].MAC}, at); len(events) != 1 || events[0].Type != "client_medium_swap" {
+		t.Errorf("early client returning during the inventory outage: %v", events)
+	}
+	a.EvaluateSiteTelemetry(&unifi.Snapshot{CollectedAt: at, KnownClients: history[:1]}, nil)
+	if len(a.knownHistory) != clientHistoryLimit {
+		t.Fatalf("retained %d histories after inventory shrank, want %d", len(a.knownHistory), clientHistoryLimit)
+	}
+	for i, want := range []int{1, 0, 1} {
+		events := a.EvaluateClientJoinAnomalies(unifi.Client{MAC: history[i].MAC}, at)
+		if len(events) != want || want == 1 && events[0].Type != "client_medium_swap" {
+			t.Errorf("client %d emitted %v, want %d medium swaps", i, events, want)
 		}
 	}
 }

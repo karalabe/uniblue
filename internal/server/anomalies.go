@@ -7,8 +7,11 @@
 package server
 
 import (
+	"cmp"
+	"container/list"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -22,6 +25,14 @@ const (
 	// dormantWakeupThreshold flags a historically known MAC that wakes up after
 	// being absent for at least 30 days.
 	dormantWakeupThreshold = 30 * 24 * time.Hour
+
+	// clientHistoryRetention is how long a client that no poll reports keeps its baseline. It
+	// runs well past dormantWakeupThreshold, so a dormant return is still detected.
+	clientHistoryRetention = 90 * 24 * time.Hour
+
+	// clientHistoryLimit bounds client baselines under identity churn such as randomized MACs.
+	// A larger current inventory raises the limit to fit every reported client.
+	clientHistoryLimit = 4096
 
 	// iotUploadSpikeWindow and iotUploadSpikeBytes detect an embedded/IoT
 	// appliance uploading >= 50 MiB within a 5-minute window (possible
@@ -44,14 +55,22 @@ type txSample struct {
 	LastAlert time.Time
 }
 
+// clientHistory is the join baseline of one client. lastSeen and isWired describe its last
+// known connection, while observedAt records the last poll that reported it, for expiry.
+type clientHistory struct {
+	key        string
+	lastSeen   int64
+	isWired    bool
+	observedAt time.Time
+}
+
 // anomalyTracker holds in-memory baselines across poll intervals to detect
 // physical tampering, behavioral anomalies, Evil-Twin APs, VPN/WAN transitions,
 // controller security logs, and security configuration drift.
 type anomalyTracker struct {
-	poeBaselineWatts map[string]float64 // devMAC|portIdx -> observed PoE watts baseline
-	poeAlertedPorts  map[string]bool    // devMAC|portIdx -> already alerted for current swap
-	portMACBaseline  map[string]int     // devMAC|portIdx -> learned normal MAC count
-	knownHistory     map[string]unifi.HistoricalClient
+	poeBaselineWatts map[string]float64  // devMAC|portIdx -> observed PoE watts baseline
+	poeAlertedPorts  map[string]bool     // devMAC|portIdx -> already alerted for current swap
+	portMACBaseline  map[string]int      // devMAC|portIdx -> learned normal MAC count
 	clientTx         map[string]txSample // mac -> rolling tx baseline
 	seenLogIDs       map[string]struct{} // deduplicates v2 system-log events
 	seenEvilTwins    map[string]struct{} // bssid -> already alerted
@@ -68,6 +87,19 @@ type anomalyTracker struct {
 	lastSSHKeyCount  *int
 	lastWLANSig      string
 	initialized      bool
+
+	// knownHistory indexes client baselines by identity.
+	knownHistory map[string]*list.Element
+	// historyOrder lists the baselines from least to most recently reported, so expiry and
+	// the size limit evict from the front.
+	historyOrder list.List
+	// historyLimit comes from the last successful known-clients poll, since a poll that misses
+	// that feed reports no history rows and would shrink the limit.
+	historyLimit int
+
+	// logCutoff is the startup time when the first poll missed a log endpoint. Rows at or
+	// before it are history that the endpoint could not return, so they raise no live event.
+	logCutoff time.Time
 }
 
 func newAnomalyTracker() *anomalyTracker {
@@ -75,7 +107,8 @@ func newAnomalyTracker() *anomalyTracker {
 		poeBaselineWatts: make(map[string]float64),
 		poeAlertedPorts:  make(map[string]bool),
 		portMACBaseline:  make(map[string]int),
-		knownHistory:     make(map[string]unifi.HistoricalClient),
+		knownHistory:     make(map[string]*list.Element),
+		historyLimit:     clientHistoryLimit,
 		clientTx:         make(map[string]txSample),
 		seenLogIDs:       make(map[string]struct{}),
 		seenEvilTwins:    make(map[string]struct{}),
@@ -96,23 +129,15 @@ func (a *anomalyTracker) Seed(snap *unifi.Snapshot, ports map[string]portLiveSta
 			a.portMACBaseline[pk] = p.MACTableCount
 		}
 	}
-	for _, hc := range snap.KnownClients {
-		a.knownHistory[hc.MAC] = hc
-	}
+	a.refreshClientHistory(snap, now)
 	for _, cl := range snap.Clients {
-		k := clientKey(cl)
 		if cl.TxBytes > 0 {
-			a.clientTx[k] = txSample{Bytes: cl.TxBytes, At: now}
+			a.clientTx[clientKey(cl)] = txSample{Bytes: cl.TxBytes, At: now}
 		}
-		a.knownHistory[k] = unifi.HistoricalClient{
-			MAC:             k,
-			Name:            cl.Name,
-			Hostname:        cl.Hostname,
-			IsWired:         cl.IsWired,
-			FirstSeen:       cl.FirstSeen,
-			LastSeen:        now.Unix(),
-			LastNetworkName: cl.NetworkName,
-		}
+	}
+	if snap.Visibility.MissingFeed("system-logs") {
+		// Log rows carry controller timestamps, so the host clock is only the last resort
+		a.logCutoff = cmp.Or(snap.ControllerTime, now)
 	}
 	for _, ev := range snap.RecentLogs {
 		a.seenLogIDs[ev.ID] = struct{}{}
@@ -230,13 +255,17 @@ func (a *anomalyTracker) EvaluatePortAnomalies(prevPorts, currPorts map[string]p
 // unexpected wired <-> Wi-Fi medium swaps.
 func (a *anomalyTracker) EvaluateClientJoinAnomalies(cl unifi.Client, now time.Time) []LiveEvent {
 	var events []LiveEvent
-	hc, known := a.knownHistory[clientKey(cl)]
-	if !known {
+	entry := a.knownHistory[clientKey(cl)]
+	if entry == nil {
+		return nil
+	}
+	hc := entry.Value.(*clientHistory)
+	if now.Sub(hc.observedAt) > clientHistoryRetention {
 		return nil
 	}
 
-	if hc.LastSeen > 0 {
-		lastTime := time.Unix(hc.LastSeen, 0).UTC()
+	if hc.lastSeen > 0 {
+		lastTime := time.Unix(hc.lastSeen, 0).UTC()
 		if gap := now.Sub(lastTime); gap >= dormantWakeupThreshold {
 			days := int(gap.Hours() / 24)
 			events = append(events, LiveEvent{
@@ -250,9 +279,9 @@ func (a *anomalyTracker) EvaluateClientJoinAnomalies(cl unifi.Client, now time.T
 		}
 	}
 
-	if hc.IsWired != cl.IsWired {
+	if hc.isWired != cl.IsWired {
 		prevMed, currMed := "Wi-Fi", "Wired"
-		if hc.IsWired {
+		if hc.isWired {
 			prevMed, currMed = "Wired", "Wi-Fi"
 		}
 		events = append(events, LiveEvent{
@@ -270,6 +299,9 @@ func (a *anomalyTracker) EvaluateClientJoinAnomalies(cl unifi.Client, now time.T
 // EvaluateIoTUploadSpikes detects sudden high-volume outbound traffic from
 // embedded/IoT appliances (cameras, HVAC, printers, smart-home, media devices).
 func (a *anomalyTracker) EvaluateIoTUploadSpikes(clients []unifi.Client, classes classify.Results, now time.Time) []LiveEvent {
+	maps.DeleteFunc(a.clientTx, func(_ string, s txSample) bool {
+		return now.Sub(s.At) > iotUploadSpikeWindow && now.Sub(s.LastAlert) >= iotUploadAlertCooldown
+	})
 	var events []LiveEvent
 	for _, cl := range clients {
 		if cl.TxBytes <= 0 {
@@ -338,7 +370,7 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 	// Group a burst before broadcasting so a single poll prompts one dashboard refresh per group.
 	groups := make(map[logGroup]int)
 	for _, ev := range freshLogs {
-		if ev.ID == "" {
+		if ev.ID == "" || !a.logCutoff.IsZero() && !ev.Timestamp.After(a.logCutoff) {
 			continue
 		}
 		if _, seen := a.seenLogIDs[ev.ID]; seen {
@@ -526,33 +558,51 @@ func (a *anomalyTracker) EvaluateSiteTelemetry(snap *unifi.Snapshot, freshLogs [
 		})
 	}
 
-	// Refresh knownHistory entries from both KnownClients and live active clients
-	// so long daemon uptimes never raise false 30-day dormant wakeups or repeated
-	// medium-swap alerts after a device legitimately switches wired <-> Wi-Fi.
-	nowUnix := time.Now().UTC().Unix()
-	for _, hc := range snap.KnownClients {
-		if prev, exists := a.knownHistory[hc.MAC]; !exists || hc.LastSeen >= prev.LastSeen {
-			a.knownHistory[hc.MAC] = hc
+	a.refreshClientHistory(snap, cmp.Or(snap.CollectedAt, time.Now()))
+	return events
+}
+
+// refreshClientHistory renews every reported client, so a dormant client stays comparable
+// while the controller keeps its record. It evicts the least recently reported baselines
+// once they pass clientHistoryRetention or exceed historyLimit.
+func (a *anomalyTracker) refreshClientHistory(snap *unifi.Snapshot, now time.Time) {
+	observe := func(key string, wired bool, lastSeen int64, live bool) {
+		if key == "" {
+			return
 		}
+		entry := a.knownHistory[key]
+		if entry == nil {
+			a.knownHistory[key] = a.historyOrder.PushBack(&clientHistory{key: key, lastSeen: lastSeen, isWired: wired, observedAt: now})
+			return
+		}
+		h := entry.Value.(*clientHistory)
+		if live || lastSeen >= h.lastSeen {
+			h.lastSeen, h.isWired = lastSeen, wired
+		}
+		h.observedAt = now
+		a.historyOrder.MoveToBack(entry)
+	}
+	for _, hc := range snap.KnownClients {
+		observe(hc.MAC, hc.IsWired, hc.LastSeen, false)
 	}
 	for _, cl := range snap.Clients {
-		k := clientKey(cl)
-		ls := cl.LastSeen
-		if ls <= 0 {
-			ls = nowUnix
+		lastSeen := cl.LastSeen
+		if !a.initialized || lastSeen <= 0 {
+			lastSeen = now.Unix()
 		}
-		a.knownHistory[k] = unifi.HistoricalClient{
-			MAC:             k,
-			Name:            cl.Name,
-			Hostname:        cl.Hostname,
-			IsWired:         cl.IsWired,
-			FirstSeen:       cl.FirstSeen,
-			LastSeen:        ls,
-			LastNetworkName: cl.NetworkName,
-		}
+		observe(clientKey(cl), cl.IsWired, lastSeen, true)
 	}
-
-	return events
+	if !snap.Visibility.MissingFeed("known-clients") {
+		a.historyLimit = max(clientHistoryLimit, len(snap.KnownClients)+len(snap.Clients))
+	}
+	for entry := a.historyOrder.Front(); entry != nil; entry = a.historyOrder.Front() {
+		h := entry.Value.(*clientHistory)
+		if len(a.knownHistory) <= a.historyLimit && now.Sub(h.observedAt) <= clientHistoryRetention {
+			break
+		}
+		delete(a.knownHistory, h.key)
+		a.historyOrder.Remove(entry)
+	}
 }
 
 // vpnDetailAvailable treats snapshots predating visibility metadata as complete.

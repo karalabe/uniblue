@@ -34,6 +34,9 @@ type Snapshot struct {
 
 	// CollectedAt records when the snapshot was fetched from the controller.
 	CollectedAt time.Time `json:"collected_at"`
+	// ControllerTime is the first valid HTTP Date of this poll, so log cutoffs follow the
+	// controller's clock. It stays zero when no response carried one.
+	ControllerTime time.Time `json:"-"`
 
 	// Site is the UniFi site name queried (typically "default").
 	Site string `json:"site"`

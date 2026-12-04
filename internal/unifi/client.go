@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/karalabe/uniblue/internal/config"
@@ -681,6 +682,10 @@ func (c *Controller) postLogin(ctx context.Context, path string) (int, error) {
 	return resp.StatusCode, nil
 }
 
+// snapshotDateKey is the context key of the holder that records a poll's first HTTP Date,
+// so each snapshot reads the controller clock from its own responses.
+type snapshotDateKey struct{}
+
 // FetchSnapshot collects a point-in-time inventory and security posture
 // snapshot from the controller, logging in automatically if no session is
 // active yet. Depending on the detected API flavor, it dispatches to either
@@ -698,6 +703,8 @@ func (c *Controller) FetchSnapshot(ctx context.Context) (*Snapshot, error) {
 	}
 	var snap *Snapshot
 	var err error
+	var date atomic.Pointer[time.Time]
+	ctx = context.WithValue(ctx, snapshotDateKey{}, &date)
 	if c.currentControllerType() == controllerIntegrationV1 {
 		snap, err = c.fetchIntegrationSnapshot(ctx)
 	} else {
@@ -708,6 +715,9 @@ func (c *Controller) FetchSnapshot(ctx context.Context) (*Snapshot, error) {
 		return nil, ctx.Err()
 	}
 	if err == nil {
+		if observed := date.Load(); observed != nil {
+			snap.ControllerTime = *observed
+		}
 		SyncGuestAccessPolicies(snap)
 		// Refresh local addresses alongside inventory so DHCP changes reach every report consumer.
 		addrs, _ := net.InterfaceAddrs()
@@ -3659,6 +3669,11 @@ func (c *Controller) readResponse(req *http.Request, path string, loginJar http.
 	}
 	defer resp.Body.Close()
 
+	if date, ok := req.Context().Value(snapshotDateKey{}).(*atomic.Pointer[time.Time]); ok && date.Load() == nil {
+		if observed, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+			date.CompareAndSwap(nil, &observed)
+		}
+	}
 	if loginJar == nil {
 		if tok := resp.Header.Get("X-CSRF-Token"); tok != "" {
 			c.authMu.Lock()
