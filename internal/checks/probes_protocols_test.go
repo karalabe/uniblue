@@ -21,9 +21,77 @@ import (
 	"time"
 )
 
+// startUDPProbeServer serves one probe response on an ephemeral loopback port.
+func startUDPProbeServer(t *testing.T, reply func([]byte) []byte) int {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		var buf [1024]byte
+		n, addr, err := pc.ReadFrom(buf[:])
+		if err == nil {
+			_, _ = pc.WriteTo(reply(buf[:n]), addr)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr).Port
+}
+
+// TestDNSRecursionAnswer requires a complete non-authoritative answer to the probe's A question.
+func TestDNSRecursionAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func([]byte) []byte
+		want bool
+	}{
+		{"mixed case name", func(b []byte) []byte { b[13] = 'E'; return b }, true},
+		{"authoritative local answer", func(b []byte) []byte { b[2] |= 4; return b }, false},
+		{"recursion desired cleared", func(b []byte) []byte { b[2] &^= 1; return b }, false},
+		{"truncated answer", func(b []byte) []byte { b[2] |= 2; return b }, false},
+		{"SERVFAIL", func(b []byte) []byte { b[3] |= 2; return b }, false},
+		{"REFUSED without recursion", func(b []byte) []byte { b[3] = 5; return b }, false},
+		{"header only", func(b []byte) []byte { b[5] = 0; return b[:12] }, false},
+		{"missing additional record", func(b []byte) []byte { b[11] = 1; return b }, false},
+		{"wrong A length", func(b []byte) []byte { b[40]++; return b }, false},
+		{"wrong question and owner", func(b []byte) []byte { b[13] = 'z'; return b }, false},
+		{"com instead of example.com", func(b []byte) []byte { b[30] = 20; return b }, false},
+		{"TXT instead of A", func(b []byte) []byte { b[32], b[41] = 16, 3; return b }, false},
+		{"wrong answer class", func(b []byte) []byte { b[34] = 3; return b }, false},
+		{"one of two owners matches", func(b []byte) []byte {
+			b[7], b[30] = 2, 20
+			return append(b, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 2)
+		}, true},
+		{"oversize datagram", func(b []byte) []byte { return append(b, make([]byte, 512)...) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port := startUDPProbeServer(t, func(req []byte) []byte {
+				if len(req) != 29 || string(req[2:]) != "\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01" {
+					t.Errorf("expected one standard recursive example.com A IN question, got %x", req)
+					return nil
+				}
+				// Echo the question and point the answer's owner at its name
+				rep := append([]byte(nil), req...)
+				rep[2], rep[3], rep[7] = 0x81, 0x80, 1
+				rep = append(rep, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1)
+				if tc.edit != nil {
+					rep = tc.edit(rep)
+				}
+				return rep
+			})
+			var obs Observation
+			ev, ok := probeDNSRecursion(t.Context(), "127.0.0.1", port, &obs)
+			if ok != tc.want || (ok && obs.Fields["answers"] != "1") || (!ok && (ev != "" || len(obs.Fields) != 0)) {
+				t.Fatalf("recursion match=%t, evidence=%q, fields=%v; want match=%t", ok, ev, obs.Fields, tc.want)
+			}
+		})
+	}
+}
+
 // TestHigherLevelAppAndLANProtocolProbes verifies read-only wire probes for
-// Bitcoin P2P/RPC, Ethereum Engine API, NUT, PJLink, LIFX, NBNS, PCP, DNS
-// recursion, NTP, and STUN against positive and negative local mocks.
+// Bitcoin P2P/RPC, Ethereum Engine API, NUT, PJLink, LIFX, NBNS, PCP, NTP,
+// and STUN against positive and negative local mocks.
 func TestHigherLevelAppAndLANProtocolProbes(t *testing.T) {
 	ctx := context.Background()
 
@@ -225,32 +293,9 @@ func TestHigherLevelAppAndLANProtocolProbes(t *testing.T) {
 		}
 	})
 
-	// 6. UDP protocol probes: LIFX, NBNS, PCP v2, DNS Recursion, NTP, STUN.
+	// Exercise LIFX, NBNS, PCP v2, NTP, and STUN over loopback UDP
 	t.Run("udp_protocols", func(t *testing.T) {
-		startUDP := func(handler func([]byte) []byte) int {
-			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen udp: %v", err)
-			}
-			t.Cleanup(func() { _ = pc.Close() })
-			_, ps, _ := net.SplitHostPort(pc.LocalAddr().String())
-			p, _ := strconv.Atoi(ps)
-			go func() {
-				buf := make([]byte, 1024)
-				for {
-					n, addr, err := pc.ReadFrom(buf)
-					if err != nil {
-						return
-					}
-					if reply := handler(buf[:n]); len(reply) > 0 {
-						_, _ = pc.WriteTo(reply, addr)
-					}
-				}
-			}()
-			return p
-		}
-
-		lifxPort := startUDP(func(req []byte) []byte {
+		lifxPort := startUDPProbeServer(t, func(req []byte) []byte {
 			if len(req) < 36 || binary.LittleEndian.Uint16(req[32:34]) != 32 {
 				return nil
 			}
@@ -266,7 +311,7 @@ func TestHigherLevelAppAndLANProtocolProbes(t *testing.T) {
 			t.Fatalf("expected LIFX StateVersion match, got ok=%v ev=%q", ok, ev)
 		}
 
-		nbnsPort := startUDP(func(req []byte) []byte {
+		nbnsPort := startUDPProbeServer(t, func(req []byte) []byte {
 			if len(req) < 50 {
 				return nil
 			}
@@ -281,7 +326,7 @@ func TestHigherLevelAppAndLANProtocolProbes(t *testing.T) {
 			t.Fatalf("expected NBNS file-server match, got ok=%v ev=%q", ok, ev)
 		}
 
-		pcpPort := startUDP(func(req []byte) []byte {
+		pcpPort := startUDPProbeServer(t, func(req []byte) []byte {
 			if len(req) < 24 || req[0] != 2 || req[1] != 0 {
 				return nil
 			}
@@ -296,39 +341,7 @@ func TestHigherLevelAppAndLANProtocolProbes(t *testing.T) {
 			t.Fatalf("expected PCP v2 ANNOUNCE match, got ok=%v ev=%q", ok, ev)
 		}
 
-		dnsRecPort := startUDP(func(req []byte) []byte {
-			if len(req) < 12 {
-				return nil
-			}
-			rep := make([]byte, 12)
-			rep[0], rep[1] = req[0], req[1]
-			binary.BigEndian.PutUint16(rep[2:4], 0x8180) // QR=1, RD=1, RA=1, NOERROR
-			binary.BigEndian.PutUint16(rep[6:8], 1)      // ANCOUNT=1
-			return rep
-		})
-		dnsServfailPort := startUDP(func(req []byte) []byte {
-			rep := make([]byte, 12)
-			rep[0], rep[1] = req[0], req[1]
-			binary.BigEndian.PutUint16(rep[2:4], 0x8182) // QR=1, RA=1, SERVFAIL, ANCOUNT=0
-			return rep
-		})
-		dnsRefusedPort := startUDP(func(req []byte) []byte {
-			rep := make([]byte, 12)
-			rep[0], rep[1] = req[0], req[1]
-			binary.BigEndian.PutUint16(rep[2:4], 0x8105) // QR=1, RA=0, REFUSED
-			return rep
-		})
-		if _, ok := probeDNSRecursion(ctx, "127.0.0.1", dnsRecPort, &Observation{}); !ok {
-			t.Fatal("expected DNS recursion RA=1 NOERROR with answer to match")
-		}
-		if _, ok := probeDNSRecursion(ctx, "127.0.0.1", dnsServfailPort, &Observation{}); ok {
-			t.Fatal("DNS SERVFAIL with 0 answers must NOT match confirmed recursion")
-		}
-		if _, ok := probeDNSRecursion(ctx, "127.0.0.1", dnsRefusedPort, &Observation{}); ok {
-			t.Fatal("DNS REFUSED/RA=0 must NOT match recursion check")
-		}
-
-		ntpPort := startUDP(func(req []byte) []byte {
+		ntpPort := startUDPProbeServer(t, func(req []byte) []byte {
 			if len(req) < 48 {
 				return nil
 			}
@@ -341,7 +354,7 @@ func TestHigherLevelAppAndLANProtocolProbes(t *testing.T) {
 			t.Fatalf("expected NTP server stratum=2 match, got ok=%v ev=%q", ok, ev)
 		}
 
-		stunPort := startUDP(func(req []byte) []byte {
+		stunPort := startUDPProbeServer(t, func(req []byte) []byte {
 			if len(req) < 20 {
 				return nil
 			}

@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +80,7 @@ func TestVendorPortHints(t *testing.T) {
 	for _, pre := range []string{
 		"{ports_any: [8443, 56747], oui_contains: [acme, zehnder]}",
 		"{ports_all: [56748], oui_contains: [zehnder], mac_prefix: ['00:11:22'], hostname_regex: '^vent$'}",
+		"{ports_any: [56749], oui_contains: [zehnder], discovery_only: true}",
 	} {
 		chk, err := Parse([]byte(header+"preconditions: "+pre), "vendor.yaml")
 		if err != nil {
@@ -215,8 +217,67 @@ probe:
 	}
 }
 
+// TestCoAPResourceDiscovery distinguishes a discovery response from a readable listing.
+func TestCoAPResourceDiscovery(t *testing.T) {
+	const listing = `</sensors/temp>;rt="temperature"`
+	builtin := loadBuiltinMap(t)["UB-0018"]
+	for _, tc := range []struct {
+		name, optionsAndBody string
+		listed               bool
+	}{
+		{"no payload", "", false},
+		{"invalid target", "\xff</sensors/room 1>", false},
+		{"unclosed attribute", "\xff</sensors/temp>;title=\"temp", false},
+		{"explicit other content format", "\xc0\xff" + listing, false},
+		{"unknown critical option", "\xd0\x72\xff" + listing, false},
+		{"marker inside ETag", "\x45\xff</x>", false},
+		{"truncated option", "\xdd", false},
+		{"first block with full link", "\xd1\x0a\x08\xff</x>,</very-long", true},
+		{"first block with only partial link", "\xd1\x0a\x08\xff</fragment,first", false},
+		{"first block ending inside an attribute", "\xd1\x0a\x08\xff</x>;title=\"a,bc", false},
+		{"noninitial block", "\xd1\x0a\x10\xff" + listing, false},
+		{"reserved block exponent", "\xd1\x0a\x0f\xff" + listing, false},
+		{"oversize listing", "\xff" + listing + strings.Repeat(" ", 2048), false},
+		{"unquoted media type", "\xff</status>;type=application/json", true},
+		{"link format and attributes", "\xc1\x28\xff" + listing + `,</status>;title="Room 1, status";obs`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chk := *builtin
+			chk.Probe.Port = startUDPProbeServer(t, func(req []byte) []byte {
+				if len(req) < 4 || req[0] != 0x40 || req[1] != 1 || string(req[4:]) != "\xbb.well-known\x04core" {
+					t.Errorf("expected tokenless CON GET /.well-known/core, got %x", req)
+					return nil
+				}
+				return append([]byte{0x60, 0x45, req[2], req[3]}, tc.optionsAndBody...)
+			})
+			hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"},
+				MDNSServices: []probe.MDNSService{{Type: "_coap._udp", Port: 5683}}}
+			got := NewRunner([]*Check{&chk}, 1).RunHost(t.Context(), hp)
+			if len(got) != 1 {
+				t.Fatalf("got %d findings, want one service response", len(got))
+			}
+			f := got[0]
+			grants := EffectiveGrants(&chk, f.Observation)
+			level, claim := ObsService, ClaimServiceObserved
+			fields := map[string]string{"response_code": "2.05"}
+			if tc.listed {
+				level, claim = ObsPrivilegeVerified, ClaimConfirmedPermission
+				fields["resource_listed"] = "true"
+				if len(grants) != 1 || grants[0].Effect != GrantRead || grants[0].Basis != BasisProven {
+					t.Errorf("listing grants=%v, want read/proven", grants)
+				}
+			} else if len(grants) != 0 {
+				t.Errorf("unverified listing granted %v", grants)
+			}
+			if f.Observation.Level != level || f.ClaimKind != claim || !maps.Equal(f.Observation.Fields, fields) || strings.Contains(f.Evidence, "/sensors/") {
+				t.Errorf("observation=%+v, claim=%s, evidence=%q; want %s, %s, %v", f.Observation, f.ClaimKind, f.Evidence, level, claim, fields)
+			}
+		})
+	}
+}
+
 // TestExtendedReadOnlyProtocolProbes verifies read-only probes for TP-Link Kasa,
-// Memcached, rsync, MPD, SNMPv2c, CoAP, and NAT-PMP against local mocks.
+// Memcached, rsync, MPD, SNMPv2c, and NAT-PMP against local mocks.
 func TestExtendedReadOnlyProtocolProbes(t *testing.T) {
 	t.Run("kasa xor get_sysinfo", func(t *testing.T) {
 		port, closeFn := startMockTCP(t, func(conn net.Conn) {
@@ -318,25 +379,7 @@ func TestExtendedReadOnlyProtocolProbes(t *testing.T) {
 		})
 	}
 
-	t.Run("coap and natpmp udp", func(t *testing.T) {
-		coapConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-		if err != nil {
-			t.Fatalf("listen coap udp: %v", err)
-		}
-		defer coapConn.Close()
-		go func() {
-			buf := make([]byte, 256)
-			n, addr, err := coapConn.ReadFromUDP(buf)
-			if err != nil || n < 4 {
-				return
-			}
-			// ACK 2.05 Content echoing Message ID.
-			_, _ = coapConn.WriteToUDP([]byte{0x60, 0x45, buf[2], buf[3], 0xff, '<', '/', 't', 'e', 'm', 'p', '>'}, addr)
-		}()
-		if _, ok := probeCoAP(context.Background(), "127.0.0.1", coapConn.LocalAddr().(*net.UDPAddr).Port, &Observation{}); !ok {
-			t.Fatal("expected CoAP 2.05 match")
-		}
-
+	t.Run("natpmp udp", func(t *testing.T) {
 		pmpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 		if err != nil {
 			t.Fatalf("listen natpmp udp: %v", err)

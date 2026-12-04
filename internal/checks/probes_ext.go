@@ -19,8 +19,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/karalabe/uniblue/internal/probe"
 )
@@ -500,8 +504,8 @@ func kasaXORDecode(in []byte) []byte {
 	return out
 }
 
-// probeCoAP sends a single read-only CoAP CON GET /.well-known/core packet
-// (RFC 7252) on UDP 5683 and verifies a 2.05 Content (0x45) reply.
+// probeCoAP sends one CON GET for /.well-known/core. A matching 2.05 ACK identifies
+// the service. A listing, or a complete link in its first block, establishes read access.
 func probeCoAP(ctx context.Context, ip string, port int, obs *Observation) (string, bool) {
 	if port <= 0 {
 		port = 5683
@@ -528,18 +532,102 @@ func probeCoAP(ctx context.Context, ip string, port int, obs *Observation) (stri
 	if _, err := conn.Write(pkt.Bytes()); err != nil {
 		return "", false
 	}
-	buf := make([]byte, 2048)
+	buf := make([]byte, 2048+1) // leave oversize responses at service level
 	n, err := conn.Read(buf)
 	if err != nil || n < 4 {
 		return "", false
 	}
-	// Verify CoAP version 1, matching Message ID, and response code 2.05 (0x45).
-	if (buf[0]>>6) != 1 || buf[1] != 0x45 || binary.BigEndian.Uint16(buf[2:4]) != msgID {
+	// Match the piggybacked ACK to the request's empty token and message ID
+	if buf[0] != 0x60 || buf[1] != 0x45 || binary.BigEndian.Uint16(buf[2:4]) != msgID {
 		return "", false
 	}
+	obs.Level = ObsService
 	obs.Fields = map[string]string{"response_code": "2.05"}
-	return "CoAP server returned 2.05 Content for /.well-known/core resource discovery", true
+	const service = "CoAP returned 2.05 Content for /.well-known/core; no resource listing verified"
+	if n == len(buf) {
+		return service, true
+	}
+	// Option deltas and lengths each consume up to two extension bytes
+	data := buf[4:n]
+	extended := func(n byte) int {
+		switch {
+		case n < 13:
+			return int(n)
+		case n == 13 && len(data) >= 1:
+			v := 13 + int(data[0])
+			data = data[1:]
+			return v
+		case n == 14 && len(data) >= 2:
+			v := 269 + int(binary.BigEndian.Uint16(data))
+			data = data[2:]
+			return v
+		}
+		return -1
+	}
+	option, moreSize := 0, 0
+	for len(data) > 0 && data[0] != 0xff {
+		header := data[0]
+		data = data[1:]
+		delta, size := extended(header>>4), extended(header&15)
+		option += delta
+		if delta < 0 || option > 65535 || size < 0 || size > len(data) {
+			return service, true
+		}
+		if option&1 != 0 && option != 23 { // unsupported critical response option
+			return service, true
+		}
+		if option == 12 || option == 23 {
+			if delta == 0 || size > 3 || (option == 12 && size > 2) {
+				return service, true
+			}
+			var value int
+			for _, b := range data[:size] {
+				value = value<<8 | int(b)
+			}
+			// Require link-format and an initial Block2 with a valid UDP block size
+			if option == 12 && value != 40 || option == 23 && (value>>4 != 0 || value&7 == 7) {
+				return service, true
+			}
+			if option == 23 && value&8 != 0 {
+				moreSize = 1 << (4 + (value & 7))
+			}
+		}
+		data = data[size:]
+	}
+	if len(data) == 0 || moreSize != 0 && len(data)-1 != moreSize {
+		return service, true
+	}
+	// Require complete links without following or recording their targets
+	for data = data[1:]; ; data = data[1:] {
+		m := coapLink.FindSubmatchIndex(data)
+		if m == nil || !utf8.Valid(data[:m[1]]) {
+			return service, true
+		}
+		if _, err := url.Parse(string(data[m[2]:m[3]])); err != nil {
+			return service, true
+		}
+		data = data[m[1]:]
+		if len(data) == 0 || moreSize != 0 && data[0] == ',' {
+			obs.Level = ObsPrivilegeVerified
+			obs.Fields["resource_listed"] = "true"
+			return "CoAP returned 2.05 Content with a resource listing for /.well-known/core", true
+		}
+		if data[0] != ',' {
+			return service, true
+		}
+	}
 }
+
+// coapLink matches a nonempty URI reference and its optional link parameters.
+// Delimiters inside a URI or quoted attribute belong to the link, not the list.
+var coapLink = func() *regexp.Regexp {
+	const uri = `(?:[A-Za-z0-9:/?#\[\]@!$&'()*+,;=._~-]|%[0-9A-Fa-f]{2})+`
+	const name = "[A-Za-z0-9!#$&+.^_`|~-]+\\*?"
+	const token = "[A-Za-z0-9!#$%&'()*+./:<=>?@\\[\\]^_`{|}~-]+"
+	const quoted = `"(?:[^"\\\x00-\x1f\x7f]|\\[ -~])*"`
+	const parameter = `[ \t]*;[ \t]*` + name + `(?:=(?:` + token + `|` + quoted + `))?`
+	return regexp.MustCompile(`^[ \t]*<(` + uri + `)>(?:` + parameter + `)*[ \t]*`)
+}()
 
 // probeNATPMP sends a strictly read-only 2-byte NAT-PMP v0 External Address
 // Request (RFC 6886: version=0, opcode=0) on UDP 5351. It never creates or
@@ -638,6 +726,12 @@ func matchJSONPredicates(body []byte, preds []JSONPredicate, fields map[string]s
 		val, found := evalJSONPath(root, p.Path)
 		if p.Exists != nil {
 			if found != *p.Exists {
+				return false
+			}
+		}
+		if p.HasString != "" && val != p.HasString {
+			items, _ := val.([]any)
+			if !slices.Contains(items, any(p.HasString)) {
 				return false
 			}
 		}

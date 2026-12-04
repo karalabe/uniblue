@@ -69,7 +69,7 @@ func PlanHostPorts(clients []unifi.Client, list []*Check, baseHints map[string][
 	}
 
 	for _, chk := range list {
-		if chk == nil || !chk.Preconditions.hasClientIdentity() || isNonTCPProbe(chk.Probe.Type) {
+		if chk == nil || chk.Preconditions.DiscoveryOnly || !chk.Preconditions.hasClientIdentity() || isNonTCPProbe(chk.Probe.Type) {
 			continue
 		}
 		for _, cl := range clients {

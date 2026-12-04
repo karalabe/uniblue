@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // probeBitcoinP2P performs a strictly read-only Bitcoin P2P `version` handshake
@@ -459,8 +461,8 @@ func probePCP(ctx context.Context, ip string, port int, obs *Observation) (strin
 	return fmt.Sprintf("PCP v2 ANNOUNCE succeeded (epoch=%d)", epoch), true
 }
 
-// probeDNSRecursion sends one read-only RFC 1035 standard query (RD=1) to UDP 53
-// and checks whether the server sets Recursion Available (RA=1) without REFUSED.
+// probeDNSRecursion asks for example.com's A record with recursion desired. It requires
+// a complete, non-authoritative answer from a server advertising recursion availability.
 func probeDNSRecursion(ctx context.Context, ip string, port int, obs *Observation) (string, bool) {
 	if port <= 0 {
 		port = 53
@@ -479,33 +481,63 @@ func probeDNSRecursion(ctx context.Context, ip string, port int, obs *Observatio
 
 	var tx [2]byte
 	_, _ = rand.Read(tx[:])
-	// Standard query for example.com A IN with RD=1 (0x0100).
-	pkt := []byte{
-		tx[0], tx[1], 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
-		0x00, 0x01, 0x00, 0x01,
+	question := dnsmessage.Question{Name: dnsmessage.MustNewName("example.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}
+	query := dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: binary.BigEndian.Uint16(tx[:]), RecursionDesired: true},
+		Questions: []dnsmessage.Question{question},
+	}
+	pkt, err := query.Pack()
+	if err != nil {
+		return "", false
 	}
 	if _, err := conn.Write(pkt); err != nil {
 		return "", false
 	}
-	buf := make([]byte, 512)
+	buf := make([]byte, 512+1) // detect datagrams beyond the classic DNS limit
 	n, err := conn.Read(buf)
-	if err != nil || n < 12 {
+	if err != nil || n == len(buf) {
 		return "", false
 	}
-	if buf[0] != tx[0] || buf[1] != tx[1] {
+	var p dnsmessage.Parser
+	h, err := p.Start(buf[:n])
+	if err != nil || h.ID != query.ID || !h.Response || h.OpCode != 0 || h.Authoritative || h.Truncated ||
+		!h.RecursionDesired || !h.RecursionAvailable || h.RCode != dnsmessage.RCodeSuccess {
 		return "", false
 	}
-	flags := binary.BigEndian.Uint16(buf[2:4])
-	isResp := (flags & 0x8000) != 0
-	ra := (flags & 0x0080) != 0
-	rcode := flags & 0x000f
-	ancount := binary.BigEndian.Uint16(buf[6:8])
-	if !isResp || !ra || rcode != 0 || ancount == 0 {
+	q, err := p.Question()
+	if err != nil || q.Type != question.Type || q.Class != question.Class || !strings.EqualFold(q.Name.String(), question.Name.String()) {
 		return "", false
 	}
-	obs.Fields = map[string]string{"answers": strconv.Itoa(int(ancount))}
-	return fmt.Sprintf("DNS server resolved recursive query (RA=1, NOERROR, answers=%d)", ancount), true
+	if _, err := p.Question(); err != dnsmessage.ErrSectionDone {
+		return "", false
+	}
+
+	// Count direct A records only after checking their owner, class, and data length
+	answers := 0
+	for {
+		r, err := p.AnswerHeader()
+		if err == dnsmessage.ErrSectionDone {
+			break
+		}
+		if err != nil {
+			return "", false
+		}
+		if r.Type == dnsmessage.TypeA {
+			if _, err := p.AResource(); err != nil || r.Length != 4 {
+				return "", false
+			}
+			if r.Class == q.Class && strings.EqualFold(r.Name.String(), q.Name.String()) {
+				answers++
+			}
+		} else if p.SkipAnswer() != nil {
+			return "", false
+		}
+	}
+	if answers == 0 || p.SkipAllAuthorities() != nil || p.SkipAllAdditionals() != nil {
+		return "", false
+	}
+	obs.Fields = map[string]string{"answers": strconv.Itoa(answers)}
+	return fmt.Sprintf("DNS server returned a non-authoritative A answer for example.com with recursion available (matching records=%d)", answers), true
 }
 
 // probeNTP sends a single read-only 48-byte NTPv4 client request (Mode 3) to

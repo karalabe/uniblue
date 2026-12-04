@@ -46,7 +46,7 @@ grants:
 
 remediation:
   summary: >
-    Bitcoin JSON-RPC answered getblockchaininfo without HTTP Basic or cookie
+    Bitcoin JSON-RPC answered getnetworkinfo without HTTP Basic or cookie
     authentication. Bind rpcbind to 127.0.0.1, enforce rpcauth credentials, and
     never forward TCP 8332 to WAN or untrusted VLANs.
   unifi_actions:

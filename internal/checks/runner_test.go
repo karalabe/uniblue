@@ -163,6 +163,15 @@ func TestSupersededGrants(t *testing.T) {
 	if _, err := Merge([]*Check{specific}); err == nil || !strings.Contains(err.Error(), "UB-SPECIFIC supersedes unknown check UB-GENERIC") {
 		t.Errorf("missing superseded check: %v", err)
 	}
+	generic.Grants = []GrantSpec{{Effect: GrantRead, Basis: BasisConditional, Requires: "a device login"}}
+	specific.Grants = []GrantSpec{{Effect: GrantRead, Basis: BasisConditional, Requires: "an administrator login"}}
+	if _, err := Merge([]*Check{specific, generic}); err == nil || !strings.Contains(err.Error(), "does not preserve unconditional read/conditional grant") {
+		t.Errorf("narrower prerequisite: %v", err)
+	}
+	generic.Grants[0].WhenField = "$.x == 1"
+	if _, err := Merge([]*Check{specific, generic}); err != nil {
+		t.Errorf("observation-gated prerequisite: %v", err)
+	}
 	for _, tc := range []struct {
 		name  string
 		prior GrantBasis
@@ -187,6 +196,26 @@ func TestSupersededGrants(t *testing.T) {
 				t.Fatalf("Merge() = %v, want ok=%v", err, tc.ok)
 			}
 		})
+	}
+	for _, chk := range []*Check{generic, specific} {
+		chk.Claim = ClaimConfirmedPermission
+		chk.Grants = []GrantSpec{{Effect: GrantRead, Basis: BasisProven}}
+		chk.Preconditions.PortsAny = []int{80}
+		chk.Probe = ProbeSpec{Type: "http", Timeout: time.Second, HTTPStepSpec: HTTPStepSpec{
+			Method: "GET", Path: "/" + chk.ID, Match: MatchSpec{Status: []int{200, 404}, BodyContainsAll: []string{"fixture"}},
+		}}
+	}
+	for _, status := range []int{200, 404} {
+		got := runBuiltinHTTP(t, 80, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/"+specific.ID {
+				w.WriteHeader(status)
+			}
+			io.WriteString(w, "fixture")
+		}, generic, specific)
+		kept := slices.ContainsFunc(got, func(f Finding) bool { return f.CheckID == generic.ID })
+		if kept != (status == 404) {
+			t.Errorf("specific response %d: kept proven read=%t", status, kept)
+		}
 	}
 }
 
@@ -723,6 +752,56 @@ func TestProtocolProbes(t *testing.T) {
 		}
 	})
 
+	for _, tc := range []struct{ name, banner, want string }{
+		{"decoration", "###\r\n# Authorized use only #\r\n###", "banner"},
+		{"prompt in notice", "example: root@camera:~#", "banner"},
+		{"BusyBox", "BusyBox built-in shell (ash)\r\n/ # ", "shell"},
+		{"user and directory", "root@camera:~#", "shell"},
+		{"bracketed prompt", "[guest@host logs]$ ", "shell"},
+		{"home directory", "~ $ ", "shell"},
+	} {
+		t.Run("Telnet/"+tc.name, func(t *testing.T) {
+			port, stop := startMockTCP(t, func(c net.Conn) { io.WriteString(c, tc.banner) })
+			defer stop()
+			var obs Observation
+			if _, matched := probeTelnet(t.Context(), "127.0.0.1", port, &obs); !matched || obs.Fields["prompt"] != tc.want {
+				t.Errorf("prompt: got %v, want %s", obs.Fields, tc.want)
+			}
+		})
+	}
+	for _, version := range []string{"003", "007"} {
+		for _, initialized := range []bool{false, true} {
+			t.Run(fmt.Sprintf("VNC legacy/%s/init=%t", version, initialized), func(t *testing.T) {
+				port, stop := startMockTCP(t, func(c net.Conn) {
+					io.WriteString(c, "RFB 003."+version+"\n")
+					io.ReadFull(c, make([]byte, 12))
+					if version == "003" {
+						c.Write([]byte{0, 0, 0, 1})
+					} else {
+						c.Write([]byte{1, 1})
+						io.ReadFull(c, make([]byte, 1))
+					}
+					io.ReadFull(c, make([]byte, 1))
+					if initialized {
+						var header [24]byte
+						header[1], header[3] = 32, 48
+						c.Write(header[:])
+					}
+				})
+				defer stop()
+				chk := &Check{ID: "vnc", Probe: ProbeSpec{Type: "vnc", Timeout: time.Second}, Preconditions: Preconditions{PortsAny: []int{port}}}
+				a := NewRunner([]*Check{chk}, 1).AssessHost(t.Context(), probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{port}})
+				if initialized {
+					if len(a.Findings) != 1 || a.Findings[0].Observation.Fields["session_accepted"] != "true" || !strings.Contains(a.Findings[0].Evidence, "32x48") {
+						t.Fatalf("complete ServerInit: %+v", a.Findings)
+					}
+				} else if len(a.Findings) != 0 || !slices.Equal(a.InconclusiveKeys, []string{fmt.Sprintf("vnc|127.0.0.1|%d", port)}) {
+					t.Fatalf("missing ServerInit: findings=%v unresolved=%v", a.Findings, a.InconclusiveKeys)
+				}
+			})
+		}
+	}
+
 	t.Run("ethereum json-rpc exposed", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -840,6 +919,16 @@ func TestProtocolProbes(t *testing.T) {
 	})
 
 	t.Run("ftp anonymous login vs auth required", func(t *testing.T) {
+		for _, greeting := range []string{strings.Repeat("220-not finished\r\n", 17), "220-" + strings.Repeat("x", 4096)} {
+			port, stop := startMockTCP(t, func(conn net.Conn) { io.WriteString(conn, greeting) })
+			chk := &Check{ID: "ftp", Preconditions: Preconditions{PortsAny: []int{port}}, Probe: ProbeSpec{Type: "ftp-anon", Timeout: time.Second}}
+			hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{port}, ScannedAt: time.Now()}
+			got := NewRunner([]*Check{chk}, 1).AssessHost(t.Context(), hp)
+			stop()
+			if len(got.Findings) != 0 || !slices.Equal(got.InconclusiveKeys, []string{fmt.Sprintf("ftp|127.0.0.1|%d", port)}) {
+				t.Errorf("unfinished FTP greeting: findings %v, unresolved %v", got.Findings, got.InconclusiveKeys)
+			}
+		}
 		portAnon, closeAnon := startMockTCP(t, func(conn net.Conn) {
 			br := bufio.NewReader(conn)
 			_, _ = io.WriteString(conn, "220 WiFi FTP Server Ready\r\n")
@@ -989,7 +1078,6 @@ func TestIoTBuiltinHTTPChecksAuthVsUnauth(t *testing.T) {
 		identityPath, identity   string
 		servicePath, serviceBody string
 	}{
-		{"hikvision", "UB-2026-0013", 80, probe.HTTPBanner{}, "/doc/page/login.asp", "webComponents.exe", "/Security/users", "<UserList><userName>fixture</userName></UserList>"},
 		{"rompager", "UB-2026-0004", 80, probe.HTTPBanner{Server: "RomPager"}, "", "", "/rom-0", "spt.dat"},
 		{"brother_cve_2024_51977", "UB-2026-0053", 80, probe.HTTPBanner{}, "/general/status.html", "MFC-L2750DW", "/etc/mnt_info.csv", "Node Name,Model Name,Serial No."},
 		{"zoneminder", "UB-2026-0016", 80, probe.HTTPBanner{}, "/zm/", "ZoneMinder", "/zm/api/host/getVersion.json", `{"version":"fixture","apiversion":"fixture"}`},
@@ -1031,9 +1119,39 @@ func TestIoTBuiltinHTTPChecksAuthVsUnauth(t *testing.T) {
 				if requested.Load() != identified || len(got) != wantFindings {
 					t.Fatalf("identified=%t: requested %s=%t, findings=%v", identified, tc.servicePath, requested.Load(), got)
 				}
+				if tc.id == "UB-2026-0053" && identified && got[0].CVE != "" {
+					t.Errorf("maintenance headings attributed to %s", got[0].CVE)
+				}
 			}
 		})
 	}
+
+	t.Run("public camera login page", func(t *testing.T) {
+		c := byID["UB-2026-0013"]
+		if !c.IsInventoryOnly() || len(c.Grants) != 0 {
+			t.Fatalf("camera identification asserts %s with %d grants", c.Claim, len(c.Grants))
+		}
+		for _, step := range c.Probe.httpSteps() {
+			for _, path := range step.httpPaths() {
+				if path != "/" && path != "/doc/page/login.asp" {
+					t.Fatal("camera identification includes a non-public request")
+				}
+			}
+		}
+		hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80}}
+		got := runProfileHTTP(t, hp, func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, `<script>location.href='/doc/page/login.asp'</script>`)
+		}, c)
+		if len(got) != 1 || !got[0].IsInventoryOnly() {
+			t.Fatalf("expected a camera inventory observation, got %v", got)
+		}
+		got = runProfileHTTP(t, hp, func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, "Inventory includes a Hikvision camera")
+		}, c)
+		if len(got) != 0 {
+			t.Errorf("vendor mention identified as camera: %v", got)
+		}
+	})
 
 	// Verify ports_all precondition (UB-2026-0073 Jailbroken iOS SSH):
 	// requires BOTH 62078 and 22, so neither stock iOS (62078 only) nor Mac/Linux (22 only) triggers.
@@ -1095,6 +1213,7 @@ func TestFindingsFromProfilesDeduplicationAndNormalization(t *testing.T) {
 						{ID: "vnc-none", Severity: "high", Evidence: "duplicate on port 5900"},
 					},
 				},
+				{Port: 3389, Protocol: "rdp", Findings: []probe.ServiceFinding{{ID: "rdp-nla-disabled", Severity: "medium"}}},
 			},
 		},
 	}
@@ -1102,6 +1221,7 @@ func TestFindingsFromProfilesDeduplicationAndNormalization(t *testing.T) {
 	// Simulate UB-0002 already covering port 5900 on 10.0.255.0.
 	existing := []Finding{
 		{CheckID: "UB-0002", Client: profiles[0].Client, Port: 5900},
+		{CheckID: "UB-0003", Client: profiles[0].Client, Port: 3389},
 	}
 
 	got := FindingsFromProfiles(profiles, existing)
@@ -1465,8 +1585,11 @@ func TestCommunityCheckPrecision(t *testing.T) {
 			{"auth required", 401, "", "", "", "", SeverityInfo},
 			{"anon read only", 200, tabFlow, `{"type":"credentials"}`, `{"httpNodeRoot":"/","user":{"anonymous":true,"permissions":"read"}}`, "UB-2026-0074", SeverityHigh},
 			{"token-only anon read", 200, tabFlow, `{}`, `{"httpNodeRoot":"/","user":{"anonymous":true,"permissions":"read"}}`, "UB-2026-0074", SeverityHigh},
+			{"plugin wildcard", 200, tabFlow, `{"type":"credentials"}`, `{"httpNodeRoot":"/","user":{"permissions":"read"},"plugin":{"user":{"permissions":"*"}}}`, "UB-2026-0074", SeverityHigh},
 			{"anon wildcard admin", 200, tabFlow, `{"type":"credentials"}`, `{"httpNodeRoot":"/","user":{"anonymous":true,"permissions":"*"}}`, "UB-2026-0075", SeverityCritical},
 			{"anon wildcard admin array", 200, tabFlow, `{"type":"credentials"}`, `{"httpNodeRoot":"/","user":{"anonymous":true,"permissions":["*"]}}`, "UB-2026-0075", SeverityCritical},
+			{"wildcard alongside plugin permission", 200, tabFlow, `{}`, `{"httpNodeRoot":"/","user":{"permissions":["plugin:custom","*"]}}`, "UB-2026-0075", SeverityCritical},
+			{"permission string resembling an array", 200, tabFlow, `{}`, `{"httpNodeRoot":"/","user":{"permissions":"[\"*\"]"}}`, "UB-2026-0074", SeverityHigh},
 			{"no adminAuth", 200, tabFlow, " {}\n", `{"httpNodeRoot":"/","version":"4.0.0"}`, "UB-2026-0026", SeverityCritical},
 			{"no adminAuth empty flows", 200, `[]`, `{}`, `{"httpNodeRoot":"/","version":"4.0.0"}`, "UB-2026-0026", SeverityCritical},
 		} {

@@ -6,7 +6,7 @@
 
 id: UB-0019
 title: Out-of-Band BMC IPMI (RMCP/RMCP+)
-cve: CVE-2013-4786
+cve: null
 category: oob-bmc
 severity: high
 safety: read-only
@@ -36,13 +36,9 @@ grants:
 
 remediation:
   summary: >
-    Bare-metal server management controller (BMC) responded to IPMI RMCP on UDP
-    port 623. IPMI grants below-OS bare-metal control (power, BIOS/UEFI, virtual
-    USB boot, KVM) and IPMI v2.0 RAKP-HMAC-SHA1 exposes salted password hashes
-    to offline cracking without authentication (and Cipher 0 bypass on older
-    firmware). Move BMCs onto a dedicated, firewall-isolated Out-of-Band
-    Management VLAN, disable IPMI-over-LAN if unused, disable Cipher 0 / IPMI
-    v1.5, and update BMC firmware.
+    The management controller answered an IPMI request. The check does not test
+    login or credential exposure. Move the controller to an isolated management
+    network, disable IPMI-over-LAN if unused, and update its firmware.
   unifi_actions:
     - move_bmc_to_dedicated_oob_mgmt_vlan
     - disable_ipmi_over_lan_or_restrict_by_acl

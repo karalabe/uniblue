@@ -5,7 +5,7 @@
 # license that can be found in the LICENSE file.
 
 id: UB-0018
-title: Unauthenticated CoAP Resource Directory
+title: CoAP Resource Discovery Responds Without Authentication
 cve: null
 category: exposed-protocol
 severity: low
@@ -30,7 +30,8 @@ probe:
 grants:
   - effect: read
     basis: proven
-    note: CoAP listed its local resources without authentication
+    when_field: "resource_listed == true"
+    note: CoAP listed a resource without authentication; the resource itself was not fetched
 
 remediation:
   summary: >

@@ -156,10 +156,8 @@ func FindingsFromProfiles(profiles []probe.HostProfile, existing []Finding) []Fi
 	return out
 }
 
-// existingFindingProperty resolves the canonical security property of an
-// existing Finding for deduplication against Nerva findings, mapping the 18
-// legacy UB-00xx unauthenticated-access checks that predate explicit YAML
-// property annotations to "auth-anon".
+// existingFindingProperty resolves the property used for Nerva deduplication,
+// including legacy anonymous-access checks and the RDP listener without NLA.
 func existingFindingProperty(f Finding) string {
 	if p := strings.ToLower(strings.TrimSpace(f.Property)); p != "" {
 		return p
@@ -169,6 +167,8 @@ func existingFindingProperty(f Finding) string {
 	}
 	id := strings.ToUpper(f.CheckID)
 	switch id {
+	case "UB-0003":
+		return "rdp-nla-disabled"
 	case "UB-0026", "UB-0048", "UB-0044", "UB-0002", "UB-0040", "UB-0030",
 		"UB-0029", "UB-0005", "UB-0041", "UB-0031", "UB-0032", "UB-0006",
 		"UB-0022", "UB-0034", "UB-0023", "UB-0007", "UB-0024", "UB-0025":

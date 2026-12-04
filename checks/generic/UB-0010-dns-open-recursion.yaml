@@ -33,7 +33,7 @@ probe:
 grants:
   - effect: read
     basis: proven
-    note: DNS server answered a recursive lookup without restriction
+    note: The resolver answered the scanner's DNS query
 
 remediation:
   summary: >

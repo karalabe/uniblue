@@ -32,9 +32,9 @@ grants:
     when_field: session_accepted
     note: VNC accepted a connection with no password
   - effect: control
-    basis: implied
+    basis: conditional
     when_field: session_accepted
-    note: VNC connected with no password (could still be view-only)
+    requires: the server accepts keyboard or pointer input
   - effect: configure
     basis: conditional
     when_field: session_accepted
@@ -46,10 +46,9 @@ grants:
 
 remediation:
   summary: >
-    VNC server advertises RFB security type "None", granting full remote
-    graphical control without a password to any reachable host. Require a strong
-    VNC password (or disable VNC if unused) and restrict remote screen sharing
-    to trusted admin hosts.
+    The VNC server accepted a passwordless connection. The check does not test
+    screen access or keyboard and mouse control. Require VNC authentication or
+    disable the service, and restrict access to trusted devices.
   unifi_actions:
     - require_vnc_authentication_or_disable
     - restrict_inter_vlan_access

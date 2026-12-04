@@ -1,0 +1,37 @@
+id: UB-2026-0013
+title: Hikvision Camera Login Page
+cve: null
+category: service-inventory
+claim: asset-identity
+severity: info
+safety: read-only
+
+metadata:
+  vendor: Hikvision
+  product: Hikvision / OEM IP Camera & NVR
+  affected_versions: any
+  author: "@karalabe"
+
+preconditions:
+  ports_any: [80, 8080]
+
+probe:
+  type: http
+  timeout: 3s
+  method: GET
+  paths: ["/", "/doc/page/login.asp"]
+  match:
+    status: [200]
+    body_regex: '(?i)(?:href|location(?:\.href)?)\s*=\s*["'']/?doc/page/login\.asp|webComponents\.exe|g_szCacheTime|DNVRS-Webs'
+    evidence_summary: "Camera login page identified"
+
+grants: []
+
+remediation:
+  summary: >
+    The public login page identifies a Hikvision-compatible camera interface.
+    Check the firmware version and restrict access to trusted devices.
+  unifi_actions:
+    - update_or_replace_camera_firmware
+    - move_to_camera_vlan
+    - block_wan_egress

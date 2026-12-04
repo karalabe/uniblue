@@ -5,8 +5,8 @@
 # license that can be found in the LICENSE file.
 
 id: UB-2026-0053
-title: Brother / OEM Printer Maintenance Info Leak (CVE-2024-51977)
-cve: CVE-2024-51977
+title: Printer Maintenance File Accessible Without Login
+cve: null
 category: info-disclosure
 severity: high
 safety: read-only
@@ -14,7 +14,7 @@ safety: read-only
 metadata:
   vendor: Brother
   product: Brother / Fujifilm / Konica Minolta / Ricoh / Toshiba MFP
-  affected_versions: Firmware prior to June 2025 security update
+  affected_versions: any configuration exposing the maintenance file
   author: "@karalabe"
   references:
     - https://nvd.nist.gov/vuln/detail/CVE-2024-51977
@@ -45,19 +45,16 @@ probe:
 grants:
   - effect: read
     basis: proven
-    note: Brother printer exposed maintenance info and serial number without login
+    note: The printer returned its maintenance file without login
   - effect: secrets
     basis: conditional
-    requires: the printer still uses its default password derived from the leaked serial
+    requires: the file contains the serial number and the printer uses its serial-based default password
 
 remediation:
   summary: >
-    Printer exposed /etc/mnt_info.csv without authentication (CVE-2024-51977),
-    leaking its serial number and network configuration. On unpatched units
-    still using factory credentials, the serial number can be chained with
-    CVE-2024-51978 to compute the default administrator password. Update the
-    printer firmware, change the admin password, and isolate printers on a
-    dedicated VLAN.
+    The printer returned /etc/mnt_info.csv without login. The check identifies
+    maintenance file headings, not serial numbers or network settings. Update
+    the firmware, change the administrator password, and isolate the printer.
   unifi_actions:
     - update_printer_firmware
     - change_printer_admin_password

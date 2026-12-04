@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -368,8 +369,7 @@ const (
 	inconclusive
 )
 
-// checkOutcome records a verdict. An inconclusive verdict also carries the key of
-// the finding it keeps and the checks that finding supersedes.
+// checkOutcome records a verdict and, for an inconclusive result, its check and finding key.
 type checkOutcome struct {
 	probeVerdict
 	unresolved string
@@ -502,8 +502,15 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 				if chk.Probe.Type == "observe" && !hp.ScannedAt.IsZero() {
 					confirmed = hp.ScannedAt
 				}
-				for _, supID := range chk.Supersedes {
-					superseded[checkPort{supID, port}] = true
+				// Static coverage holds only when the response supports the replacement grants
+				if len(chk.Supersedes) > 0 && len(EffectiveGrants(chk, obs)) == len(chk.Grants) {
+					for _, supID := range chk.Supersedes {
+						superseded[checkPort{supID, port}] = true
+					}
+				}
+				claim := chk.Claim
+				if chk.Probe.Type == "coap" && claim == ClaimConfirmedPermission && obs.Level == ObsService {
+					claim = ClaimServiceObserved
 				}
 				for _, ep := range findingEndpoints(chk, hp, port) {
 					result.Findings = append(result.Findings, Finding{
@@ -511,7 +518,7 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 						Title:             chk.Title,
 						CVE:               chk.CVE,
 						Category:          chk.Category,
-						ClaimKind:         chk.Claim,
+						ClaimKind:         claim,
 						Property:          chk.Property,
 						Transport:         ep.transport,
 						ObservedIPs:       ep.ips,
@@ -1600,10 +1607,11 @@ func readRTSPResponse(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 	return resp, true
 }
 
-// probeTelnet connects to a Telnet service, politely declines IAC option
-// negotiations (replying WONT/DONT), and reads the initial banner so operators
-// know whether the port exposes a login prompt, an unauthenticated shell, or
-// a silent custom protocol instead of a blind "port 23 open" warning.
+// telnetShellPrompt matches a user and host or a working directory on the last banner line.
+var telnetShellPrompt = regexp.MustCompile(`^(?:[\w.-]+@[\w.-]+:[^\s#$]+|\[[\w.-]+@[\w.-]+ [^\s\]#$]+\]|[~/][^\s#$]*[ \t]+)[#$]$`)
+
+// probeTelnet declines IAC option negotiations and classifies the banner. It does not
+// send commands or test shell access.
 func probeTelnet(ctx context.Context, ip string, port int, obs *Observation) (string, bool) {
 	conn, err := dialWithContextDeadline(ctx, ip, port)
 	if err != nil {
@@ -1631,9 +1639,7 @@ func probeTelnet(ctx context.Context, ip string, port int, obs *Observation) (st
 			text.Write(cleaned)
 			// Stop early once we see a recognizable prompt.
 			lower := strings.ToLower(text.String())
-			if strings.Contains(lower, "login:") || strings.Contains(lower, "password:") ||
-				strings.Contains(lower, "username:") || strings.HasSuffix(strings.TrimSpace(lower), "#") ||
-				strings.HasSuffix(strings.TrimSpace(lower), "$") || strings.HasSuffix(strings.TrimSpace(lower), ">") {
+			if strings.Contains(lower, "login:") || strings.Contains(lower, "password:") || strings.Contains(lower, "username:") {
 				break
 			}
 		}
@@ -1642,8 +1648,9 @@ func probeTelnet(ctx context.Context, ip string, port int, obs *Observation) (st
 		}
 	}
 
-	banner := compactASCII(text.String(), 120)
-	lower := strings.ToLower(banner)
+	raw := strings.TrimRight(text.String(), "\r\n\t ")
+	banner := compactASCII(raw, 120)
+	lower := strings.ToLower(raw)
 	switch {
 	case banner == "":
 		obs.Fields = map[string]string{"prompt": "silent"}
@@ -1651,9 +1658,9 @@ func probeTelnet(ctx context.Context, ip string, port int, obs *Observation) (st
 	case strings.Contains(lower, "login:") || strings.Contains(lower, "username:") || strings.Contains(lower, "password:"):
 		obs.Fields = map[string]string{"prompt": "login"}
 		return fmt.Sprintf("cleartext Telnet login prompt observed (%q)", banner), true
-	case strings.HasSuffix(banner, "#") || strings.HasSuffix(banner, "$") || strings.HasSuffix(banner, ">"):
+	case telnetShellPrompt.MatchString(raw[strings.LastIndexAny(raw, "\r\n")+1:]):
 		obs.Fields = map[string]string{"prompt": "shell"}
-		return fmt.Sprintf("unauthenticated Telnet command prompt observed without login (%q)", banner), true
+		return "Telnet banner ends in a shell prompt; command access not tested", true
 	default:
 		obs.Fields = map[string]string{"prompt": "banner"}
 		return fmt.Sprintf("cleartext Telnet banner observed (%q)", banner), true
@@ -1852,21 +1859,21 @@ func probeVNC(ctx context.Context, ip string, port int, obs *Observation) (strin
 	}
 
 	obs.Fields = map[string]string{"security_type": "none"}
-	// RFB 3.3 and 3.7 omit SecurityResult for None. ServerInit is the
-	// first confirmation that the server actually admitted this client.
-	if isRFB33 || isRFB37 {
-		obs.Level = ObsService
-	} else {
-		obs.Fields["session_accepted"] = "true"
-	}
 	// Step 3: Send ClientInit with shared-flag=1 (never kicks off active sessions)
 	// and read ServerInit to identify which VM or desktop is actually exposed.
-	if _, err := conn.Write([]byte{0x01}); err != nil {
-		return "confirmed passwordless VNC access (RFB SecurityResult=OK)", true
-	}
 	// ServerInit fixed header: 2B width + 2B height + 16B pixel-format + 4B name-length = 24 bytes.
 	initHdr := make([]byte, 24)
-	if _, err := io.ReadFull(conn, initHdr); err != nil {
+	_, err = conn.Write([]byte{0x01})
+	if err == nil {
+		_, err = io.ReadFull(conn, initHdr)
+	}
+	if err != nil {
+		if isRFB33 || isRFB37 {
+			// These versions omit SecurityResult, so admission is still unknown
+			obs.incomplete = true
+			return "", false
+		}
+		obs.Fields["session_accepted"] = "true"
 		return "confirmed passwordless VNC access (RFB SecurityResult=OK)", true
 	}
 	obs.Level = ObsAuthVerified
@@ -2093,7 +2100,7 @@ func probeFTPAnonymous(ctx context.Context, ip string, port int, obs *Observatio
 	defer conn.Close()
 
 	br := bufio.NewReader(io.LimitReader(conn, 4096))
-	code, greeting, ok := readFTPResponse(br)
+	code, greeting, ok := readFTPResponse(br, obs)
 	if !ok || code != 220 {
 		return "", false
 	}
@@ -2101,7 +2108,7 @@ func probeFTPAnonymous(ctx context.Context, ip string, port int, obs *Observatio
 	if _, err := io.WriteString(conn, "USER anonymous\r\n"); err != nil {
 		return "", false
 	}
-	code, _, ok = readFTPResponse(br)
+	code, _, ok = readFTPResponse(br, obs)
 	if !ok {
 		return "", false
 	}
@@ -2109,7 +2116,7 @@ func probeFTPAnonymous(ctx context.Context, ip string, port int, obs *Observatio
 		if _, err := io.WriteString(conn, "PASS uniblue@local\r\n"); err != nil {
 			return "", false
 		}
-		code, _, ok = readFTPResponse(br)
+		code, _, ok = readFTPResponse(br, obs)
 		if !ok {
 			return "", false
 		}
@@ -2122,12 +2129,13 @@ func probeFTPAnonymous(ctx context.Context, ip string, port int, obs *Observatio
 	return fmt.Sprintf("FTP server accepted anonymous login (230 OK; banner %q)", compactASCII(greeting, 80)), true
 }
 
-// readFTPResponse reads a single-line or multi-line RFC 959 FTP reply and
-// returns its 3-digit numeric status code and final message text.
-func readFTPResponse(br *bufio.Reader) (int, string, bool) {
+// readFTPResponse returns the numeric code and text of a complete reply line.
+// A read error or an exhausted reply budget leaves the check inconclusive.
+func readFTPResponse(br *bufio.Reader, obs *Observation) (int, string, bool) {
 	for range 16 {
 		line, err := br.ReadString('\n')
-		if err != nil && len(line) == 0 {
+		if err != nil {
+			obs.incomplete = true
 			return 0, "", false
 		}
 		line = strings.TrimRight(line, "\r\n")
@@ -2142,6 +2150,7 @@ func readFTPResponse(br *bufio.Reader) (int, string, bool) {
 			return code, strings.TrimSpace(line[3:]), true
 		}
 	}
+	obs.incomplete = true
 	return 0, "", false
 }
 

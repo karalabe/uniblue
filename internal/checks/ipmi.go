@@ -7,6 +7,7 @@
 package checks
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -29,10 +30,8 @@ var ipmiGetChannelAuthCap = []byte{
 	0x20, 0x18, 0xc8, 0x81, 0x00, 0x38, 0x8e, 0x04, 0xb5,
 }
 
-// ipmiRMCPPlusOpenSessionCipher0 is a strictly read-only 48-byte RMCP+ Open
-// Session Request proposing Cipher Suite 0 (auth=NONE, integrity=NONE,
-// confidentiality=NONE) to detect the classic IPMI v2.0 Cipher 0 authentication
-// bypass (CVE-2013-4786) without sending any credentials or mutating BMC state.
+// ipmiRMCPPlusOpenSessionCipher0 proposes Cipher Suite 0 during RMCP+ negotiation.
+// Selection of the suite does not establish a login.
 var ipmiRMCPPlusOpenSessionCipher0 = []byte{
 	// RMCP Header: v1.0, reserved=0, seq=0xff, class=0x07 (IPMI)
 	0x06, 0x00, 0xff, 0x07,
@@ -137,7 +136,6 @@ func probeIPMI(ctx context.Context, ip string, port int, obs *Observation) (stri
 
 	anonLogin := (authStatus & 0x01) != 0
 	nullUser := (authStatus & 0x02) != 0
-	nonNullUser := (authStatus & 0x04) != 0
 
 	vendor := ""
 	if n >= 28 {
@@ -150,8 +148,7 @@ func probeIPMI(ctx context.Context, ip string, port int, obs *Observation) (stri
 		}
 	}
 
-	// If IPMI v2.0 RMCP+ is supported, test whether Cipher Suite 0 (unauthenticated
-	// bypass) is accepted via a single read-only Open Session Request.
+	// Require a successful reply for the same console and all three selected algorithms
 	cipher0Accepted := false
 	if ipmiV2 {
 		c0Deadline := time.Now().Add(500 * time.Millisecond)
@@ -161,15 +158,12 @@ func probeIPMI(ctx context.Context, ip string, port int, obs *Observation) (stri
 		_ = conn.SetDeadline(c0Deadline)
 		if _, err := conn.Write(ipmiRMCPPlusOpenSessionCipher0); err == nil {
 			c0Buf := make([]byte, 128)
-			if cn, err := conn.Read(c0Buf); err == nil && cn >= 20 {
-				// RMCP v1.0 (0x06), class IPMI (0x07), authType RMCP+ (0x06),
-				// payloadType Open Session Response (0x11), status code byte[17] == 0x00.
-				if c0Buf[0] == 0x06 && c0Buf[3] == 0x07 && c0Buf[4] == 0x06 && c0Buf[5] == 0x11 {
-					payloadLen := binary.LittleEndian.Uint16(c0Buf[14:16])
-					if payloadLen >= 8 && c0Buf[17] == 0x00 {
-						cipher0Accepted = true
-					}
-				}
+			if cn, err := conn.Read(c0Buf); err == nil && cn == 52 {
+				cipher0Accepted = bytes.Equal(c0Buf[:5], ipmiRMCPPlusOpenSessionCipher0[:5]) &&
+					c0Buf[5] == 0x11 && binary.LittleEndian.Uint16(c0Buf[14:16]) == 36 &&
+					c0Buf[16] == ipmiRMCPPlusOpenSessionCipher0[16] && c0Buf[17] == 0 &&
+					bytes.Equal(c0Buf[20:24], ipmiRMCPPlusOpenSessionCipher0[20:24]) &&
+					bytes.Equal(c0Buf[28:52], ipmiRMCPPlusOpenSessionCipher0[24:])
 			}
 		}
 	}
@@ -181,13 +175,10 @@ func probeIPMI(ctx context.Context, ip string, port int, obs *Observation) (stri
 
 	var risks []string
 	if cipher0Accepted {
-		risks = append(risks, "CIPHER 0 AUTH BYPASS ACCEPTED (CVE-2013-4786)")
+		risks = append(risks, "Cipher Suite 0 selected during negotiation; login not tested")
 	}
 	if anonLogin || nullUser {
 		risks = append(risks, "anonymous/null-user login enabled")
-	}
-	if ipmiV2 && nonNullUser {
-		risks = append(risks, "RAKP-HMAC-SHA1 offline password hash exposure (CVE-2013-4786)")
 	}
 	if (authTypes & 0x10) != 0 {
 		risks = append(risks, "cleartext password auth supported")

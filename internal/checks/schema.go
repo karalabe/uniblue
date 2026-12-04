@@ -268,7 +268,7 @@ var probeCapabilities = map[string]ProbeCapability{
 	"avr":           {ObsPrivilegeVerified, []string{"power_reply"}, BasisProven},
 	"bitcoin-p2p":   {ObsService, []string{"network", "version"}, BasisImplied},
 	"bitcoin-rpc":   {ObsPrivilegeVerified, []string{"subversion"}, BasisProven},
-	"coap":          {ObsPrivilegeVerified, []string{"response_code"}, BasisProven},
+	"coap":          {ObsPrivilegeVerified, []string{"response_code", "resource_listed"}, BasisProven},
 	"comfoconnect":  {ObsService, []string{"discovery_reply"}, BasisImplied},
 	"dns-recursion": {ObsPrivilegeVerified, []string{"answers"}, BasisProven},
 	"esfile":        {ObsPrivilegeVerified, []string{"model", "sdk"}, BasisProven},
@@ -508,6 +508,9 @@ type JSONPredicate struct {
 	// Equals requires the scalar string representation at Path to equal this value.
 	Equals string `yaml:"equals,omitempty"`
 
+	// HasString matches a JSON string or a direct string element of an array.
+	HasString string `yaml:"has_string,omitempty"`
+
 	// NotEquals requires the scalar string representation at Path not to equal this value.
 	NotEquals string `yaml:"not_equals,omitempty"`
 
@@ -690,12 +693,14 @@ func Merge(groups ...[]*Check) ([]*Check, error) {
 		for _, id := range chk.Supersedes {
 			prior := seen[id]
 			// Preserve evidence strength and scope. A proven grant cannot cover a weaker
-			// basis because EffectiveGrants can withhold it at runtime.
+			// basis because EffectiveGrants can withhold it at runtime. A prerequisite must
+			// carry over unless the generic grant hinges on what its own probe saw, such as
+			// a Telnet shell prompt, which the specific match replaces.
 			for _, grant := range prior.Grants {
 				covered := slices.ContainsFunc(chk.Grants, func(g GrantSpec) bool {
 					return g.Effect == grant.Effect && g.WhenField == "" &&
 						g.Basis.strength() >= grant.Basis.strength() && (g.Basis != BasisProven || grant.Basis == BasisProven) &&
-						(g.Requires == "" || grant.Requires != "") && (!g.SameNetwork || grant.SameNetwork)
+						(g.Requires == "" || g.Requires == grant.Requires || grant.WhenField != "") && (!g.SameNetwork || grant.SameNetwork)
 				})
 				if !covered {
 					return nil, fmt.Errorf("check %s supersedes %s but does not preserve unconditional %s/%s grant", chk.ID, id, grant.Effect, grant.Basis)
@@ -1163,8 +1168,8 @@ func (m *MatchSpec) compile() error {
 		if !jsonPathPattern.MatchString(p.Path) {
 			return fmt.Errorf("match.json_match[%d]: unsupported JSON path %q", i, p.Path)
 		}
-		if p.Exists == nil && p.Equals == "" && p.NotEquals == "" && p.Regex == "" {
-			return fmt.Errorf("match.json_match[%d]: predicate requires exists, equals, not_equals, or regex", i)
+		if p.Exists == nil && p.Equals == "" && p.NotEquals == "" && p.Regex == "" && p.HasString == "" {
+			return fmt.Errorf("match.json_match[%d]: predicate requires exists, equals, not_equals, regex, or has_string", i)
 		}
 		if p.Regex != "" {
 			if p.compiled, err = regexp.Compile(p.Regex); err != nil {
@@ -1182,7 +1187,7 @@ func (m *MatchSpec) compile() error {
 func (m *MatchSpec) hasHTTPMatcher() bool {
 	for _, p := range m.JSONMatch {
 		// A missing JSON field or bare root "$" check alone matches unrelated JSON error pages.
-		if (p.Exists != nil && *p.Exists && p.Path != "$") || p.Equals != "" || p.NotEquals != "" || p.Regex != "" {
+		if (p.Exists != nil && *p.Exists && p.Path != "$") || p.Equals != "" || p.NotEquals != "" || p.Regex != "" || p.HasString != "" {
 			return true
 		}
 	}

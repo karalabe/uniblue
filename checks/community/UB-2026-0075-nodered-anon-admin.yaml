@@ -45,7 +45,8 @@ probe:
         json_match:
           - path: "$.httpNodeRoot"
             exists: true
-        body_regex: '"user"\s*:\s*\{[^}]*"permissions"\s*:\s*("\*"|\[[^\]]*"\*"[^\]]*\])'
+          - path: "$.user.permissions"
+            has_string: '*'
         evidence_summary: "Runtime settings grant anonymous users wildcard (*) permissions"
         redact_body: true
 
