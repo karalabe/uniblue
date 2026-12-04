@@ -363,7 +363,7 @@ const natPreserveWindow = 15 * time.Minute
 
 // NATInventoryComplete reports whether the current poll establishes the custom NAT rules.
 func (v *SiteVisibility) NATInventoryComplete() bool {
-	return v != nil && v.NATRulesAvailable && !v.missingFeed("nat-rules")
+	return v != nil && v.NATRulesAvailable && !v.MissingFeed("nat-rules")
 }
 
 // WANForwardInventoryComplete reports whether the current poll establishes the contents

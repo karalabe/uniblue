@@ -4336,7 +4336,7 @@ func TestStationAndVPNInventory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !outage.Visibility.missingFeed("switch-ports") || !outage.Devices[1].IsGateway() {
+			if !outage.Visibility.MissingFeed("switch-ports") || !outage.Devices[1].IsGateway() {
 				t.Fatal("expected a model-only Express row during stat/device outage")
 			}
 			outage.PreserveUnavailableDeviceEnrichment(s, s.CollectedAt, outage.CollectedAt, 0)

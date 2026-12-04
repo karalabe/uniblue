@@ -267,7 +267,7 @@ func (gs *rawGlobalSwitch) resolve(snap *Snapshot, netIDs, devMACByID aliases) {
 		id := strings.TrimSpace(raw)
 		resolved, known := devMACByID[id]
 		mac := canonicalMAC(firstNonEmpty(resolved, id))
-		if id != "" && (known && resolved == "" || mac == "" && snap.Visibility.missingFeed("switch-ports")) {
+		if id != "" && (known && resolved == "" || mac == "" && snap.Visibility.MissingFeed("switch-ports")) {
 			if len(gs.DeviceIsolation)+len(gs.L3Isolation) > 0 {
 				settings.SwitchIsolationUnavailable = "the switch inventory does not identify every excluded switch"
 			}
@@ -839,20 +839,33 @@ func (feeds policyInventory) apply(vis *SiteVisibility) {
 // NetworkEnrichmentUnavailable reports whether legacy network aliases were
 // unavailable when joining Integration inventory to site settings and WLANs.
 func (v *SiteVisibility) NetworkEnrichmentUnavailable() bool {
-	return v.missingFeed("network-enrichment")
+	return v.MissingFeed("network-enrichment")
 }
 
 // PolicyInventoryUnavailable reports whether the named policy table failed or was
 // denied on this poll.
 func (v *SiteVisibility) PolicyInventoryUnavailable(name string) bool {
-	return v.missingFeed(name) || slices.Contains(v.DeniedPolicyFeeds, name)
+	return v.MissingFeed(name) || slices.Contains(v.DeniedPolicyFeeds, name)
 }
 
-// missingFeed matches the feed name independently of the reported error.
-func (v *SiteVisibility) missingFeed(name string) bool {
+// EvilTwinCoverageAvailable reports whether the poll returned both inputs of evil-twin
+// detection, the site's WLAN configuration and the neighboring radio scan.
+func (v *SiteVisibility) EvilTwinCoverageAvailable() bool {
+	return v != nil && v.WLANsAvailable && !v.MissingFeed("rogue-aps") && !v.MissingFeed("wlan-config")
+}
+
+// MissingFeed reports whether the named feed is missing, whatever error follows the name.
+func (v *SiteVisibility) MissingFeed(name string) bool {
 	return v != nil && slices.ContainsFunc(v.MissingFeeds, func(feed string) bool {
-		return strings.HasPrefix(feed, name+" (")
+		return FeedName(feed) == name
 	})
+}
+
+// FeedName returns the name of a MissingFeeds entry without its error, so one feed
+// compares equal across polls that report different errors.
+func FeedName(feed string) string {
+	name, _, _ := strings.Cut(feed, " (")
+	return name
 }
 
 // PreserveUnavailablePolicySettings carries controller identity, site settings and policy
@@ -988,7 +1001,7 @@ func inventoryLookup[T any](rows []T, identity func(*T) (string, string)) func(m
 // PreserveUnavailableDeviceEnrichment keeps the last observed switch ports, AP
 // broadcasts and hardware capabilities through a missed stat/device poll.
 func (s *Snapshot) PreserveUnavailableDeviceEnrichment(prev *Snapshot, lastOK, now time.Time, interval time.Duration) time.Time {
-	if !s.Visibility.missingFeed("switch-ports") {
+	if !s.Visibility.MissingFeed("switch-ports") {
 		return cmp.Or(s.CollectedAt, now)
 	}
 	if prev == nil || lastOK.IsZero() || !now.Before(lastOK.Add(max(interval, 0)).Add(15*time.Minute)) {
@@ -1030,7 +1043,7 @@ func (s *Snapshot) PreserveUnavailableDeviceEnrichment(prev *Snapshot, lastOK, n
 // details through a missed stat/sta poll. Missing clients can supply the last
 // known attachment for stations that slept through the previous poll.
 func (s *Snapshot) PreserveUnavailableClientEnrichment(prev *Snapshot, lastOK, now time.Time, interval time.Duration, missing ...Client) time.Time {
-	if !s.Visibility.missingFeed("client-enrichment") {
+	if !s.Visibility.MissingFeed("client-enrichment") {
 		return cmp.Or(s.CollectedAt, now)
 	}
 	if prev == nil || lastOK.IsZero() || !now.Before(lastOK.Add(max(interval, 0)).Add(15*time.Minute)) {
@@ -1115,9 +1128,9 @@ func (s *Snapshot) PolicySelectorsAvailable() bool {
 	if v == nil {
 		return true
 	}
-	networksMissing := v.missingFeed("networks") || v.NetworkEnrichmentUnavailable()
-	listsMissing := v.missingFeed("traffic-matching-lists")
-	groupsMissing := v.APIMode != controllerIntegrationV1 && v.missingFeed("firewall-groups")
+	networksMissing := v.MissingFeed("networks") || v.NetworkEnrichmentUnavailable()
+	listsMissing := v.MissingFeed("traffic-matching-lists")
+	groupsMissing := v.APIMode != controllerIntegrationV1 && v.MissingFeed("firewall-groups")
 	if !networksMissing && !listsMissing && !groupsMissing {
 		return true
 	}

@@ -8,6 +8,7 @@ package server
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,10 +16,155 @@ import (
 	"github.com/karalabe/uniblue/internal/classify"
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/cve"
+	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/topology"
 	"github.com/karalabe/uniblue/internal/unifi"
 )
+
+// TestIncompleteCheckup distinguishes missing evidence from actionable findings.
+func TestIncompleteCheckup(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		iso        *risk.IsolationMatrix
+		feed       string
+		incomplete bool
+		cable      bool
+	}{
+		{"complete", nil, "", false, false},
+		{"cross-network cell", &risk.IsolationMatrix{UnknownCount: 1}, "", true, false},
+		{"inbound axis", &risk.IsolationMatrix{Containment: []risk.NetworkContainment{{LANInbound: risk.ContainmentAxis{State: "unknown"}}}}, "", true, false},
+		{"switch ports", nil, "switch-ports (HTTP 503)", true, true},
+		{"wireless", nil, "wlan-config (unavailable)", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vis := &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, WLANsAvailable: true, SettingsAvailable: true}
+			if tc.feed != "" {
+				vis.MissingFeeds = []string{tc.feed}
+			}
+			pm := BuildPresentationModel(&unifi.Snapshot{Visibility: vis}, risk.Report{Isolation: tc.iso}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+			if strings.HasPrefix(pm.Headline, "Coverage incomplete") != tc.incomplete || len(pm.Queue) != 0 ||
+				pm.Census.CoverageIncomplete != tc.incomplete || pm.Census.CableCoverageIncomplete != tc.cable {
+				t.Fatalf("headline %q, census %+v, queue %v", pm.Headline, pm.Census, pm.Queue)
+			}
+		})
+	}
+}
+
+// TestPortCoverageVerdict carries unreadable exterior port settings into the wall gates.
+func TestPortCoverageVerdict(t *testing.T) {
+	const mac = "02:00:00:00:00:01"
+	for _, p := range []risk.SwitchPortView{
+		{PortIdx: 2, Zone: "external_uplink", Status: "warn", TaggedPolicy: "unknown"},
+		{PortIdx: 2, Zone: "external", Status: "warn", PortSecurityUnknown: true},
+	} {
+		report := risk.Report{SwitchPorts: []risk.SwitchDeviceView{{MAC: mac, Ports: []risk.SwitchPortView{p}}}}
+		pm := BuildPresentationModel(&unifi.Snapshot{Devices: []unifi.Device{{MAC: mac, Type: "usw"}}}, report, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+		if pm.Entities[portEntityID(mac, 2)].State != VerdictUnknown || pm.WallGates[0].State != VerdictUnknown || !strings.HasPrefix(pm.Headline, "Coverage incomplete") {
+			t.Fatal(pm.WallGates, pm.Headline)
+		}
+		report.Findings = []checks.Finding{{CheckID: "UB-UNIFI-PORT-EXT-UNRESTRICTED", Client: unifi.Client{MAC: mac}, Port: 2, EffectiveSeverity: checks.SeverityHigh}}
+		pm = BuildPresentationModel(&unifi.Snapshot{}, report, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+		if len(pm.Queue) != 1 || !pm.Census.CableCoverageIncomplete || !pm.Census.CoverageIncomplete || pm.Entities[portEntityID(mac, 2)].State != VerdictExposed {
+			t.Errorf("confirmed exposure alongside missing port settings: queue %v, census %+v", pm.Queue, pm.Census)
+		}
+	}
+}
+
+// TestBridgeChildCoverage distinguishes routed children from inventory-only radios.
+func TestBridgeChildCoverage(t *testing.T) {
+	parent := unifi.Client{Name: "Bridge", MAC: "02:00:00:00:00:01", NetworkName: "IoT"}
+	now := time.Now()
+	for _, reach := range []string{"routed", "Unknown", "non-ip-radio"} {
+		s := &unifi.Snapshot{Clients: []unifi.Client{parent}, Networks: []unifi.Network{{Name: "IoT"}}}
+		p := probe.HostProfile{Client: parent, Children: []probe.ChildDevice{{ID: "sensor", DirectLANReachability: reach}}}
+		pm := BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: parent, LastScannedAt: &now}}, nil, nil, []probe.HostProfile{p})
+		child := pm.Entities["child:"+hostEntityID(parent)+"/sensor"]
+		if child.State == VerdictOK || strings.HasPrefix(pm.Headline, "All clear") != (reach == "non-ip-radio") {
+			t.Errorf("reach %q: %s, %s", reach, child.State, pm.Headline)
+		}
+	}
+}
+
+// TestUnplacedTopology keeps devices in an uplink cycle and unresolved host networks visible.
+func TestUnplacedTopology(t *testing.T) {
+	s := &unifi.Snapshot{Devices: []unifi.Device{{MAC: "leaf", UplinkMAC: "b"}, {MAC: "a", UplinkMAC: "b"}, {MAC: "b", UplinkMAC: "a"}}}
+	for _, typ := range []string{"usw", "udm"} {
+		s.Devices[1].Type = typ
+		pm := BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, []ClientView{{Client: unifi.Client{MAC: "c", NetworkName: "Office"}}}, nil, nil, nil)
+		if len(pm.Physical) != 3 {
+			t.Fatalf("%s cycle: %+v", typ, pm.Physical)
+		}
+		root := pm.Physical[0]
+		if root.Depth != 0 || root.ParentID != "" || root.UplinkUnknown != (typ == "usw") || root.DeviceID == devEntityID("leaf") || typ == "udm" && root.DeviceID != devEntityID("a") {
+			t.Errorf("%s root: %+v", typ, root)
+		}
+		depths := map[string]int{root.DeviceID: 0}
+		for _, row := range pm.Physical[1:] {
+			depth, ok := depths[row.ParentID]
+			if !ok || row.Depth != depth+1 || row.UplinkUnknown || row.DeviceID == devEntityID("leaf") && row.ParentID != devEntityID("b") {
+				t.Errorf("%s branch: %+v", typ, row)
+			}
+			depths[row.DeviceID] = row.Depth
+		}
+		if len(pm.Logical) != 1 || pm.Logical[0].ValveState != VerdictUnknown {
+			t.Errorf("lanes: %+v", pm.Logical)
+		}
+	}
+	s.Devices[1].UplinkMAC, s.Devices[1].UplinkName, s.Devices[1].UplinkPort = "isp", "ISP Router", 4
+	pm := BuildPresentationModel(s, risk.Report{}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+	root := pm.Physical[0]
+	if root.Depth != 0 || root.UplinkUnknown || root.ParentID != "dev:isp" || root.ParentPortID != "port:isp/4" || root.ParentLabel != "ISP Router #4" {
+		t.Errorf("gateway with ISP uplink: %+v", root)
+	}
+}
+
+// TestFindingOwnership preserves host and site findings without a gateway or hardware identity.
+func TestFindingOwnership(t *testing.T) {
+	cl := unifi.Client{IPv6: []string{"2001:db8::50"}}
+	empty := BuildPresentationModel(&unifi.Snapshot{}, risk.Report{}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+	if empty.Entities["site"] != nil {
+		t.Error("empty network has a site entity without findings")
+	}
+	gateway := &unifi.Snapshot{Devices: []unifi.Device{{MAC: "gw", Type: "udm"}}}
+	orphan := checks.Finding{CheckID: "UB-0002", EffectiveSeverity: checks.SeverityHigh}
+	view := BuildPresentationModel(gateway, risk.Report{Findings: []checks.Finding{orphan}}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+	if len(view.Queue) != 1 || view.Queue[0].SubjectID != devEntityID("gw") || view.Entities["site"] != nil {
+		t.Errorf("orphan finding with gateway: %+v", view.Queue)
+	}
+	for _, f := range []checks.Finding{
+		{CheckID: "UB-0002", Client: cl},
+		{CheckID: "UB-0002", ObservedIPs: cl.IPv6},
+		{CheckID: "UB-UNIFI-TUNNEL-ADMIN-PUBLIC", Client: unifi.Client{IP: "192.0.2.9"}},
+		{CheckID: "UB-0002", Client: unifi.Client{IP: "192.0.2.9"}},
+	} {
+		f.EffectiveSeverity = checks.SeverityHigh
+		pm := BuildPresentationModel(&unifi.Snapshot{}, risk.Report{Findings: []checks.Finding{f}}, config.NetworkConfig{}, nil, []ClientView{{Client: cl}}, nil, nil, nil)
+		if len(pm.Queue) != 1 || pm.GatewayID != "" {
+			t.Errorf("%+v: queue %+v, gateway %q", f, pm.Queue, pm.GatewayID)
+			continue
+		}
+		wantHost := len(f.ObservedIPs)+len(f.Client.IPv6) != 0
+		if (pm.Queue[0].SubjectID == hostEntityID(cl)) != wantHost {
+			t.Errorf("%s: wrong owner %s", f.CheckID, pm.Queue[0].SubjectID)
+		}
+	}
+}
+
+// TestForwardQueueOwnership ranks the configured forward separately from a backend finding.
+func TestForwardQueueOwnership(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:10", IP: "192.0.2.10", NetworkName: "Office"}
+	f := checks.Finding{CheckID: "UB-0032", Client: cl, Title: "Local service finding", BaseSeverity: checks.SeverityMedium, EffectiveSeverity: checks.SeverityMedium}
+	pf := unifi.PortForward{ID: "remote", FwdIP: cl.IP, FwdPort: "3389", DstPort: "3389", Enabled: true, Proto: "tcp"}
+	s := &unifi.Snapshot{Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}}
+	pm := BuildPresentationModel(s, risk.Evaluate(s, []checks.Finding{f}, config.NetworkConfig{}), config.NetworkConfig{}, nil, []ClientView{{Client: cl}}, nil, nil, nil)
+	if len(pm.Queue) != 2 || pm.Queue[0].Category != "wan" || pm.Queue[0].Severity != "critical" || pm.Queue[1].Severity != "medium" || !strings.Contains(pm.Headline, pm.Queue[0].Sentence) {
+		t.Fatal(pm.Headline, pm.Queue)
+	}
+	if got := pm.Entities[hostEntityID(cl)].Reasons; len(got) != 2 || !got[0].Secondary || got[0].Ref != "UB-UNIFI-PORTFWD" {
+		t.Fatal(got)
+	}
+}
 
 // TestDeviceSwitchACLSupport keeps reported hardware capability in technical
 // details without raising a finding or changing the hardware card verdict.

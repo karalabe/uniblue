@@ -975,9 +975,8 @@ func TestServiceChipKeepsHighestSeverityLabel(t *testing.T) {
 	}
 }
 
-// TestNetIsolatedHonorsTopologyIsolatedVLANs verifies that corporate VLANs
-// marked isolated via network.isolated_vlans or custom isolated zones in
-// topology.Model label host services as "vlan-only" rather than "lan".
+// TestNetIsolatedHonorsTopologyIsolatedVLANs checks that a VLAN assigned to an
+// isolated zone does not certify its listeners as unreachable from other networks.
 func TestNetIsolatedHonorsTopologyIsolatedVLANs(t *testing.T) {
 	now := time.Now().UTC()
 	snap := &unifi.Snapshot{
@@ -996,8 +995,8 @@ func TestNetIsolatedHonorsTopologyIsolatedVLANs(t *testing.T) {
 
 	pm := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, topo, clientViews, nil, nil, nil)
 	ent := pm.Entities["host:aa:bb:cc:dd:ee:03"]
-	if ent == nil || len(ent.Services) != 1 || ent.Services[0].Reachable != "vlan-only" {
-		t.Fatalf("expected service on config-isolated IoT VLAN to be vlan-only, got %+v", ent)
+	if ent == nil || len(ent.Services) != 1 || ent.Services[0].Reachable != "unknown" {
+		t.Fatalf("expected unverified lateral reach, got %+v", ent)
 	}
 }
 
@@ -1536,8 +1535,8 @@ func TestDualStackIPv4PortForwardDoesNotMarkIPv6ServiceWAN(t *testing.T) {
 		if byFam["ipv4"].Reachable != "wan" {
 			t.Fatalf("expected IPv4 HTTPS to be wan, got %+v", byFam["ipv4"])
 		}
-		if byFam["ipv6"].Reachable != "vlan-only" {
-			t.Fatalf("expected IPv6 HTTPS to remain vlan-only (not wan), got %+v", byFam["ipv6"])
+		if byFam["ipv6"].Reachable != "unknown" {
+			t.Fatalf("expected IPv6 HTTPS reach to remain unknown, got %+v", byFam["ipv6"])
 		}
 	})
 
@@ -1902,7 +1901,7 @@ func TestPostOverridePosture(t *testing.T) {
 	}
 	apply()
 	if host.State != VerdictOK || host.MaxSeverity != "ok" || host.StateLabel != "No findings" || host.PinNumber != 0 ||
-		host.ExactCVECount != 0 || len(host.ExactCVEs) != 1 || len(host.Reasons) != 2 || host.Services[0].Exposed ||
+		host.ExactCVECount != 0 || len(host.ExactCVEs) != 1 || len(host.Reasons) != 3 || host.Services[0].Exposed ||
 		host.CVEOverrides[product.Label].Status != "active" || socket.State != VerdictOK ||
 		pm.Census != (Census{TotalWallGates: 1}) || len(pm.Queue) != 0 || !strings.HasPrefix(pm.Headline, "All clear") ||
 		pm.WallGates[0].State != VerdictOK || pm.WallGates[0].PinNumber != 0 || pm.WANFlows[0].State != VerdictOK || pm.WANFlows[0].Override.Status != "active" ||
@@ -1919,7 +1918,7 @@ func TestPostOverridePosture(t *testing.T) {
 	}
 	input.Merged = overrides.Merged{}
 	apply()
-	if host.ExactCVECount != 1 || pm.Census.ExactCVEHosts != 1 || pm.Census.OpenWallGates != 1 || pm.Census.ExposedCount != 2 ||
+	if host.ExactCVECount != 1 || pm.Census.ExactCVEHosts != 1 || pm.Census.OpenWallGates != 1 || pm.Census.ExposedCount != 3 ||
 		pm.WANFlows[0].State != VerdictExposed || socket.PinNumber == 0 || pm.WallGates[0].PinNumber != socket.PinNumber {
 		t.Fatalf("restored posture: %+v, queue %+v", pm.Census, pm.Queue)
 	}
@@ -2490,7 +2489,7 @@ func TestUnresolvedDNATOverride(t *testing.T) {
 	for _, severity := range []string{"medium", "high"} {
 		pm := &PresentationModel{WANFlows: []WANFlow{{Kind: "dnat", ActionID: "act:wan-pf:dnat:router", State: VerdictUnknown, Severity: severity}}}
 		AttachOverrides(pm, nil, config.NetworkConfig{}, nil, overrides.Merged{}, nil, true)
-		if pm.WANFlows[0].Override == nil || pm.WANFlows[0].State != VerdictUnknown || !strings.Contains(pm.Headline, "Coverage incomplete") {
+		if pm.WANFlows[0].Override == nil || pm.WANFlows[0].State != VerdictUnknown || !strings.Contains(pm.Headline, "unresolved") || strings.Contains(pm.Headline, "feed") {
 			t.Fatal(pm.WANFlows, pm.Headline)
 		}
 		data, err := json.Marshal(pm)

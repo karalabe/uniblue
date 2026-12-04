@@ -64,6 +64,9 @@ type UniFiPostureSummary struct {
 
 	// EvilTwinCount counts unique foreign BSSIDs advertising one of the site's enabled SSIDs.
 	EvilTwinCount int `json:"evil_twin_count"`
+	// EvilTwinKnown reports whether the poll returned both the WLAN configuration and the
+	// neighboring radio scan, so a zero EvilTwinCount means no evil twin was seen.
+	EvilTwinKnown bool `json:"evil_twin_known"`
 
 	// RecentLogs holds recent security and admin activity events collected from the controller.
 	RecentLogs []unifi.ControllerLogEvent `json:"recent_logs,omitempty"`
@@ -134,6 +137,7 @@ func AnalyzeUniFiPosture(
 	var notes []PostureNote
 
 	if v := snap.Visibility; v != nil {
+		summary.EvilTwinKnown = v.EvilTwinCoverageAvailable()
 		for _, engine := range []struct {
 			name  string
 			count int

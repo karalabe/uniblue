@@ -117,8 +117,8 @@ type ServiceView struct {
 	Name string `json:"name,omitempty"`
 	// Reachable names the network boundary ("wan", "wan-restricted", "wan-unknown",
 	// "wan-cgnat", "wan-ipv6-public", "wan-ipv6-nonpublic", "wan-ipv6-unknown", "lan",
-	// "vlan-only", "advertised", or "unknown"). IPv6 forwards report their own WAN
-	// address scope, and SourceRestricted and SourceUnknown carry the source limits.
+	// "advertised", or "unknown"). IPv6 forwards report their own WAN address scope,
+	// and SourceRestricted and SourceUnknown carry the source limits.
 	Reachable string `json:"reachable"`
 	// State records how the service was observed (e.g., "observed-protocol",
 	// "candidate-port", "connect-only", "advertised-service", or "configured-forward").
@@ -151,6 +151,8 @@ type ServiceView struct {
 //	net:<id-or-name>
 //	host:<mac>  (or host:ip/<ip> when MAC absent)
 //	rule:<idx>  (includes the finding's slice index and can shift between snapshots)
+//	wanfwd:<idx>  (an exposed forward with a matching finding)
+//	site  (owns findings without a gateway or a more specific subject)
 //	child:<parentID>/<childID>
 type Entity struct {
 	// SwitchACLSupport describes built-in ACL availability in device technical details.
@@ -175,7 +177,7 @@ type Entity struct {
 
 	// ID is the entity identifier following the conventions documented above (rule:<idx> IDs can shift between snapshots).
 	ID string `json:"id"`
-	// Kind identifies the entity category ("device", "port", "network", "host", "rule", or "child").
+	// Kind identifies the entity category ("device", "port", "network", "host", "rule", "child", or "site").
 	Kind string `json:"kind"`
 	// Label is the primary human-readable display name.
 	Label string `json:"label"`
@@ -192,6 +194,7 @@ type Entity struct {
 	// State is the finalized four-state security verdict for this entity.
 	State VerdictState `json:"state"`
 	// MaxSeverity is the highest active reason severity on this entity, or "ok" / "unknown".
+	// Bridge children always report "unknown", since UniBlue does not assess them.
 	MaxSeverity string `json:"max_severity"`
 	// StateLabel is the short status phrase displayed in badges (e.g., "No findings", "Exposed", "Mismatch").
 	StateLabel string `json:"state_label"`
@@ -500,6 +503,12 @@ type LogicalLane struct {
 // Census holds exact clickable filter counts derived from the same predicates
 // used by the Map and Inventory views.
 type Census struct {
+	// CoverageIncomplete reports that a feed, path verdict, port setting, bridge child, or WAN
+	// destination behind the site assessment is unverified, so the headline never reads all clear.
+	CoverageIncomplete bool `json:"coverage_incomplete,omitempty"`
+	// CableCoverageIncomplete reports that a feed behind the cable checks is missing or that
+	// a switch port's settings are unverified.
+	CableCoverageIncomplete bool `json:"cable_coverage_incomplete,omitempty"`
 	// ExposedCount is the number of host, port, rule, network, and device entities with a primary Exposed reason.
 	ExposedCount int `json:"exposed_count"`
 	// ReviewCount is the number of host, port, rule, network, and device entities in Review state.
@@ -969,15 +978,15 @@ func registerChildEntities(pm *PresentationModel, parent *Entity, children []pro
 			continue
 		}
 		existing[cid] = struct{}{}
-		reach := ch.DirectLANReachability
+		reach := strings.ToLower(strings.TrimSpace(ch.DirectLANReachability))
 		if reach == "" {
 			reach = "unknown"
 		}
-		chState := VerdictOK
-		chLabel := "Child inventory"
-		if reach == "unknown" {
-			chState = VerdictUnknown
-			chLabel = "Direct LAN reachability unknown"
+		chLabel := "Direct LAN reachability unknown"
+		if reach == "non-ip-radio" {
+			chLabel = "Child inventory"
+		} else if reach == "routed" {
+			chLabel = "Unassessed"
 		}
 		parent.ChildIDs = append(parent.ChildIDs, cid)
 		pm.Entities[cid] = &Entity{
@@ -988,8 +997,8 @@ func registerChildEntities(pm *PresentationModel, parent *Entity, children []pro
 			Role:                  firstStr(ch.Category, "iot"),
 			Side:                  parent.Side,
 			Weight:                1,
-			State:                 chState,
-			MaxSeverity:           "ok",
+			State:                 VerdictUnknown,
+			MaxSeverity:           "unknown",
 			StateLabel:            chLabel,
 			ParentID:              parent.ID,
 			NetworkID:             parent.NetworkID,
@@ -1157,7 +1166,7 @@ func BuildPresentationModel(
 		}
 	}
 	// Honor operator-configured isolated_vlans and custom isolated firewall zones
-	// resolved by topology.Build when deciding service reachability ("vlan-only" vs "lan").
+	// resolved by topology.Build when deciding whether LAN reach is known
 	if topo != nil {
 		for _, vg := range topo.VLANs {
 			if vg.Isolated {
@@ -1233,6 +1242,13 @@ func BuildPresentationModel(
 	if siteDevice.IsGateway() && siteDevice.MAC != "" {
 		gwMAC = strings.ToLower(siteDevice.MAC)
 		pm.GatewayID = devEntityID(gwMAC)
+	}
+	siteOwnerID := cmp.Or(pm.GatewayID, "site")
+	siteOwner := func() *Entity {
+		if pm.Entities[siteOwnerID] == nil {
+			pm.Entities[siteOwnerID] = &Entity{ID: siteOwnerID, Kind: "site", Label: "UniFi site", Weight: 3}
+		}
+		return pm.Entities[siteOwnerID]
 	}
 
 	settings := snap.SecuritySettings
@@ -1609,6 +1625,10 @@ func BuildPresentationModel(
 				STPState:             p.STPState,
 				PeerIDs:              peerIDs,
 			}
+			if (p.Zone == "external" || p.Zone == "external_uplink") && p.Status == "warn" && (p.TaggedPolicy == "unknown" || p.PortSecurityUnknown) {
+				ent.Reasons = append(ent.Reasons, Reason{ID: "port-coverage:" + pid, Kind: "coverage", State: VerdictUnknown,
+					Severity: "unknown", Title: "Port settings unverified", Evidence: strings.Join(p.Issues, "; "), Source: "unifi-port"})
+			}
 
 			// Add a subtle Review reason for indoor active access ports carrying all tagged VLANs.
 			if p.Zone == "internal" && !p.IsLAGMember && p.OpMode != "mirror" && p.State == "active" && p.TaggedPolicy == "all" && len(p.Peers) > 0 {
@@ -1670,24 +1690,24 @@ func BuildPresentationModel(
 		}
 	}
 
-	// Helper to resolve a host entity by IPv4, IPv6, or MAC.
-	lookupHostID := func(cl unifi.Client) string {
-		if hid := hostIDByIP[serviceAddr(cl.IP)]; hid != "" {
-			return hid
-		}
-		return hostIDByMAC[config.CanonicalMAC(cl.MAC)]
-	}
-
 	// 4. Attach confirmed findings from report.Findings to their target entities.
 	forwardFindings := make(map[string]checks.Finding)
 	for idxF, f := range report.Findings {
 		if f.CheckID == "UB-UNIFI-PORTFWD" {
-			// Port forwards render as WAN flows and do not change host verdicts.
+			// Forwards attach in step 5, where the target host gets only a secondary copy
 			forwardFindings[f.Property] = f
 			continue
 		}
 		if f.CheckID == "UB-UNIFI-FIRMWARE" {
 			continue
+		}
+		hostID := hostIDByMAC[config.CanonicalMAC(f.Client.MAC)]
+		if hostID == "" {
+			for _, ip := range append(f.Client.AllIPs(), f.ObservedIPs...) {
+				if hostID = hostIDByIP[serviceAddr(ip)]; hostID != "" {
+					break
+				}
+			}
 		}
 		fid := fmt.Sprintf("find:%s@%d", f.CheckID, idxF)
 		sev := f.EffectiveSeverity.String()
@@ -1807,18 +1827,17 @@ func BuildPresentationModel(
 					attached = true
 				}
 				if !attached {
-					if gw, ok := pm.Entities[pm.GatewayID]; ok {
-						gw.Reasons = append(gw.Reasons, reasonFor(Reason{
-							ID:       fid,
-							State:    VerdictExposed,
-							Kind:     "policy",
-							Title:    f.Title,
-							Expected: "Unused ports disabled",
-							Observed: f.Evidence,
-							Source:   "unifi-port",
-							Port:     portIdx,
-						}))
-					}
+					gw := siteOwner()
+					gw.Reasons = append(gw.Reasons, reasonFor(Reason{
+						ID:       fid,
+						State:    VerdictExposed,
+						Kind:     "policy",
+						Title:    f.Title,
+						Expected: "Unused ports disabled",
+						Observed: f.Evidence,
+						Source:   "unifi-port",
+						Port:     portIdx,
+					}))
 				}
 			} else {
 				expected := "Isolated VLAN + Block All + device lock"
@@ -1873,8 +1892,8 @@ func BuildPresentationModel(
 				// so one finding is never double-counted in the fix-next queue or hero.
 				if f.CheckID == "UB-UNIFI-PORT-UNAUTHORIZED-MAC" ||
 					(f.Client.SwitchMAC != "" && !strings.EqualFold(f.Client.MAC, swMAC)) {
-					if hid := lookupHostID(f.Client); hid != "" {
-						if he, ok := pm.Entities[hid]; ok {
+					if hostID != "" {
+						if he, ok := pm.Entities[hostID]; ok {
 							he.Reasons = append(he.Reasons, reasonFor(Reason{
 								ID:        fid + "/host",
 								State:     VerdictExposed,
@@ -1890,30 +1909,25 @@ func BuildPresentationModel(
 						}
 					}
 				}
-				// Never silently drop an unattached port finding: fall back to host, switch device, or gateway.
+				// Fall back to the host, switch, or site owner so no port finding is dropped
 				if !attached {
-					var fallback *Entity
-					if hid := lookupHostID(f.Client); hid != "" {
-						fallback = pm.Entities[hid]
-					}
+					fallback := pm.Entities[hostID]
 					if fallback == nil && swMAC != "" {
 						fallback = pm.Entities[devEntityID(swMAC)]
 					}
 					if fallback == nil {
-						fallback = pm.Entities[pm.GatewayID]
+						fallback = siteOwner()
 					}
-					if fallback != nil {
-						fallback.Reasons = append(fallback.Reasons, reasonFor(Reason{
-							ID:       fid,
-							State:    VerdictExposed,
-							Kind:     "policy",
-							Title:    f.Title,
-							Expected: expected,
-							Observed: f.Evidence,
-							Source:   "unifi-port",
-							Port:     portIdx,
-						}))
-					}
+					fallback.Reasons = append(fallback.Reasons, reasonFor(Reason{
+						ID:       fid,
+						State:    VerdictExposed,
+						Kind:     "policy",
+						Title:    f.Title,
+						Expected: expected,
+						Observed: f.Evidence,
+						Source:   "unifi-port",
+						Port:     portIdx,
+					}))
 				}
 			}
 
@@ -1924,22 +1938,20 @@ func BuildPresentationModel(
 			if !isWANSourced {
 				// Internal isolation leaks (e.g. UB-UNIFI-FW-ISO-LEAK) belong to isolation/gateway,
 				// never "Open Doors to the Internet" (WANFlows).
-				target := pm.Entities[lookupHostID(f.Client)]
+				target := pm.Entities[hostID]
 				if target == nil {
-					target = pm.Entities[pm.GatewayID]
+					target = siteOwner()
 				}
-				if target != nil {
-					target.Reasons = append(target.Reasons, reasonFor(Reason{
-						ID:       fid,
-						State:    VerdictExposed,
-						Kind:     "policy",
-						Title:    f.Title,
-						Expected: "Deny untrusted cross-zone path",
-						Observed: f.Evidence,
-						Source:   "unifi-isolation",
-						Port:     f.Port,
-					}))
-				}
+				target.Reasons = append(target.Reasons, reasonFor(Reason{
+					ID:       fid,
+					State:    VerdictExposed,
+					Kind:     "policy",
+					Title:    f.Title,
+					Expected: "Deny untrusted cross-zone path",
+					Observed: f.Evidence,
+					Source:   "unifi-isolation",
+					Port:     f.Port,
+				}))
 				break
 			}
 
@@ -1948,9 +1960,9 @@ func BuildPresentationModel(
 			targetID := pm.GatewayID
 			targetName := f.Client.DisplayName()
 			if f.CheckID == "UB-UNIFI-FW-WAN-LAN" {
-				if hid := lookupHostID(f.Client); hid != "" {
-					if he, ok := pm.Entities[hid]; ok {
-						targetID = hid
+				if hostID != "" {
+					if he, ok := pm.Entities[hostID]; ok {
+						targetID = hostID
 						targetName = he.Label
 						he.Reasons = append(he.Reasons, reasonFor(Reason{
 							ID:        fid + "/host",
@@ -2005,8 +2017,7 @@ func BuildPresentationModel(
 			})
 
 		case strings.HasPrefix(f.CheckID, "UB-UNIFI-BMC-"):
-			hid := lookupHostID(f.Client)
-			if he, ok := pm.Entities[hid]; ok {
+			if he, ok := pm.Entities[hostID]; ok {
 				he.IsBMC = true
 				he.Role = "bmc"
 				if he.Weight < 3 {
@@ -2021,7 +2032,8 @@ func BuildPresentationModel(
 					Observed: "Shared VLAN: " + f.Client.NetworkName,
 					Source:   "unifi-policy",
 				}))
-			} else if gw, ok := pm.Entities[pm.GatewayID]; ok {
+			} else {
+				gw := siteOwner()
 				gw.Reasons = append(gw.Reasons, reasonFor(Reason{
 					ID:       fid,
 					State:    VerdictExposed,
@@ -2036,61 +2048,59 @@ func BuildPresentationModel(
 		case strings.HasPrefix(f.CheckID, "UB-UNIFI-ISO-"):
 			// Attach effective isolation violations to their resolved subject
 			// (owning network entity for vlan:/iso: findings, or target host
-			// such as a BMC/Printer), falling back to the Gateway.
+			// such as a BMC/Printer), falling back to the site owner.
 			target := pm.Entities[findingSubjectEntityID(f, snap)]
 			if target == nil {
-				target = pm.Entities[lookupHostID(f.Client)]
+				target = pm.Entities[hostID]
 			}
 			if target == nil {
-				target = pm.Entities[pm.GatewayID]
+				target = siteOwner()
 			}
-			if target != nil {
-				expected := "Deny unapproved access"
-				observed := f.Evidence
-				if f.CheckID == "UB-UNIFI-ISO-SAME-VLAN" {
-					expected = "Block traffic between VLAN peers"
-					// Leave Observed empty because Evidence already holds the complete
-					// peer-isolation summary rendered in both network and host drawers.
-					observed = ""
+			expected := "Deny unapproved access"
+			observed := f.Evidence
+			if f.CheckID == "UB-UNIFI-ISO-SAME-VLAN" {
+				expected = "Block traffic between VLAN peers"
+				// Leave Observed empty because Evidence already holds the complete
+				// peer-isolation summary rendered in both network and host drawers.
+				observed = ""
+			}
+			reason := reasonFor(Reason{
+				ID:       fid,
+				State:    VerdictExposed,
+				Kind:     "policy",
+				Title:    f.Title,
+				Expected: expected,
+				Observed: observed,
+				Source:   "unifi-isolation",
+				Port:     f.Port,
+			})
+			target.Reasons = append(target.Reasons, reason)
+			// Cross-link the finding as a secondary reason onto the specific clients
+			// and switch ports identified by the isolation evaluator so inspecting
+			// those entities surfaces the peer exposure without double-counting it
+			// in the Fix-Next queue or census totals.
+			reason.Secondary = true
+			seen := map[string]bool{target.ID: true}
+			attach := func(id string) {
+				if entity := pm.Entities[id]; entity != nil && !seen[id] {
+					entity.Reasons = append(entity.Reasons, reason)
+					seen[id] = true
 				}
-				reason := reasonFor(Reason{
-					ID:       fid,
-					State:    VerdictExposed,
-					Kind:     "policy",
-					Title:    f.Title,
-					Expected: expected,
-					Observed: observed,
-					Source:   "unifi-isolation",
-					Port:     f.Port,
-				})
-				target.Reasons = append(target.Reasons, reason)
-				// Cross-link the finding as a secondary reason onto the specific clients
-				// and switch ports identified by the isolation evaluator so inspecting
-				// those entities surfaces the peer exposure without double-counting it
-				// in the Fix-Next queue or census totals.
-				reason.Secondary = true
-				seen := map[string]bool{target.ID: true}
-				attach := func(id string) {
-					if entity := pm.Entities[id]; entity != nil && !seen[id] {
-						entity.Reasons = append(entity.Reasons, reason)
-						seen[id] = true
-					}
-				}
-				for _, mac := range f.AffectedClientMACs {
-					attach(hostIDByMAC[config.CanonicalMAC(mac)])
-				}
-				for _, ref := range f.AffectedSwitchPorts {
-					attach(portEntityID(ref.SwitchMAC, ref.PortIdx))
-				}
+			}
+			for _, mac := range f.AffectedClientMACs {
+				attach(hostIDByMAC[config.CanonicalMAC(mac)])
+			}
+			for _, ref := range f.AffectedSwitchPorts {
+				attach(portEntityID(ref.SwitchMAC, ref.PortIdx))
 			}
 
 		case strings.HasPrefix(f.CheckID, "UB-UNIFI-"):
 			// Host-scoped UniFi findings (rogue wired AP, public admin tunnel/proxy,
 			// dynamic NAT mapping) attach to the concrete host entity first, falling
-			// back to a matching UniFi device or the gateway for site/WLAN findings.
+			// back to a matching UniFi device or the site owner for site/WLAN findings.
 			sitePosture := strings.HasPrefix(f.CheckID, "UB-UNIFI-WIFI-") || strings.HasPrefix(f.CheckID, "UB-UNIFI-SNMP-") ||
 				strings.HasPrefix(f.CheckID, "UB-UNIFI-SSH-") || strings.HasPrefix(f.CheckID, "UB-UNIFI-GUEST-")
-			target := pm.Entities[lookupHostID(f.Client)]
+			target := pm.Entities[hostID]
 			if target == nil && f.Client.MAC != "" {
 				target = pm.Entities[devEntityID(f.Client.MAC)]
 			}
@@ -2098,20 +2108,18 @@ func BuildPresentationModel(
 				target = pm.Entities[devEntityID(siteDevice.MAC)]
 			}
 			if target == nil {
-				target = pm.Entities[pm.GatewayID]
+				target = siteOwner()
 			}
-			if target != nil {
-				target.Reasons = append(target.Reasons, reasonFor(Reason{
-					ID:       fid,
-					State:    VerdictExposed,
-					Kind:     "policy",
-					Title:    f.Title,
-					Expected: "Hardened UniFi control plane",
-					Observed: f.Evidence,
-					Source:   "unifi-controller",
-					Port:     f.Port,
-				}))
-			}
+			target.Reasons = append(target.Reasons, reasonFor(Reason{
+				ID:       fid,
+				State:    VerdictExposed,
+				Kind:     "policy",
+				Title:    f.Title,
+				Expected: "Hardened UniFi control plane",
+				Observed: f.Evidence,
+				Source:   "unifi-controller",
+				Port:     f.Port,
+			}))
 
 		default:
 			// A MAC identifies one host; an address alone can refer to any claimant
@@ -2167,6 +2175,10 @@ func BuildPresentationModel(
 					r.serviceIndex = idx + 1
 					r.serviceLabel = appendFamilyTagIfNeeded(compactCheckChip(f), he.Services[idx].AddressFamily, he.Services, f.Port, f.EffectiveTransport())
 				}
+			}
+			if len(targets) == 0 && !f.IsInventoryOnly() {
+				owner := siteOwner()
+				owner.Reasons = append(owner.Reasons, reasonFor(Reason{ID: fid, State: VerdictExposed, Kind: "check", Title: f.Title, Source: "probe", Port: f.Port}))
 			}
 		}
 	}
@@ -2224,6 +2236,16 @@ func BuildPresentationModel(
 		}
 		if f, ok := forwardFindings["portfwd:"+pf.FindingID()]; ok {
 			flow.ActionID, flow.findingKey = overrides.FindingActionID(f, snap), risk.StateFindingKey(f)
+			if flow.State == VerdictExposed {
+				r := Reason{ID: flow.ID, Ref: f.CheckID, Kind: "policy", State: flow.State, Title: f.Title, Severity: flow.Severity,
+					Evidence: f.Evidence, Remediation: f.Remediation.Summary, ActionID: flow.ActionID, findingKey: flow.findingKey, Source: "unifi-policy"}
+				pm.Entities[flow.ID] = &Entity{ID: flow.ID, Kind: "rule", Role: "forward", Label: firstStr(flow.RuleName, flow.Label), Subtitle: flow.Label,
+					Side: "outside", Weight: 3, DeviceID: pm.GatewayID, IP: targetIP, Reasons: []Reason{r}}
+				if host := pm.Entities[targetID]; host != nil {
+					r.Secondary = true
+					host.Reasons = append(host.Reasons, r)
+				}
+			}
 		}
 		pm.WANFlows = append(pm.WANFlows, flow)
 	}
@@ -2315,11 +2337,28 @@ func BuildPresentationModel(
 // verdicts, both before and after the operator's decisions have been attached.
 func (pm *PresentationModel) refreshPosture() {
 	pm.Census = Census{TotalWallGates: len(pm.WallGates)}
+	if v := pm.Visibility; v != nil {
+		pm.Census.CoverageIncomplete = len(v.MissingFeeds) > 0
+		pm.Census.CableCoverageIncomplete = slices.ContainsFunc([]string{"switch-ports", "port-profiles", "security-settings", "networks", "network-enrichment", "client-enrichment"}, v.MissingFeed)
+	}
+	if iso := pm.Isolation; iso != nil {
+		if iso.UnknownCount > 0 || slices.ContainsFunc(iso.Containment, func(n risk.NetworkContainment) bool {
+			return n.Peers.State == "unknown" || n.LANInbound.State == "unknown" || n.LANEgress.State == "unknown" || n.InternetEgress.State == "unknown"
+		}) {
+			pm.Census.CoverageIncomplete = true
+		}
+	}
 	for _, ent := range pm.Entities {
 		if ent.Kind == "child" {
+			if ent.DirectLANReachability != "non-ip-radio" {
+				pm.Census.CoverageIncomplete = true
+			}
 			continue
 		}
 		finalizeEntityVerdict(ent)
+		if ent.Kind == "port" && slices.ContainsFunc(ent.Reasons, func(r Reason) bool { return r.State == VerdictUnknown && r.OverrideStatus != "active" }) {
+			pm.Census.CableCoverageIncomplete, pm.Census.CoverageIncomplete = true, true
+		}
 		ent.PinNumber = 0
 		if ent.Kind == "host" {
 			if ent.IsBMC {
@@ -2372,13 +2411,18 @@ func (pm *PresentationModel) refreshPosture() {
 	unexpectedWAN := 0
 	unknownWAN := 0
 	for _, wf := range pm.WANFlows {
-		if wf.Kind == "coverage" || wf.State == VerdictUnknown {
+		if wf.Kind == "coverage" {
+			continue
+		}
+		if wf.State == VerdictUnknown {
 			unknownWAN++
 		} else if wf.State == VerdictExposed || (wf.State == VerdictReview && !wf.Expected) {
 			unexpectedWAN++
 		}
 	}
-	unknownWAN = max(unknownWAN, pm.missingWANFeeds)
+	if unknownWAN > 0 || pm.missingWANFeeds > 0 {
+		pm.Census.CoverageIncomplete = true
+	}
 	if len(pm.Queue) == 0 {
 		switch {
 		case unexpectedWAN > 0:
@@ -2387,8 +2431,12 @@ func (pm *PresentationModel) refreshPosture() {
 				verb = "requires"
 			}
 			pm.Headline = fmt.Sprintf("%d unexpected WAN exposure%s %s review.", unexpectedWAN, pluralS(unexpectedWAN), verb)
+		case pm.missingWANFeeds > 0:
+			pm.Headline = fmt.Sprintf("Coverage incomplete: %d WAN telemetry feed%s unavailable.", pm.missingWANFeeds, pluralS(pm.missingWANFeeds))
 		case unknownWAN > 0:
-			pm.Headline = fmt.Sprintf("Coverage incomplete: %d WAN telemetry feed%s unavailable.", unknownWAN, pluralS(unknownWAN))
+			pm.Headline = "Coverage incomplete: WAN destination unresolved."
+		case pm.Census.CoverageIncomplete:
+			pm.Headline = "Coverage incomplete: some network checks could not be verified."
 		case pm.Census.UnassessedCount > 0:
 			pm.Headline = fmt.Sprintf("Assessment incomplete: %d host%s still unassessed.", pm.Census.UnassessedCount, pluralS(pm.Census.UnassessedCount))
 		case pm.Census.ReviewCount > 0:
@@ -2554,7 +2602,7 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 
 		// Emit one queue item per distinct exposed device/controller reason so
 		// multiple gateway posture issues and firmware CVEs are each surfaced.
-		if ent.Kind == "device" {
+		if ent.Kind == "device" || ent.Kind == "site" {
 			seenKey := make(map[string]bool)
 			for _, r := range ent.Reasons {
 				if r.Secondary || r.OverrideStatus == "active" || r.State != VerdictExposed {
@@ -2653,6 +2701,9 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 		case "rule":
 			cat = "wan"
 			sentence = fmt.Sprintf("WAN rule allows %s on %s", ent.Subtitle, ent.Label)
+			if ent.Role == "forward" {
+				sentence = fmt.Sprintf("WAN forward: %s", top.Title)
+			}
 			if ent.DeviceID != "" {
 				related = append(related, ent.DeviceID)
 			}
@@ -2723,7 +2774,8 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 
 // buildPhysicalRows walks the adopted UniFi infrastructure hierarchy in LLDP
 // uplink tree order from the root gateway, appending devices with unresolved
-// uplinks afterward with UplinkUnknown set.
+// uplinks afterward with UplinkUnknown set. A component around an uplink loop
+// follows, rooted at a loop member that shows no parent.
 func buildPhysicalRows(
 	snap *unifi.Snapshot,
 	swByMAC map[string]risk.SwitchDeviceView,
@@ -2787,8 +2839,8 @@ func buildPhysicalRows(
 		parentID := ""
 		parentPortID := ""
 		parentLabel := ""
-		if d.UplinkMAC != "" {
-			pmac := strings.ToLower(d.UplinkMAC)
+		pmac := strings.ToLower(d.UplinkMAC)
+		if pmac != "" && (depth > 0 || devByMAC[pmac].MAC == "") {
 			parentID = devEntityID(pmac)
 			if d.UplinkPort > 0 {
 				parentPortID = portEntityID(pmac, d.UplinkPort)
@@ -2847,6 +2899,19 @@ func buildPhysicalRows(
 	for _, u := range unknownUplink {
 		walk(u, 0, true)
 	}
+	// Leftover devices hang off uplink loops, so walk from a loop member to keep branch parents
+	for _, d := range snap.Devices {
+		mac := strings.ToLower(d.MAC)
+		if visited[mac] {
+			continue
+		}
+		path := make(map[string]bool)
+		for !path[mac] {
+			path[mac] = true
+			mac = strings.ToLower(devByMAC[mac].UplinkMAC)
+		}
+		walk(mac, 0, true)
+	}
 	return rows
 }
 
@@ -2904,7 +2969,7 @@ func buildLogicalLanes(
 			Subnet:     subnet,
 			ZoneName:   firstStr(zone, "Internal"),
 			Isolated:   isolated,
-			ValveState: VerdictOK,
+			ValveState: VerdictUnknown,
 		}
 		if nc, ok := containmentByNet[key]; ok {
 			cp := nc
@@ -3215,7 +3280,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 	}
 	defaultReach := "lan"
 	if vlanIsolated {
-		defaultReach = "vlan-only"
+		defaultReach = "unknown"
 	}
 
 	// Merge observations only after each listener has its own reachability label.
@@ -3483,7 +3548,7 @@ func serviceForFinding(ent *Entity, f checks.Finding, endpointWAN []risk.Exposur
 	}
 	reach := "lan"
 	if vlanIsolated {
-		reach = "vlan-only"
+		reach = "unknown"
 	}
 	ips := serviceAddrs(f.EndpointIPs()...)
 	var scope wanSourceScope
