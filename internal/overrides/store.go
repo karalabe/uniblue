@@ -7,6 +7,7 @@
 package overrides
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,9 @@ import (
 
 	"github.com/karalabe/uniblue/internal/config"
 )
+
+// maxSidecarBytes bounds the JSON document, including captured evidence and whitespace.
+const maxSidecarBytes = 4 << 20
 
 // SidecarPath returns the override file alongside the scan state.
 func SidecarPath(statePath string) string {
@@ -39,7 +43,14 @@ func LoadFile(path string) (File, error) {
 	}
 	defer file.Close()
 
-	dec := json.NewDecoder(file)
+	data, err := io.ReadAll(io.LimitReader(file, maxSidecarBytes+1))
+	if err != nil {
+		return File{}, err
+	}
+	if len(data) > maxSidecarBytes {
+		return File{}, fmt.Errorf("overrides file %q exceeds %d MiB; remove decisions or move the file aside", path, maxSidecarBytes>>20)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var f *File
 	if err := dec.Decode(&f); err != nil {
@@ -71,6 +82,14 @@ func saveValidated(path string, f File) error {
 	if path == "" {
 		return errors.New("empty overrides path")
 	}
+	data, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if len(data) > maxSidecarBytes {
+		return fmt.Errorf("%w: overrides file exceeds %d MiB", ErrInvalidRule, maxSidecarBytes>>20)
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -81,7 +100,7 @@ func saveValidated(path string, f File) error {
 	}
 	defer os.Remove(tmp.Name())
 	if err = tmp.Chmod(0o600); err == nil {
-		err = json.NewEncoder(tmp).Encode(f)
+		_, err = tmp.Write(data)
 	}
 	if err == nil {
 		err = tmp.Sync()

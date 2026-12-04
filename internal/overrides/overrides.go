@@ -194,6 +194,8 @@ const (
 	MaxRulesPerCategory = 1024
 	// MaxAuditLabelLen bounds sidecar display metadata fields per rule.
 	MaxAuditLabelLen = 256
+	// maxSelectorLen bounds a persisted device or host selector in bytes.
+	maxSelectorLen = 1024
 )
 
 // File is the on-disk representation of dashboard decisions.
@@ -244,6 +246,9 @@ func (f *File) Validate() error {
 		trimLabel(&r.Title)
 	}
 	for i, rule := range o.PhysicalLocations {
+		if len(rule.Device) > maxSelectorLen {
+			return fmt.Errorf("device selector exceeds %d bytes", maxSelectorLen)
+		}
 		r := &f.PhysicalLocations[i]
 		r.Device, r.Location = rule.Device, rule.Location
 		r.Reason, r.Source = rule.Reason, SourceUI
@@ -251,6 +256,9 @@ func (f *File) Validate() error {
 		trimLabel(&r.PortLabel)
 	}
 	for i, rule := range o.ProbeOptOuts {
+		if len(rule.Host) > maxSelectorLen {
+			return fmt.Errorf("host selector exceeds %d bytes", maxSelectorLen)
+		}
 		r := &f.ProbeOptOuts[i]
 		r.Host, r.Transport, r.Mode = rule.Host, rule.Transport, rule.Mode
 		r.Reason, r.Source = rule.Reason, SourceUI
@@ -259,6 +267,9 @@ func (f *File) Validate() error {
 		trimLabel(&r.PortLabel)
 	}
 	for i, rule := range o.AssetTiers {
+		if len(rule.Host) > maxSelectorLen {
+			return fmt.Errorf("host selector exceeds %d bytes", maxSelectorLen)
+		}
 		r := &f.AssetTiers[i]
 		r.Host, r.Tier = rule.Host, rule.Tier
 		r.Reason, r.Source = rule.Reason, SourceUI

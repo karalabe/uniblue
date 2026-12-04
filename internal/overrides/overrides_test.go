@@ -461,6 +461,51 @@ func TestInvalidSidecar(t *testing.T) {
 	}
 }
 
+// TestSidecarSizeLimits checks selector and aggregate limits before replacement.
+func TestSidecarSizeLimits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "overrides.json")
+	f := File{PhysicalLocations: []LocationOverride{{Device: strings.Repeat("x", 1024), Location: "indoor"}}}
+	if err := SaveFile(path, f); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", 1025)
+	for _, edit := range []File{
+		{PhysicalLocations: []LocationOverride{{Device: long, Location: "indoor"}}},
+		{ProbeOptOuts: []ProbeOptOut{{Host: long, Transport: "tcp", Port: 22, Mode: "skip-ssh-auth"}}},
+		{AssetTiers: []AssetTierOverride{{Host: long, Tier: "high"}}},
+	} {
+		if err := SaveFile(path, edit); err == nil || !strings.Contains(err.Error(), "selector exceeds 1024 bytes") {
+			t.Errorf("oversized selector: %v", err)
+		}
+	}
+	f = File{Risks: []RiskOverride{{ID: "act:wan-pf:test", Baseline: &DriftBaseline{Targets: []string{"x"}}}}}
+	if err := SaveFile(path, f); err != nil {
+		t.Fatal(err)
+	}
+	small, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := f.Risks[0].Baseline.Targets
+	targets[0] += strings.Repeat("x", 4<<20-int(small.Size()))
+	if err := SaveFile(path, f); err != nil {
+		t.Fatalf("save at 4 MiB: %v", err)
+	}
+	targets[0] += "x"
+	if err := SaveFile(path, f); err == nil || !strings.Contains(err.Error(), "exceeds 4 MiB") {
+		t.Errorf("save at 4 MiB plus one byte: %v", err)
+	}
+	if got, err := LoadFile(path); err != nil || len(got.Risks) != 1 || got.Risks[0].Baseline.Targets[0] != targets[0][:len(targets[0])-1] {
+		t.Fatalf("load saved decision at 4 MiB: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("{}"+strings.Repeat(" ", 4<<20)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFile(path); err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "exceeds 4 MiB") || !strings.Contains(err.Error(), "move the file aside") {
+		t.Errorf("oversized sidecar on disk: %v", err)
+	}
+}
+
 // TestConcurrentStoreEdits checks that overlapping readers and writers see complete sidecars.
 func TestConcurrentStoreEdits(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "overrides.json")
