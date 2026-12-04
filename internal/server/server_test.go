@@ -2006,7 +2006,24 @@ renderCheckup();
 html = document.getElementById("view-checkup").innerHTML;
 assert.match(html, /Intrusion Shield[\s\S]*?Blocks attacks automatically[\s\S]*?chk-val ok">Blocking threats/);
 assert.match(html, /Intruder Trap[\s\S]*?Decoy address catches scans[\s\S]*?chk-val ok">Active \(5\/5 VLANs\)/);
+assert.match(html, /Auto Port Opening[\s\S]*?chk-val neutral">Unknown</);
 assert.match(html, /Good to know \(1 note\)<\/span><\/summary>/);
+
+state.report.unifi_posture.settings.upnp_enabled = false;
+state.report.unifi_posture.settings.upnp_enabled_known = true;
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Auto Port Opening[\s\S]*?chk-val ok">Off \(safer\)</);
+
+state.report.unifi_posture.settings = { ips_mode: "ips", upnp_enabled: true };
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Auto Port Opening[\s\S]*?chk-val warn">On \(risky\)</);
+
+state.report.visibility = { settings_available: false };
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Auto Port Opening[\s\S]*?chk-val warn">Unknown \(feed unavailable\)</);
 `)
 }
 

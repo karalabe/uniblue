@@ -3765,8 +3765,8 @@ function renderCheckup() {
     {
       name: "Auto Port Opening",
       hint: "UPnP for apps & gadgets",
-      tone: !hasSettings ? settingsUnknownTone : (s.upnp_enabled ? "warn" : "ok"),
-      val: !hasSettings ? settingsUnknownVal : (s.upnp_enabled ? "On (risky)" : "Off (safer)")
+      tone: !hasSettings ? settingsUnknownTone : s.upnp_enabled ? "warn" : !s.upnp_enabled_known ? "neutral" : "ok",
+      val: !hasSettings ? settingsUnknownVal : s.upnp_enabled ? "On (risky)" : !s.upnp_enabled_known ? "Unknown" : "Off (safer)"
     },
     {
       name: "Fake Wi-Fi Watch",
