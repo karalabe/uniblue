@@ -22,10 +22,9 @@ Every check submitted here must satisfy the engine's guardrails (verified via
 
 ## Testing a New Check Locally
 
-You can test a check directly against a single device on your LAN without
-connecting to UniFi:
+Put your custom YAML checks in a separate directory, such as `./custom-checks`. The binary already includes the checks in `checks/community`.
 
 ```sh
-uniblue check validate -dir ./checks/community
-uniblue check test -target 192.168.1.42 -dir ./checks/community
+uniblue check validate -dir ./custom-checks
+uniblue check test -target 192.168.1.42 -dir ./custom-checks
 ```

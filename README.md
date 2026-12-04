@@ -128,11 +128,11 @@ UniBlue builds a reachability graph from your UniFi policies, port forwards and 
 Built-in checks live in `checks/generic/` and `checks/community/` and are compiled directly into the binary. You can add your own read-only YAML checks via `scan.checks_dir`:
 
 ```sh
-# Validate all built-in + custom YAML checks (enforces strict read-only safety)
-./uniblue check validate
+# Validate the built-in checks and the YAML checks in ./custom-checks
+./uniblue check validate -dir ./custom-checks
 
-# Test checks directly against a single IP on your LAN (no UniFi login needed)
-./uniblue check test -target 192.168.1.42
+# Test the same checks against one device on your LAN
+./uniblue check test -target 192.168.1.42 -dir ./custom-checks
 ```
 
 The default SSH auth probe sends one credential-free authentication request with the username `uniblue` to learn which login methods a listener offers. Fail2ban's `sshd` invalid-user filter may count that request. To turn off the default query, set `scan.disable_ssh_auth_probe` in your configuration.
