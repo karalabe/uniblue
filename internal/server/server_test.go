@@ -1589,7 +1589,7 @@ assert.match(html("view-activity"), /tag neutral">Firewall block</);
 assert.match(html("view-activity"), />50x</);
 drawerStack = [host.id];
 renderDrawer();
-assert.doesNotMatch(html("drawer-hd-content") + html("drawer-body"), /Router alert|Blocked outbound threat/);
+assert.doesNotMatch(html("drawer-hd-content") + html("drawer-body"), /Router alert|Detected outbound threat/);
 showToast(state.events[0]);
 const different = [{...last, id: "second-host", src_ip: "192.0.2.11"}, {...last, id: "second-policy", policy: "Other rule"}];
 recent.push(...different);
@@ -1599,11 +1599,12 @@ recent.push({...log, kind: "controller_security", message: "Security notice"}, {
 assert.deepEqual(hostSecurityLogs(host).map(r => r.type).sort(), ["honeypot_hit", "ids_threat"]);
 activityFilter = "threats";
 renderActivity();
-assert.match(html("view-activity"), /Blocked threat/);
-assert.doesNotMatch(html("view-activity"), /Firewall block|Security notice/);
+assert.match(html("view-activity"), /Detected threat/);
+assert.doesNotMatch(html("view-activity"), /Blocked threat|Firewall block|Security notice/);
 renderDrawer();
 assert.match(html("drawer-hd-content"), /Router alert \(2\)/);
-assert.match(html("drawer-body"), /Blocked outbound threat/);
+assert.match(html("drawer-body"), /Detected outbound threat/);
+assert.doesNotMatch(html("drawer-body"), /Blocked outbound threat|IPS blocked|router blocked/);
 
 const scan = {...last, id: "lan", kind: "ids_threat", severity: "high", dst_ip: "10.0.0.2", message: "Signature matched"};
 state.scanner_ips = [host.ip];
@@ -1613,22 +1614,105 @@ assert.equal(siteLogKind({...scan, dst_ip: "10.bad"}), "ids_threat");
 assert.equal(siteLogKind({...scan, kind: "honeypot_hit"}), "honeypot_hit");
 state.events = [{type: "scanner_ips_blocked", ip: host.ip, dst_ip: scan.dst_ip, time: scan.timestamp, summary: "Live scan notice", severity: "info"}];
 state.report.unifi_posture.recent_logs = [scan];
-assert.deepEqual(humanEventType("scanner_ips_blocked"), {label: "Scan blocked by IPS", tone: "neutral"});
+assert.deepEqual(humanEventType("scanner_ips_blocked"), {label: "Scan detected by IDS/IPS", tone: "neutral"});
 assert.deepEqual(activityRows().map(r => [r.type, r.severity, r.count]), [["scanner_ips_blocked", "info", 1]]);
 showToast(state.events[0]);
 renderDrawer();
 assert.match(html("drawer-body"), /fix-card neutral"[\s\S]*UniBlue scan probe flagged by router IDS\/IPS/);
 assert.match(html("drawer-body"), /10\.0\.0\.2/);
-assert.doesNotMatch(html("drawer-hd-content") + html("drawer-body"), /Router alert|Blocked outbound threat|Inspect running apps|fix-card crit/);
+assert.doesNotMatch(html("drawer-hd-content") + html("drawer-body"), /Router alert|Detected outbound threat|Inspect running apps|fix-card crit/);
 const wan = {...scan, id: "wan", dst_ip: "198.51.100.5"};
 state.report.unifi_posture.recent_logs.push(wan);
 renderDrawer();
 assert.match(html("drawer-hd-content"), /Router alert \(1\)/);
-assert.match(html("drawer-body"), /Blocked outbound threat[^<]*198\.51\.100\.5/);
+assert.match(html("drawer-body"), /Detected outbound threat[^<]*198\.51\.100\.5/);
 assert.match(html("drawer-body"), /Inspect running apps/);
 renderActivity();
-assert.match(html("view-activity"), /Blocked threat/);
-assert.doesNotMatch(html("view-activity"), /Scan blocked by IPS|Live scan notice/);`)
+assert.match(html("view-activity"), /Detected threat/);
+assert.doesNotMatch(html("view-activity"), /Scan detected by IDS\/IPS|Live scan notice/);`)
+}
+
+// TestDashboardCoverageAndVerdicts checks coverage labels and counts shared WAN findings once.
+func TestDashboardCoverageAndVerdicts(t *testing.T) {
+	runDashboardScript(t, `
+const html = id => document.getElementById(id).innerHTML;
+
+// Missing cable or isolation evidence prevents an all-clear result
+state = {
+  view: {
+    census: {coverage_incomplete: true, cable_coverage_incomplete: true, total_wall_gates: 1},
+    visibility: {wlans_available: false, missing_feeds: ["switch-ports (HTTP 500)", "rogue-aps (HTTP 500)"]},
+    entities: {},
+    physical: [],
+    logical: [{name: "Guest", isolated: true, valve_state: "unknown"}],
+    isolation: {unknown_count: 1, cells: [{verdict: "unknown"}]},
+    wan_flows: []
+  },
+  report: {unifi_posture: {evil_twin_count: 0, evil_twin_known: false, neighbor_aps: 0}}
+};
+renderCheckup();
+let checkup = html("view-checkup");
+assert.match(checkup, /Network checkup incomplete/);
+assert.doesNotMatch(checkup, /Your home network looks great|Nothing needs fixing right now|All sockets OK|All outdoor cables locked/);
+assert.match(checkup, /House &amp; Outdoor Cables[\s\S]*Coverage unknown/);
+assert.match(checkup, /Fake Wi-Fi Watch[\s\S]*Unknown \(feed unavailable\)/);
+assert.doesNotMatch(checkup, /All clear \(0 nearby\)/);
+
+// A detected radio remains visible when coverage is incomplete
+state.report.unifi_posture.evil_twin_count = 2;
+renderCheckup();
+assert.match(html("view-checkup"), /Fake Wi-Fi Watch[\s\S]*2 suspicious!/);
+state.report.unifi_posture = {evil_twin_count: 0, evil_twin_known: true, neighbor_aps: 4};
+state.view.visibility = {wlans_available: true, missing_feeds: []};
+state.view.census = {coverage_incomplete: false, cable_coverage_incomplete: false};
+state.view.isolation = {unknown_count: 0, cells: []};
+renderCheckup();
+assert.match(html("view-checkup"), /Fake Wi-Fi Watch[\s\S]*All clear \(4 nearby\)/);
+
+// A missing WLAN feed does not imply missing cable evidence
+state.view.census = {coverage_incomplete: true, cable_coverage_incomplete: false};
+state.view.visibility = {wlans_available: false, missing_feeds: ["wlan-config (HTTP 403)"]};
+state.report.unifi_posture = {evil_twin_count: 0, evil_twin_known: false};
+renderCheckup();
+checkup = html("view-checkup");
+assert.match(checkup, /Network checkup incomplete/);
+assert.match(checkup, /House &amp; Outdoor Cables[\s\S]*All sockets OK/);
+assert.match(checkup, /Fake Wi-Fi Watch[\s\S]*Unknown \(feed unavailable\)/);
+
+// An unplaced lane has no confirmed containment
+renderDevices();
+assert.match(html("view-devices"), /Containment unverified/);
+
+// Inventory-only children and LAN listeners have distinct reachability labels
+const child = {id: "child:bridge/z1", kind: "child", label: "Hall Sensor", state: "unknown", state_label: "Child inventory", direct_lan_reachability: "non-ip-radio", identity_source: "zigbee2mqtt"};
+const host = {id: "host:guest", kind: "host", label: "Guest Printer", state: "ok", services: [
+  {transport: "tcp", port: 631, label: "IPP", reachable: "unknown"}
+]};
+state.view.entities = {[child.id]: child, [host.id]: host};
+assert.equal(humanStateLabel(child), "Child inventory");
+assert.equal(humanStateTone(child), "neutral");
+drawerStack = [child.id];
+renderDrawer();
+assert.match(html("drawer-body"), /inventory-only radio device/);
+drawerStack = [host.id];
+renderDrawer();
+assert.match(html("drawer-body"), /Reachability Unverified/);
+assert.doesNotMatch(html("drawer-body"), /This Network Only/);
+
+// A forward and its secondary host reason represent one action
+const pfAct = "act:wan-forward:pf1";
+const pfVM = {
+  entities: {
+    "wan:pf:1": {id: "wan:pf:1", kind: "rule", role: "forward", label: "RDP", state: "exposed", reasons: [{ref: "UB-UNIFI-PORTFWD", state: "exposed", severity: "critical", action_id: pfAct}]},
+    "host:pc": {id: "host:pc", kind: "host", label: "Office PC", state: "exposed", reasons: [{ref: "UB-UNIFI-PORTFWD", state: "exposed", severity: "critical", action_id: pfAct, secondary: true}]}
+  },
+  wan_flows: [{id: "wan:pf:1", kind: "forward", rule_name: "RDP", target_id: "host:pc", severity: "critical", state: "exposed", action_id: pfAct}],
+  queue: [{category: "wan", subject_id: "wan:pf:1", reason_ref: "UB-UNIFI-PORTFWD", severity: "critical", sentence: "WAN forward: Remote Desktop"}],
+  blast: {actions: [{id: pfAct, lane: "fix-now", highest_tier_reduced: "P1", title: "Close RDP forward"}]}
+};
+assert.equal(checkupItems(pfVM).openCount, 1);
+pfVM.blast.actions = [];
+assert.equal(checkupItems(pfVM).openCount, 1);`)
 }
 
 // TestDashboardRecheckEvidence verifies that recheck_inconclusive marks

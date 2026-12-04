@@ -2145,8 +2145,11 @@ function humanStateTone(entOrSev) {
     if (l === "ok" || l === "clean") return "ok";
     return "neutral";
   }
-  if (entOrSev.skipped && entOrSev.state === "unknown") return "neutral";
-  if (entOrSev.state === "unknown") return "unk";
+  if (entOrSev.state === "unknown") {
+    if (entOrSev.skipped) return "neutral";
+    if (entOrSev.kind === "child" && entOrSev.direct_lan_reachability === "non-ip-radio") return "neutral";
+    return "unk";
+  }
   if (entOrSev.state === "ok") return "ok";
   if (entOrSev.max_severity === "critical") return "crit";
   return "warn";
@@ -2154,8 +2157,12 @@ function humanStateTone(entOrSev) {
 
 function humanStateLabel(ent) {
   if (!ent) return "";
-  if (ent.skipped && ent.state === "unknown") return ent.state_label || "Skipped";
-  if (ent.state === "unknown") return "Checking…";
+  if (ent.state === "unknown") {
+    if (ent.skipped) return ent.state_label || "Skipped";
+    if (ent.kind === "child" || ent.kind === "port") return ent.state_label || "Unknown";
+    if (ent.kind === "host") return "Checking…";
+    return ent.state_label || "Unknown";
+  }
   if (ent.state === "ok") return "Looks good";
   if (ent.state === "review") return "Worth checking";
   if (ent.exact_cve_count && ent.reasons?.every(r => r.override_status === "active" || r.kind === "cve" || r.kind === "placement")) {
@@ -2570,10 +2577,10 @@ function humanReason(r, ent) {
 function humanEventType(t, summary) {
   const l = (t || "").toLowerCase();
   if (l === "override_updated") return { label: "Overrides", tone: "blue" };
-  if (l === "scanner_ips_blocked") return { label: "Scan blocked by IPS", tone: "neutral" };
+  if (l === "scanner_ips_blocked") return { label: "Scan detected by IDS/IPS", tone: "neutral" };
   if (l === "firewall_block") return { label: "Firewall block", tone: "neutral" };
   if (l === "controller_log") return { label: "Controller log", tone: "neutral" };
-  if (l.includes("threat")) return { label: "Blocked threat", tone: "crit" };
+  if (l.includes("threat")) return { label: "Detected threat", tone: "crit" };
   if (l.includes("honeypot")) return { label: "Intruder trap", tone: "crit" };
   if (l.includes("evil")) return { label: "Fake Wi-Fi", tone: "crit" };
   if (l.includes("tamper")) return { label: "Cable swapped", tone: "crit" };
@@ -2977,7 +2984,7 @@ function portsForRow(vm, row) {
 }
 
 function portNeedsAttention(port) {
-  return port.state === "review" || port.state === "exposed";
+  return port.state === "review" || port.state === "exposed" || port.state === "unknown";
 }
 
 function isPerimeterDeviceAlert(ent) {
@@ -3322,6 +3329,8 @@ function renderCheckup() {
   const {priorities: allPriorities, openCount: effectiveIssues, critical: hasCrit,
     wanAlerts, wanFixes, extraWANFixes, overriddenWAN} = checkupItems(vm);
   const wanCoverageUnknown = (vm.wan_flows || []).filter(f => f.kind === "coverage" || f.state === "unknown");
+  const cableIncomplete = Boolean(c.cable_coverage_incomplete);
+  const coverageIncomplete = Boolean(c.coverage_incomplete || cableIncomplete || (vm.isolation?.unknown_count || 0) > 0);
   const perimItems = checkupPerimeterItems(vm);
   const outdoorPerimItems = [], indoorPortItems = [];
   for (const item of perimItems) {
@@ -3372,6 +3381,12 @@ function renderCheckup() {
     ringLabel = "?";
     heroTitle = "Network checkup incomplete";
     heroSub = `${unassessed} of ${scannableCount} device${scannableCount === 1 ? "" : "s"} have not been assessed yet.`;
+  } else if (coverageIncomplete) {
+    ringColor = "var(--warn-solid)";
+    ringOffset = C * 0.25;
+    ringLabel = "?";
+    heroTitle = "Network checkup incomplete";
+    heroSub = "Some controller feeds or checks are incomplete, so UniBlue cannot verify that everything is clear.";
   } else if (c.review_count) {
     ringColor = "var(--blue)";
     ringLabel = "i";
@@ -3380,10 +3395,12 @@ function renderCheckup() {
   }
 
   // 3 Clean Pillar Cards inside Hero
-  const cableTone = perimItems.some(q => q.severity === "critical") ? "crit" : perimItems.length ? "warn" : reviewSockets.length ? "blue" : "ok";
+  const cableTone = perimItems.some(q => q.severity === "critical") ? "crit" : perimItems.length || cableIncomplete ? "warn" : reviewSockets.length ? "blue" : "ok";
   let cablePillarVal = c.total_wall_gates ? "All outdoor cables locked" : "All sockets OK";
   if (perimItems.length) {
     cablePillarVal = `${perimItems.length} cable or port alert${perimItems.length === 1 ? "" : "s"}`;
+  } else if (cableIncomplete) {
+    cablePillarVal = "Coverage unknown";
   } else if (reviewSockets.length) {
     cablePillarVal = `${reviewSockets.length} socket${reviewSockets.length === 1 ? "" : "s"} to review`;
   }
@@ -3431,7 +3448,7 @@ function renderCheckup() {
 
     <div class="hero-pillars">
       <div class="pillar" data-action="switch-tab" data-tab-target="house" data-port-filter="${perimItems.length || reviewSockets.length ? "risk" : "all"}">
-        <div class="pillar-ico ${cableTone}">${perimItems.length || reviewSockets.length ? ICONS.unlock : ICONS.lock}</div>
+        <div class="pillar-ico ${cableTone}">${perimItems.length || reviewSockets.length ? ICONS.unlock : cableIncomplete ? ICONS.plug : ICONS.lock}</div>
         <div>
           <div class="pillar-lbl">House &amp; Outdoor Cables</div>
           <div class="pillar-val">${esc(cablePillarVal)}</div>
@@ -3569,7 +3586,7 @@ function renderCheckup() {
         </div>
       </div>`;
     for (const f of wanAlerts) {
-      const target = f.kind === "firewall" ? f.id : (f.target_id || vm.gateway_id);
+      const target = f.kind === "firewall" ? f.id : (f.target_id || (vm.entities?.[f.id] ? f.id : vm.gateway_id) || "");
       const srcBadge = f.source_unknown ? `<span class="tag neutral">Source unknown</span>`
         : f.source_restricted ? `<span class="tag neutral">Restricted source</span>` : "";
       html += `<div class="story-item" data-entity-id="${esc(target)}">
@@ -3697,7 +3714,7 @@ function renderCheckup() {
     html += "</div>";
   }
 
-  if (!effectiveIssues && !c.review_count && !checking && !wanCoverageUnknown.length && unassessed === 0) {
+  if (!effectiveIssues && !c.review_count && !checking && !wanCoverageUnknown.length && unassessed === 0 && !coverageIncomplete) {
     html += `<div class="card"><div class="card-body" style="display:flex;align-items:center;gap:14px">
       <div class="pillar-ico ok">${ICONS.shieldOk}</div>
       <div>
@@ -3717,6 +3734,13 @@ function renderCheckup() {
     (vis && vis.settings_available === false) ||
     missingFeeds.some(f => String(f || "").toLowerCase().includes("security-settings"))
   );
+  const evilTwinFeedMissing = Boolean(
+    (vis && vis.wlans_available === false) ||
+    missingFeeds.some(f => {
+      const name = String(f || "").toLowerCase().split(" ")[0];
+      return name === "rogue-aps" || name === "wlan-config";
+    })
+  );
   const hasSettings = rawSettings != null && typeof rawSettings === "object" && !settingsFeedMissing;
   const settingsUnknownTone = settingsFeedMissing ? "warn" : "neutral";
   const settingsUnknownVal = settingsFeedMissing ? "Unknown (feed unavailable)" : "Unknown";
@@ -3732,6 +3756,7 @@ function renderCheckup() {
   const rawPosture = state.report?.unifi_posture;
   const hasPosture = rawPosture != null && typeof rawPosture === "object";
   const posture = hasPosture ? rawPosture : {};
+  const evilTwinKnown = hasPosture && posture.evil_twin_known === true && !evilTwinFeedMissing;
 
   const notes = state.report?.posture_notes || [];
   const scannerAllowlistMissing = !!posture.scanner_ips_allowlist_missing;
@@ -3772,8 +3797,8 @@ function renderCheckup() {
     {
       name: "Fake Wi-Fi Watch",
       hint: "Checks for copycat networks",
-      tone: !hasPosture ? "neutral" : (posture.evil_twin_count ? "crit" : "ok"),
-      val: !hasPosture ? "Unknown" : (posture.evil_twin_count ? `${posture.evil_twin_count} suspicious!` : `All clear (${posture.neighbor_aps || 0} nearby)`)
+      tone: !hasPosture ? "neutral" : posture.evil_twin_count ? "crit" : !evilTwinKnown ? (evilTwinFeedMissing ? "warn" : "neutral") : "ok",
+      val: !hasPosture ? "Unknown" : posture.evil_twin_count ? `${posture.evil_twin_count} suspicious!` : !evilTwinKnown ? (evilTwinFeedMissing ? "Unknown (feed unavailable)" : "Unknown") : `All clear (${posture.neighbor_aps || 0} nearby)`
     },
     {
       name: "Device SSH Access",
@@ -4478,25 +4503,28 @@ function renderHouse() {
   // Architectural Exterior Wall Divider
   if (gates.length) {
     const openN = gates.filter(g => g.state === "exposed" || g.state === "review").length;
+    const unknownN = gates.filter(g => g.state === "unknown").length;
     html += `<div class="wall-band">
       <div class="wall-title">
-        ${openN ? ICONS.unlock : ICONS.lock}
-        Cables Passing Through Your Outside Wall (${gates.length} cable${gates.length === 1 ? "" : "s"}${openN ? ` · ${openN} need${openN === 1 ? "s" : ""} attention` : " · all locked"})
+        ${openN ? ICONS.unlock : unknownN ? ICONS.plug : ICONS.lock}
+        Cables Passing Through Your Outside Wall (${gates.length} cable${gates.length === 1 ? "" : "s"}${openN ? ` · ${openN} need${openN === 1 ? "s" : ""} attention` : unknownN ? ` · ${unknownN} unverified` : " · all locked"})
       </div>
       <div class="small">These cables leave the inside of your house. Click any cable to see how to lock it down.</div>
       <div class="wall-cables">
         ${gates.map(g => {
           const pe = vm.entities[g.port_id];
           const isRisk = g.state === "exposed" || g.state === "review";
-          const tone = g.state === "exposed" ? humanStateTone(pe) : (g.state === "review" ? "warn" : "");
+          const isUnknown = g.state === "unknown";
+          const tone = g.state === "exposed" ? humanStateTone(pe) : (g.state === "review" || isUnknown ? "warn" : "");
           const lockMismatch = pe?.port_state === "active" && pe.trusted_port_mac && pe.trusted_port_status && pe.trusted_port_status !== "trusted";
           const plainFact = lockMismatch ? "Device lock reports " + pe.trusted_port_status
             : pe?.tagged_policy === "all"
             ? "Carries all home networks"
+            : pe?.tagged_policy === "unknown" ? "Tagged VLANs unknown"
             : pe?.port_security_unknown ? "Device lock setting unknown"
             : (pe?.port_security ? `Locked to ${pe.native_vlan || "1 network"}` : `${pe?.native_vlan || "Network"} · no device lock`);
           return `<div class="cable-pill ${tone} ${g.inferred ? "inferred" : ""}" data-entity-id="${esc(g.port_id)}">
-            <span style="color:${isRisk ? "var(--" + (tone === "crit" ? "crit" : "warn") + ")" : "var(--ok)"}">${isRisk ? ICONS.unlock : ICONS.lock}</span>
+            <span style="color:${isRisk || isUnknown ? "var(--" + (tone === "crit" ? "crit" : "warn") + ")" : "var(--ok)"}">${isRisk ? ICONS.unlock : isUnknown ? ICONS.plug : ICONS.lock}</span>
             <div>
               <div style="font-weight:700;font-size:13.5px">${esc(g.switch_name)} #${g.port_idx} → ${esc(g.target_name)}</div>
               <div class="small">${esc(plainFact)}</div>
@@ -4549,7 +4577,7 @@ function renderHWCard(vm, row) {
   const renderSock = (pe) => {
     const linkCls = pe.port_state === "active" ? "up" : (pe.port_state === "disabled" ? "off" : "open");
     const trunkCls = pe.tagged_policy === "all" && pe.port_state !== "disabled" ? " trunk" : "";
-    const vCls = pe.state === "exposed" ? (" " + humanStateTone(pe)) : (pe.state === "review" ? " warn" : "");
+    const vCls = pe.state === "exposed" ? (" " + humanStateTone(pe)) : (pe.state === "review" || pe.state === "unknown" ? " warn" : "");
     const sel = currentDrawerID() === pe.id ? " sel" : "";
     const dim = !sockMatches(pe) ? " dim" : "";
     const meta = pe.port_state === "active"
@@ -4699,7 +4727,9 @@ function renderDevices() {
     const netEnt = lane.network_id ? vm.entities?.[lane.network_id] : null;
     const peerIssue = ["open", "partial"].includes(peerState) ||
       (peerState === "unknown" && netEnt?.reasons?.some(r => r.id === "peer-coverage:" + netEnt.id));
+    const valveUnknown = lane.valve_state === "unknown" && !cont && !netEnt;
     const zoneExplain = peerIssue ? cont.peers.detail
+      : valveUnknown ? "Network containment evidence unavailable."
       : (lane.isolated ? "Inter-network isolation configured." : "Shared network.");
     const axisChip = (label, axis, openIsOK, fallbackTitles) => {
       if (!axis || !axis.state) return "";
@@ -4735,6 +4765,7 @@ function renderDevices() {
             <span>${esc(lane.name)}</span>
             ${peerIssue
               ? `<span class="tag warn">${peerState === "unknown" ? "Peer isolation unverified" : "Peer isolation needs attention"}</span>`
+              : valveUnknown ? `<span class="tag warn">Containment unverified</span>`
               : lane.isolated ? `<span class="tag neutral">${ICONS.lock} Network isolation configured</span>`
               : `<span class="tag blue">${ICONS.house} Shared</span>`}
             ${archLabel ? `<span class="tag neutral" title="${esc(cont.archetype_reason || "")}">${esc(archLabel)}</span>` : ""}
@@ -4776,7 +4807,7 @@ function renderDevices() {
     html += `<div class="card">
       <div class="card-hd">
         <div class="card-title">${ICONS.wifi} Your Wi-Fi Networks (${wlans.length - disabled} active${disabled ? `, ${disabled} disabled` : ""})</div>
-        <span class="small">${state.report?.unifi_posture?.neighbor_aps || 0} neighboring Wi-Fi routers nearby</span>
+        <span class="small">${state.report?.unifi_posture?.evil_twin_known ? `${state.report?.unifi_posture?.neighbor_aps || 0} neighboring Wi-Fi routers nearby` : "Neighboring Wi-Fi scan unavailable"}</span>
       </div>
       <div class="wifi-grid">
         ${wlans.map(w => {
@@ -4990,7 +5021,7 @@ function activityRows() {
     const row = { time: lg.timestamp, severity: lg.severity || "info", type, summary: lg.message || lg.title || lg.event,
       host: lg.src_host, ip: lg.src_ip, dst_ip: lg.dst_ip, policy: lg.policy };
     if (kind === "scanner_ips_blocked") {
-      row.summary = `Router IPS blocked a UniBlue scan probe from ${lg.src_ip} to ${lg.dst_ip || "an unreported destination"}: ${row.summary}`;
+      row.summary = `Gateway IDS/IPS detected a UniBlue scan probe from ${lg.src_ip} to ${lg.dst_ip || "an unreported destination"}: ${row.summary}`;
     }
     if (kind === "firewall_block" || kind === "scanner_ips_blocked") addBlock(row, "controller");
     else {
@@ -5681,7 +5712,11 @@ function plainSummaryForEntity(vm, ent, ports = portsForRow(vm, vm.physical?.fin
   }
   if (ent.kind === "child") {
     const parent = ent.parent_id ? vm.entities[ent.parent_id] : null;
-    return `<strong>${esc(ent.label)}</strong> is a downstream device reported by ${parent ? `<strong>${esc(parent.label)}</strong>` : "its parent bridge/recorder"} (source: ${esc(ent.identity_source || "bridge inventory")}). Direct reachability from the reporting LAN is <strong>${esc(ent.direct_lan_reachability || "unknown")}</strong>.`;
+    const byParent = parent ? `<strong>${esc(parent.label)}</strong>` : "its parent bridge/recorder";
+    if (ent.direct_lan_reachability === "non-ip-radio") {
+      return `<strong>${esc(ent.label)}</strong> is an inventory-only radio device reported by ${byParent} (source: ${esc(ent.identity_source || "bridge inventory")}). It has no direct IP address on the LAN and is not probed directly.`;
+    }
+    return `<strong>${esc(ent.label)}</strong> is a downstream device reported by ${byParent} (source: ${esc(ent.identity_source || "bridge inventory")}). Direct reachability from the reporting LAN is <strong>${esc(ent.direct_lan_reachability || "unknown")}</strong>; it has not been probed directly.`;
   }
   if (ent.kind === "network") {
     return count
@@ -5950,13 +5985,13 @@ function routerAlertCard(al) {
   const title = al.type === "honeypot_hit"
     ? "Triggered UniFi internal honeypot"
     : (al.direction === "outbound"
-      ? `Blocked outbound threat${al.dst_ip ? " → " + al.dst_ip : ""}`
-      : `Blocked inbound threat${al.src_ip ? " from " + al.src_ip : ""}`);
+      ? `Detected outbound threat${al.dst_ip ? " → " + al.dst_ip : ""}`
+      : `Detected inbound threat${al.src_ip ? " from " + al.src_ip : ""}`);
   let hint = "Verify no unnecessary ports are forwarded to this device from the internet.";
   if (al.direction === "outbound") {
     hint = isInternalIP(al.dst_ip)
-      ? `Your router's IPS blocked traffic from this device to internal IP ${al.dst_ip}. If UniBlue or another network scanner is running on this machine, its probes can trigger UniFi IPS. Otherwise, check what app on this device is scanning your LAN.`
-      : `Your router's IPS blocked suspicious outbound traffic from this device${al.dst_ip ? " to " + al.dst_ip : ""}. Inspect running apps and recent downloads on this device.`;
+      ? `Your router's IDS/IPS flagged traffic from this device to internal IP ${al.dst_ip}. If UniBlue or another network scanner is running on this machine, its probes can trigger UniFi IDS/IPS. Otherwise, check what app on this device is scanning your LAN.`
+      : `Your router's IDS/IPS flagged suspicious outbound traffic from this device${al.dst_ip ? " to " + al.dst_ip : ""}. Inspect running apps and recent downloads on this device.`;
   }
   return `<div class="fix-card ${aTone}">
     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap">
@@ -6000,8 +6035,8 @@ function renderDrawer() {
   const summaryTone = alertOnlyHost ? (hasOutboundAlert ? "crit" : "warn") : (tone === "ok" && checkPorts ? "warn" : tone === "unk" ? "blue" : tone);
   const summaryText = alertOnlyHost
     ? (hasOutboundAlert
-      ? `<strong>${esc(ent.label)}</strong> has no open-port vulnerabilities, but your UniFi router blocked <strong>${hostAlerts.length} security alert${hostAlerts.length === 1 ? "" : "s"} originating from this device</strong> in the last 24h. Review the alert${hostAlerts.length === 1 ? "" : "s"} below.`
-      : `<strong>${esc(ent.label)}</strong> has no open-port vulnerabilities, and your UniFi router blocked <strong>${hostAlerts.length} inbound intrusion attempt${hostAlerts.length === 1 ? "" : "s"} targeting this device</strong> in the last 24h.`)
+      ? `<strong>${esc(ent.label)}</strong> has no open-port vulnerabilities, but your UniFi router flagged <strong>${hostAlerts.length} security alert${hostAlerts.length === 1 ? "" : "s"} originating from this device</strong> in the last 24h. Review the alert${hostAlerts.length === 1 ? "" : "s"} below.`
+      : `<strong>${esc(ent.label)}</strong> has no open-port vulnerabilities, and your UniFi router flagged <strong>${hostAlerts.length} inbound intrusion attempt${hostAlerts.length === 1 ? "" : "s"} targeting this device</strong> in the last 24h.`)
     : plainSummaryForEntity(vm, ent, ports);
 
   const hdHTML = `
@@ -6211,7 +6246,8 @@ function renderDrawer() {
         case "wan-ipv6-nonpublic": return srcNote ? `Forward (Nonpublic IPv6, ${srcNote})` : "Forward (Nonpublic IPv6)";
         case "wan-ipv6-public": return srcNote ? `Forward (Public IPv6, ${srcNote})` : "Forward (Public IPv6)";
         case "lan": return "Whole Home";
-        case "vlan-only": return "This Network Only";
+        case "vlan-only": return "Isolated VLAN (Reachability Unverified)";
+        case "unknown": return "Reachability Unverified";
         case "advertised": return "Advertised (mDNS/Discovery)";
         default: return svc.reachable;
       }
