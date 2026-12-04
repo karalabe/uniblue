@@ -664,6 +664,10 @@ type watchSession struct {
 	// unsaved holds the newest acknowledged baseline until a save succeeds.
 	unsaved *risk.State
 
+	// lastChecks holds check evidence per endpoint, since the state file stores only
+	// finding keys, severities and confirmation times.
+	lastChecks map[watchEndpoint][]checks.Finding
+
 	// Injectable scan, notification, and state-persistence hooks wired to live
 	// implementations in runWatch and stubbed in unit tests.
 	scanFn       func(ctx context.Context) (*scanResult, error)
@@ -796,6 +800,57 @@ func (w *watchSession) adoptTelemetry(snap *unifi.Snapshot) {
 	preserveUnavailableWatchTelemetry(w.lastSnap, snap)
 	w.lastNetworkOK = snap.PreserveUnavailableNetworks(w.lastSnap, w.lastNetworkOK, now, w.cfg.Scan.Interval)
 	w.lastSnap = cloneWatchTelemetrySnapshot(snap)
+}
+
+// watchEndpoint keys retained check evidence, so evidence never follows a client to
+// another probe address, network or VLAN.
+type watchEndpoint struct {
+	mac, ip, networkID, networkName, vlan string
+}
+
+// assessChecks adds earlier evidence from the same endpoint when a recheck cannot
+// resolve it. It returns the inconclusive keys separately, so after a restart the
+// state keeps those findings without reporting evidence it no longer holds.
+func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profiles []probe.HostProfile) ([]checks.Finding, map[string]bool) {
+	results := r.AssessAll(ctx, profiles)
+	if ctx.Err() != nil {
+		return nil, nil
+	}
+	now := time.Now()
+	for key, findings := range w.lastChecks {
+		w.lastChecks[key] = slices.DeleteFunc(findings, func(f checks.Finding) bool {
+			return risk.FindingExpired(f.ConfirmedAt, now)
+		})
+	}
+	next := make(map[watchEndpoint][]checks.Finding)
+	seenMAC, seenIP := make(map[string]bool), make(map[string]bool)
+	unresolved := make(map[string]bool)
+	var all []checks.Finding
+	for i, hp := range profiles {
+		cl := hp.Client
+		key := watchEndpoint{strings.ToLower(cl.MAC), hp.EffectiveProbeIP(), cl.NetworkID, cl.NetworkName, cl.VLAN}
+		findings := results[i].Findings
+		if key.ip != "" {
+			seenMAC[key.mac], seenIP[key.ip] = true, true
+			stored := w.prevState.RecentFindingKeys(results[i].InconclusiveKeys, now)
+			findings = results[i].WithPrevious(w.lastChecks[key], stored, hp)
+			if len(findings) > 0 {
+				next[key] = findings
+			}
+			for _, k := range results[i].InconclusiveKeys {
+				unresolved[k] = true
+			}
+		}
+		all = append(all, findings...)
+	}
+	// Keep evidence of absent endpoints unreported until their MAC or address appears elsewhere
+	for key, findings := range w.lastChecks {
+		if len(findings) != 0 && (key.mac == "" || !seenMAC[key.mac]) && !seenIP[key.ip] {
+			next[key] = findings
+		}
+	}
+	w.lastChecks = next
+	return all, unresolved
 }
 
 // preserveUnavailableWatchTelemetry carries forward last-known SecuritySettings,
@@ -1343,7 +1398,13 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	devChildren := enrichSiteAndProfiles(snap, profiles, netCfg)
 
 	runner := checks.NewRunner(checkList, cfg.Scan.Concurrency)
-	rawFindings := runner.RunAll(ctx, profiles)
+	var rawFindings []checks.Finding
+	var unresolved map[string]bool
+	if watch == nil {
+		rawFindings = runner.RunAll(ctx, profiles)
+	} else {
+		rawFindings, unresolved = watch.assessChecks(ctx, runner, profiles)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1355,6 +1416,7 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	rawFindings = append(rawFindings, checks.FindingsFromProfiles(profiles, rawFindings)...)
 
 	report := risk.Evaluate(snap, rawFindings, netCfg, profiles...)
+	report.InconclusiveKeys = unresolved
 	report.SSHHostKeys = keys
 
 	// Optionally correlate detected software against the local offline CVE

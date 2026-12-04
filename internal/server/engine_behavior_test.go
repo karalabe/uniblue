@@ -110,6 +110,194 @@ func TestEngineProbeOptOuts(t *testing.T) {
 	verify()
 }
 
+// TestStoreHostScanRecheck separates a stalled check from a completed challenge
+// on the same host and keeps a new match from either kind of sweep.
+func TestStoreHostScanRecheck(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/slow":
+			<-req.Context().Done()
+		case "/locked":
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			io.WriteString(w, "ready")
+		}
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	cl := unifi.Client{IP: "127.0.0.1", MAC: "02:00:00:00:00:01"}
+	var list []*checks.Check
+	for _, path := range []string{"slow", "locked", "ready"} {
+		list = append(list, &checks.Check{ID: path, Preconditions: checks.Preconditions{PortsAny: []int{port}},
+			Probe: checks.ProbeSpec{Type: "http", Timeout: 100 * time.Millisecond, HTTPStepSpec: checks.HTTPStepSpec{
+				Method: "GET", Path: "/" + path, Match: checks.MatchSpec{Status: []int{200}},
+			}},
+		})
+	}
+	for _, incomplete := range []bool{false, true} {
+		hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{port, 9100}}
+		if !incomplete {
+			hp.ScannedAt = time.Now()
+		}
+		old := []checks.Finding{
+			{Client: cl, CheckID: "slow", Port: port, Evidence: "last complete response", ConfirmedAt: time.Now()},
+			{Client: cl, CheckID: "locked", Port: port, Evidence: "now challenged"},
+			{Client: cl, CheckID: "slow", Port: 80, Evidence: "different port", ConfirmedAt: time.Now()},
+			{Client: cl, CheckID: "slow", Port: 9100, Evidence: "protected sink", ConfirmedAt: time.Now()},
+			{Client: cl, CheckID: "expired", Port: 9100, ConfirmedAt: time.Now().Add(-8 * 24 * time.Hour)},
+		}
+		e := Engine{profilesByMAC: map[string]probe.HostProfile{cl.MAC: hp}, findingsByMAC: map[string][]checks.Finding{cl.MAC: old}}
+		fresh := checks.NewRunner(list, 1).AssessHost(t.Context(), hp)
+		if !e.storeHostScan(cl.MAC, cl, hp, fresh, time.Now()) {
+			t.Fatal("rejected same-endpoint scan")
+		}
+		got := e.findingsByMAC[cl.MAC]
+		var retained, challenged, otherPort, protected, matched bool
+		for _, f := range got {
+			wire, _ := json.Marshal(f)
+			switch {
+			case f.CheckID == "expired":
+				t.Error("expired confirmation survived an inconclusive recheck")
+			case f.CheckID == "slow" && f.Port == port:
+				retained = f.Evidence == "last complete response" && strings.Contains(string(wire), `"recheck_inconclusive":true`)
+			case f.CheckID == "locked":
+				challenged = true
+			case f.Port == 80:
+				otherPort = f.RecheckInconclusive
+			case f.Port == 9100:
+				protected = f.RecheckInconclusive && f.Evidence == "protected sink"
+			case f.CheckID == "ready":
+				matched = !strings.Contains(string(wire), `"recheck_inconclusive"`)
+			}
+		}
+		if !retained || challenged || otherPort != incomplete || !protected || !matched {
+			t.Errorf("incomplete sweep %t: retained=%t challenged present=%t other port=%t protected=%t new match=%t", incomplete, retained, challenged, otherPort, protected, matched)
+		}
+		// A mixed result must not evict evidence belonging to a confirmed sibling
+		sibling := cl
+		sibling.IP = "127.0.0.2"
+		now := time.Now()
+		e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+		e.recordIPv4Change(cl.MAC, cl, sibling, now)
+		e.recordIPv4Change(cl.MAC, sibling, cl, now)
+		e.profilesByMAC[cl.MAC] = probe.HostProfile{Client: sibling, ProbeIP: sibling.IP, ScannedAt: hp.ScannedAt}
+		e.findingsByMAC[cl.MAC] = []checks.Finding{{Client: sibling, CheckID: "other endpoint", Port: port}}
+		if e.storeHostScan(cl.MAC, cl, hp, fresh, now) || e.profilesByMAC[cl.MAC].ProbeIP != sibling.IP ||
+			len(e.findingsByMAC[cl.MAC]) != 1 || e.findingsByMAC[cl.MAC][0].Client.IP != sibling.IP {
+			t.Error("partial sibling scan with a new match replaced prior endpoint evidence")
+		}
+		hp.OpenPorts, hp.ScannedAt = []int{port}, now
+		complete := checks.NewRunner(list[1:], 1).AssessHost(t.Context(), hp)
+		if !e.storeHostScan(cl.MAC, cl, hp, complete, now) || e.profilesByMAC[cl.MAC].ProbeIP != cl.IP {
+			t.Error("complete positive sibling scan did not replace the cached endpoint")
+		}
+	}
+}
+
+// TestServeRecheckAfterRestart keeps a persisted key and its observation time while
+// a recheck after restart is inconclusive, and drops the key after a complete scan.
+func TestServeRecheckAfterRestart(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "192.0.2.1"}
+	const key = "status|02:00:00:00:00:01|443|ready"
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	seen := time.Now().UTC().Add(-time.Hour)
+	if err := risk.SaveState(cfg.State.Path, &risk.State{ScoringVersion: risk.CurrentScoringVersion, UpdatedAt: seen,
+		Findings: map[string]checks.Severity{key: checks.SeverityHigh}, FindingLastSeen: map[string]time.Time{key: seen},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{443}, ScannedAt: time.Now()}
+	for _, partial := range []bool{true, false} {
+		var assessment checks.HostAssessment
+		if partial {
+			assessment.InconclusiveKeys = []string{key}
+		}
+		if !e.storeHostScan(cl.MAC, cl, hp, assessment, time.Now()) {
+			t.Fatal("same-endpoint scan rejected")
+		}
+		e.recomputeAndPublish(t.Context(), true, nil)
+		state, err := risk.LoadState(cfg.State.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		severity, kept := state.Findings[key]
+		if kept != partial || kept && (severity != checks.SeverityHigh || !state.FindingLastSeen[key].Equal(seen)) {
+			t.Errorf("partial = %t, persisted = %t, severity = %v, last seen = %v", partial, kept, severity, state.FindingLastSeen[key])
+		}
+	}
+}
+
+// TestRestartSupersededFinding checks that only a recent specific finding
+// suppresses the generic alert after a restart.
+func TestRestartSupersededFinding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		<-req.Context().Done()
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "127.0.0.1"}
+	hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{port}, ScannedAt: time.Now()}
+	generic := &checks.Check{ID: "panel", Severity: checks.SeverityMedium, Preconditions: checks.Preconditions{PortsAny: []int{port}}, Probe: checks.ProbeSpec{Type: "observe"}}
+	specific := &checks.Check{ID: "settings", Severity: checks.SeverityHigh, Property: "read", Supersedes: []string{generic.ID}, Preconditions: generic.Preconditions,
+		Probe: checks.ProbeSpec{Type: "http", Timeout: 100 * time.Millisecond, HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/", Match: checks.MatchSpec{Status: []int{200}}}}}
+	a := checks.NewRunner([]*checks.Check{generic, specific}, 1).AssessHost(t.Context(), hp)
+	key := (checks.Finding{CheckID: specific.ID, Client: cl, Port: port, Property: "read"}).Key()
+	if len(a.Findings) != 1 || a.Findings[0].CheckID != generic.ID || !slices.Equal(a.InconclusiveKeys, []string{key}) {
+		t.Fatalf("unexpected current evidence: %+v, unresolved %v", a.Findings, a.InconclusiveKeys)
+	}
+	for _, age := range []time.Duration{time.Hour, 8 * 24 * time.Hour} {
+		cfg := config.Default()
+		cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+		seen := time.Now().UTC().Add(-age)
+		if err := risk.SaveState(cfg.State.Path, &risk.State{ScoringVersion: risk.CurrentScoringVersion, UpdatedAt: time.Now(),
+			Findings: map[string]checks.Severity{key: checks.SeverityHigh}, FindingLastSeen: map[string]time.Time{key: seen},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+		if !e.storeHostScan(cl.MAC, cl, hp, a, time.Now()) {
+			t.Fatal("scan rejected after restart")
+		}
+		e.recomputeAndPublish(t.Context(), true, nil)
+		alert := slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool { return ev.Type == "finding_new" && strings.Contains(ev.Summary, generic.ID) })
+		state, err := risk.LoadState(cfg.State.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, stored := state.Findings[a.Findings[0].Key()]
+		if want := age > 7*24*time.Hour; alert != want || stored != want {
+			t.Errorf("prior finding %v old: generic alert=%t stored=%t, want both %t", age, alert, stored, want)
+		}
+		if age == time.Hour {
+			// Accept a negative and two timeouts before either scanner can publish
+			for _, assessment := range []checks.HostAssessment{{Findings: a.Findings}, a, a} {
+				hp.ScannedAt = hp.ScannedAt.Add(time.Second)
+				if !e.storeHostScan(cl.MAC, cl, hp, assessment, time.Now()) {
+					t.Fatal("newer scan rejected")
+				}
+			}
+			e.recomputeAndPublish(t.Context(), false, nil)
+			_, genericStored := e.prevRiskState.Findings[a.Findings[0].Key()]
+			_, specificStored := e.prevRiskState.Findings[key]
+			if !genericStored || specificStored {
+				t.Errorf("after overlapping scans: generic stored=%t, specific stored=%t", genericStored, specificStored)
+			}
+		}
+	}
+}
+
 // TestEngineNetworkOverrides follows a sidecar and YAML policy through the
 // published port report, physical blueprint, wireless clients, and blast tiers.
 func TestEngineNetworkOverrides(t *testing.T) {
@@ -1950,7 +2138,7 @@ func TestClientIPv4FlapAttachmentMove(t *testing.T) {
 				e.events[0].Type != "client_moved" || e.ipv4ByMAC[cl.MAC] != nil {
 				t.Fatalf("move queued %+v, events %+v, tracker %+v", tasks, e.events, e.ipv4ByMAC)
 			}
-			if e.storeHostScan(cl.MAC, cl, scanned, nil, time.Now()) {
+			if e.storeHostScan(cl.MAC, cl, scanned, checks.HostAssessment{}, time.Now()) {
 				t.Fatal("accepted sibling scan from previous attachment")
 			}
 		})
@@ -1993,7 +2181,7 @@ func TestClientRoamKeepsScan(t *testing.T) {
 				t.Fatalf("roam lost the scan: profile %+v, findings %+v", hp, e.findingsByMAC[cl.MAC])
 			}
 			scanned.ScannedAt = time.Now()
-			if !e.storeHostScan(cl.MAC, cl, scanned, nil, time.Now()) {
+			if !e.storeHostScan(cl.MAC, cl, scanned, checks.HostAssessment{}, time.Now()) {
 				t.Fatal("rejected a scan that started before the roam")
 			}
 		})
@@ -2028,18 +2216,19 @@ func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
 		HTTP:     map[int]probe.HTTPBanner{80: {Server: "nginx/1.26.3"}},
 		Services: []probe.Service{{Port: 80, Protocol: "http", Findings: []probe.ServiceFinding{{ID: "http-version", Severity: "low"}}}}}
 	f := checks.Finding{Client: b, CheckID: "bridge-service", ObservedIPs: []string{b.IP}}
-	if !e.storeHostScan(b.MAC, b, hp, []checks.Finding{f}, time.Now()) {
+	positive := checks.HostAssessment{Findings: []checks.Finding{f}}
+	if !e.storeHostScan(b.MAC, b, hp, positive, time.Now()) {
 		t.Fatal("could not seed the probe at the current address")
 	}
 	e.recomputeAndPublish(t.Context(), true, nil)
 	poll(a)
 	older := hp
 	hp.ScannedAt = time.Now()
-	if !e.storeHostScan(a.MAC, a, hp, []checks.Finding{f}, time.Now()) || e.storeHostScan(a.MAC, a, older, nil, time.Now()) {
+	if !e.storeHostScan(a.MAC, a, hp, positive, time.Now()) || e.storeHostScan(a.MAC, a, older, checks.HostAssessment{}, time.Now()) {
 		t.Fatal("expected only the newer probe of the sibling to be accepted")
 	}
 	empty := probe.HostProfile{Client: a, ProbeIP: a.IP, ScannedAt: time.Now()}
-	if e.storeHostScan(a.MAC, a, empty, nil, time.Now()) {
+	if e.storeHostScan(a.MAC, a, empty, checks.HostAssessment{}, time.Now()) {
 		t.Fatal("a clean scan at a different address cleared confirmed findings")
 	}
 	e.recomputeAndPublish(t.Context(), false, nil)
@@ -2077,7 +2266,7 @@ func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
 		len(e.findingsByMAC[a.MAC]) != 1 || e.webhookSeq != 0 {
 		t.Fatalf("reassignment changed attribution: keys %v, findings %+v, queued webhooks %d", e.prevRiskState.ExactCVEs, e.findingsByMAC, e.webhookSeq)
 	}
-	if e.storeHostScan(a.MAC, a, hp, []checks.Finding{f}, time.Now()) || !e.storeHostScan(a.MAC, a, empty, nil, time.Now()) {
+	if e.storeHostScan(a.MAC, a, hp, positive, time.Now()) || !e.storeHostScan(a.MAC, a, empty, checks.HostAssessment{}, time.Now()) {
 		t.Fatal("reassignment must reject the old sibling and accept a scan of the current address")
 	}
 }

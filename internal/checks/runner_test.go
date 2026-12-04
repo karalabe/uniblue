@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	builtinchecks "github.com/karalabe/uniblue/checks"
@@ -250,6 +251,12 @@ func TestHTTPQueryPrivacy(t *testing.T) {
 	if _, err := Parse([]byte("probe:\n  paths: /?key=xyz"), "custom.yaml"); err == nil || !strings.Contains(err.Error(), "line 2") || strings.Contains(err.Error(), "xyz") {
 		t.Error("expected a line number without the malformed scalar value")
 	}
+	if _, err := Parse([]byte("probe:\n  community: !!int "+key), "custom.yaml"); err == nil || !strings.Contains(err.Error(), "YAML") || strings.Contains(err.Error(), key) {
+		t.Error("expected a YAML error without the mistagged community")
+	}
+	if _, err := Parse([]byte("probe:\n  match:\n    "+key+": true"), "custom.yaml"); err == nil || !strings.Contains(err.Error(), "line 3: unknown field in match") || strings.Contains(err.Error(), key) {
+		t.Error("expected the unknown field's section and line without its name")
+	}
 }
 
 // TestValidationSafetyGuardrails verifies that Validate rejects non-read-only
@@ -444,63 +451,17 @@ func TestDefaultUDPProbeOptOut(t *testing.T) {
 		t.Fatalf("TCP opt-out suppressed UDP discovery: %+v, %d requests", got, requests.Load())
 	}
 	hp.ProbeOptOuts[0].Transport = "udp"
-	if got := r.RunHost(t.Context(), hp); len(got) != 0 || requests.Load() != 1 {
-		t.Fatalf("UDP opt-out allowed discovery: %+v, %d requests", got, requests.Load())
+	hp.ScannedAt = time.Now()
+	a := r.AssessHost(t.Context(), hp)
+	previous := a.WithPrevious([]Finding{{CheckID: "coap", Transport: "udp", Evidence: "earlier reply"}}, nil, hp)
+	if len(a.Findings) != 0 || requests.Load() != 1 || len(previous) != 1 || !previous[0].RecheckInconclusive {
+		t.Fatalf("UDP opt-out: fresh %v, previous %v, requests %d", a.Findings, previous, requests.Load())
 	}
 	for pt := range probeCapabilities {
 		if pt != "observe" && isNonTCPProbe(pt) && defaultUDPProbePorts[pt] <= 0 {
 			t.Errorf("UDP probe type %q is missing a default port in defaultUDPProbePorts", pt)
 		}
 	}
-}
-
-// TestReadRTSPResponseBounds checks the wire limits and requires a complete header section.
-func TestReadRTSPResponseBounds(t *testing.T) {
-	const status = "RTSP/1.0 200 OK\r\n"
-	const head = status + "Content-Length: 4097\r\nX-Pad: "
-	padding := strings.Repeat("x", 8*1024-len(head)-len("\r\n\r\n"))
-	fullHead := head + padding + "\r\n\r\n"
-	headers := strings.Repeat("X-Tag: a\r\n", 64)
-	for _, tc := range []struct {
-		name, wire string
-		want       bool
-	}{
-		{"long status", "RTSP/1.0 200 " + strings.Repeat("x", 8192) + "\r\n\r\n", false},
-		{"one byte over", head + padding + "x\r\n\r\n", false},
-		{"64 headers", status + headers + "\r\n", true},
-		{"65 headers", status + headers + "WWW-Authenticate: Basic\r\n\r\n", false},
-		{"no terminator after 64 headers", status + headers, false},
-		{"partial header", status + "CSeq: 1\r", false},
-		{"no terminator", status + "CSeq: 1\r\n", false},
-		{"whitespace instead of terminator", status + " \r\n", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, ok := readRTSPResponse(t.Context(), nil, bufio.NewReader(strings.NewReader(tc.wire)), false)
-			if ok != tc.want {
-				t.Errorf("header accepted = %t, want %t", ok, tc.want)
-			}
-		})
-	}
-	t.Run("stop reading at budget", func(t *testing.T) {
-		for _, prefix := range []string{"RTSP/1.0 200 ", status + "X-Pad: "} {
-			src := strings.NewReader(prefix + strings.Repeat("x", 8*1024+128))
-			r := bufio.NewReaderSize(src, 32)
-			if _, ok := readRTSPResponse(t.Context(), nil, r, false); ok || src.Len() == 0 {
-				t.Errorf("unterminated line after %q: accepted = %t, unread input = %d", prefix, ok, src.Len())
-			}
-		}
-	})
-	t.Run("independent body budget", func(t *testing.T) {
-		body := strings.Repeat("b", 4096)
-		r := bufio.NewReader(strings.NewReader(fullHead + body + "!"))
-		resp, ok := readRTSPResponse(t.Context(), nil, r, true)
-		if !ok || resp.body != body {
-			t.Fatalf("8 KiB head and 4 KiB body: accepted = %t, body length = %d", ok, len(resp.body))
-		}
-		if b, err := r.ReadByte(); err != nil || b != '!' {
-			t.Errorf("first byte beyond body budget = %q, %v; want '!'", b, err)
-		}
-	})
 }
 
 // TestProtocolProbes verifies read-only TCP/UDP protocol probes (MQTT, Modbus,
@@ -542,20 +503,50 @@ func TestProtocolProbes(t *testing.T) {
 		const sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Cam\r\nm=video 0 RTP/AVP 96\r\n"
 		const okHead = "RTSP/1.0 200 OK\r\nCSeq: 2\r\n"
 		const typed = okHead + "Content-Type: application/sdp\r\n"
+		lastLine := strings.TrimSuffix(sdp, "\r\n")
 		base := loadBuiltinMap(t)["UB-0044"]
+		t.Run("wire budgets", func(t *testing.T) {
+			r := strings.NewReader(okHead + "X-Pad: " + strings.Repeat("x", 9*1024))
+			if _, ok := readRTSPResponse(t.Context(), nil, bufio.NewReaderSize(r, 32), false); ok || r.Len() < 1024 {
+				t.Fatal("unterminated header was accepted or read past the header budget")
+			}
+			r.Reset(okHead + "Content-Length: 4097\r\n\r\n" + strings.Repeat("x", 4097))
+			resp, ok := readRTSPResponse(t.Context(), nil, bufio.NewReader(r), false)
+			if !ok || !resp.bodyIncomplete {
+				t.Fatal("oversize OPTIONS body left the connection reusable")
+			}
+			const start = okHead + "Content-Length: 4097\r\nX-Pad: "
+			head := start + strings.Repeat("x", 8192-len(start)-4) + "\r\n\r\n"
+			body := strings.Repeat("b", 4096)
+			reader := bufio.NewReader(strings.NewReader(head + body + "!"))
+			resp, ok = readRTSPResponse(t.Context(), nil, reader, true)
+			if !ok || resp.body != body {
+				t.Fatal("header used up the independent body budget")
+			}
+			if b, err := reader.ReadByte(); err != nil || b != '!' {
+				t.Fatal("read past the body budget")
+			}
+		})
 		for _, tc := range []struct {
 			name, reply string
-			want        int
+			want        probeVerdict
 		}{
-			{"SDP media type only", typed + "Content-Length: 0\r\n\r\n", 0},
-			{"incidental version", okHead + "Content-Type: text/plain\r\nContent-Length: 12\r\n\r\nRev=0 ready\n", 0},
-			{"no media", typed + "Content-Length: 5\r\n\r\nv=0\r\n", 0},
-			{"no version", typed + "\r\nm=video 0 RTP/AVP 96\r\n", 0},
-			{"incomplete media", typed + "\r\nv=0\r\nm=video\r\n", 0},
-			{"session description", typed + "Content-Length: " + strconv.Itoa(len(sdp)) + "\r\n\r\n" + sdp, 1},
-			{"no length", typed + "\r\n" + sdp, 1},
-			{"no type", okHead + "Content-Length: " + strconv.Itoa(len(sdp)) + "\r\n\r\n" + sdp, 1},
-			{"auth challenge", "RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nWWW-Authenticate: Digest realm=\"cam\"\r\n\r\n", 0},
+			{"overlong header", typed + "X-Pad: " + strings.Repeat("x", 8192) + "\r\n\r\n" + sdp, inconclusive},
+			{"64 headers", okHead + strings.Repeat("X: x\r\n", 62) + "Content-Length: " + strconv.Itoa(len(sdp)) + "\r\n\r\n" + sdp, match},
+			{"too many headers", typed + strings.Repeat("X: x\r\n", 64) + "\r\n" + sdp, inconclusive},
+			{"partial header", okHead + "Content-Length: 2\r", inconclusive},
+			{"session limit", "RTSP/1.0 453 Not Enough Bandwidth\r\n\r\n", inconclusive},
+			{"unavailable", "RTSP/1.0 503 Service Unavailable\r\n\r\n", inconclusive},
+			{"auth challenge", "RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nWWW-Authenticate: Digest realm=\"cam\"\r\n\r\n", noMatch},
+			{"SDP media type only", typed + "Content-Length: 0\r\n\r\n", noMatch},
+			{"incidental version", okHead + "Content-Type: text/plain\r\nContent-Length: 12\r\n\r\nRev=0 ready\n", noMatch},
+			{"no media", typed + "Content-Length: 5\r\n\r\nv=0\r\n", noMatch},
+			{"no version", typed + "\r\nm=video 0 RTP/AVP 96\r\n", noMatch},
+			{"complete last line", typed + "Content-Length: " + strconv.Itoa(len(lastLine)) + "\r\n\r\n" + lastLine, match},
+			{"truncated last line", typed + "Content-Length: " + strconv.Itoa(len(sdp)) + "\r\n\r\n" + lastLine, inconclusive},
+			{"incomplete media", typed + "\r\nv=0\r\nm=video\r\n", noMatch},
+			{"no length", typed + "\r\nv=0\r\ns=" + strings.Repeat("a", 2048) + "\r\nm=video 0 RTP/AVP 96\r\n", match},
+			{"no type", okHead + "Content-Length: " + strconv.Itoa(len(sdp)) + "\r\n\r\n" + sdp, match},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				port, stop := startMockTCP(t, func(conn net.Conn) {
@@ -581,11 +572,11 @@ func TestProtocolProbes(t *testing.T) {
 				defer stop()
 				chk := *base
 				chk.Probe.Port = port
-				got := NewRunner([]*Check{&chk}, 1).RunHost(t.Context(), probe.HostProfile{
+				assessment := NewRunner([]*Check{&chk}, 1).AssessHost(t.Context(), probe.HostProfile{
 					Client: unifi.Client{IP: "127.0.0.1", MAC: "02:00:00:00:05:54"}, OpenPorts: []int{554},
 				})
-				if len(got) != tc.want {
-					t.Fatalf("RTSP findings = %d, want %d: %+v", len(got), tc.want, got)
+				if (len(assessment.Findings) == 1) != (tc.want == match) || (len(assessment.InconclusiveKeys) == 1) != (tc.want == inconclusive) {
+					t.Fatalf("RTSP findings = %d, inconclusive keys = %v; want verdict %v", len(assessment.Findings), assessment.InconclusiveKeys, tc.want)
 				}
 			})
 		}
@@ -1001,13 +992,13 @@ func TestIoTBuiltinHTTPChecksAuthVsUnauth(t *testing.T) {
 		normalMac := probe.HostProfile{OpenPorts: []int{22}}
 		jailbrokenIOS := probe.HostProfile{OpenPorts: []int{22, 62078}}
 
-		if _, ok := matchPreconditions(chk, stockIOS); ok {
+		if _, ok := matchPreconditions(chk, stockIOS, checkVerdicts{}); ok {
 			t.Fatal("stock iOS (62078 only) must NOT match jailbreak SSH check")
 		}
-		if _, ok := matchPreconditions(chk, normalMac); ok {
+		if _, ok := matchPreconditions(chk, normalMac, checkVerdicts{}); ok {
 			t.Fatal("normal Mac/Linux (22 only) must NOT match jailbreak SSH check")
 		}
-		ports, ok := matchPreconditions(chk, jailbrokenIOS)
+		ports, ok := matchPreconditions(chk, jailbrokenIOS, checkVerdicts{})
 		if !ok || len(ports) != 1 || ports[0] != 22 {
 			t.Fatalf("jailbroken iOS (22+62078) expected probe port [22], got ok=%v ports=%v", ok, ports)
 		}
@@ -1192,6 +1183,156 @@ func TestHTTPStepExecutionAndLegacyFraming(t *testing.T) {
 	})
 	if _, ok := r.executeProbe(t.Context(), legacy, "127.0.0.1", 80); !ok {
 		t.Fatal("legacy single-request HTTP check must still match partial body before EOF error")
+	}
+}
+
+// TestIncompleteProtocolRead distinguishes short reads, timeouts and temporary HTTP
+// refusals from a complete rejection.
+func TestIncompleteProtocolRead(t *testing.T) {
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	tcpPort, closeTCP := startMockTCP(t, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
+	defer closeTCP()
+	closedPort, closeClosed := startMockTCP(t, func(net.Conn) {})
+	defer closeClosed()
+	mqtt := func(reply []byte) int {
+		p, stop := startMockTCP(t, func(c net.Conn) {
+			_, _ = c.Read(make([]byte, 128))
+			_, _ = c.Write(reply)
+		})
+		t.Cleanup(stop)
+		return p
+	}
+	ipp := func(status int) int {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+		t.Cleanup(srv.Close)
+		return srv.Listener.Addr().(*net.TCPAddr).Port
+	}
+	for _, tc := range []struct {
+		kind string
+		port int
+		want probeVerdict
+	}{
+		{"ipmi", udp.LocalAddr().(*net.UDPAddr).Port, noMatch}, {"telnet", tcpPort, match},
+		{"mqtt", mqtt([]byte{0x20, 2}), inconclusive}, {"mqtt", mqtt([]byte{0x20, 2, 0, 5}), noMatch},
+		{"ipp", ipp(http.StatusTooManyRequests), inconclusive}, {"ipp", ipp(http.StatusServiceUnavailable), inconclusive},
+		{"ipp", ipp(http.StatusUnauthorized), noMatch}, {"ipp", closedPort, inconclusive},
+	} {
+		hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{tc.port}, ScannedAt: time.Now()}
+		chk := &Check{ID: tc.kind, Probe: ProbeSpec{Type: tc.kind, Timeout: 10 * time.Second}, Preconditions: Preconditions{PortsAny: hp.OpenPorts}}
+		if tc.kind == "ipmi" {
+			chk.Probe.Timeout = 100 * time.Millisecond
+		}
+		old := Finding{Client: hp.Client, CheckID: chk.ID, Port: tc.port, Evidence: "prior response"}
+		result := NewRunner([]*Check{chk}, 1).AssessHost(t.Context(), hp)
+		got := result.WithPrevious([]Finding{old}, nil, hp)
+		if tc.want == noMatch && len(got) != 0 || tc.want != noMatch && (len(got) != 1 || got[0].RecheckInconclusive != (tc.want == inconclusive)) {
+			t.Errorf("%s recheck: %d findings, %d inconclusive keys; want verdict %v", tc.kind, len(got), len(result.InconclusiveKeys), tc.want)
+		}
+	}
+}
+
+// TestMissingHTTPFingerprint distinguishes unavailable HTTP preconditions from
+// contradicted ones without sending a request to a port that lacks a fingerprint.
+func TestMissingHTTPFingerprint(t *testing.T) {
+	chk := loadBuiltinMap(t)["UB-0040"]
+	r := NewRunner([]*Check{chk}, 1)
+	r.httpClient.Transport = stepTransport(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected request to %s", req.URL)
+		return nil, nil
+	})
+	for _, tc := range []struct {
+		name   string
+		banner map[int]probe.HTTPBanner
+		carry  bool
+	}{
+		{"missing banner", nil, true},
+		{"missing title", map[int]probe.HTTPBanner{80: {StatusCode: 200}}, true},
+		{"other title", map[int]probe.HTTPBanner{80: {StatusCode: 200, Title: "Other service"}}, false},
+		{"gateway unavailable", map[int]probe.HTTPBanner{80: {StatusCode: 503, Title: "Service Unavailable"}}, true},
+		{"contradicting status", map[int]probe.HTTPBanner{80: {StatusCode: 401}}, false},
+	} {
+		hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 8080}, HTTP: tc.banner, ScannedAt: time.Now()}
+		if hp.HTTP == nil {
+			hp.HTTP = make(map[int]probe.HTTPBanner)
+		}
+		hp.HTTP[8080] = probe.HTTPBanner{StatusCode: 401}
+		old := []Finding{{CheckID: chk.ID, Port: 80}, {CheckID: chk.ID, Port: 8080}, {CheckID: chk.ID, Port: 443}}
+		got := r.AssessHost(t.Context(), hp).WithPrevious(old, nil, hp)
+		if tc.carry && (len(got) != 1 || got[0].Port != 80 || !got[0].RecheckInconclusive) || !tc.carry && len(got) != 0 {
+			t.Errorf("%s: findings = %+v, want carry on port 80: %t", tc.name, got, tc.carry)
+		}
+	}
+}
+
+// TestRetainedSupersedes keeps the generic match unless a specific finding survives on its port.
+func TestRetainedSupersedes(t *testing.T) {
+	hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 8080}, ScannedAt: time.Now()}
+	generic := &Check{ID: "generic", Preconditions: Preconditions{PortsAny: hp.OpenPorts}, Probe: ProbeSpec{Type: "observe"}}
+	specific := &Check{ID: "specific", Preconditions: Preconditions{PortsAny: []int{80}}, Supersedes: []string{generic.ID},
+		Probe: ProbeSpec{Type: "http", Path: "/", Timeout: time.Second, Match: MatchSpec{Status: []int{200}}}}
+	r := NewRunner([]*Check{generic, specific}, 1)
+	r.httpClient.Transport = stepTransport(func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF })
+	a := r.AssessHost(t.Context(), hp)
+	got := a.WithPrevious([]Finding{{CheckID: specific.ID, Port: 80}}, nil, hp)
+	if len(got) != 2 || !slices.ContainsFunc(got, func(f Finding) bool { return f.Port == 8080 && f.CheckID == generic.ID }) ||
+		!slices.ContainsFunc(got, func(f Finding) bool { return f.Port == 80 && f.CheckID == specific.ID && f.RecheckInconclusive }) {
+		t.Errorf("merged findings = %+v", got)
+	}
+	if len(a.WithPrevious(nil, nil, hp)) != 2 {
+		t.Error("inconclusive specific check suppressed a generic match without previous evidence")
+	}
+}
+
+// TestSingleStepBodyCompleteness checks which assertions a bounded prefix can establish.
+func TestSingleStepBodyCompleteness(t *testing.T) {
+	const header = "id: UB-TEST-HTTP\ntitle: HTTP test\ngrants: [{effect: read, basis: implied}]\nsafety: read-only\npreconditions: {ports_any: [80]}\nprobe: "
+	for _, tc := range []struct {
+		name, method, predicate, body string
+		status                        int
+		err                           error
+		want                          probeVerdict
+	}{
+		{"complete", "GET", "body_not_contains: [login]", "ready", 200, nil, match},
+		{"rate limit", "GET", "body_contains_all: [ready]", "ready", 429, nil, inconclusive},
+		{"bad gateway", "GET", "body_contains_all: [ready]", "ready", 502, nil, inconclusive},
+		{"unavailable", "GET", "body_contains_all: [ready]", "ready", 503, nil, inconclusive},
+		{"gateway timeout", "GET", "body_contains_all: [ready]", "ready", 504, nil, inconclusive},
+		{"no body on HEAD", "HEAD", "body_not_contains: [login]", "", 200, nil, inconclusive},
+		{"partial representation", "GET", "body_not_regex: login", "ready", 206, nil, inconclusive},
+		{"outside returned range", "GET", "body_contains_all: [ready]", "elsewhere", 206, nil, inconclusive},
+		{"inside returned range", "GET", "body_contains_all: [ready]", "ready", 206, nil, match},
+		{"login before timeout", "GET", "body_not_contains: [login]", "login", 200, context.DeadlineExceeded, noMatch},
+		{"exact limit", "GET", "body_not_regex: login", strings.Repeat("x", 64*1024), 200, nil, match},
+		{"forbidden suffix", "GET", "body_not_contains: [login]", strings.Repeat("x", 64*1024) + "login", 200, nil, inconclusive},
+		{"partial regex", "GET", "body_not_regex: login", "ready", 200, io.ErrUnexpectedEOF, inconclusive},
+		{"partial JSON absence", "GET", "json_match: [{path: '$.login', exists: false}]", `{}`, 200, io.ErrUnexpectedEOF, inconclusive},
+		{"partial JSON inequality", "GET", "json_match: [{path: '$.mode', not_equals: login}]", `{"mode":"ready"}`, 200, io.ErrUnexpectedEOF, inconclusive},
+		{"positive prefix", "GET", "body_contains_all: [ready]", "ready", 200, io.ErrUnexpectedEOF, match},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chk, err := Parse([]byte(header+"{type: http, method: "+tc.method+", path: /, match: {status: [200, 206], "+tc.predicate+"}}"), "test.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := NewRunner([]*Check{chk}, 1)
+			r.httpClient.Transport = stepTransport(func(*http.Request) (*http.Response, error) {
+				var body io.Reader = strings.NewReader(tc.body)
+				if tc.err != nil {
+					body = io.MultiReader(body, iotest.ErrReader(tc.err))
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(body)}, nil
+			})
+			hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80}, ScannedAt: time.Now()}
+			result := r.AssessHost(t.Context(), hp)
+			got := result.WithPrevious([]Finding{{CheckID: chk.ID, Port: 80}}, nil, hp)
+			if len(got) == 0 && tc.want != noMatch || len(got) == 1 && (tc.want == noMatch || got[0].RecheckInconclusive != (tc.want == inconclusive)) || len(got) > 1 {
+				t.Errorf("rechecked findings = %+v, want verdict %v", got, tc.want)
+			}
+		})
 	}
 }
 

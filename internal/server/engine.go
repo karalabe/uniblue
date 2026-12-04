@@ -499,6 +499,7 @@ type Engine struct {
 	deltaGen           uint64
 	profilesByMAC      map[string]probe.HostProfile
 	findingsByMAC      map[string][]checks.Finding
+	inconclusiveByMAC  map[string]map[string]bool
 	ipv4ByMAC          map[string]*clientIPv4History
 	missingClients     map[string]missingClient
 	lastPorts          map[string]portLiveState
@@ -1333,8 +1334,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		delete(e.ipv4ByMAC, k)
 		if prev.IsWired {
 			delete(e.missingClients, k)
-			delete(e.profilesByMAC, k)
-			delete(e.findingsByMAC, k)
+			e.forgetHostScan(k)
 			changed = true
 			prevIP := prev.PrimaryIP()
 			pendingEvents = append(pendingEvents, LiveEvent{
@@ -1356,8 +1356,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	for k, mc := range e.missingClients {
 		if now.Sub(mc.since) >= defaultLeaveGrace {
 			delete(e.missingClients, k)
-			delete(e.profilesByMAC, k)
-			delete(e.findingsByMAC, k)
+			e.forgetHostScan(k)
 			changed = true
 			mcIP := mc.client.PrimaryIP()
 			pendingEvents = append(pendingEvents, LiveEvent{
@@ -1436,8 +1435,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 						if _, already := queuedScan[k]; already {
 							continue
 						}
-						delete(e.profilesByMAC, k)
-						delete(e.findingsByMAC, k)
+						e.forgetHostScan(k)
 						pendingEvents = append(pendingEvents, LiveEvent{
 							Type:      "host_scanning",
 							Severity:  "info",
@@ -1651,7 +1649,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	enrichedSingle := []probe.HostProfile{hp.Clone()}
 	attachConfiguredEnrichments(nil, enrichedSingle, netCfg)
 	runner := checks.NewRunner(e.checkList, 1)
-	hostCheckFindings := runner.RunHost(ctx, enrichedSingle[0])
+	assessment := runner.AssessHost(ctx, enrichedSingle[0])
 
 	if ctx.Err() != nil {
 		return
@@ -1662,7 +1660,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	if e.snap != nil {
 		now := time.Now()
 		for _, cur := range e.snap.Clients {
-			if clientKey(cur) == k && e.storeHostScan(k, cur, hp, hostCheckFindings, now) {
+			if clientKey(cur) == k && e.storeHostScan(k, cur, hp, assessment, now) {
 				stored = true
 				break
 			}
@@ -1681,26 +1679,34 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	clIP := cl.PrimaryIP()
 	var hostFindings int
 	maxSev := checks.SeverityInfo
+	partial := len(assessment.InconclusiveKeys) > 0
 	for _, f := range published.Report.Findings {
 		sameHost := (k != "" && clientKey(f.Client) == k) || (clIP != "" && strings.EqualFold(f.Client.PrimaryIP(), clIP))
-		if sameHost && f.CheckID != "UB-UNIFI-PORTFWD" && f.CheckID != "UB-UNIFI-FIRMWARE" && !f.IsInventoryOnly() {
-			hostFindings++
-			if f.EffectiveSeverity > maxSev {
-				maxSev = f.EffectiveSeverity
-			}
+		if !sameHost || f.CheckID == "UB-UNIFI-PORTFWD" || f.CheckID == "UB-UNIFI-FIRMWARE" || f.IsInventoryOnly() {
+			continue
 		}
+		// Evidence kept from an earlier check makes the scan partial rather than an exposure
+		if f.RecheckInconclusive {
+			partial = true
+			continue
+		}
+		hostFindings++
+		maxSev = max(maxSev, f.EffectiveSeverity)
 	}
 	if !task.quietOnEmpty || len(hp.OpenPorts) > 0 || hostFindings > 0 {
-		sev := "info"
 		summary := fmt.Sprintf("Scanned %s (%s): %d open port(s), clean", cl.DisplayName(), clIP, len(hp.OpenPorts))
-		if hostFindings > 0 {
-			sev = maxSev.String()
+		switch {
+		case partial && hostFindings > 0:
+			summary = fmt.Sprintf("Scanned %s (%s): %d exposure(s) detected; other checks inconclusive", cl.DisplayName(), clIP, hostFindings)
+		case partial:
+			summary = fmt.Sprintf("Scanned %s (%s): partially assessed", cl.DisplayName(), clIP)
+		case hostFindings > 0:
 			summary = fmt.Sprintf("Scanned %s (%s): %d open port(s), %d exposure(s) detected!",
 				cl.DisplayName(), clIP, len(hp.OpenPorts), hostFindings)
 		}
 		e.emit(LiveEvent{
 			Type:      "host_scanned",
-			Severity:  sev,
+			Severity:  maxSev.String(),
 			Host:      cl.DisplayName(),
 			IP:        clIP,
 			SubjectID: hostEntityID(cl),
@@ -1751,8 +1757,7 @@ func (e *Engine) updateClientAddress(k string, prev, cl unifi.Client, now time.T
 	if !sameNetwork(prev, cl) || !sameClientStableIP(prev, cl) {
 		suppress, first := e.recordIPv4Change(k, prev, cl, now)
 		if !suppress {
-			delete(e.profilesByMAC, k)
-			delete(e.findingsByMAC, k)
+			e.forgetHostScan(k)
 			return &LiveEvent{
 				Type:      "client_moved",
 				Severity:  "medium",
@@ -1834,12 +1839,20 @@ func (e *Engine) hasSibling(k string, attachment clientAttachment, ip, sibling s
 	})
 }
 
+// forgetHostScan drops all check and probe results for a host. The caller must hold e.mu.
+func (e *Engine) forgetHostScan(k string) {
+	delete(e.profilesByMAC, k)
+	delete(e.findingsByMAC, k)
+	delete(e.inconclusiveByMAC, k)
+}
+
 // storeHostScan accepts results for the current address or a confirmed sibling
 // on the same attachment. ScannedAt prevents an older scan from replacing one
-// that started more recently. An empty scan of a different sibling cannot
-// clear findings on the observed endpoint. The caller must hold e.mu and look
+// that started more recently. An empty or partial scan of a different sibling
+// cannot clear findings on the observed endpoint. An inconclusive check on the
+// same endpoint keeps its earlier evidence. The caller must hold e.mu and look
 // up cur by k in the active snapshot.
-func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile, findings []checks.Finding, now time.Time) bool {
+func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile, assessment checks.HostAssessment, now time.Time) bool {
 	attachment := attachmentOf(cur)
 	if currentIP, scannedIP := cur.PrimaryIP(), hp.Client.PrimaryIP(); currentIP == scannedIP {
 		if !sameNetwork(cur, hp.Client) {
@@ -1848,18 +1861,40 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 	} else if attachment != attachmentOf(hp.Client) || !e.hasSibling(k, attachment, currentIP, scannedIP, now) {
 		return false
 	}
+	var previous []checks.Finding
+	stored := e.prevRiskState.RecentFindingKeys(assessment.InconclusiveKeys, now)
 	if existing, ok := e.profilesByMAC[k]; ok {
 		if existing.ScannedAt.After(hp.ScannedAt) {
 			return false
 		}
-		if len(findings) == 0 && len(e.findingsByMAC[k]) > 0 && existing.ProbeIP != hp.ProbeIP &&
+		if existing.ProbeIP != hp.ProbeIP && len(e.findingsByMAC[k]) > 0 &&
 			e.hasSibling(k, attachment, hp.ProbeIP, existing.ProbeIP, now) {
-			return false
+			if len(assessment.Findings) == 0 || hp.ScannedAt.IsZero() || len(hp.ConnectOnlyPorts) > 0 || len(assessment.InconclusiveKeys) > 0 {
+				return false
+			}
 		}
+		if ip := hp.EffectiveProbeIP(); ip != "" && ip == existing.EffectiveProbeIP() && sameNetwork(hp.Client, existing.Client) {
+			previous = slices.DeleteFunc(slices.Clone(e.findingsByMAC[k]), func(f checks.Finding) bool {
+				return risk.FindingExpired(f.ConfirmedAt, now)
+			})
+		}
+		// The last accepted scan may have resolved a key before its baseline was published
+		maps.DeleteFunc(stored, func(key string, _ bool) bool {
+			return !e.inconclusiveByMAC[k][key] && !slices.ContainsFunc(e.findingsByMAC[k], func(f checks.Finding) bool { return f.Key() == key })
+		})
 	}
+	findings := assessment.WithPrevious(previous, stored, hp)
 	hp.Client = cur
 	e.profilesByMAC[k] = hp
 	e.findingsByMAC[k] = findings
+	if len(stored) == 0 {
+		delete(e.inconclusiveByMAC, k)
+	} else {
+		if e.inconclusiveByMAC == nil {
+			e.inconclusiveByMAC = make(map[string]map[string]bool)
+		}
+		e.inconclusiveByMAC[k] = stored
+	}
 	return true
 }
 
@@ -2076,24 +2111,10 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 		Percent: 68,
 		Initial: isInitial,
 	})
-	freshFindings := runner.RunAll(ctx, enriched)
+	assessments := runner.AssessAll(ctx, enriched)
 	if ctx.Err() != nil {
 		e.setScanProgress(nil)
 		return ctx.Err()
-	}
-	// A controller can report several rows for one MAC. Keep each scan's
-	// findings with the endpoint that produced them when choosing a profile.
-	type scanEndpoint struct {
-		key, ip    string
-		attachment clientAttachment
-	}
-	endpoint := func(cl unifi.Client) scanEndpoint {
-		return scanEndpoint{clientKey(cl), cl.PrimaryIP(), attachmentOf(cl)}
-	}
-	findingsByEndpoint := make(map[scanEndpoint][]checks.Finding)
-	for _, f := range freshFindings {
-		id := endpoint(f.Client)
-		findingsByEndpoint[id] = append(findingsByEndpoint[id], f)
 	}
 
 	e.setScanProgress(&ScanProgress{
@@ -2163,8 +2184,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 				continue
 			}
 			delete(e.missingClients, k)
-			delete(e.profilesByMAC, k)
-			delete(e.findingsByMAC, k)
+			e.forgetHostScan(k)
 			mcIP := mc.client.PrimaryIP()
 			scanExtraEvents = append(scanExtraEvents, LiveEvent{
 				Type:      "client_left",
@@ -2180,8 +2200,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 				if _, inGrace := e.missingClients[k]; inGrace {
 					continue
 				}
-				delete(e.profilesByMAC, k)
-				delete(e.findingsByMAC, k)
+				e.forgetHostScan(k)
 			}
 		}
 		for k := range e.findingsByMAC {
@@ -2189,7 +2208,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 				if _, inGrace := e.missingClients[k]; inGrace {
 					continue
 				}
-				delete(e.findingsByMAC, k)
+				e.forgetHostScan(k)
 			}
 		}
 	}
@@ -2200,10 +2219,10 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 			delete(e.ipv4ByMAC, k)
 		}
 	}
-	for _, hp := range profiles {
+	for i, hp := range profiles {
 		k := clientKey(hp.Client)
 		if cur, active := activeByKey[k]; active {
-			e.storeHostScan(k, cur, hp, findingsByEndpoint[endpoint(hp.Client)], now)
+			e.storeHostScan(k, cur, hp, assessments[i], now)
 		}
 	}
 	e.baselineComplete = true
@@ -2288,6 +2307,7 @@ type scanEvidence struct {
 	source, snapshot      *unifi.Snapshot
 	profiles              []probe.HostProfile
 	probedHostKeys        map[string]struct{}
+	inconclusiveKeys      map[string]bool
 	findings              []checks.Finding
 	sshHostKeys           map[string]string
 	deviceChildren        map[string][]probe.ChildDevice
@@ -2333,6 +2353,7 @@ func (e *Engine) collectScanEvidence() *scanEvidence {
 	siblings := projectSiblingProbeIPs(snap.Clients, e.profilesByMAC)
 	profiles := make([]probe.HostProfile, 0, len(e.profilesByMAC))
 	probedHostKeys := make(map[string]struct{}, len(e.profilesByMAC)*2)
+	inconclusiveKeys := make(map[string]bool)
 	var cachedFindings []checks.Finding
 	for k, hp := range e.profilesByMAC {
 		ip, sibling := siblings[k]
@@ -2345,6 +2366,7 @@ func (e *Engine) collectScanEvidence() *scanEvidence {
 		profiles = append(profiles, hp.Clone())
 		probedHostKeys[k] = struct{}{}
 		risk.AddClientHostKeys(probedHostKeys, hp.Client)
+		maps.Copy(inconclusiveKeys, e.inconclusiveByMAC[k])
 		for _, f := range e.findingsByMAC[k] {
 			if sibling {
 				f.Client.IP = ip
@@ -2409,7 +2431,7 @@ func (e *Engine) collectScanEvidence() *scanEvidence {
 		}
 	}
 	return &scanEvidence{
-		source: snapPtr, snapshot: snap, profiles: profiles, probedHostKeys: probedHostKeys,
+		source: snapPtr, snapshot: snap, profiles: profiles, probedHostKeys: probedHostKeys, inconclusiveKeys: inconclusiveKeys,
 		sshHostKeys: keys, findings: rawFindings, deviceChildren: devChildren, matches: allCVEMatches, signals: targetSignals,
 		cveLoaded: cveLoaded, cveMatched: cveMatched,
 	}
@@ -2465,6 +2487,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	cveMatched, cveLoaded := scan.cveMatched, scan.cveLoaded
 	netCfg, merged := e.effectiveNetworkConfig(snap)
 	report := risk.Evaluate(snap, rawFindings, netCfg, profiles...)
+	report.InconclusiveKeys = scan.inconclusiveKeys
 	report.SSHHostKeys = scan.sshHostKeys
 	var exactCVEs, potentialCVEs []cve.ProductSummary
 	for _, s := range cve.RollupMatches(allCVEMatches) {
@@ -2615,7 +2638,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		if len(webhooksToSend) > 0 {
 			if err := e.enqueueWebhooks(ctx, webhooksToSend, false); err != nil {
 				webhookPersistOK = false
-				nextState = prevRisk
+				nextState = prevRisk.WithPendingResolutions(diff.ResolvedKeys)
 				e.logger.Error("failed to persist pending webhooks; retaining previous baseline to prevent alert loss", "err", err)
 			}
 		}

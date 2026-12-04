@@ -108,6 +108,14 @@ type Finding struct {
 	// Evidence summarizes what the probe observed without leaking redacted secrets.
 	Evidence string `json:"evidence"`
 
+	// ConfirmedAt records when the check last matched, and a retained finding keeps
+	// that time. Findings from other sources leave it zero.
+	ConfirmedAt time.Time `json:"-"`
+
+	// RecheckInconclusive marks evidence kept from an earlier scan because the
+	// latest sweep or check reached no verdict for this endpoint.
+	RecheckInconclusive bool `json:"recheck_inconclusive,omitempty"`
+
 	// Remediation provides practical guidance and suggested UniFi actions.
 	Remediation Remediation `json:"remediation"`
 }
@@ -224,12 +232,34 @@ func NewRunner(list []*Check, concurrency int) *Runner {
 	}
 }
 
-// RunAll evaluates all checks across the provided host profiles concurrently
-// via a channel worker pool, returning findings sorted deterministically.
+// RunAll returns sorted positive findings for a stateless scan.
 func (r *Runner) RunAll(ctx context.Context, profiles []probe.HostProfile) []Finding {
+	var all []Finding
+	for _, result := range r.AssessAll(ctx, profiles) {
+		all = append(all, result.Findings...)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].EffectiveSeverity != all[j].EffectiveSeverity {
+			return all[i].EffectiveSeverity > all[j].EffectiveSeverity
+		}
+		if all[i].Client.IP != all[j].Client.IP {
+			return all[i].Client.IP < all[j].Client.IP
+		}
+		if all[i].CheckID != all[j].CheckID {
+			return all[i].CheckID < all[j].CheckID
+		}
+		return all[i].Port < all[j].Port
+	})
+	return all
+}
+
+// AssessAll checks hosts concurrently and returns their assessments in input order.
+// Callers that update a baseline must discard the results if ctx is canceled.
+func (r *Runner) AssessAll(ctx context.Context, profiles []probe.HostProfile) []HostAssessment {
 	defer r.httpClient.CloseIdleConnections()
+	all := make([]HostAssessment, len(profiles))
 	if len(profiles) == 0 || len(r.checks) == 0 {
-		return nil
+		return all
 	}
 
 	workers := r.concurrency
@@ -237,12 +267,8 @@ func (r *Runner) RunAll(ctx context.Context, profiles []probe.HostProfile) []Fin
 		workers = len(profiles)
 	}
 
-	type hostResult struct {
-		host     string
-		findings []Finding
-	}
-	jobs := make(chan probe.HostProfile)
-	results := make(chan hostResult, workers)
+	jobs := make(chan int)
+	results := make(chan int, workers)
 	done := make(chan struct{}, workers)
 
 	// Each worker handles one host at a time so probes against a single fragile
@@ -250,11 +276,9 @@ func (r *Runner) RunAll(ctx context.Context, profiles []probe.HostProfile) []Fin
 	for range workers {
 		go func() {
 			defer func() { done <- struct{}{} }()
-			for hp := range jobs {
-				results <- hostResult{
-					host:     hp.Client.DisplayName(),
-					findings: r.RunHost(ctx, hp),
-				}
+			for i := range jobs {
+				all[i] = r.AssessHost(ctx, profiles[i])
+				results <- i
 			}
 		}()
 	}
@@ -268,39 +292,22 @@ func (r *Runner) RunAll(ctx context.Context, profiles []probe.HostProfile) []Fin
 
 	go func() {
 		defer close(jobs)
-		for _, hp := range profiles {
+		for i := range profiles {
 			select {
 			case <-ctx.Done():
 				return
-			case jobs <- hp:
+			case jobs <- i:
 			}
 		}
 	}()
 
-	var all []Finding
 	completed := 0
-	for res := range results {
+	for i := range results {
 		completed++
-		if len(res.findings) > 0 {
-			all = append(all, res.findings...)
-		}
 		if r.onProgress != nil {
-			r.onProgress(completed, len(profiles), res.host)
+			r.onProgress(completed, len(profiles), profiles[i].Client.DisplayName())
 		}
 	}
-
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].EffectiveSeverity != all[j].EffectiveSeverity {
-			return all[i].EffectiveSeverity > all[j].EffectiveSeverity
-		}
-		if all[i].Client.IP != all[j].Client.IP {
-			return all[i].Client.IP < all[j].Client.IP
-		}
-		if all[i].CheckID != all[j].CheckID {
-			return all[i].CheckID < all[j].CheckID
-		}
-		return all[i].Port < all[j].Port
-	})
 	return all
 }
 
@@ -329,20 +336,116 @@ func effectiveProbePort(probeType string, port int) int {
 	return defaultUDPProbePorts[strings.ToLower(strings.TrimSpace(probeType))]
 }
 
-// RunHost evaluates all checks whose preconditions match hp and executes
-// their verification probes sequentially against that host.
+// checkPort identifies one check on one port of the assessed host.
+type checkPort struct {
+	id   string
+	port int
+}
+
+// probeVerdict separates conclusive results from an incomplete exchange, which
+// cannot resolve an earlier finding.
+type probeVerdict uint8
+
+const (
+	noMatch probeVerdict = iota
+	match
+	inconclusive
+)
+
+// checkOutcome records a verdict. An inconclusive verdict also carries the key of
+// the finding it keeps and the checks that finding supersedes.
+type checkOutcome struct {
+	probeVerdict
+	unresolved string
+	supersedes []string
+}
+
+// checkVerdicts indexes per-port outcomes within a host assessment.
+type checkVerdicts map[checkPort]checkOutcome
+
+// record never replaces a match, since one port can satisfy several selectors.
+func (v checkVerdicts) record(chk *Check, cl unifi.Client, port int, verdict probeVerdict) {
+	k := checkPort{chk.ID, port}
+	if v[k].probeVerdict == match {
+		return
+	}
+	o := checkOutcome{probeVerdict: verdict}
+	if verdict == inconclusive {
+		f := Finding{Client: cl, CheckID: chk.ID, Port: port, Property: chk.Property, Transport: chk.DefaultTransport()}
+		o.unresolved, o.supersedes = f.Key(), chk.Supersedes
+	}
+	v[k] = o
+}
+
+// HostAssessment records current matches and the outcome of each assessed check and port.
+type HostAssessment struct {
+	// Findings contains only positive matches from this scan.
+	Findings []Finding
+	// InconclusiveKeys contains stable finding keys for checks without a current verdict.
+	InconclusiveKeys []string
+	// verdicts holds the outcome per assessed check and port, so WithPrevious can
+	// distinguish a check that did not run from a negative one.
+	verdicts checkVerdicts
+}
+
+// WithPrevious keeps each earlier finding whose check was inconclusive, or did not
+// run because fingerprinting did not finish or the port is an open raw print,
+// opted-out or connect-only port. A finding kept for an inconclusive check also
+// drops fresh matches of the checks it supersedes. The caller supplies only
+// findings for the same client, network and probe address. Stored keys can suppress
+// generic findings but do not supply evidence after a restart.
+func (a HostAssessment) WithPrevious(previous []Finding, stored map[string]bool, hp probe.HostProfile) []Finding {
+	findings := slices.Clone(a.Findings)
+	superseded := make(map[checkPort]bool)
+	if len(stored) != 0 {
+		for k, v := range a.verdicts {
+			if stored[v.unresolved] {
+				for _, id := range v.supersedes {
+					superseded[checkPort{id, k.port}] = true
+				}
+			}
+		}
+	}
+	for _, f := range previous {
+		v, tested := a.verdicts[checkPort{f.CheckID, f.Port}]
+		if tested {
+			if v.probeVerdict != inconclusive {
+				continue
+			}
+			for _, id := range v.supersedes {
+				superseded[checkPort{id, f.Port}] = true
+			}
+		} else if !hp.ScannedAt.IsZero() {
+			protected := hp.HasPort(f.Port) && (hp.IsRawPrintPort(f.Port) || hp.IsActiveProbeOptedOut(f.EffectiveTransport(), f.Port))
+			if !protected && !slices.Contains(hp.ConnectOnlyPorts, f.Port) {
+				continue
+			}
+		}
+		f.Client = hp.Client
+		f.RecheckInconclusive = true
+		findings = append(findings, f)
+	}
+	return slices.DeleteFunc(findings, func(f Finding) bool { return superseded[checkPort{f.CheckID, f.Port}] })
+}
+
+// RunHost returns only current positive matches for a stateless scan.
 func (r *Runner) RunHost(ctx context.Context, hp probe.HostProfile) []Finding {
+	return r.AssessHost(ctx, hp).Findings
+}
+
+// AssessHost evaluates eligible checks sequentially and records their per-port outcomes.
+func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAssessment {
 	defer r.httpClient.CloseIdleConnections()
-	var findings []Finding
+	result := HostAssessment{verdicts: make(checkVerdicts)}
 	// Track (checkID|port) pairs superseded by more specific device checks on
 	// the same host so operators aren't shown redundant generic warnings.
-	superseded := make(map[string]struct{})
+	superseded := make(map[checkPort]bool)
 
 	for _, chk := range r.checks {
 		if ctx.Err() != nil {
 			break
 		}
-		ports, ok := matchPreconditions(chk, hp)
+		ports, ok := matchPreconditions(chk, hp, result.verdicts)
 		if !ok {
 			continue
 		}
@@ -352,33 +455,39 @@ func (r *Runner) RunHost(ctx context.Context, hp probe.HostProfile) []Finding {
 			}
 			obs := Observation{Level: probeCapabilities[chk.Probe.Type].MaxLevel}
 			var evidence string
-			var matched bool
+			var verdict probeVerdict
 			if chk.Probe.Type == "observe" {
+				var matched bool
 				evidence, matched = probeObserve(chk, hp, port)
+				if matched {
+					verdict = match
+				}
 				if chk.Claim == ClaimAssetIdentity {
 					obs.Level = ObsIdentity
 				}
 			} else {
 				effPort := effectiveProbePort(chk.Probe.Type, port)
-				if hp.IsRawPrintPort(effPort) || hp.IsActiveProbeOptedOut(chk.DefaultTransport(), effPort) {
-					continue
-				}
-				// ComfoConnect also sends a UDP discovery request to its TCP service port.
-				if chk.Probe.Type == "comfoconnect" && hp.IsActiveProbeOptedOut("udp", effPort) {
+				// A port that the runner may not probe keeps its earlier evidence. ComfoConnect
+				// also sends a UDP discovery request to its TCP service port.
+				if hp.IsRawPrintPort(effPort) || hp.IsActiveProbeOptedOut(chk.DefaultTransport(), effPort) ||
+					chk.Probe.Type == "comfoconnect" && hp.IsActiveProbeOptedOut("udp", effPort) {
+					result.verdicts.record(chk, hp.Client, port, inconclusive)
 					continue
 				}
 				targetIP := hp.EffectiveProbeIP()
 				if targetIP == "" {
 					continue
 				}
-				evidence, matched = r.executeProbeProfile(ctx, chk, hp, targetIP, effPort, &obs)
+				evidence, verdict = r.executeProbeProfile(ctx, chk, hp, targetIP, effPort, &obs)
 			}
-			if matched {
+			result.verdicts.record(chk, hp.Client, port, verdict)
+			if verdict == match {
+				confirmed := time.Now().UTC()
 				for _, supID := range chk.Supersedes {
-					superseded[fmt.Sprintf("%s|%d", supID, port)] = struct{}{}
+					superseded[checkPort{supID, port}] = true
 				}
 				for _, ep := range findingEndpoints(chk, hp, port) {
-					findings = append(findings, Finding{
+					result.Findings = append(result.Findings, Finding{
 						CheckID:           chk.ID,
 						Title:             chk.Title,
 						CVE:               chk.CVE,
@@ -392,6 +501,7 @@ func (r *Runner) RunHost(ctx context.Context, hp probe.HostProfile) []Finding {
 						Client:            hp.Client,
 						Port:              port,
 						Evidence:          evidence,
+						ConfirmedAt:       confirmed,
 						Observation:       obs,
 						Remediation:       chk.Remediation,
 					})
@@ -400,23 +510,23 @@ func (r *Runner) RunHost(ctx context.Context, hp probe.HostProfile) []Finding {
 		}
 	}
 
-	if len(superseded) == 0 {
-		return findings
+	// A specific match also resolves the generic checks it supersedes on that port
+	for key := range superseded {
+		result.verdicts[key] = checkOutcome{probeVerdict: noMatch}
 	}
-	filtered := make([]Finding, 0, len(findings))
-	for _, f := range findings {
-		if _, drop := superseded[fmt.Sprintf("%s|%d", f.CheckID, f.Port)]; drop {
-			continue
+	result.Findings = slices.DeleteFunc(result.Findings, func(f Finding) bool { return superseded[checkPort{f.CheckID, f.Port}] })
+	for _, outcome := range result.verdicts {
+		if outcome.probeVerdict == inconclusive {
+			result.InconclusiveKeys = append(result.InconclusiveKeys, outcome.unresolved)
 		}
-		filtered = append(filtered, f)
 	}
-	return filtered
+	return result
 }
 
-// matchPreconditions evaluates precondition rules against already-fingerprinted host
-// metadata without sending any network packets. It returns the target port(s)
-// to probe when all preconditions hold.
-func matchPreconditions(chk *Check, hp probe.HostProfile) ([]int, bool) {
+// matchPreconditions selects the ports to probe. It records a verdict for an open
+// port that fails only an HTTP precondition, so a missing fingerprint can keep
+// earlier evidence while a contradicting one resolves it.
+func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts) ([]int, bool) {
 	allowUDPPortMatch := isNonTCPProbe(chk.Probe.Type) && chk.Probe.Type != "observe"
 
 	// Match open ports first since it is the cheapest filter and also selects
@@ -481,33 +591,6 @@ func matchPreconditions(chk *Check, hp probe.HostProfile) ([]int, bool) {
 		if !matched {
 			return nil, false
 		}
-	}
-
-	// HTTP-based preconditions narrow matchedPorts down to only those web ports
-	// whose fingerprinted banner actually satisfied the criteria.
-	needsHTTP := chk.compiled.httpTitle != nil || chk.compiled.httpServer != nil || len(chk.Preconditions.HTTPStatusAny) > 0
-	if needsHTTP {
-		var webPorts []int
-		for _, p := range matchedPorts {
-			banner, ok := hp.HTTP[p]
-			if !ok {
-				continue
-			}
-			if chk.compiled.httpTitle != nil && !chk.compiled.httpTitle.MatchString(banner.Title) {
-				continue
-			}
-			if chk.compiled.httpServer != nil && !chk.compiled.httpServer.MatchString(banner.Server) {
-				continue
-			}
-			if len(chk.Preconditions.HTTPStatusAny) > 0 && !intInSlice(banner.StatusCode, chk.Preconditions.HTTPStatusAny) {
-				continue
-			}
-			webPorts = append(webPorts, p)
-		}
-		if len(webPorts) == 0 {
-			return nil, false
-		}
-		matchedPorts = webPorts
 	}
 
 	// Match passive mDNS / DNS-SD service preconditions.
@@ -577,6 +660,33 @@ func matchPreconditions(chk *Check, hp probe.HostProfile) ([]int, bool) {
 		if !svcMatched && (!portsOrServiceProto || len(matchedPorts) == 0) {
 			return nil, false
 		}
+	}
+
+	// A missing fingerprint or a temporary error page does not contradict an earlier match
+	if chk.compiled.httpTitle != nil || chk.compiled.httpServer != nil || len(chk.Preconditions.HTTPStatusAny) > 0 {
+		var webPorts []int
+		for _, p := range matchedPorts {
+			banner, observed := hp.HTTP[p]
+			badTitle := chk.compiled.httpTitle != nil && !chk.compiled.httpTitle.MatchString(banner.Title)
+			badServer := chk.compiled.httpServer != nil && !chk.compiled.httpServer.MatchString(banner.Server)
+			badStatus := len(chk.Preconditions.HTTPStatusAny) > 0 && !intInSlice(banner.StatusCode, chk.Preconditions.HTTPStatusAny)
+			if observed && !badTitle && !badServer && !badStatus {
+				webPorts = append(webPorts, p)
+				continue
+			}
+			if hp.HasPort(p) && (chk.Probe.Port == 0 || chk.Probe.Port == p) {
+				v := inconclusive
+				contradicted := badTitle && banner.Title != "" || badServer && banner.Server != "" || badStatus && banner.StatusCode != 0
+				if contradicted && !temporaryHTTPStatus(banner.StatusCode, chk.Preconditions.HTTPStatusAny) {
+					v = noMatch
+				}
+				verdicts.record(chk, hp.Client, p, v)
+			}
+		}
+		if len(webPorts) == 0 {
+			return nil, false
+		}
+		matchedPorts = webPorts
 	}
 
 	if len(matchedPorts) == 0 && len(discoveredPorts) > 0 {
@@ -695,22 +805,37 @@ func matchesWSRecord(chk *Check, rec probe.WSDiscoveryRecord) bool {
 
 // executeProbe runs the verification probe for a single check against ip:port.
 func (r *Runner) executeProbe(ctx context.Context, chk *Check, ip string, port int) (string, bool) {
-	return r.executeProbeProfile(ctx, chk, probe.HostProfile{}, ip, port, &Observation{})
+	ev, verdict := r.executeProbeProfile(ctx, chk, probe.HostProfile{}, ip, port, &Observation{})
+	return ev, verdict == match
 }
 
 // executeProbeProfile runs the verification probe for a single check against
 // ip:port with access to already-fingerprinted host metadata (such as TLS state).
-func (r *Runner) executeProbeProfile(ctx context.Context, chk *Check, hp probe.HostProfile, ip string, port int, obs *Observation) (string, bool) {
+func (r *Runner) executeProbeProfile(ctx context.Context, chk *Check, hp probe.HostProfile, ip string, port int, obs *Observation) (string, probeVerdict) {
 	probeCtx, cancel := context.WithTimeout(ctx, chk.Probe.Timeout)
 	defer cancel()
+	if chk.Probe.Type == "http" {
+		return r.probeHTTP(probeCtx, hp, ip, port, chk, obs)
+	}
+	ev, matched := r.probeProtocol(probeCtx, chk, ip, port, obs)
+	if matched {
+		return ev, match
+	}
+	// A TCP probe that runs out its window is inconclusive, but UDP silence is a negative
+	deadline, _ := probeCtx.Deadline()
+	if obs.incomplete || ctx.Err() != nil || chk.DefaultTransport() != "udp" && !time.Now().Before(deadline) {
+		return "", inconclusive
+	}
+	return "", noMatch
+}
 
+// probeProtocol runs a protocol-specific check within its response window.
+func (r *Runner) probeProtocol(probeCtx context.Context, chk *Check, ip string, port int, obs *Observation) (string, bool) {
 	switch chk.Probe.Type {
 	case "tcp":
 		return probeTCP(probeCtx, ip, port, chk, obs)
 	case "telnet":
 		return probeTelnet(probeCtx, ip, port, obs)
-	case "http":
-		return r.probeHTTP(probeCtx, hp, ip, port, chk, obs)
 	case "mqtt":
 		return probeMQTT(probeCtx, ip, port, obs)
 	case "modbus":
@@ -924,45 +1049,48 @@ func probeTCP(ctx context.Context, ip string, port int, chk *Check, obs *Observa
 // probeHTTP executes strictly read-only, target-IP-only HTTP request(s) against
 // ip:port. Multi-step probes require every step to match sequentially under the
 // check's shared context deadline.
-func (r *Runner) probeHTTP(ctx context.Context, hp probe.HostProfile, ip string, port int, chk *Check, obs *Observation) (string, bool) {
+func (r *Runner) probeHTTP(ctx context.Context, hp probe.HostProfile, ip string, port int, chk *Check, obs *Observation) (string, probeVerdict) {
 	endpoint := inferHTTPScheme(hp, port, chk) + "://" + net.JoinHostPort(ip, strconv.Itoa(port))
 	obs.Level = ObsService
 	var evidence []string
 	steps := chk.Probe.httpSteps()
 	if len(steps) == 0 {
-		return "", false
+		return "", noMatch
 	}
 	for i := range steps {
-		ev, matched := r.probeHTTPStep(ctx, endpoint, &steps[i], chk, obs)
-		if !matched {
-			return "", false
+		ev, verdict := r.probeHTTPStep(ctx, endpoint, &steps[i], chk, obs)
+		if verdict != match {
+			return "", verdict
 		}
 		evidence = append(evidence, ev)
 	}
-	return strings.Join(evidence, ". "), true
+	return strings.Join(evidence, ". "), match
 }
 
 // probeHTTPStep evaluates one HTTP step across its configured path candidates,
 // aborting immediately on transport errors or unexpected 401/403 challenges.
-func (r *Runner) probeHTTPStep(ctx context.Context, endpoint string, step *HTTPStepSpec, chk *Check, obs *Observation) (string, bool) {
-	// Multi-step regex, JSON, and negative body assertions read one lookahead
-	// byte past maxProbeBodyBytes so truncated bodies cannot spoof full-body
-	// matches. Single-request checks keep bounded prefix matching so embedded
-	// devices with sloppy HTTP framing still match reliably.
+func (r *Runner) probeHTTPStep(ctx context.Context, endpoint string, step *HTTPStepSpec, chk *Check, obs *Observation) (string, probeVerdict) {
 	isMultiStep := chk.Probe.Steps != nil
-	readLimit := int64(maxProbeBodyBytes)
 	m := &step.Match
-	if isMultiStep && (m.bodyPattern != nil || m.bodyNotPattern != nil ||
-		len(m.BodyNotContains) > 0 || len(m.JSONMatch) > 0) {
+	// Negative assertions, and regex or JSON matches in multi-step probes, need the whole
+	// body so a truncated response cannot spoof them. Single-request probes otherwise
+	// accept a bounded prefix, so embedded devices with sloppy HTTP framing still match.
+	needsFullBody := m.bodyNotPattern != nil || len(m.BodyNotContains) > 0 || slices.ContainsFunc(m.JSONMatch, func(p JSONPredicate) bool {
+		return p.NotEquals != "" || p.Exists != nil && !*p.Exists
+	}) || isMultiStep && (m.bodyPattern != nil || len(m.JSONMatch) > 0)
+	readLimit := int64(maxProbeBodyBytes)
+	if needsFullBody {
+		// Distinguish an exact fit from a response cut off at the size limit
 		readLimit++
 	}
+	miss := noMatch
 	for _, path := range step.httpPaths() {
 		if ctx.Err() != nil {
-			return "", false
+			return "", inconclusive
 		}
 		req, err := http.NewRequestWithContext(ctx, step.Method, endpoint+path, nil)
 		if err != nil {
-			return "", false
+			return "", inconclusive
 		}
 		req.Header.Set("User-Agent", "UniBlue-Checker/0.1")
 		for hk, hv := range step.RequestHeaders {
@@ -971,33 +1099,49 @@ func (r *Runner) probeHTTPStep(ctx context.Context, endpoint string, step *HTTPS
 
 		resp, err := r.httpClient.Do(req)
 		if err != nil {
-			return "", false
+			return "", inconclusive
 		}
 
 		// Stop trying alternate paths if the service explicitly challenged authentication.
 		challenge := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
 		if challenge && !intInSlice(resp.StatusCode, m.Status) {
 			_ = resp.Body.Close()
-			return "", false
+			return "", miss
+		}
+		if temporaryHTTPStatus(resp.StatusCode, m.Status) {
+			_ = resp.Body.Close()
+			miss = inconclusive
+			continue
+		}
+		if !m.matchesHTTPHeaders(resp) {
+			_ = resp.Body.Close()
+			continue
 		}
 		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 		_ = resp.Body.Close()
-		if isMultiStep {
-			if err != nil {
-				return "", false
-			}
-			if len(bodyBytes) > maxProbeBodyBytes {
-				continue
-			}
+		incompleteBody := err != nil || ctx.Err() != nil || len(bodyBytes) > maxProbeBodyBytes ||
+			step.Method == http.MethodHead || resp.StatusCode == http.StatusPartialContent
+		if incompleteBody && m.forbidsBodyPrefix(bodyBytes) {
+			continue
+		}
+		if isMultiStep && err != nil {
+			return "", inconclusive
+		}
+		if needsFullBody && incompleteBody {
+			miss = inconclusive
+			continue
 		}
 		// Stage extracted JSONPath fields in a temporary map so a non-matching
 		// fallback path candidate never leaks partial fields into obs.Fields.
 		fields := make(map[string]string)
-		matched := m.matchesHTTP(resp, bodyBytes, fields)
-		if isMultiStep && ctx.Err() != nil {
-			return "", false
+		matched := m.matchesHTTPBody(bodyBytes, fields)
+		if (isMultiStep || needsFullBody) && ctx.Err() != nil {
+			return "", inconclusive
 		}
 		if !matched {
+			if incompleteBody || (!needsFullBody && len(bodyBytes) == maxProbeBodyBytes && resp.ContentLength != maxProbeBodyBytes) {
+				miss = inconclusive
+			}
 			continue
 		}
 		if obs.Fields == nil {
@@ -1020,9 +1164,9 @@ func (r *Runner) probeHTTPStep(ctx context.Context, endpoint string, step *HTTPS
 		if m.EvidenceSummary != "" {
 			evidence = fmt.Sprintf("%s (%s)", m.EvidenceSummary, evidence)
 		}
-		return evidence, true
+		return evidence, match
 	}
-	return "", false
+	return "", miss
 }
 
 // inferHTTPScheme resolves whether an HTTP probe should speak "http" or "https"
@@ -1050,10 +1194,32 @@ func inferHTTPScheme(hp probe.HostProfile, port int, chk *Check) string {
 	}
 }
 
-// matchesHTTP evaluates the signature against the bounded response without retaining body content.
-func (m *MatchSpec) matchesHTTP(resp *http.Response, bodyBytes []byte, fields map[string]string) bool {
-	body := string(bodyBytes)
+// temporaryHTTPStatus reports a rate limit or gateway failure that the check does
+// not accept as a match.
+func temporaryHTTPStatus(code int, accepted []int) bool {
+	return (code == http.StatusTooManyRequests || code >= 502 && code <= 504) && !slices.Contains(accepted, code)
+}
 
+// protocolBody returns a bounded HTTP 200 body. A transport error, a temporary
+// status or a body cut off at limit marks the observation incomplete.
+func (r *Runner) protocolBody(req *http.Request, limit int64, obs *Observation) []byte {
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		obs.incomplete = true
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		obs.incomplete = temporaryHTTPStatus(resp.StatusCode, nil)
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	obs.incomplete = err != nil || int64(len(body)) == limit && resp.ContentLength != limit
+	return body
+}
+
+// matchesHTTPHeaders evaluates predicates that do not depend on the response body.
+func (m *MatchSpec) matchesHTTPHeaders(resp *http.Response) bool {
 	if len(m.Status) > 0 && !intInSlice(resp.StatusCode, m.Status) {
 		return false
 	}
@@ -1072,6 +1238,18 @@ func (m *MatchSpec) matchesHTTP(resp *http.Response, bodyBytes []byte, fields ma
 			return false
 		}
 	}
+	return true
+}
+
+// forbidsBodyPrefix reports whether an observed literal rules out this path even
+// if the response continues. Regular expressions can depend on the end of the body.
+func (m *MatchSpec) forbidsBodyPrefix(body []byte) bool {
+	return slices.ContainsFunc(m.BodyNotContains, func(s string) bool { return bytes.Contains(body, []byte(s)) })
+}
+
+// matchesHTTPBody evaluates the payload predicates without retaining body content.
+func (m *MatchSpec) matchesHTTPBody(bodyBytes []byte, fields map[string]string) bool {
+	body := string(bodyBytes)
 	for _, needle := range m.BodyContainsAll {
 		if !strings.Contains(body, needle) {
 			return false
@@ -1089,10 +1267,8 @@ func (m *MatchSpec) matchesHTTP(resp *http.Response, bodyBytes []byte, fields ma
 			return false
 		}
 	}
-	for _, forbid := range m.BodyNotContains {
-		if strings.Contains(body, forbid) {
-			return false
-		}
+	if m.forbidsBodyPrefix(bodyBytes) {
+		return false
 	}
 	if m.bodyPattern != nil && !m.bodyPattern.MatchString(body) {
 		return false
@@ -1157,6 +1333,7 @@ func probeMQTT(ctx context.Context, ip string, port int, obs *Observation) (stri
 	// Read the 4-byte CONNACK packet: [0x20, 0x02, ackFlags, returnCode].
 	resp := make([]byte, 4)
 	if _, err := io.ReadFull(conn, resp); err != nil {
+		obs.incomplete = true
 		return "", false
 	}
 	if resp[0] != 0x20 || resp[1] != 0x02 || resp[3] != 0x00 {
@@ -1223,11 +1400,16 @@ func probeModbus(ctx context.Context, ip string, port int, obs *Observation) (st
 }
 
 // rtspResponse holds the response fields used to verify anonymous stream metadata.
+// headIncomplete and bodyIncomplete mark a response cut short, and headLimit marks
+// a head that hit the size or field limit, which a reconnect cannot fix.
 type rtspResponse struct {
 	statusCode       int
+	headIncomplete   bool
+	headLimit        bool
 	hasAuthChallenge bool
 	publicHeader     string
 	body             string
+	bodyIncomplete   bool
 }
 
 // probeRTSP sends a read-only RTSP OPTIONS request followed by a read-only
@@ -1250,6 +1432,11 @@ func probeRTSP(ctx context.Context, ip string, port int, obs *Observation) (stri
 	reader := bufio.NewReader(conn)
 	optResp, ok := readRTSPResponse(ctx, conn, reader, false)
 	if !ok || optResp.statusCode != 200 || optResp.hasAuthChallenge {
+		obs.incomplete = optResp.headIncomplete || optResp.statusCode == 453 || optResp.statusCode == 503
+		return "", false
+	}
+	if optResp.bodyIncomplete {
+		obs.incomplete = true
 		return "", false
 	}
 
@@ -1257,7 +1444,12 @@ func probeRTSP(ctx context.Context, ip string, port int, obs *Observation) (stri
 	// without WWW-Authenticate and only enforce auth on DESCRIBE/SETUP/PLAY.
 	descReq := fmt.Sprintf("DESCRIBE rtsp://%s/ RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\nUser-Agent: UniBlue/0.1\r\n\r\n", hostPort)
 	descResp, ok := sendRTSPDescribe(ctx, conn, reader, ip, port, descReq)
-	if !ok || descResp.statusCode != 200 || descResp.hasAuthChallenge || !hasSDPMedia(descResp.body) {
+	if !ok || descResp.statusCode != 200 || descResp.hasAuthChallenge {
+		obs.incomplete = descResp.headIncomplete || descResp.statusCode == 453 || descResp.statusCode == 503
+		return "", false
+	}
+	if !hasSDPMedia(descResp.body, descResp.bodyIncomplete) {
+		obs.incomplete = descResp.bodyIncomplete
 		return "", false
 	}
 	obs.Fields = map[string]string{"describe_status": strconv.Itoa(descResp.statusCode)}
@@ -1268,7 +1460,8 @@ func probeRTSP(ctx context.Context, ip string, port int, obs *Observation) (stri
 }
 
 // hasSDPMedia requires an SDP version line and a complete media declaration in the body prefix.
-func hasSDPMedia(body string) bool {
+// When the body is truncated, an unterminated last line may be cut short and does not count.
+func hasSDPMedia(body string, truncated bool) bool {
 	version, body, ok := strings.Cut(body, "\n")
 	if !ok || strings.TrimSuffix(version, "\r") != "v=0" {
 		return false
@@ -1276,7 +1469,7 @@ func hasSDPMedia(body string) bool {
 	for {
 		var line string
 		line, body, ok = strings.Cut(body, "\n")
-		if !ok || len(line) < 2 || line[0] < 'a' || line[0] > 'z' || line[1] != '=' {
+		if !ok && truncated || len(line) < 2 || line[0] < 'a' || line[0] > 'z' || line[1] != '=' {
 			return false
 		}
 		if line[0] != 'm' {
@@ -1300,23 +1493,22 @@ func hasSDPMedia(body string) bool {
 }
 
 // sendRTSPDescribe sends an RTSP DESCRIBE request on conn and retries once on a
-// fresh connection if the first write or response parse fails (for example when
-// the server closes TCP after answering OPTIONS).
+// fresh connection if the write fails or the connection ends before a complete head.
 func sendRTSPDescribe(ctx context.Context, conn net.Conn, reader *bufio.Reader, ip string, port int, req string) (rtspResponse, bool) {
 	if _, err := io.WriteString(conn, req); err == nil {
-		if resp, ok := readRTSPResponse(ctx, conn, reader, true); ok {
-			return resp, true
+		if resp, ok := readRTSPResponse(ctx, conn, reader, true); ok || !resp.headIncomplete || resp.headLimit {
+			return resp, ok
 		}
 	}
 	// Some RTSP servers close the TCP connection after OPTIONS; reconnect once
 	// for the read-only DESCRIBE probe.
 	conn2, err := dialWithContextDeadline(ctx, ip, port)
 	if err != nil {
-		return rtspResponse{}, false
+		return rtspResponse{headIncomplete: true}, false
 	}
 	defer conn2.Close()
 	if _, err := io.WriteString(conn2, req); err != nil {
-		return rtspResponse{}, false
+		return rtspResponse{headIncomplete: true}, false
 	}
 	return readRTSPResponse(ctx, conn2, bufio.NewReader(conn2), true)
 }
@@ -1343,7 +1535,7 @@ func readRTSPResponse(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 	}
 	statusLine, ok := readLine()
 	if !ok {
-		return rtspResponse{}, false
+		return rtspResponse{headIncomplete: true, headLimit: used == len(head)}, false
 	}
 	statusLine = strings.TrimSpace(statusLine)
 	if !strings.HasPrefix(statusLine, "RTSP/1.") {
@@ -1363,13 +1555,16 @@ func readRTSPResponse(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 	for count := 0; ; count++ {
 		line, ok := readLine()
 		if !ok {
-			return rtspResponse{}, false
+			return rtspResponse{headIncomplete: true, headLimit: used == len(head)}, false
 		}
 		if line == "" {
 			break
 		}
 		name, value, ok := strings.Cut(line, ":")
-		if count >= 64 || !ok || strings.TrimSpace(name) == "" {
+		if count >= 64 {
+			return rtspResponse{headIncomplete: true, headLimit: true}, false
+		}
+		if !ok || strings.TrimSpace(name) == "" {
 			return rtspResponse{}, false
 		}
 		switch strings.ToLower(strings.TrimSpace(name)) {
@@ -1386,28 +1581,25 @@ func readRTSPResponse(ctx context.Context, conn net.Conn, reader *bufio.Reader, 
 		}
 	}
 
+	const maxBody = 4 * 1024
 	if contentLen > 0 {
-		toRead := contentLen
-		if toRead > 4096 {
-			toRead = 4096
-		}
-		body := make([]byte, toRead)
-		n, _ := io.ReadFull(reader, body)
+		body := make([]byte, min(contentLen, maxBody))
+		n, err := io.ReadFull(reader, body)
+		resp.bodyIncomplete = err != nil || n < contentLen
 		if wantBody {
 			resp.body = string(body[:n])
 		}
 	} else if contentLen < 0 && wantBody && resp.statusCode == 200 {
-		// Some cameras omit Content-Length on DESCRIBE replies; sample the body once
+		// Some cameras omit Content-Length and keep the connection open after DESCRIBE
 		shortDeadline := time.Now().Add(150 * time.Millisecond)
 		if dl, ok := ctx.Deadline(); ok && dl.Before(shortDeadline) {
 			shortDeadline = dl
 		}
 		_ = conn.SetReadDeadline(shortDeadline)
-		buf := make([]byte, maxBannerReadBytes)
-		n, _ := reader.Read(buf)
-		if n > 0 {
-			resp.body = string(buf[:n])
-		}
+		buf := make([]byte, maxBody)
+		n, err := io.ReadFull(reader, buf)
+		resp.body = string(buf[:n])
+		resp.bodyIncomplete = err != io.EOF && err != io.ErrUnexpectedEOF
 	}
 	return resp, true
 }
@@ -1715,16 +1907,7 @@ func (r *Runner) probeEthereumRPC(ctx context.Context, ip string, port int, obs 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "UniBlue-Checker/0.1")
 
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	bodyBytes := r.protocolBody(req, 4096, obs)
 	var rpcResp struct {
 		Result string `json:"result"`
 	}
@@ -1978,16 +2161,7 @@ func (r *Runner) probeESFileExplorer(ctx context.Context, ip string, port int, o
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "UniBlue-Checker/0.1")
 
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	bodyBytes := r.protocolBody(req, 4096, obs)
 	var info struct {
 		Name    string `json:"name"`
 		Model   string `json:"model"`

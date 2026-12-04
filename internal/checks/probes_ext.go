@@ -600,15 +600,7 @@ func (r *Runner) probeIPP(ctx context.Context, ip string, port int, obs *Observa
 	req.Header.Set("Content-Type", "application/ipp")
 	req.Header.Set("User-Agent", "UniBlue-Checker/0.1")
 
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	raw := r.protocolBody(req, 8192, obs)
 	// Valid IPP reply: major version 1 or 2, status code 0x0000..0x0002 (successful-*), reqID=1.
 	if len(raw) < 8 || (raw[0] != 1 && raw[0] != 2) {
 		return "", false

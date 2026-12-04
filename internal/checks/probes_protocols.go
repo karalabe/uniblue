@@ -156,15 +156,7 @@ func (r *Runner) probeBitcoinRPC(ctx context.Context, ip string, port int, obs *
 		return "", false
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	raw := r.protocolBody(req, 16*1024, obs)
 	var parsed struct {
 		ID     any `json:"id"`
 		Error  any `json:"error"`
@@ -200,15 +192,7 @@ func (r *Runner) probeEthEngineAPI(ctx context.Context, ip string, port int, obs
 		return "", false
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := r.httpClient.Do(req)
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	raw := r.protocolBody(req, 16*1024, obs)
 	var parsed struct {
 		ID     float64  `json:"id"`
 		Error  any      `json:"error"`

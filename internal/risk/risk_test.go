@@ -695,6 +695,34 @@ func TestOnlineUnprobedHostCarryForwardTTL(t *testing.T) {
 	}
 }
 
+// TestInconclusiveFindingKeys retains only recent, unresolved keys on a probed host.
+func TestInconclusiveFindingKeys(t *testing.T) {
+	host := unifi.Client{MAC: "02:00:00:00:00:01"}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{host}}
+	probed := map[string]struct{}{host.MAC: {}}
+	key := "status|" + host.MAC + "|80|ready"
+	expired, negative := key+"|udp", "status|"+host.MAC+"|443|ready"
+	seen := time.Now().UTC().Add(-time.Hour)
+	prev := &State{ScoringVersion: CurrentScoringVersion, UpdatedAt: seen,
+		Findings:        map[string]checks.Severity{key: checks.SeverityHigh, expired: checks.SeverityHigh, negative: checks.SeverityHigh},
+		FindingLastSeen: map[string]time.Time{expired: seen.Add(-8 * 24 * time.Hour)},
+	}
+	report := Report{InconclusiveKeys: map[string]bool{key: true, expired: true}}
+	diff := ComputeDiffWithProbed(prev, snap, report, config.NetworkConfig{}, probed)
+	if len(diff.NewFindings)+len(diff.EscalatedFindings) != 0 || !slices.Equal(diff.ResolvedKeys, []string{negative, expired}) {
+		t.Fatalf("unexpected finding diff: %+v", diff)
+	}
+	next := BuildStateWithPrev(prev, snap, report, config.NetworkConfig{}, probed)
+	if len(next.Findings) != 1 || next.Findings[key] != checks.SeverityHigh || next.FindingLastSeen[key] != seen {
+		t.Fatalf("retained keys %v with timestamps %v", next.Findings, next.FindingLastSeen)
+	}
+	unknown := (checks.Finding{CheckID: "status", Client: unifi.Client{IPv6: []string{"2001:db8::1"}}, Port: 80, Property: "ready"}).Key()
+	prev.Findings[unknown] = checks.SeverityHigh
+	if got := prev.RecentFindingKeys([]string{key, expired, "status||80|ready"}, time.Now()); len(got) != 1 || !got[key] {
+		t.Fatalf("stored keys eligible to suppress another finding: %v", got)
+	}
+}
+
 // TestLegacyThreePartStateKeyMigration verifies that upgrading from a state
 // file storing 3-part finding keys to 4-part "|Property" keys does not trigger
 // false NewFindings or list the migrated legacy key in ResolvedKeys.

@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/karalabe/uniblue/internal/blast"
@@ -193,6 +194,121 @@ func TestRunScanWithoutSaveStateSkipsWritableStateCheck(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "is not writable") {
 			t.Fatalf("scan -save-state with read-only state dir should fail fast, got %v", err)
 		}
+	}
+}
+
+// TestWatchCheckExpiry expires a stale match even when another port on the same
+// host has a more recent confirmation.
+func TestWatchCheckExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hp := probe.HostProfile{Client: unifi.Client{IP: "192.0.2.1"}, ProbeIP: "192.0.2.1", OpenPorts: []int{80, 81}, ScannedAt: time.Now()}
+		chk := &checks.Check{ID: "status", Preconditions: checks.Preconditions{PortsAny: []int{80, 81}}, Probe: checks.ProbeSpec{Type: "observe"}}
+		r := checks.NewRunner([]*checks.Check{chk}, 1)
+		var w watchSession
+		assess := func() []checks.Finding {
+			got, _ := w.assessChecks(t.Context(), r, []probe.HostProfile{hp})
+			return got
+		}
+		if got := assess(); len(got) != 2 {
+			t.Fatalf("initial matches: %v", got)
+		}
+		hp.OpenPorts, hp.ScannedAt = []int{81}, time.Time{}
+		time.Sleep(6 * 24 * time.Hour)
+		if got := assess(); len(got) != 2 {
+			t.Fatalf("incomplete scan before expiry: %v", got)
+		}
+		time.Sleep(2 * 24 * time.Hour)
+		if got, _ := w.assessChecks(t.Context(), r, nil); len(got) != 0 {
+			t.Fatalf("absent host reported: %v", got)
+		}
+		hp.OpenPorts = nil
+		if got := assess(); len(got) != 1 || got[0].Port != 81 || !got[0].RecheckInconclusive {
+			t.Fatalf("return after first match expires: %v", got)
+		}
+		hp.Client.MAC = "02:00:00:00:00:02"
+		if got := assess(); len(got) != 0 {
+			t.Fatalf("new owner inherited evidence: %v", got)
+		}
+	})
+}
+
+// TestWatchCheckRetryAndRestart follows a failed first delivery and a restart while
+// the service times out. Only the running process has evidence to report.
+func TestWatchCheckRetryAndRestart(t *testing.T) {
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if code := status.Load(); code != 0 {
+			w.WriteHeader(int(code))
+			return
+		}
+		<-req.Context().Done()
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	cl := unifi.Client{IP: "127.0.0.1", MAC: "02:00:00:00:00:01"}
+	profiles := []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{port}, ScannedAt: time.Now()}}
+	panel := &checks.Check{ID: "panel", Severity: checks.SeverityMedium, Preconditions: checks.Preconditions{PortsAny: []int{port}}, Probe: checks.ProbeSpec{Type: "observe"}}
+	chk := &checks.Check{ID: "status", Property: "ready", Severity: checks.SeverityHigh, Supersedes: []string{panel.ID},
+		Preconditions: checks.Preconditions{PortsAny: []int{port}},
+		Probe: checks.ProbeSpec{Type: "http", Timeout: 100 * time.Millisecond, HTTPStepSpec: checks.HTTPStepSpec{
+			Method: "GET", Path: "/", Match: checks.MatchSpec{Status: []int{200}},
+		}},
+	}
+	r := checks.NewRunner([]*checks.Check{chk, panel}, 1)
+	cfg := config.Default()
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	var sends int
+	var report risk.Report
+	start := func() *watchSession {
+		w := &watchSession{cfg: cfg, logger: slog.New(slog.DiscardHandler), loadFn: risk.LoadState, saveFn: risk.SaveState}
+		w.scanFn = func(ctx context.Context) (*scanResult, error) {
+			report.Findings, report.InconclusiveKeys = w.assessChecks(ctx, r, profiles)
+			return &scanResult{snap: &unifi.Snapshot{Clients: []unifi.Client{cl}}, profiles: profiles, report: report}, nil
+		}
+		w.sendWithIDFn = func(context.Context, string, string, risk.Diff) error {
+			sends++
+			if sends == 1 || sends == 3 {
+				return errors.New("webhook unavailable")
+			}
+			return nil
+		}
+		return w
+	}
+	w := start()
+	run := func(code int32) {
+		status.Store(code)
+		if err := w.runCycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeMatch := time.Now()
+	run(200)
+	afterMatch := time.Now()
+	if sends != 1 || len(w.pending) != 1 || len(report.Findings) != 1 {
+		t.Fatalf("first delivery: sends %d, pending %d, findings %v", sends, len(w.pending), report.Findings)
+	}
+	key := fmt.Sprintf("status|%s|%d|ready", cl.MAC, port)
+	run(0)
+	if sends != 2 || w.prevState == nil || len(report.Findings) != 1 || !report.Findings[0].RecheckInconclusive {
+		t.Fatalf("retry: sends %d, state %v, findings %v", sends, w.prevState, report.Findings)
+	}
+	seen := w.prevState.FindingLastSeen[key]
+	if seen.Before(beforeMatch) || seen.After(afterMatch) {
+		t.Errorf("last confirmation %s outside successful scan %s to %s", seen, beforeMatch, afterMatch)
+	}
+	w = start()
+	run(0)
+	if len(report.Findings) != 0 || w.prevState.Findings[key] != checks.SeverityHigh || !w.prevState.FindingLastSeen[key].Equal(seen) {
+		t.Errorf("restart: findings %v, state keys %v, seen %v", report.Findings, w.prevState.Findings, w.prevState.FindingLastSeen)
+	}
+	run(401)
+	if len(report.Findings) != 1 || report.Findings[0].CheckID != panel.ID || sends != 3 {
+		t.Fatalf("definitive negative: findings %v, sends %d", report.Findings, sends)
+	}
+	run(0)
+	_, stale := w.prevState.Findings[key]
+	if len(report.Findings) != 1 || report.Findings[0].CheckID != panel.ID || stale || len(w.prevState.Findings) != 1 || sends != 4 {
+		t.Fatalf("retry after definitive negative: findings %v, state keys %v, sends %d", report.Findings, w.prevState.Findings, sends)
 	}
 }
 

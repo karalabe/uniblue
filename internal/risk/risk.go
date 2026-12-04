@@ -35,6 +35,12 @@ import (
 // carried forward in persisted state before aging out as resolved.
 const offlineFindingTTL = 7 * 24 * time.Hour
 
+// FindingExpired reports whether a confirmation is older than offlineFindingTTL, so
+// its finding is no longer carried forward.
+func FindingExpired(confirmed, now time.Time) bool {
+	return now.Sub(confirmed) > offlineFindingTTL
+}
+
 // transientPatchActionGrace keeps a single missed service version banner from
 // immediately resolving a known patch action while genuinely patched hosts age
 // out promptly once the grace window passes.
@@ -50,6 +56,10 @@ type Report struct {
 	// retaining prior fingerprints for missing observations and for hosts that
 	// presented a changed key (excluded from serialized JSON reports).
 	SSHHostKeys map[string]string `json:"-"`
+
+	// InconclusiveKeys marks attempted checks that cannot resolve a stored finding.
+	// These keys do not establish probe evidence or renew an observation timestamp.
+	InconclusiveKeys map[string]bool `json:"-"`
 
 	// GeneratedAt records when the report was evaluated.
 	GeneratedAt time.Time `json:"generated_at"`
@@ -240,10 +250,12 @@ type State struct {
 	// stay forever.
 	FindingLastSeen map[string]time.Time `json:"finding_last_seen,omitempty"`
 
-	// CarriedFindings marks finding keys retained only via online-unprobed
-	// carry-forward so ComputeDiff does not re-emit them in ResolvedKeys on
-	// every cycle while they remain within offlineFindingTTL.
+	// CarriedFindings marks keys kept on online hosts without current evidence, so
+	// ComputeDiff does not report them resolved while their observations are recent.
 	CarriedFindings map[string]bool `json:"carried_findings,omitempty"`
+
+	// pendingResolutions excludes disproved findings from carry-forward while delivery retries.
+	pendingResolutions map[string]bool
 
 	// TrustedClients maps normalized MAC addresses previously seen on a trusted
 	// VLAN to their display names.
@@ -869,13 +881,17 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 		if existing, ok := st.Findings[k]; !ok || sev > existing {
 			st.Findings[k] = sev
 		}
-		st.FindingLastSeen[k] = now
+		seen := f.ConfirmedAt
+		if seen.IsZero() && !f.RecheckInconclusive {
+			seen = now // findings derived from this snapshot have no separate check timestamp
+		}
+		if seen.After(st.FindingLastSeen[k]) {
+			st.FindingLastSeen[k] = seen
+		}
 	}
 
-	// Carry forward previous host-scoped findings for offline or not-yet-probed
-	// hosts so transient disconnects never drop and re-alert unchanged findings,
-	// while expiring findings for permanently gone or unprobed hosts after
-	// offlineFindingTTL.
+	// Keep a recent client key while its host is absent or unprobed or its check is
+	// inconclusive, so a transient gap does not resolve the finding and alert again
 	if prev != nil && snap != nil {
 		for k, sev := range prev.Findings {
 			if _, exists := st.Findings[k]; exists {
@@ -884,13 +900,8 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 			if _, migrated := migratedLegacyKeys[k]; migrated {
 				continue
 			}
-			checkID, hostID := splitFindingKey(k)
-			if !isClientScopedFinding(checkID, hostID) {
-				continue
-			}
-			hostLow := observationHostKey(hostID)
-			lastSeen := observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now)
-			if !carryHostObservation(hostLow, lastSeen, now, activeHosts, probedHostKeys, false) {
+			hostLow, lastSeen := report.retainedFinding(prev, k, activeHosts, probedHostKeys, now, false)
+			if lastSeen.IsZero() {
 				continue
 			}
 			_, isActive := activeHosts[hostLow]
@@ -1118,22 +1129,61 @@ func observationLastSeen(seen, updatedAt, now time.Time) time.Time {
 	return now
 }
 
-// shouldCarryForward reports whether oldKey belongs to an offline or
-// online-but-unprobed client host whose finding is still within
-// offlineFindingTTL and should be retained silently rather than emitted as
-// resolved.
-func shouldCarryForward(prev *State, oldKey string, activeHosts, probedHostKeys map[string]struct{}, now time.Time) bool {
-	checkID, hostID := splitFindingKey(oldKey)
-	if !isClientScopedFinding(checkID, hostID) {
-		return false
+// WithPendingResolutions keeps the acknowledged baseline for notification retries.
+// An inconclusive recheck cannot revive a finding resolved by the undelivered diff.
+func (s *State) WithPendingResolutions(keys []string) *State {
+	if s == nil || len(keys) == 0 && len(s.pendingResolutions) == 0 {
+		return s
 	}
-	lastSeen := observationLastSeen(prev.FindingLastSeen[oldKey], prev.UpdatedAt, now)
-	return carryHostObservation(observationHostKey(hostID), lastSeen, now, activeHosts, probedHostKeys, prev.CarriedFindings[oldKey])
+	pending := *s
+	pending.pendingResolutions = make(map[string]bool, len(keys))
+	for _, key := range keys {
+		pending.pendingResolutions[key] = true
+	}
+	return &pending
+}
+
+// RecentFindingKeys selects stored findings still within their retention window.
+func (s *State) RecentFindingKeys(candidates []string, now time.Time) map[string]bool {
+	var recent map[string]bool
+	if s != nil {
+		for _, key := range candidates {
+			if !isClientScopedFinding(splitFindingKey(key)) || s.pendingResolutions[key] {
+				continue
+			}
+			if _, ok := s.Findings[key]; ok && !FindingExpired(observationLastSeen(s.FindingLastSeen[key], s.UpdatedAt, now), now) {
+				if recent == nil {
+					recent = make(map[string]bool)
+				}
+				recent[key] = true
+			}
+		}
+	}
+	return recent
+}
+
+// retainedFinding returns the host and last observation of a client finding that
+// stays in state, or a zero time once it is resolved or expired. An inconclusive
+// check keeps the finding even when its host was probed.
+func (r Report) retainedFinding(prev *State, oldKey string, activeHosts, probedHostKeys map[string]struct{}, now time.Time, previouslyCarried bool) (string, time.Time) {
+	checkID, hostID := splitFindingKey(oldKey)
+	if !isClientScopedFinding(checkID, hostID) || prev.pendingResolutions[oldKey] {
+		return "", time.Time{}
+	}
+	host := observationHostKey(hostID)
+	seen := observationLastSeen(prev.FindingLastSeen[oldKey], prev.UpdatedAt, now)
+	if r.InconclusiveKeys[oldKey] && !FindingExpired(seen, now) {
+		return host, seen
+	}
+	if carryHostObservation(host, seen, now, activeHosts, probedHostKeys, previouslyCarried) {
+		return host, seen
+	}
+	return "", time.Time{}
 }
 
 // carryHostObservation keeps recent evidence until the host returns and is probed.
 func carryHostObservation(host string, lastSeen, now time.Time, activeHosts, probedHostKeys map[string]struct{}, previouslyCarried bool) bool {
-	if now.Sub(lastSeen) > offlineFindingTTL {
+	if FindingExpired(lastSeen, now) {
 		return false
 	}
 	if _, isActive := activeHosts[host]; !isActive {
@@ -1237,8 +1287,10 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 		if _, migrated := matchedPrevKeys[oldKey]; migrated {
 			continue
 		}
-		if snap != nil && shouldCarryForward(prev, oldKey, activeHosts, probedHostKeys, now) {
-			continue
+		if snap != nil {
+			if _, seen := report.retainedFinding(prev, oldKey, activeHosts, probedHostKeys, now, prev.CarriedFindings[oldKey]); !seen.IsZero() {
+				continue
+			}
 		}
 		diff.ResolvedKeys = append(diff.ResolvedKeys, oldKey)
 	}

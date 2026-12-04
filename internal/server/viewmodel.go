@@ -84,6 +84,9 @@ type Reason struct {
 	Observed string `json:"observed,omitempty"`
 	// Evidence holds the concrete probe output or controller detail proving the finding.
 	Evidence string `json:"evidence,omitempty"`
+	// RecheckInconclusive marks evidence kept from an earlier scan because the latest
+	// check of this endpoint reached no verdict.
+	RecheckInconclusive bool `json:"recheck_inconclusive,omitempty"`
 	// Remediation describes the recommended operator action to clear this reason.
 	Remediation string `json:"remediation,omitempty"`
 	// Source identifies the subsystem that produced this reason ("probe",
@@ -1679,6 +1682,7 @@ func BuildPresentationModel(
 			r.Transport = f.EffectiveTransport()
 			r.Ref, r.Severity = f.CheckID, sev
 			r.Evidence, r.Remediation = f.Evidence, f.Remediation.Summary
+			r.RecheckInconclusive = f.RecheckInconclusive
 			return r
 		}
 

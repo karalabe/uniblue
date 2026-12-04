@@ -238,12 +238,15 @@ const (
 	ObsPrivilegeVerified ObservationLevel = "privilege-verified"
 )
 
-// Observation carries transient facts from one successful check on one endpoint.
+// Observation carries transient facts from one check on one endpoint.
 type Observation struct {
 	// Level describes the most specific evidence from the match.
 	Level ObservationLevel
 	// Fields contains matched protocol values and HTTP JSON paths. A bare predicate tests presence.
 	Fields map[string]string
+	// incomplete marks a failed match that cannot resolve an earlier finding, such as
+	// a short read or a temporary refusal.
+	incomplete bool
 }
 
 // ProbeCapability bounds the evidence available to a declarative check.
@@ -713,15 +716,26 @@ func Parse(raw []byte, source string) (*Check, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&chk); err != nil {
-		// A YAML type mismatch includes the rejected scalar, which can be a credential
-		if typed, ok := err.(*yaml.TypeError); ok {
-			for _, detail := range typed.Errors {
-				if line, _, found := strings.Cut(detail, ": cannot unmarshal "); found {
-					return nil, fmt.Errorf("parse check %q: %s: invalid YAML value type", source, line)
+		// YAML errors can quote both keys and values, including credentials
+		detail := strings.TrimPrefix(err.Error(), "yaml: ")
+		if typed, ok := err.(*yaml.TypeError); ok && len(typed.Errors) > 0 {
+			detail = typed.Errors[0]
+		}
+		var line int
+		if n, _ := fmt.Sscanf(detail, "line %d:", &line); n == 1 {
+			if _, message, ok := strings.Cut(detail, ": field "); ok {
+				const marker = " not found in type checks."
+				if i := strings.LastIndex(message, marker); i >= 0 {
+					sections := map[string]string{"Check": "check", "Metadata": "metadata", "Preconditions": "preconditions", "GrantSpec": "grants",
+						"ProbeSpec": "probe", "HTTPStepSpec": "steps", "MatchSpec": "match", "JSONPredicate": "json_match", "Remediation": "remediation"}
+					if section := sections[message[i+len(marker):]]; section != "" {
+						return nil, fmt.Errorf("parse check %q: line %d: unknown field in %s", source, line, section)
+					}
 				}
 			}
+			return nil, fmt.Errorf("parse check %q: line %d: invalid YAML document", source, line)
 		}
-		return nil, fmt.Errorf("parse check %q: %w", source, err)
+		return nil, fmt.Errorf("parse check %q: invalid YAML document", source)
 	}
 	chk.Source = source
 	if err := chk.Validate(); err != nil {
