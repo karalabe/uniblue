@@ -1864,6 +1864,51 @@ const fresh = document.getElementById("drawer-body").innerHTML;
 assert.doesNotMatch(fresh, /Previous check|Latest recheck was inconclusive/);`)
 }
 
+// TestDashboardConnectOnlyListeners checks that hosts with guarded connect-only
+// listeners or incomplete sweeps are reported as unassessed without claiming
+// printer or serial identity, while preserving independent findings.
+func TestDashboardConnectOnlyListeners(t *testing.T) {
+	runDashboardScript(t, `
+const html = id => document.getElementById(id).innerHTML;
+const guardedOnly = {id: "host:guard", kind: "host", label: "Relay Box", ip: "192.0.2.21", state: "unknown", connect_only_ports: [2222]};
+const guardedExposed = {id: "host:pos", kind: "host", label: "Shop Server", ip: "192.0.2.22", state: "exposed", max_severity: "high", connect_only_ports: [2222],
+  reasons: [{id: "r1", kind: "check", ref: "UB-0001", port: 23, state: "exposed", severity: "high", title: "Cleartext Telnet"}]};
+const silent = {id: "host:silent", kind: "host", label: "Quiet Box", ip: "192.0.2.23", state: "unknown"};
+state = {
+  view: {
+    entities: {[guardedOnly.id]: guardedOnly, [guardedExposed.id]: guardedExposed, [silent.id]: silent},
+    logical: [{name: "LAN", pinned_host_ids: [guardedExposed.id], unknown_host_ids: [guardedOnly.id, silent.id], total_hosts: 3}]
+  }
+};
+assert.equal(humanStateLabel(guardedOnly), "Unassessed");
+assert.equal(humanStateLabel(silent), "Unassessed");
+state.scanning = true;
+assert.equal(humanStateLabel(silent), "Checking…");
+assert.equal(humanStateLabel(guardedOnly), "Unassessed");
+state.scanning = false;
+renderDevices();
+const devs = html("view-devices");
+assert.match(devs, /TCP\/2222 unassessed/);
+
+drawerStack = [guardedOnly.id];
+renderDrawer();
+let body = html("drawer-body");
+assert.match(body, /Guarded listener \(TCP\/2222\) received no application probes and remains unassessed \(not confirmed as a printer or serial device\)\./);
+assert.match(body, /Partially assessed/);
+
+drawerStack = [guardedExposed.id];
+renderDrawer();
+body = html("drawer-body");
+assert.match(body, /Cleartext Telnet/);
+assert.match(body, /Guarded listener \(TCP\/2222\) received no application probes and remains unassessed \(not confirmed as a printer or serial device\)\./);
+
+drawerStack = [silent.id];
+renderDrawer();
+body = html("drawer-body");
+assert.match(body, /has not completed assessment yet/);
+assert.doesNotMatch(body, /Guarded listener/);`)
+}
+
 // TestDashboardPatchAdvisories renders the drawer fragment with each kind of
 // advisory so known versions and client-specific guidance stay visible.
 func TestDashboardPatchAdvisories(t *testing.T) {

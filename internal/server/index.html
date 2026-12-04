@@ -2159,9 +2159,10 @@ function humanStateLabel(ent) {
   if (!ent) return "";
   if (ent.state === "unknown") {
     if (ent.skipped) return ent.state_label || "Skipped";
-    if (ent.kind === "child" || ent.kind === "port") return ent.state_label || "Unknown";
-    if (ent.kind === "host") return "Checking…";
-    return ent.state_label || "Unknown";
+    if (ent.kind !== "host") return ent.state_label || "Unknown";
+    if (ent.connect_only_ports && ent.connect_only_ports.length) return "Unassessed";
+    if (!state?.scanning && !state?.scan_progress?.initial) return ent.state_label || "Unassessed";
+    return "Checking…";
   }
   if (ent.state === "ok") return "Looks good";
   if (ent.state === "review") return "Worth checking";
@@ -4945,6 +4946,9 @@ function renderDeviceRow(vm, ent) {
   if (ent.child_ids && ent.child_ids.length) {
     pills.push(`<span class="tag blue">+${ent.child_ids.length} managed</span>`);
   }
+  if (ent.connect_only_ports && ent.connect_only_ports.length) {
+    pills.push(`<span class="tag unk">${esc(ent.connect_only_ports.map(p => "TCP/" + p).join(", "))} unassessed</span>`);
+  }
   const seenWanPorts = new Set();
   const seenExposedLabels = new Set();
   for (const svc of (ent.services || [])) {
@@ -5739,6 +5743,12 @@ function advisoryCounts(summaries, possible = false) {
   return `${products.size} product${products.size === 1 ? "" : "s"} · ${total} ${possible ? "possible " : ""}CVE${total === 1 ? "" : "s"}`;
 }
 
+function connectOnlyText(ports) {
+  if (!ports || !ports.length) return "";
+  const list = ports.map(p => "TCP/" + p).join(", ");
+  return `Guarded listener${ports.length === 1 ? "" : "s"} (${list}) received no application probes and remain${ports.length === 1 ? "s" : ""} unassessed (not confirmed as a printer or serial device).`;
+}
+
 function plainSummaryForEntity(vm, ent, ports = portsForRow(vm, vm.physical?.find(row => row.device_id === ent.id))) {
   if (ent.kind === "port") {
     const peers = peerNamesForPort(vm, ent);
@@ -5757,25 +5767,33 @@ function plainSummaryForEntity(vm, ent, ports = portsForRow(vm, vm.physical?.fin
   const warnings = activeReasons.filter(r => r.kind !== "cve").length;
   const count = warnings + (ent.exact_cve_count || 0);
   if (ent.kind === "host") {
+    const guarded = connectOnlyText(ent.connect_only_ports);
+    const guardedSuffix = guarded ? ` ${esc(guarded)}` : "";
     if (ent.skipped && ent.state === "unknown") {
       return `Active probing was skipped for <strong>${esc(ent.label)}</strong>${ent.skip_reason ? ` (${esc(ent.skip_reason)})` : ""}.`;
     }
     if (ent.state === "unknown") {
+      if (guarded) {
+        return `<strong>${esc(ent.label)}</strong> is partially assessed.${guardedSuffix}`;
+      }
+      if (!state?.scanning && !state?.scan_progress?.initial) {
+        return `<strong>${esc(ent.label)}</strong> has not completed assessment yet, so its open services and software versions are unverified.`;
+      }
       return `UniBlue hasn't finished checking <strong>${esc(ent.label)}</strong> yet. Once scanned, any open services or outdated software will appear right here.`;
     }
     if (ent.state === "review") {
-      return `<strong>${esc(ent.label)}</strong> has ${count} item${count === 1 ? "" : "s"} worth checking below.`;
+      return `<strong>${esc(ent.label)}</strong> has ${count} item${count === 1 ? "" : "s"} worth checking below.${guardedSuffix}`;
     }
     if (ent.is_bmc) {
-      return `This is a server's built-in <strong>hardware remote control (BMC)</strong>. It gives direct power, BIOS, and virtual keyboard access even when the server is off; keep it isolated from everyday devices.`;
+      return `This is a server's built-in <strong>hardware remote control (BMC)</strong>. It gives direct power, BIOS, and virtual keyboard access even when the server is off; keep it isolated from everyday devices.${guardedSuffix}`;
     }
     if (ent.state === "exposed") {
       const bits = [];
       if (ent.exact_cve_count) bits.push(`${ent.exact_cve_count} known security bug${ent.exact_cve_count === 1 ? "" : "s"} in its software`);
       if (warnings) bits.push(`${warnings} configuration or protocol warning${warnings === 1 ? "" : "s"}`);
-      return `<strong>${esc(ent.label)}</strong> has ${bits.join(" and ")}. Follow the steps below to resolve ${count > 1 ? "them" : "it"}.`;
+      return `<strong>${esc(ent.label)}</strong> has ${bits.join(" and ")}. Follow the steps below to resolve ${count > 1 ? "them" : "it"}.${guardedSuffix}`;
     }
-    return `<strong>${esc(ent.label)}</strong> looks healthy. We checked its open services and software versions and found no active problems.`;
+    return `<strong>${esc(ent.label)}</strong> looks healthy. We checked its open services and software versions and found no active problems.${guardedSuffix}`;
   }
   if (ent.kind === "child") {
     const parent = ent.parent_id ? vm.entities[ent.parent_id] : null;
@@ -6293,7 +6311,7 @@ function renderDrawer() {
     b += `<div class="kv"><div class="k">IP Address</div><div class="v mono">${esc(ent.ip || "-")}</div></div>
       <div class="kv"><div class="k">MAC Address</div><div class="v mono">${esc(ent.mac || "-")}</div></div>
       <div class="kv"><div class="k">Network / VLAN</div><div class="v">${esc(ent.network_name || "-")}</div></div>
-      <div class="kv"><div class="k">${ent.kind === "device" ? "Firmware" : "Last Checked"}</div><div class="v mono">${esc(ent.kind === "device" ? (ent.firmware || "-") : (ent.scanned_at ? fmtTime(ent.scanned_at) : (ent.skipped ? (ent.state_label || "Skipped") : "Not yet scanned")))}</div></div>`;
+      <div class="kv"><div class="k">${ent.kind === "device" ? "Firmware" : "Last Checked"}</div><div class="v mono">${esc(ent.kind === "device" ? (ent.firmware || "-") : (ent.scanned_at ? fmtTime(ent.scanned_at) : (ent.skipped ? (ent.state_label || "Skipped") : (ent.connect_only_ports?.length ? "Partially assessed" : "Unassessed"))))}</div></div>`;
   }
   if (ent.kind === "device" && ent.switch_acl_support) {
     const labels = {supported: "Supported", unsupported: "Not supported by hardware", excluded: "Excluded from Global Switch Settings"};
@@ -6496,7 +6514,7 @@ function renderCoveragePanelDrawer(vm) {
   </div></div></div>`;
 
   if (sc.connect_only_ports || sc.probe_opt_out_ports) {
-    b += `<div class="summary-box blue"><strong>Probe restrictions</strong><div>Connect-only sink ports: ${sc.connect_only_ports || 0}</div>
+    b += `<div class="summary-box blue"><strong>Probe restrictions</strong><div>Connect-only guarded ports (unassessed): ${sc.connect_only_ports || 0}</div>
       <div>Probe opt-out listeners: ${sc.probe_opt_out_ports || 0}</div><div class="small">These counts describe probe behavior and are separate from endpoint totals.</div></div>`;
   }
   b += `<details class="tech" data-details-key="coverage-tech"><summary>Technical breakdown (transports &amp; Nerva plugins)</summary><div class="tech-body"><div class="kv-grid">
