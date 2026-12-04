@@ -278,10 +278,10 @@ func TestCGNATForwardScope(t *testing.T) {
 		{Name: "wan", DisplayName: "Fiber", IP: "100.64.1.1", Up: true}, {Name: "wan2", DisplayName: "Cable", IP: "203.0.113.3", Up: true},
 	}}, PortForwards: []unifi.PortForward{{Interface: "wan"}}}
 	for _, tc := range []struct {
-		iface string
-		want  bool
-	}{{"wan2", false}, {"both", true}, {"wan", true}} {
-		s.NATRules = []unifi.NATRule{{Type: "DNAT", PortForward: unifi.PortForward{Enabled: true, Interface: tc.iface}}}
+		iface, family string
+		want          bool
+	}{{"wan2", "ipv4", false}, {"both", "ipv4", true}, {"wan", "ipv4", true}, {"wan", "ipv6", false}} {
+		s.NATRules = []unifi.NATRule{{Type: "DNAT", PortForward: unifi.PortForward{Enabled: true, Interface: tc.iface, IPVersion: tc.family}}}
 		_, notes := AnalyzeExtendedNetworkChecks(s, config.NetworkConfig{})
 		found := false
 		for _, n := range notes {
@@ -293,7 +293,7 @@ func TestCGNATForwardScope(t *testing.T) {
 			}
 		}
 		if found != tc.want {
-			t.Fatalf("%s: %+v", tc.iface, notes)
+			t.Fatalf("%s %s: %+v", tc.iface, tc.family, notes)
 		}
 	}
 }

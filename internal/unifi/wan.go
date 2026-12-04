@@ -48,8 +48,10 @@ func (w WANInterface) IsBehindCGNAT() bool {
 	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || netip.MustParsePrefix("100.64.0.0/10").Contains(addr)
 }
 
-// ForwardWANInterfaces identifies uplinks carrying a forward. A concrete
-// destination address takes precedence over the gateway's default WAN address.
+// ForwardWANInterfaces identifies the uplinks carrying a forward. A concrete WAN
+// destination takes precedence, but one of the other address family carries nothing,
+// and neither does an interface name that matches no slot. A slot keeps an empty IP
+// when its address cannot establish the forward's scope, such as IPv4 for IPv6.
 func (s *Snapshot) ForwardWANInterfaces(p PortForward) []WANInterface {
 	var wans []WANInterface
 	if s != nil && s.Health != nil {
@@ -58,7 +60,14 @@ func (s *Snapshot) ForwardWANInterfaces(p PortForward) []WANInterface {
 			wans = []WANInterface{{Name: "wan", IP: s.Health.WANIP, Up: true}}
 		}
 	}
-	if ip, err := netip.ParseAddr(strings.TrimSpace(p.DestinationIP)); err == nil {
+	backend, _ := netip.ParseAddr(strings.TrimSpace(p.FwdIP))
+	family := strings.ToLower(strings.TrimSpace(p.IPVersion))
+	wantV6 := backend.Unmap().Is6() || family == "ipv6"
+	both := !backend.IsValid() && (family == "both" || family == "ipv4_and_ipv6")
+	if ip, err := netip.ParseAddr(strings.TrimSpace(p.DestinationIP)); err == nil && !ip.Unmap().IsUnspecified() {
+		if ip.IsMulticast() || ip.Unmap().Is6() != wantV6 && (backend.IsValid() || family == "ipv4" || family == "ipv6") {
+			return nil
+		}
 		for _, w := range wans {
 			if addr, err := netip.ParseAddr(w.IP); err == nil && addr.Unmap() == ip.Unmap() {
 				return []WANInterface{w}
@@ -66,24 +75,41 @@ func (s *Snapshot) ForwardWANInterfaces(p PortForward) []WANInterface {
 		}
 		return []WANInterface{{Name: p.Interface, IP: ip.String(), Up: true}}
 	}
+	var active []WANInterface
 	for _, w := range wans {
+		addr, err := netip.ParseAddr(strings.TrimSpace(w.IP))
+		if err != nil || addr.Unmap().IsUnspecified() || addr.IsMulticast() || addr.Unmap().Is6() != wantV6 || both {
+			w.IP = ""
+		}
 		if w.matches(p.Interface) {
 			return []WANInterface{w}
 		}
-	}
-	var active []WANInterface
-	for _, w := range wans {
-		if w.Up && w.IP != "" {
+		if w.Up {
 			active = append(active, w)
 		}
 	}
-	return active
+	switch strings.ToLower(strings.TrimSpace(p.Interface)) {
+	case "", "all", "both":
+		return active
+	default:
+		return nil
+	}
 }
 
-// IsForwardBehindCGNAT reports whether all applicable WAN addresses require upstream translation.
-func (s *Snapshot) IsForwardBehindCGNAT(p PortForward) bool {
+// ForwardWANAddressScope reports whether every uplink carrying the forward has a
+// nonpublic address. One public address settles the scope as public, but does not
+// prove reachability. Otherwise an uplink without a usable address leaves it unknown.
+func (s *Snapshot) ForwardWANAddressScope(p PortForward) (nonpublic, known bool) {
 	wans := s.ForwardWANInterfaces(p)
-	return len(wans) > 0 && !slices.ContainsFunc(wans, func(w WANInterface) bool { return !w.IsBehindCGNAT() })
+	known = len(wans) > 0
+	for _, w := range wans {
+		if w.IP == "" {
+			known = false
+		} else if !w.IsBehindCGNAT() {
+			return false, true
+		}
+	}
+	return known, known
 }
 
 type integrationWAN struct {

@@ -115,14 +115,18 @@ type ServiceView struct {
 	AddressFamily string `json:"address_family,omitempty"`
 	// Name is the detected protocol or well-known service name (e.g., "ssh", "https").
 	Name string `json:"name,omitempty"`
-	// Reachable describes the computed network boundary ("wan", "wan-restricted",
-	// "wan-unknown", "wan-cgnat", "lan", "vlan-only", "advertised", or "unknown").
+	// Reachable names the network boundary ("wan", "wan-restricted", "wan-unknown",
+	// "wan-cgnat", "wan-ipv6-public", "wan-ipv6-nonpublic", "wan-ipv6-unknown", "lan",
+	// "vlan-only", "advertised", or "unknown"). IPv6 forwards report their own WAN
+	// address scope, and SourceRestricted and SourceUnknown carry the source limits.
 	Reachable string `json:"reachable"`
 	// State records how the service was observed (e.g., "observed-protocol",
 	// "candidate-port", "connect-only", "advertised-service", or "configured-forward").
 	State string `json:"state,omitempty"`
 	// SourceRestricted reports whether WAN access is limited to specific source IPs or CIDRs.
 	SourceRestricted bool `json:"source_restricted,omitempty"`
+	// SourceUnknown reports an unresolved source selector on the selected forward.
+	SourceUnknown bool `json:"source_unknown,omitempty"`
 	// Exposed is true when any non-inventory finding flagged this service (does not require an active check).
 	Exposed bool `json:"exposed,omitempty"`
 	// Severity is the highest finding severity attached to this service when Exposed is true.
@@ -382,6 +386,12 @@ type WANFlow struct {
 	Kind string `json:"kind"`
 	// Label is the compact protocol/port mapping or telemetry notice shown on the badge.
 	Label string `json:"label"`
+	// Reachable describes the forward's WAN boundary using the same values as ServiceView.
+	Reachable string `json:"reachable,omitempty"`
+	// SourceRestricted reports a forward limited to specific source addresses.
+	SourceRestricted bool `json:"source_restricted,omitempty"`
+	// SourceUnknown reports a forward with an unresolved source selector.
+	SourceUnknown bool `json:"source_unknown,omitempty"`
 	// RuleName is the display name for this WAN entry (a UniFi rule or port-forward name, finding title, or coverage message).
 	RuleName string `json:"rule_name"`
 	// TargetID is the destination host or gateway entity ID, if resolved.
@@ -2168,12 +2178,24 @@ func BuildPresentationModel(
 			flow.Kind = pf.Kind
 			flow.Label = pf.Label() + " " + flow.Label
 		}
-		if snap.IsForwardBehindCGNAT(pf) {
-			flow.Label += " (behind upstream NAT / CGNAT)"
-		}
 		if pf.TargetUnknown {
 			flow.State = VerdictUnknown
 			flow.Label = pf.Label() + " destination unresolved"
+		}
+		scope := forwardSourceScope(snap, pf)
+		flow.Reachable = scope.reachLabel("")
+		flow.SourceRestricted, flow.SourceUnknown = scope.source == wanRestricted, scope.source == wanUnresolved
+		switch scope.address {
+		case wanCGNAT:
+			if !pf.TargetUnknown {
+				flow.Label += " (behind upstream NAT / CGNAT)"
+			}
+		case wanIPv6Unknown:
+			flow.Label += " (IPv6 WAN address unknown)"
+		case wanIPv6Nonpublic:
+			flow.Label += " (nonpublic IPv6 WAN address)"
+		case wanIPv6Public:
+			flow.Label += " (public IPv6 WAN address)"
 		}
 		if f, ok := forwardFindings["portfwd:"+firstStr(pf.ID, fmt.Sprintf("%s-%s-%s-%s", pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort))]; ok {
 			flow.ActionID, flow.findingKey = overrides.FindingActionID(f, snap), risk.StateFindingKey(f)
@@ -3018,50 +3040,79 @@ func hasOpenPort(ports []int, target int) bool {
 	return false
 }
 
-// wanSourceScope aggregates overlapping forwards in increasing order of reach.
-type wanSourceScope uint8
+// wanSourceScope records the broadest WAN address and source scopes among the
+// forwards that reach a listener.
+type wanSourceScope struct {
+	address, source int
+}
 
+// WAN address scopes ascend by reach, so wider keeps the broadest across forwards.
 const (
-	wanNoForward wanSourceScope = iota
-	wanCGNATRestricted
-	wanCGNATUnresolved
-	wanCGNATOpen
-	wanRestricted
+	wanNoForward = iota
+	wanCGNAT
+	wanIPv6Nonpublic
+	wanIPv6Unknown
+	wanIPv6Public
+	wanDirect
+)
+
+// WAN source scopes ascend the same way, with an unresolved selector between a
+// restricted and an open one.
+const (
+	wanRestricted = iota + 1
 	wanUnresolved
 	wanOpen
 )
 
-// forwardSourceScope distinguishes an unresolved controller object from an open rule.
+// forwardSourceScope classifies a forward's WAN address and source selector separately.
+// An IPv6 forward reports its own address scope, since IPv4 NAT says nothing about it.
 func forwardSourceScope(snap *unifi.Snapshot, p unifi.PortForward) wanSourceScope {
-	if snap.IsForwardBehindCGNAT(p) {
-		if p.SourceUnknown {
-			return wanCGNATUnresolved
+	s := wanSourceScope{address: wanDirect, source: wanOpen}
+	nonpublic, known := snap.ForwardWANAddressScope(p)
+	if portForwardAddressFamily(p) == "ipv6" || serviceAddr(p.DestinationIP).Is6() || strings.EqualFold(strings.TrimSpace(p.IPVersion), "ipv6") {
+		switch {
+		case !known:
+			s.address = wanIPv6Unknown
+		case nonpublic:
+			s.address = wanIPv6Nonpublic
+		default:
+			s.address = wanIPv6Public
 		}
-		if p.IsSourceRestricted() {
-			return wanCGNATRestricted
-		}
-		return wanCGNATOpen
+	} else if nonpublic {
+		s.address = wanCGNAT
 	}
 	if p.SourceUnknown {
-		return wanUnresolved
+		s.source = wanUnresolved
+	} else if p.IsSourceRestricted() {
+		s.source = wanRestricted
 	}
-	if p.IsSourceRestricted() {
-		return wanRestricted
-	}
-	return wanOpen
+	return s
 }
 
-// restricted reports source restrictions independently of upstream translation.
-func (s wanSourceScope) restricted() bool { return s == wanRestricted || s == wanCGNATRestricted }
+// wider combines address and source scope independently across matching forwards.
+func (s wanSourceScope) wider(other wanSourceScope) wanSourceScope {
+	return wanSourceScope{address: max(s.address, other.address), source: max(s.source, other.source)}
+}
 
-// reachLabel describes configured WAN reachability for the available source evidence.
-func (s wanSourceScope) reachLabel() string {
-	switch {
-	case s >= wanCGNATRestricted && s <= wanCGNATOpen:
+// reachLabel names the scope for ServiceView.Reachable, or returns fallback without a
+// forward. CGNAT and IPv6 address scopes outrank the IPv4 source labels.
+func (s wanSourceScope) reachLabel(fallback string) string {
+	switch s.address {
+	case wanNoForward:
+		return fallback
+	case wanCGNAT:
 		return "wan-cgnat"
-	case s == wanUnresolved:
+	case wanIPv6Unknown:
+		return "wan-ipv6-unknown"
+	case wanIPv6Nonpublic:
+		return "wan-ipv6-nonpublic"
+	case wanIPv6Public:
+		return "wan-ipv6-public"
+	}
+	switch s.source {
+	case wanUnresolved:
 		return "wan-unknown"
-	case s == wanRestricted:
+	case wanRestricted:
 		return "wan-restricted"
 	default:
 		return "wan"
@@ -3071,28 +3122,11 @@ func (s wanSourceScope) reachLabel() string {
 // buildHostServices builds the deduplicated per-host service rows with computed
 // WAN, LAN, and VLAN reachability labels.
 func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureAssessment, vlanIsolated bool, snap *unifi.Snapshot) []ServiceView {
-	wanUDPPorts := make(map[int]wanSourceScope)
-	type wideUDPForward struct {
-		spec      string
-		startPort int
-		endPort   int
-		scope     wanSourceScope
+	type udpRange struct {
+		ip         netip.Addr
+		start, end int
 	}
-	wideUDPBySpec := make(map[string]wideUDPForward)
-	recordWideUDP := func(start, end int, scope wanSourceScope) {
-		spec := fmt.Sprintf("%d-%d", start, end)
-		if cur, exists := wideUDPBySpec[spec]; exists {
-			cur.scope = max(cur.scope, scope)
-			wideUDPBySpec[spec] = cur
-		} else {
-			wideUDPBySpec[spec] = wideUDPForward{
-				spec:      spec,
-				startPort: start,
-				endPort:   end,
-				scope:     scope,
-			}
-		}
-	}
+	configuredUDP := make(map[udpRange]wanSourceScope)
 	const maxExpandedUDPPorts = 64
 	for _, a := range wan {
 		if !a.Forward.Enabled || a.Forward.TargetUnknown {
@@ -3101,6 +3135,11 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		if a.Forward.MatchesTransport("udp") {
 			spec := strings.TrimSpace(firstStr(a.Forward.FwdPort, a.Forward.DstPort))
 			scope := forwardSourceScope(snap, a.Forward)
+			ip := serviceAddr(firstStr(a.Forward.FwdIP, a.Client.PrimaryIP()))
+			record := func(start, end int) {
+				key := udpRange{ip, start, end}
+				configuredUDP[key] = configuredUDP[key].wider(scope)
+			}
 			for _, seg := range strings.Split(spec, ",") {
 				seg = strings.TrimSpace(seg)
 				if seg == "" {
@@ -3114,15 +3153,15 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 					}
 					if end-start+1 <= maxExpandedUDPPorts {
 						for p := start; p <= end; p++ {
-							wanUDPPorts[p] = max(wanUDPPorts[p], scope)
+							record(p, p)
 						}
 					} else {
-						recordWideUDP(start, end, scope)
+						record(start, end)
 					}
 					continue
 				}
 				if single, err := strconv.Atoi(seg); err == nil && single >= 1 && single <= 65535 {
-					wanUDPPorts[single] = max(wanUDPPorts[single], scope)
+					record(single, single)
 				}
 			}
 		}
@@ -3132,12 +3171,11 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		defaultReach = "vlan-only"
 	}
 	// A forward targets one listener address even when several share a port and family.
-	wanReachForEndpoint := func(port int, transport, addrFamily string, ip netip.Addr) (string, bool) {
+	wanReachForEndpoint := func(port int, transport, addrFamily string, ip netip.Addr) wanSourceScope {
+		var scope wanSourceScope
 		if !ip.IsValid() {
-			return defaultReach, false
+			return scope
 		}
-		matched := false
-		scope := wanNoForward
 		for _, a := range wan {
 			if !a.Forward.ExposesEndpoint(port, transport) {
 				continue
@@ -3148,13 +3186,9 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 			if target := serviceAddr(firstStr(a.Forward.FwdIP, a.Client.PrimaryIP())); target != ip {
 				continue
 			}
-			matched = true
-			scope = max(scope, forwardSourceScope(snap, a.Forward))
+			scope = scope.wider(forwardSourceScope(snap, a.Forward))
 		}
-		if !matched {
-			return defaultReach, false
-		}
-		return scope.reachLabel(), scope.restricted()
+		return scope
 	}
 
 	// Merge observations only after each listener has its own reachability label.
@@ -3171,13 +3205,14 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		listenerIP := hp.ServiceIP(svc)
 		normFam := cmp.Or(probe.IPFamily([]string{listenerIP}), strings.ToLower(strings.TrimSpace(svc.AddressFamily)))
 		ip := serviceAddr(listenerIP)
-		reach, restricted := wanReachForEndpoint(svc.Port, t, normFam, ip)
+		scope := wanReachForEndpoint(svc.Port, t, normFam, ip)
+		reach, restricted, unknown := scope.reachLabel(defaultReach), scope.source == wanRestricted, scope.source == wanUnresolved
 		name := strings.TrimSpace(svc.Protocol)
 		existing := servicesByEndpoint[epKey]
 		merged := false
 		for i := range existing {
 			row := &existing[i]
-			if !strings.EqualFold(row.Name, name) || row.Reachable != reach || row.SourceRestricted != restricted {
+			if !strings.EqualFold(row.Name, name) || row.Reachable != reach || row.SourceRestricted != restricted || row.SourceUnknown != unknown {
 				continue
 			}
 			// A mixed row stays family-neutral when more observations arrive.
@@ -3193,7 +3228,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		}
 		if !merged {
 			row := ServiceView{Port: svc.Port, Transport: t, AddressFamily: normFam, Name: name, State: svc.State,
-				Reachable: reach, SourceRestricted: restricted}
+				Reachable: reach, SourceRestricted: restricted, SourceUnknown: unknown}
 			if ip.IsValid() {
 				row.observedIPs = []netip.Addr{ip}
 			}
@@ -3234,13 +3269,13 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		seen[epKey] = true
 		svcs := servicesByEndpoint[epKey]
 		if open {
-			reach, restricted := wanReachForEndpoint(port, transport, openFamily, openAddr)
+			scope := wanReachForEndpoint(port, transport, openFamily, openAddr)
 			// Treat openAddr as already represented only if an observed service row
 			// explicitly recorded openAddr, or if an addressless row of matching family
 			// shares default reachability (never letting an addressless row inherit a
 			// WAN port forward targeting a specific IP).
 			observed := slices.ContainsFunc(svcs, func(s ServiceView) bool {
-				return slices.Contains(s.observedIPs, openAddr) || (len(s.observedIPs) == 0 && (s.AddressFamily == "" || s.AddressFamily == openFamily) && reach == defaultReach)
+				return slices.Contains(s.observedIPs, openAddr) || (len(s.observedIPs) == 0 && (s.AddressFamily == "" || s.AddressFamily == openFamily) && scope.address == wanNoForward)
 			})
 			if len(svcs) == 0 || (openAddr.IsValid() && !observed) {
 				state := probe.ServiceStateCandidatePort
@@ -3249,7 +3284,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 				}
 				svcs = append(svcs, ServiceView{
 					Port: port, Transport: transport, AddressFamily: openFamily, State: state,
-					Reachable: reach, SourceRestricted: restricted, observedIPs: serviceAddrs(openIP),
+					Reachable: scope.reachLabel(defaultReach), SourceRestricted: scope.source == wanRestricted, SourceUnknown: scope.source == wanUnresolved, observedIPs: serviceAddrs(openIP),
 				})
 			}
 		}
@@ -3275,71 +3310,38 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		}
 		emitObservedEndpoint(fmt.Sprintf("%s:%d", t, svc.Port), svc.Port, t, false)
 	}
-	// Also record UDP-only WAN forwards as distinct UDP endpoints in deterministic
-	// sorted port order so a UDP forward never conflates with a TCP service.
-	udpPorts := make([]int, 0, len(wanUDPPorts))
-	for p := range wanUDPPorts {
-		udpPorts = append(udpPorts, p)
-	}
-	sort.Ints(udpPorts)
-	for _, p := range udpPorts {
-		info := wanUDPPorts[p]
-		key := fmt.Sprintf("udp:%d", p)
-		if seen[key] {
+	// UDP forwards get their own chips so they never merge with a TCP service. An observed
+	// UDP listener on the same address and range already carries the forward's scope.
+	var configured []ServiceView
+	for _, key := range slices.SortedFunc(maps.Keys(configuredUDP), func(a, b udpRange) int {
+		if (a.start == a.end) != (b.start == b.end) {
+			if a.start == a.end {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end), a.ip.Compare(b.ip))
+	}) {
+		if slices.ContainsFunc(out, func(row ServiceView) bool {
+			return row.Transport == "udp" && row.Port >= key.start && row.Port <= key.end && slices.Contains(row.observedIPs, key.ip)
+		}) {
 			continue
 		}
-		seen[key] = true
-		name := firstStr(commonPortLabel(p), "udp")
-		out = append(out, ServiceView{
-			Port:             p,
-			Transport:        "udp",
-			Name:             name,
-			Reachable:        info.reachLabel(),
-			State:            "configured-forward",
-			SourceRestricted: info.restricted(),
-			Label:            fmt.Sprintf("%s :%d", strings.ToUpper(name), p),
-		})
-	}
-	// Surface wide UDP port-forward ranges (>64 ports) as a concise range chip
-	// whenever no concrete UDP service inside that range was observed on the host.
-	if len(wideUDPBySpec) > 0 {
-		wideUDPForwards := make([]wideUDPForward, 0, len(wideUDPBySpec))
-		for _, wf := range wideUDPBySpec {
-			wideUDPForwards = append(wideUDPForwards, wf)
+		name := firstStr(commonPortLabel(key.start), "udp")
+		label := fmt.Sprintf("%s :%d", strings.ToUpper(name), key.start)
+		if key.end != key.start {
+			name, label = "udp", fmt.Sprintf("UDP :%d-%d", key.start, key.end)
 		}
-		sort.Slice(wideUDPForwards, func(i, j int) bool {
-			if wideUDPForwards[i].startPort != wideUDPForwards[j].startPort {
-				return wideUDPForwards[i].startPort < wideUDPForwards[j].startPort
-			}
-			return wideUDPForwards[i].spec < wideUDPForwards[j].spec
-		})
-		for _, wf := range wideUDPForwards {
-			coveredByObserved := false
-			for _, svc := range hp.Services {
-				t := strings.ToLower(strings.TrimSpace(svc.Transport))
-				if t == "" {
-					t = "tcp"
-				}
-				if t == "udp" && svc.Port >= wf.startPort && svc.Port <= wf.endPort {
-					coveredByObserved = true
-					break
-				}
-			}
-			if coveredByObserved {
-				continue
-			}
-			out = append(out, ServiceView{
-				Port:             wf.startPort,
-				Transport:        "udp",
-				Name:             "udp",
-				Reachable:        wf.scope.reachLabel(),
-				State:            "configured-forward",
-				SourceRestricted: wf.scope.restricted(),
-				Label:            fmt.Sprintf("UDP :%s", wf.spec),
-			})
+		scope := configuredUDP[key]
+		row := ServiceView{Port: key.start, Transport: "udp", Name: name, Label: label, State: "configured-forward",
+			Reachable: scope.reachLabel(defaultReach), SourceRestricted: scope.source == wanRestricted, SourceUnknown: scope.source == wanUnresolved}
+		if key.ip.IsValid() {
+			row.AddressFamily = probe.IPFamily([]string{key.ip.String()})
+			row.observedIPs = []netip.Addr{key.ip}
 		}
+		configured = append(configured, row)
 	}
-	return out
+	return append(out, configured...)
 }
 
 // findMatchingServiceIndex prefers listener addresses and falls back to legacy
@@ -3456,28 +3458,24 @@ func serviceForFinding(ent *Entity, f checks.Finding, endpointWAN []risk.Exposur
 	if vlanIsolated {
 		reach = "vlan-only"
 	}
-	srcRestricted := false
-	matchedWAN := false
-	scope := wanNoForward
+	ips := serviceAddrs(f.EndpointIPs()...)
+	var scope wanSourceScope
 	for _, a := range endpointWAN {
-		if !a.Forward.ExposesEndpoint(f.Port, proto) {
+		target := firstStr(a.Forward.FwdIP, a.Client.PrimaryIP())
+		if !a.Forward.ExposesEndpoint(f.Port, proto) || !slices.Contains(ips, serviceAddr(target)) || !forwardMatchesAddressFamily(a.Forward, probe.IPFamily([]string{target})) {
 			continue
 		}
-		matchedWAN = true
-		scope = max(scope, forwardSourceScope(snap, a.Forward))
-	}
-	if matchedWAN {
-		srcRestricted = scope.restricted()
-		reach = scope.reachLabel()
+		scope = scope.wider(forwardSourceScope(snap, a.Forward))
 	}
 	ent.Services = append(ent.Services, ServiceView{
 		Port:             f.Port,
 		Transport:        proto,
 		AddressFamily:    probe.IPFamily(f.EndpointIPs()),
 		Name:             commonPortLabel(f.Port),
-		Reachable:        reach,
-		SourceRestricted: srcRestricted,
-		observedIPs:      serviceAddrs(f.EndpointIPs()...),
+		Reachable:        scope.reachLabel(reach),
+		SourceRestricted: scope.source == wanRestricted,
+		SourceUnknown:    scope.source == wanUnresolved,
+		observedIPs:      ips,
 		Label:            fmt.Sprintf("%s :%d", commonPortLabel(f.Port), f.Port),
 	})
 	return len(ent.Services) - 1

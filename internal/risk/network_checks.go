@@ -42,8 +42,12 @@ func AnalyzeExtendedNetworkChecks(
 			continue
 		}
 		for _, w := range snap.ForwardWANInterfaces(f) {
+			ip, _ := netip.ParseAddr(strings.TrimSpace(w.IP))
+			if !ip.Unmap().Is4() || !w.IsBehindCGNAT() {
+				continue
+			}
 			label := strings.TrimSpace(firstNonEmptyStr(w.DisplayName, w.Name) + " " + w.IP)
-			if seenWAN[label] || !w.IsBehindCGNAT() {
+			if seenWAN[label] {
 				continue
 			}
 			seenWAN[label] = true

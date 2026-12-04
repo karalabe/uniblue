@@ -3398,22 +3398,39 @@ func TestForwardWANSelection(t *testing.T) {
 		{"both", "", false}, {"all", "", false}, {"", "", false}, {"unknown", "", false}, {"wan", "203.0.113.8", false},
 		{"wan2", "::1", true}, {"wan2", "169.254.1.1", true}, {"", "fd00::1", true},
 	} {
-		if got := s.IsForwardBehindCGNAT(PortForward{Interface: tc.iface, DestinationIP: tc.ip}); got != tc.want {
+		if got, _ := s.ForwardWANAddressScope(PortForward{Interface: tc.iface, DestinationIP: tc.ip}); got != tc.want {
 			t.Errorf("%q %q: got %v", tc.iface, tc.ip, got)
 		}
 	}
 
 	s.Health.WANInterfaces[1].Up = false
-	if !s.IsForwardBehindCGNAT(PortForward{}) {
+	if nonpublic, _ := s.ForwardWANAddressScope(PortForward{}); !nonpublic {
 		t.Fatal("down backup counted as active")
 	}
 	s.Health.WANInterfaces = nil
-	if !s.IsForwardBehindCGNAT(PortForward{}) {
+	if nonpublic, _ := s.ForwardWANAddressScope(PortForward{}); !nonpublic {
 		t.Fatal("lost health fallback")
 	}
+	for _, listener := range []string{"::", s.Health.WANIP} {
+		if _, known := s.ForwardWANAddressScope(PortForward{DestinationIP: listener, FwdIP: "2001:db8::9"}); known {
+			t.Errorf("listener %s did not establish the IPv6 WAN address", listener)
+		}
+	}
 	s.Health.WANIP = ""
-	if s.IsForwardBehindCGNAT(PortForward{}) {
+	if _, known := s.ForwardWANAddressScope(PortForward{}); known {
 		t.Fatal("empty inventory classified")
+	}
+	s.Health.WANInterfaces = []WANInterface{
+		{Name: "wan", IP: "fd00::5", Up: true}, {Name: "wan2", Up: true},
+	}
+	if local, known := s.ForwardWANAddressScope(PortForward{IPVersion: "ipv6"}); local || known {
+		t.Errorf("active backup without an address: local=%t known=%t", local, known)
+	}
+	s.Health.WANInterfaces = []WANInterface{{Name: "wan", IP: "2001:db8::1", Up: true}}
+	for _, iface := range []string{"both", "wan2"} {
+		if _, known := s.ForwardWANAddressScope(PortForward{Interface: iface, IPVersion: "ipv6"}); known != (iface == "both") {
+			t.Errorf("%s forward with only a primary uplink: known=%t", iface, known)
+		}
 	}
 }
 

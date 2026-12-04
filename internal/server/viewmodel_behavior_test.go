@@ -1444,7 +1444,7 @@ func TestDualStackIPv4PortForwardDoesNotMarkIPv6ServiceWAN(t *testing.T) {
 }
 
 // TestIPv6ServiceForwardMatchesObservedIP keeps identical listeners on different
-// addresses separate when only one address receives traffic from the internet.
+// addresses separate when only one is the target of a WAN forward.
 func TestIPv6ServiceForwardMatchesObservedIP(t *testing.T) {
 	cl := unifi.Client{IPv6: []string{"2001:db8::1", "2001:db8::2"}}
 	hp := probe.HostProfile{Client: cl, ProbeIP: cl.IPv6[0], Services: []probe.Service{
@@ -1455,7 +1455,7 @@ func TestIPv6ServiceForwardMatchesObservedIP(t *testing.T) {
 	for i, ip := range cl.IPv6 {
 		forward.FwdIP = ip
 		rows := buildHostServices(ClientView{Client: cl}, hp, []risk.ExposureAssessment{{Forward: forward}}, false, nil)
-		if len(rows) != 2 || rows[i].Reachable != "wan" || rows[1-i].Reachable != "lan" {
+		if len(rows) != 2 || rows[i].Reachable != "wan-ipv6-unknown" || rows[1-i].Reachable != "lan" {
 			t.Fatalf("forward to %s: got %+v", ip, rows)
 		}
 		f := checks.Finding{Client: cl, Port: 443, ObservedIPs: []string{cl.IPv6[1-i]}}
@@ -1484,7 +1484,7 @@ func TestForwardedIPv6OpenPort(t *testing.T) {
 		} {
 			reach := "lan"
 			if tc.ip == target {
-				reach = "wan"
+				reach = "wan-ipv6-unknown"
 			}
 			i := findMatchingServiceIndex(rows, checks.Finding{Port: 443, ObservedIPs: []string{tc.ip}})
 			if i < 0 || rows[i].Reachable != reach || rows[i].State != tc.state || rows[i].AddressFamily != "ipv6" {
@@ -1560,7 +1560,7 @@ func TestAddresslessServiceReachability(t *testing.T) {
 	}
 	hp.Services = append(hp.Services, probe.Service{IP: cl.IPv6[0], Port: 443, Protocol: "https"})
 	rows = buildHostServices(ClientView{Client: cl}, hp, wan, false, nil)
-	for i, reach := range []string{"wan", "lan"} {
+	for i, reach := range []string{"wan-ipv6-unknown", "lan"} {
 		f := checks.Finding{Port: 443, ObservedIPs: []string{cl.IPv6[i]}}
 		if idx := findMatchingServiceIndex(rows, f); idx < 0 || rows[idx].Reachable != reach {
 			t.Errorf("finding on %s: want %s, matched row %d in %+v", cl.IPv6[i], reach, idx, rows)
@@ -2259,6 +2259,100 @@ func TestDNATDashboard(t *testing.T) {
 	_, pm = runFullPipelineForTest(t, s, nil, config.NetworkConfig{}, nil)
 	if !slices.ContainsFunc(pm.WANFlows, func(f WANFlow) bool { return f.Kind == "dnat" && strings.Contains(f.Label, "1:1 NAT") }) {
 		t.Fatal(pm.WANFlows)
+	}
+}
+
+// TestForwardAddressScopePresentation carries a forward's IPv6 address scope and source
+// limits to WAN flows, observed listeners, scanned ports, configured UDP ranges, and
+// finding-only services, and keeps the broadest of each across both address families.
+func TestForwardAddressScopePresentation(t *testing.T) {
+	for _, tc := range []struct {
+		listener, source, reach, suffix string
+		restricted, unknown             bool
+	}{
+		{"", "2001:db8:1::/64", "wan-ipv6-unknown", " (IPv6 WAN address unknown)", true, false},
+		{"fd00::1", "any", "wan-ipv6-nonpublic", " (nonpublic IPv6 WAN address)", false, false},
+		{"2001:db8::1", "unresolved", "wan-ipv6-public", " (public IPv6 WAN address)", false, true},
+	} {
+		cl := unifi.Client{MAC: "02:00:00:00:00:09", IPv6: []string{"fd00::9"}, NetworkName: "LAN"}
+		p := unifi.PortForward{ID: "app", Enabled: true, Proto: "tcp_udp", Interface: "wan", FwdIP: cl.IPv6[0], DestinationIP: tc.listener,
+			DstPort: "443,444,500,10000-20000", FwdPort: "443,444,500,10000-20000", Src: tc.source, SourceUnknown: tc.unknown}
+		s := &unifi.Snapshot{Clients: []unifi.Client{cl}, Health: &unifi.SystemHealth{WANIP: "100.64.1.1"}, PortForwards: []unifi.PortForward{p}}
+		wan := []risk.ExposureAssessment{{Forward: p, Client: cl, Severity: checks.SeverityHigh}}
+		hp := probe.HostProfile{Client: cl, ProbeIP: p.FwdIP, OpenPorts: []int{444}, Services: []probe.Service{{Port: 443, IP: p.FwdIP, Protocol: "https"}}}
+		pm := BuildPresentationModel(s, risk.Report{WANSurface: wan}, config.NetworkConfig{}, nil, []ClientView{{Client: cl, OpenPorts: hp.OpenPorts}}, nil, nil, []probe.HostProfile{hp})
+		flow := pm.WANFlows[0]
+		if flow.Reachable != tc.reach || flow.SourceRestricted != tc.restricted || flow.SourceUnknown != tc.unknown || !strings.HasSuffix(flow.Label, tc.suffix) {
+			t.Fatalf("%s: unexpected flow %+v", tc.reach, flow)
+		}
+		ent := pm.Entities[flow.TargetID]
+		serviceForFinding(ent, checks.Finding{Client: cl, Port: 500, Transport: "tcp", ObservedIPs: cl.IPv6}, wan, false, s)
+		for proto, ports := range map[string][]int{"tcp": {443, 444, 500}, "udp": {443, 444, 500, 10000}} {
+			for _, port := range ports {
+				if !slices.ContainsFunc(ent.Services, func(svc ServiceView) bool {
+					return svc.Transport == proto && svc.Port == port && svc.Reachable == tc.reach && svc.SourceRestricted == tc.restricted && svc.SourceUnknown == tc.unknown
+				}) {
+					t.Errorf("missing %s:%d with scope %s in %+v", proto, port, tc.reach, ent.Services)
+				}
+			}
+		}
+	}
+	v4, v6 := "192.0.2.9", "2001:db8::9"
+	wan := []risk.ExposureAssessment{
+		{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: v4, FwdPort: "443", Src: "198.51.100.7"}},
+		{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: v6, FwdPort: "443"}},
+	}
+	for _, tc := range []struct {
+		ips   []string
+		reach string
+	}{
+		{[]string{v6}, "wan-ipv6-unknown"}, {[]string{v4, v6}, "wan"}, {[]string{v4}, "wan-restricted"}, {[]string{"192.0.2.10"}, "lan"},
+	} {
+		var ent Entity
+		i := serviceForFinding(&ent, checks.Finding{Port: 443, ObservedIPs: tc.ips}, wan, false, nil)
+		if row := ent.Services[i]; row.Reachable != tc.reach || row.SourceRestricted != (tc.reach == "wan-restricted") {
+			t.Errorf("observed %v: got %+v, want %s", tc.ips, row, tc.reach)
+		}
+	}
+}
+
+// TestUnresolvedIPv6ForwardScope reports the WAN address scope of a forward whose
+// backend is unresolved.
+func TestUnresolvedIPv6ForwardScope(t *testing.T) {
+	p := unifi.PortForward{Kind: "dnat", IPVersion: "both", DestinationIP: "fd00::1", Enabled: true, TargetUnknown: true, SourceUnknown: true}
+	pm := BuildPresentationModel(&unifi.Snapshot{}, risk.Report{WANSurface: []risk.ExposureAssessment{{Forward: p}}}, config.NetworkConfig{}, nil, nil, nil, nil, nil)
+	if len(pm.WANFlows) != 1 {
+		t.Fatal(pm.WANFlows)
+	}
+	f := pm.WANFlows[0]
+	if f.Reachable != "wan-ipv6-nonpublic" || f.Label != "DNAT destination unresolved (nonpublic IPv6 WAN address)" || f.State != VerdictUnknown || !f.SourceUnknown || f.SourceRestricted {
+		t.Fatal(f)
+	}
+}
+
+// TestUDPForwardAddressScopes keeps distinct backend addresses separate when configured
+// forwards share a port or range, even if one backend also has an observed listener.
+func TestUDPForwardAddressScopes(t *testing.T) {
+	cl := unifi.Client{IP: "192.0.2.9", IPv6: []string{"fd00::9"}}
+	wan := []risk.ExposureAssessment{
+		{Forward: unifi.PortForward{Enabled: true, Proto: "udp", FwdIP: cl.IP, FwdPort: "443,10000-20000"}},
+		{Forward: unifi.PortForward{Enabled: true, Proto: "udp", FwdIP: cl.IPv6[0], FwdPort: "443,10000-20000", SourceUnknown: true}},
+	}
+	for _, observed := range []bool{false, true} {
+		hp := probe.HostProfile{Client: cl}
+		if observed {
+			hp.Services = []probe.Service{{IP: cl.IP, Port: 443, Transport: "udp"}, {IP: cl.IP, Port: 10000, Transport: "udp"}}
+		}
+		rows := buildHostServices(ClientView{Client: cl}, hp, wan, false, nil)
+		for _, port := range []int{443, 10000} {
+			for _, reach := range []string{"wan", "wan-ipv6-unknown"} {
+				if !slices.ContainsFunc(rows, func(s ServiceView) bool {
+					return s.Port == port && s.Reachable == reach && s.SourceUnknown == (reach == "wan-ipv6-unknown")
+				}) {
+					t.Errorf("observed=%t port=%d: missing %s in %+v", observed, port, reach, rows)
+				}
+			}
+		}
 	}
 }
 
