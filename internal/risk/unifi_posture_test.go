@@ -564,6 +564,223 @@ func TestSiteNetworkPosture(t *testing.T) {
 	}
 }
 
+// TestHoneypotCoverage checks assignments by network ID and by address against
+// the LANs on which an adopted gateway can host an IPv4 honeypot.
+func TestHoneypotCoverage(t *testing.T) {
+	s := &unifi.Snapshot{
+		Devices: []unifi.Device{{Type: "udm"}},
+		Networks: []unifi.Network{
+			{ID: "office", Name: "Office", Subnet: "192.0.2.1/26"},
+			{ID: "cameras", Name: "Cameras", Subnet: "192.0.2.65/26"},
+			{ID: "lab", Name: "Lab", Subnet: "192.0.2.129/26"},
+			{ID: "voice", Name: "Voice", Subnet: "198.51.100.1/25", IPv6Subnet: "2001:db8:1::1/64"},
+			{ID: "guests", Name: "Guests", Subnet: "198.51.100.129/25"},
+			{ID: "external", Purpose: "third-party", Subnet: "203.0.113.1/28"},
+			{ID: "switch", RouterDeviceMAC: "02:00:00:00:00:01", Subnet: "203.0.113.17/28"},
+			{ID: "unknown", RouterUnresolved: true, Subnet: "203.0.113.33/28"},
+			{ID: "retired", Disabled: true, Subnet: "203.0.113.49/28"},
+			{ID: "wan", Purpose: "wan", Subnet: "203.0.113.65/28"},
+			{ID: "v6", IPv6Subnet: "2001:db8:2::1/64"},
+		},
+		SecuritySettings: &unifi.SiteSecuritySettings{HoneypotEnabled: true,
+			HoneypotNetworkIDs: []string{"office", "lab", "v6"},
+			HoneypotIPs:        []string{"192.0.2.2", "192.0.2.66", "2001:db8:1::2", "invalid"}},
+	}
+	const title = "Honeypot coverage excludes some LANs"
+	check := func(covered, eligible int, missing []string, wantNotes ...PostureNote) {
+		t.Helper()
+		summary, findings, notes := AnalyzeUniFiPosture(s, nil, nil)
+		if summary.HoneypotCoveredLANs != covered || summary.HoneypotEligibleLANs != eligible || !slices.Equal(summary.HoneypotMissingLANs, missing) {
+			t.Fatalf("want %d/%d missing %v, got %d/%d missing %v", covered, eligible, missing,
+				summary.HoneypotCoveredLANs, summary.HoneypotEligibleLANs, summary.HoneypotMissingLANs)
+		}
+		if len(findings) != 0 || !slices.Equal(notes, wantNotes) {
+			t.Fatalf("want notes %+v, got notes %+v and findings %+v", wantNotes, notes, findings)
+		}
+	}
+	check(3, 5, []string{"Guests", "Voice"}, PostureNote{checks.SeverityLow, title,
+		"UniFi Honeypot covers 3 of 5 gateway-routed IPv4 LANs; missing on Guests, Voice."})
+
+	// Distinct networks can share a display name. Count both LANs but list the name once.
+	s.Networks[4].Name = "Voice"
+	check(3, 5, []string{"Voice"}, PostureNote{checks.SeverityLow, title,
+		"UniFi Honeypot covers 3 of 5 gateway-routed IPv4 LANs; missing on Voice."})
+
+	s.SecuritySettings.HoneypotNetworkIDs = nil
+	s.SecuritySettings.HoneypotIPs = append(s.SecuritySettings.HoneypotIPs, "192.0.2.130", "198.51.100.2", "198.51.100.130")
+	check(5, 5, nil)
+
+	s.SecuritySettings.HoneypotIPs = nil
+	s.Devices[0].Adopted = new(false)
+	check(0, 0, nil)
+	s.Devices[0].Adopted = new(true)
+	s.SecuritySettings.HoneypotEnabled = false
+	summary, _, notes := AnalyzeUniFiPosture(s, nil, nil)
+	if summary.HoneypotCoveredLANs != 0 || summary.HoneypotEligibleLANs != 0 || len(summary.HoneypotMissingLANs) != 0 ||
+		slices.ContainsFunc(notes, func(n PostureNote) bool { return n.Title == title }) {
+		t.Fatal("disabled honeypot reported coverage", summary, notes)
+	}
+}
+
+// TestScannerAllowlistPosture distinguishes possible routed probes from
+// observed detections and checks exemptions against the scanner's source address.
+func TestScannerAllowlistPosture(t *testing.T) {
+	const (
+		ip       = "192.0.2.10"
+		ipv6     = "2001:db8:1::10"
+		bridge   = "172.17.0.2"
+		ipsTitle = "UniBlue scanner IP is not on the UniFi IPS allow list"
+		idsTitle = "UniBlue scanner IP is not on the UniFi IDS allow list"
+	)
+	base := func() *unifi.Snapshot {
+		return &unifi.Snapshot{
+			Devices: []unifi.Device{{Type: "udm"}}, ScannerIPs: []string{ip},
+			Networks: []unifi.Network{{ID: "scanner", Subnet: "192.0.2.1/24", IPv6Subnet: "2001:db8:1::1/64"},
+				{ID: "remote", Subnet: "198.51.100.1/24", IPv6Subnet: "2001:db8:2::1/64"}},
+			SecuritySettings: &unifi.SiteSecuritySettings{IPSMode: "ips", IPSSuppressionKnown: true, HoneypotEnabled: true},
+		}
+	}
+	check := func(t *testing.T, s *unifi.Snapshot, title string, severity checks.Severity, details ...string) {
+		t.Helper()
+		summary, findings, notes := AnalyzeUniFiPosture(s, nil, nil)
+		if summary.ScannerIPSAllowlistMissing != (title != "") {
+			t.Errorf("ScannerIPSAllowlistMissing = %t for expected note %q", summary.ScannerIPSAllowlistMissing, title)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("unexpected findings: %+v", findings)
+		}
+		var scannerNotes []PostureNote
+		for _, n := range notes {
+			if strings.Contains(n.Title, "UniBlue scanner") {
+				scannerNotes = append(scannerNotes, n)
+			}
+		}
+		if title == "" && len(scannerNotes) == 0 {
+			return
+		}
+		if len(scannerNotes) != 1 || scannerNotes[0].Title != title || scannerNotes[0].Severity != severity {
+			t.Fatalf("want %q (%v), got %+v", title, severity, scannerNotes)
+		}
+		if s.SecuritySettings.IPSMode == "ids" {
+			for _, word := range []string{"blocked", "dropped", "blind spots", "IPS blocking"} {
+				if strings.Contains(scannerNotes[0].Detail, word) {
+					t.Errorf("alert-only note mentions %q: %s", word, scannerNotes[0].Detail)
+				}
+			}
+		}
+		for _, detail := range details {
+			if !strings.Contains(scannerNotes[0].Detail, detail) {
+				t.Errorf("missing %q in %q", detail, scannerNotes[0].Detail)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*unifi.Snapshot)
+	}{
+		{"unreported suppression", func(s *unifi.Snapshot) { s.SecuritySettings.IPSSuppressionKnown = false }},
+		{"missing settings", func(s *unifi.Snapshot) { s.SecuritySettings = nil }},
+		{"global network only", func(s *unifi.Snapshot) { s.SecuritySettings.GlobalNetworkOnly = true }},
+		{"inspection disabled", func(s *unifi.Snapshot) { s.SecuritySettings.IPSMode = "disabled" }},
+		{"unadopted gateway", func(s *unifi.Snapshot) { s.Devices[0].Adopted = new(false) }},
+		{"offline gateway", func(s *unifi.Snapshot) { s.Devices[0].State = "offline" }},
+		{"no scanner addresses", func(s *unifi.Snapshot) { s.ScannerIPs = nil }},
+		{"single VLAN", func(s *unifi.Snapshot) { s.Networks = s.Networks[:1] }},
+		{"multi-homed", func(s *unifi.Snapshot) { s.ScannerIPs = append(s.ScannerIPs, "2001:db8:2::10") }},
+		{"uninspected path", func(s *unifi.Snapshot) {
+			s.SecuritySettings.IPSEnabledNetworksPresent = true
+			s.SecuritySettings.IPSEnabledNetworkIDs = []string{"deleted"}
+		}},
+		{"only switch-routed LAN selected", func(s *unifi.Snapshot) {
+			s.Networks[1].RouterDeviceMAC = "02:00:00:00:00:01"
+			s.SecuritySettings.IPSEnabledNetworksPresent = true
+			s.SecuritySettings.IPSEnabledNetworkIDs = []string{"remote"}
+		}},
+		{"only unresolved LAN selected", func(s *unifi.Snapshot) {
+			s.Networks[0].RouterUnresolved = true
+			s.SecuritySettings.IPSEnabledNetworksPresent = true
+			s.SecuritySettings.IPSEnabledNetworkIDs = []string{"scanner"}
+		}},
+		{"third-party router", func(s *unifi.Snapshot) { s.Networks[1].Purpose = "vlan-only" }},
+		{"remote VPN", func(s *unifi.Snapshot) { s.Networks[1].ZoneName = "VPN" }},
+		{"Docker bridge", func(s *unifi.Snapshot) { s.ScannerIPs = []string{bridge} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := base()
+			tc.edit(s)
+			check(t, s, "", 0)
+		})
+	}
+	for _, id := range []string{"remote", "scanner"} {
+		s := base()
+		s.SecuritySettings.IPSEnabledNetworksPresent = true
+		s.SecuritySettings.IPSEnabledNetworkIDs = []string{id}
+		check(t, s, ipsTitle, checks.SeverityLow, ip, "Cross-VLAN", "threat logs", "blind spots", "source", "dedicated IP", "shared workstation", "multi-container Docker host")
+	}
+	t.Run("inspected source with switch-routed target", func(t *testing.T) {
+		s := base()
+		s.Networks[1].RouterDeviceMAC = "02:00:00:00:00:01"
+		s.SecuritySettings.IPSEnabledNetworksPresent = true
+		s.SecuritySettings.IPSEnabledNetworkIDs = []string{"scanner"}
+		check(t, s, ipsTitle, checks.SeverityLow, ip)
+	})
+	for _, entry := range []unifi.IPSAllowlistEntry{
+		{Mode: "ip", Value: ip, Direction: "src"}, {Mode: "ip", Value: ip, Direction: "both"},
+		{Mode: "subnet", Value: "192.0.2.0/28", Direction: "src"},
+		{Mode: "network", Value: "scanner", Direction: "both"},
+		{Value: ip, Direction: "src"}, {Value: "192.0.2.0/24", Direction: "src"},
+	} {
+		s := base()
+		s.ScannerIPs = []string{ipv6, "192.0.2.9", ip}
+		s.SecuritySettings.IPSAllowlist = []unifi.IPSAllowlistEntry{entry}
+		check(t, s, "", 0)
+	}
+	s := base()
+	s.ScannerIPs = []string{ipv6, ip}
+	s.SecuritySettings.IPSAllowlist = []unifi.IPSAllowlistEntry{
+		{Mode: "ip", Value: ip, Direction: "dest"}, {Mode: "ip", Value: ipv6, Direction: "src"},
+		{Mode: "network", Value: "remote", Direction: "both"},
+	}
+	check(t, s, ipsTitle, checks.SeverityLow, ip)
+	s.ScannerIPs = []string{bridge, ipv6}
+	check(t, s, "", 0)
+	s.SecuritySettings.IPSAllowlist = nil
+	check(t, s, ipsTitle, checks.SeverityLow, ipv6)
+
+	for _, tc := range []struct {
+		mode, title, outsideTitle, detection string
+	}{
+		{"ids", idsTitle, "UniFi IDS flagged recent UniBlue scanner probes", "IDS flagged scanner probes in 2 of the recent log entries (alert-only mode does not drop traffic)."},
+		{"ips", ipsTitle, "UniFi IPS blocked recent UniBlue scanner probes", "IPS blocked scanner probes in 2 of the recent log entries."},
+	} {
+		t.Run(tc.mode+" detections", func(t *testing.T) {
+			s := base()
+			s.SecuritySettings.IPSMode = tc.mode
+			if tc.mode == "ids" {
+				check(t, s, idsTitle, checks.SeverityInfo, ip)
+			}
+			s.RecentLogs = []unifi.ControllerLogEvent{{Kind: "scanner_ips_blocked"},
+				{Category: "THREATS", SrcIP: ip, DstIP: "10.0.0.10"}}
+			check(t, s, tc.title, checks.SeverityLow, ip, tc.detection)
+			s.Networks[1] = unifi.Network{ID: "remote"}
+			check(t, s, tc.title, checks.SeverityLow, ip, tc.detection)
+
+			const vpn = "2001:db8:3::10"
+			s.ScannerIPs = []string{vpn, "203.0.113.8", bridge}
+			s.RecentLogs = []unifi.ControllerLogEvent{
+				{Category: "THREATS", SrcIP: vpn, DstIP: "10.0.0.10"},
+				{Category: "THREATS", SrcIP: "::ffff:" + bridge, DstIP: "10.0.0.10"},
+				{Kind: "firewall_block", SrcIP: "203.0.113.8"},
+			}
+			check(t, s, tc.outsideTitle, checks.SeverityLow, bridge+", "+vpn+", outside", tc.detection)
+			s.RecentLogs[0].SrcIP = bridge
+			check(t, s, tc.outsideTitle, checks.SeverityLow, "from "+bridge+", outside", tc.detection)
+			s.RecentLogs = []unifi.ControllerLogEvent{{Kind: "scanner_ips_blocked"}}
+			check(t, s, tc.outsideTitle, checks.SeverityLow, strings.Join(s.ScannerIPs, ", ")+", outside")
+		})
+	}
+}
+
 // TestVPNPosture scopes weak encryption to individual enabled L2TP servers.
 func TestVPNPosture(t *testing.T) {
 	s := &unifi.Snapshot{Networks: []unifi.Network{

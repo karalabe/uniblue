@@ -1204,6 +1204,12 @@
   details.tech[open] summary::after { transform: rotate(45deg); }
   details.tech[open] summary { border-bottom: 1px solid var(--border); }
   .tech-body { padding: 14px 16px; }
+  .posture-note { padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .posture-note:first-child { padding-top: 0; }
+  .posture-note:last-child { padding-bottom: 0; border-bottom: 0; }
+  .posture-note-hd { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .posture-note-title { font-weight: 700; font-size: 13px; color: var(--text); }
+  .posture-note-tag { font-size: 10.5px; padding: 1px 7px; flex-shrink: 0; }
   .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
   .kv { padding: 9px 11px; border-radius: 9px; background: var(--surface); border: 1px solid var(--border); }
   .kv .k { font-size: 10.5px; font-weight: 700; text-transform: uppercase; color: var(--muted); }
@@ -3698,10 +3704,33 @@ function renderCheckup() {
   const hasPosture = rawPosture != null && typeof rawPosture === "object";
   const posture = hasPosture ? rawPosture : {};
 
+  const notes = state.report?.posture_notes || [];
+  const scannerAllowlistMissing = !!posture.scanner_ips_allowlist_missing;
+  const ipsHint = !hasSettings
+    ? "Blocks attacks automatically"
+    : scannerAllowlistMissing
+      ? (s.ips_mode === "ids" ? "Logs threats; scanner IP not allowlisted" : "Blocks attacks; scanner IP not allowlisted")
+      : (s.ips_mode === "ids" ? "Logs threats without blocking" : "Blocks attacks automatically");
+  const hpEligible = posture.honeypot_eligible_lans || 0;
+  const hpCovered = posture.honeypot_covered_lans || 0;
+  const hpMissing = posture.honeypot_missing_lans || [];
+  const hpPartial = !!(hasSettings && s.honeypot_enabled && hpEligible > 0 && hpMissing.length > 0);
+  const hpHint = hpPartial
+    ? `Missing on ${hpMissing.length <= 3 ? hpMissing.join(", ") : `${hpMissing.slice(0, 2).join(", ")} +${hpMissing.length - 2} more`}`
+    : "Decoy address catches scans";
+  const hpTone = !hasSettings ? settingsUnknownTone : !s.honeypot_enabled ? "neutral" : hpPartial ? "warn" : "ok";
+  const hpVal = !hasSettings
+    ? settingsUnknownVal
+    : !s.honeypot_enabled
+      ? "Off"
+      : hpEligible > 0
+        ? (hpPartial ? (hpCovered === 0 ? `None (0/${hpEligible} VLANs)` : `Partial (${hpCovered}/${hpEligible} VLANs)`) : `Active (${hpCovered}/${hpEligible} VLANs)`)
+        : `Active (${(s.honeypot_ips || []).length})`;
+
   const checks = [
     {
       name: "Intrusion Shield",
-      hint: "Blocks attacks automatically",
+      hint: ipsHint,
       tone: !hasSettings ? settingsUnknownTone : ((s.ips_mode === "ips" || s.ips_mode === "ids") ? "ok" : "warn"),
       val: !hasSettings ? settingsUnknownVal : (s.ips_mode === "ips" ? "Blocking threats" : (s.ips_mode === "ids" ? "Alerting only" : "Turned off"))
     },
@@ -3731,9 +3760,9 @@ function renderCheckup() {
     },
     {
       name: "Intruder Trap",
-      hint: "Decoy address catches scans",
-      tone: !hasSettings ? settingsUnknownTone : (s.honeypot_enabled ? "ok" : "neutral"),
-      val: !hasSettings ? settingsUnknownVal : (s.honeypot_enabled ? `Active (${(s.honeypot_ips || []).length})` : "Off")
+      hint: hpHint,
+      tone: hpTone,
+      val: hpVal
     },
     {
       name: "Internet Line",
@@ -3768,15 +3797,25 @@ function renderCheckup() {
     </div>
   </div>`;
 
-  const notes = state.report?.posture_notes || [];
   if (notes.length) {
+    const noteRank = sev => ({ critical: 4, high: 3, medium: 2, low: 1, info: 0 }[(sev || "info").toLowerCase()] ?? 0);
+    const sortedNotes = notes.slice().sort((a, b) => noteRank(b.severity) - noteRank(a.severity));
+    const warnNotes = sortedNotes.filter(n => noteRank(n.severity) > 0).length;
     html += `<details class="tech" data-details-key="posture-notes" style="margin-top:0">
-      <summary>Good to know (${notes.length} note${notes.length === 1 ? "" : "s"})</summary>
+      <summary><span>Good to know (${notes.length} note${notes.length === 1 ? "" : "s"})</span>${warnNotes ? `<span class="nav-cnt warn" style="margin-left:auto;margin-right:10px">${warnNotes} warning${warnNotes === 1 ? "" : "s"}</span>` : ""}</summary>
       <div class="tech-body">
-        ${notes.map(n => `<div style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">
-          <div style="font-weight:700;font-size:13px">${esc(n.title)}</div>
-          <div class="small" style="margin-top:2px">${esc(n.detail)}</div>
-        </div>`).join("")}
+        ${sortedNotes.map(n => {
+          const rank = noteRank(n.severity);
+          const badge = rank >= 3
+            ? `<span class="tag crit posture-note-tag">Alert</span>`
+            : rank >= 1
+              ? `<span class="tag warn posture-note-tag">Warning</span>`
+              : "";
+          return `<div class="posture-note">
+            <div class="posture-note-hd">${badge}<div class="posture-note-title">${esc(n.title)}</div></div>
+            <div class="small" style="margin-top:3px">${esc(n.detail)}</div>
+          </div>`;
+        }).join("")}
       </div>
     </details>`;
   }

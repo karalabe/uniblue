@@ -111,7 +111,7 @@ UniBlue audits your controller's wireless, WAN, VPN, and site-wide security cont
 
 - **Wi-Fi security, PPSK & per-AP scoping:** Audits Open, WEP, WPA1/TKIP, OWE, WPA3, and Enterprise SSIDs, resolves multi-VLAN Private Pre-Shared Keys (PPSK) without ever storing passphrases, and maps per-AP broadcast scopes (AP groups and radio VAP tables) to catch cross-SSID Layer-2 leaks on shared VLANs while keeping offline or upgrading APs stable.
 - **Port forwards, custom DNAT & dual-WAN:** Evaluates both classic port forwards and UniFi custom DNAT/1:1 NAT rules across single- and dual-WAN gateways (WAN1/WAN2), checking CGNAT and tracking IP changes per WAN interface.
-- **Site settings & VPN hygiene:** Audits per-VLAN UPnP (graded by UPnP Secure Mode), community-based SNMPv1/v2c (without storing community strings), device SSH password auth, weak L2TP VPN ciphers, IDS/IPS network coverage, DHCP Guard trusted servers, and cross-VLAN mDNS bridging.
+- **Site settings & VPN hygiene:** Audits per-VLAN UPnP (graded by UPnP Secure Mode), community-based SNMPv1/v2c (without storing community strings), device SSH password auth, weak L2TP VPN ciphers, IDS/IPS network coverage (and whether UniBlue's scanner IP is on the UniFi IDS/IPS allow list), Honeypot VLAN coverage, DHCP Guard trusted servers, and cross-VLAN mDNS bridging.
 - **Outage-safe polling:** During transient controller outages, keeps using the last good copy of policies, networks, switch ACLs, and device/client details for about 15 minutes after the last successful read (one extra poll interval in `watch`) so temporary API hiccups do not drop findings or trigger false alert storms.
 
 ### 4. Blast radius & counterfactual action queue

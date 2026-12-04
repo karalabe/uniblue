@@ -686,6 +686,7 @@ func (c *Controller) FetchActiveHoneypotIPs(ctx context.Context) ([]string, erro
 // /rest/setting records. Passwords and password hashes are intentionally ignored.
 func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 	s := &SiteSecuritySettings{}
+	var suppression map[string]any
 	for _, m := range items {
 		key, _ := m["key"].(string)
 		switch strings.ToLower(key) {
@@ -720,8 +721,7 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 				}
 			}
 		case "ips_suppression":
-			s.IPSSuppressedAlerts = len(settingList(m, "alerts"))
-			s.IPSAllowlistedEntries = len(settingList(m, "whitelist"))
+			suppression = m
 		case "mgmt":
 			s.AutoUpgradeEnabled = settingBool(m, "auto_upgrade")
 			s.SSHEnabled = mapBool(m, "x_ssh_enabled")
@@ -743,6 +743,11 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 			s.UPnPNATPMPEnabled = mapBool(m, "upnp_nat_pmp_enabled")
 			s.UPnPSecureMode = mapBool(m, "upnp_secure_mode")
 		case "ips":
+			// Older controllers embed the allow list here. A separate settings
+			// row takes precedence even when it reports an empty list.
+			if suppression == nil {
+				suppression, _ = m["suppression"].(map[string]any)
+			}
 			s.IPSMode = strings.ToLower(mapString(m, "ips_mode"))
 			s.HoneypotEnabled = mapBool(m, "honeypot_enabled")
 			s.IPSEnabledNetworksPresent = settingList(m, "enabled_networks") != nil
@@ -750,13 +755,27 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 			s.DNSFiltering = dnsFilteringActive(m)
 			if hps, ok := m["honeypot"].([]any); ok {
 				for _, hp := range hps {
-					if hm, ok := hp.(map[string]any); ok {
-						if ip := mapString(hm, "ip_address"); ip != "" {
-							s.HoneypotIPs = append(s.HoneypotIPs, ip)
+					hm, ok := hp.(map[string]any)
+					if !ok {
+						continue
+					}
+					// Keep addresses from both families for host identification.
+					// Only IPv4 assignments establish honeypot coverage on a LAN.
+					if ip := mapString(hm, "ip_address"); ip != "" {
+						s.HoneypotIPs = append(s.HoneypotIPs, ip)
+						if addr, err := netip.ParseAddr(ip); err != nil || !addr.Unmap().Is4() {
+							continue
 						}
+					}
+					if version := mapString(hm, "version"); version != "" && !strings.EqualFold(version, "v4") {
+						continue
+					}
+					if id := mapString(hm, "network_id"); id != "" {
+						s.HoneypotNetworkIDs = append(s.HoneypotNetworkIDs, id)
 					}
 				}
 				sort.Strings(s.HoneypotIPs)
+				s.HoneypotNetworkIDs = sortedNonempty(s.HoneypotNetworkIDs)
 			}
 		case "doh":
 			s.DoHState = strings.ToLower(mapString(m, "state"))
@@ -764,7 +783,59 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 			s.TeleportEnabled = mapBool(m, "enabled")
 		}
 	}
+	if suppression != nil {
+		s.IPSSuppressionKnown = true
+		s.IPSSuppressedAlerts = len(settingList(suppression, "alerts"))
+		whitelist := settingList(suppression, "whitelist")
+		s.IPSAllowlistedEntries = len(whitelist)
+		for _, raw := range whitelist {
+			if entry, ok := parseIPSAllowlistEntry(raw); ok {
+				s.IPSAllowlist = append(s.IPSAllowlist, entry)
+			}
+		}
+	}
 	return s
+}
+
+// parseIPSAllowlistEntry accepts bare address selectors as bidirectional exceptions.
+// For object entries, only a recognized direction can establish an exemption.
+func parseIPSAllowlistEntry(raw any) (IPSAllowlistEntry, bool) {
+	var entry IPSAllowlistEntry
+	switch v := raw.(type) {
+	case string:
+		entry.Direction, entry.Value = "both", strings.TrimSpace(v)
+	case map[string]any:
+		entry.Mode = strings.ToLower(mapString(v, "mode"))
+		entry.Value = mapString(v, "value")
+		switch dir := strings.ToLower(mapString(v, "direction")); dir {
+		case "dst":
+			entry.Direction = "dest"
+		case "src", "dest", "both":
+			entry.Direction = dir
+		}
+	}
+	if entry.Direction == "" || entry.Value == "" {
+		return IPSAllowlistEntry{}, false
+	}
+	if entry.Mode == "network" {
+		return entry, true
+	}
+	if entry.Mode == "ip" || entry.Mode == "" {
+		if ip, err := netip.ParseAddr(entry.Value); err == nil {
+			entry.Mode, entry.Value = "ip", ip.Unmap().String()
+			return entry, true
+		}
+	}
+	if entry.Mode == "subnet" || entry.Mode == "" {
+		if p, err := netip.ParsePrefix(entry.Value); err == nil {
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			entry.Mode, entry.Value = "subnet", p.Masked().String()
+			return entry, true
+		}
+	}
+	return IPSAllowlistEntry{}, false
 }
 
 // settingBool preserves the difference between a disabled control and an omitted one.

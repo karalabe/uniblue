@@ -3229,7 +3229,10 @@ func TestSiteSecuritySettings(t *testing.T) {
 		 "broadcast_ping":false,"receive_redirects":true,"syn_cookies":false},
 		{"key":"ips_suppression","alerts":[{},{}],"whitelist":[{}]},
 		{"key":"ips","enabled_networks":[],"honeypot_enabled":true,
-		 "honeypot":[{"ip_address":"::ffff:192.0.2.8"},{"ip_address":"192.0.2.8"},{"ip_address":"bad"},{"ip_address":"2001:0db8::1"}]}]`)
+		 "honeypot":[{"version":"v4","ip_address":"::ffff:192.0.2.8","network_id":"old"},
+		             {"version":"V4","ip_address":"192.0.2.8","network_id":"net"},
+		             {"ip_address":"bad","network_id":"invalid"},{"ip_address":"2001:0db8::1","network_id":"v6"},
+		             {"version":"v6","network_id":"v6-only"},{"network_id":"deleted"}]}]`)
 	if !s.SNMPv1v2Enabled || !s.SNMPv3Enabled || !s.SNMPDefaultCommunity || !s.WirelessMeshingEnabled || !s.ElementAdoptEnabled ||
 		!s.SiteMagicEnabled || s.AutoUpgradeEnabled == nil || *s.AutoUpgradeEnabled || s.BroadcastPing == nil || *s.BroadcastPing ||
 		s.ReceiveRedirects == nil || !*s.ReceiveRedirects || s.SynCookies == nil || *s.SynCookies ||
@@ -3240,6 +3243,21 @@ func TestSiteSecuritySettings(t *testing.T) {
 	snap := Snapshot{SecuritySettings: s}
 	if !slices.Equal(snap.ActiveHoneypotIPs(), []string{"192.0.2.8", "2001:db8::1"}) {
 		t.Fatal(snap.ActiveHoneypotIPs())
+	}
+	if !slices.Equal(s.HoneypotNetworkIDs, []string{"deleted", "net", "old"}) {
+		t.Fatal("parsed honeypot networks", s.HoneypotNetworkIDs)
+	}
+	snap.Visibility = &SiteVisibility{networkIDs: aliases{"old": "net", "net": "net"}}
+	for range 2 {
+		SyncSiteNetworkSettings(&snap)
+		if !slices.Equal(s.HoneypotNetworkIDs, []string{"deleted", "net"}) || snap.Visibility.SiteSettingsIncomplete {
+			t.Fatal("resolved honeypot networks", s.HoneypotNetworkIDs, snap.Visibility)
+		}
+	}
+	snap.Visibility.NetworkEnrichmentOutage = true
+	SyncSiteNetworkSettings(&snap)
+	if !snap.Visibility.SiteSettingsIncomplete || !slices.Equal(s.HoneypotNetworkIDs, []string{"deleted", "net"}) {
+		t.Fatal("unresolved honeypot network during outage", s.HoneypotNetworkIDs, snap.Visibility)
 	}
 	s.HoneypotEnabled = false
 	if len(snap.ActiveHoneypotIPs()) != 0 {
@@ -3273,6 +3291,60 @@ func TestSiteSecuritySettings(t *testing.T) {
 		if got := decode(`[{"key":"ips",` + tc.fields + `}]`).DNSFiltering; got != tc.want {
 			t.Errorf("%s: filtering %t", tc.fields, got)
 		}
+	}
+}
+
+// TestIPSAllowlistSettings checks both controller schemas and the network IDs
+// and address selectors that reach posture analysis and drift detection.
+func TestIPSAllowlistSettings(t *testing.T) {
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(`[
+		{"key":"ips","suppression":{"alerts":[{}],"whitelist":["198.51.100.1"]}},
+		{"key":"ips_suppression","alerts":[{},{}],"whitelist":[
+			{"mode":"ip","direction":" DST ","value":"::ffff:192.0.2.1"},
+			{"mode":"ip","direction":"dest","value":"192.0.2.1"},
+			{"mode":"ip","direction":"src","value":"192.0.2.1"},
+			{"mode":"subnet","direction":"both","value":"192.0.2.7/24"},
+			{"mode":"network","direction":"src","value":"old"},
+			{"mode":"network","direction":"src","value":"net"},
+			{"mode":"network","direction":"src","value":"deleted"},
+			"2001:0db8::1", "2001:db8::ff/64", "invalid", {}]}
+	]`), &rows); err != nil {
+		t.Fatal(err)
+	}
+	want := []IPSAllowlistEntry{
+		{"dest", "ip", "192.0.2.1"}, {"src", "ip", "192.0.2.1"}, {"both", "ip", "2001:db8::1"},
+		{"src", "network", "deleted"}, {"src", "network", "net"},
+		{"both", "subnet", "192.0.2.0/24"}, {"both", "subnet", "2001:db8::/64"},
+	}
+	for range 2 {
+		s := &Snapshot{Visibility: &SiteVisibility{networkIDs: aliases{"old": "net", "net": "net"}}, SecuritySettings: parseSecuritySettings(rows)}
+		for range 2 {
+			SyncSiteNetworkSettings(s)
+			g := s.SecuritySettings
+			if !g.IPSSuppressionKnown || g.IPSSuppressedAlerts != 2 || g.IPSAllowlistedEntries != 11 ||
+				!slices.Equal(g.IPSAllowlist, want) || s.Visibility.SiteSettingsIncomplete {
+				t.Fatal(g, s.Visibility)
+			}
+		}
+		s.Visibility.NetworkEnrichmentOutage = true
+		SyncSiteNetworkSettings(s)
+		if !s.Visibility.SiteSettingsIncomplete || !slices.Equal(s.SecuritySettings.IPSAllowlist, want) {
+			t.Fatal("unresolved network during outage", s.SecuritySettings, s.Visibility)
+		}
+		slices.Reverse(rows)
+	}
+	legacy := parseSecuritySettings(rows[:1])
+	if !legacy.IPSSuppressionKnown || legacy.IPSSuppressedAlerts != 1 || legacy.IPSAllowlistedEntries != 1 ||
+		!slices.Equal(legacy.IPSAllowlist, []IPSAllowlistEntry{{"both", "ip", "198.51.100.1"}}) {
+		t.Fatal(legacy)
+	}
+	empty := parseSecuritySettings([]map[string]any{{"key": "ips_suppression"}, rows[0]})
+	if !empty.IPSSuppressionKnown || empty.IPSAllowlistedEntries != 0 || empty.IPSSuppressedAlerts != 0 || len(empty.IPSAllowlist) != 0 {
+		t.Fatal("empty top-level settings inherited a legacy exception", empty)
+	}
+	if parseSecuritySettings([]map[string]any{{"key": "ips"}}).IPSSuppressionKnown {
+		t.Fatal("missing suppression settings treated as an empty list")
 	}
 }
 

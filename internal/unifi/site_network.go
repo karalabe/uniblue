@@ -7,6 +7,7 @@
 package unifi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -137,6 +138,23 @@ func SyncSiteNetworkSettings(s *Snapshot) {
 		return sortedNonempty(ids)
 	}
 	settings.IPSEnabledNetworkIDs = resolve(settings.IPSEnabledNetworkIDs)
+	settings.HoneypotNetworkIDs = resolve(settings.HoneypotNetworkIDs)
+	// A restored snapshot can share its slices with the previous poll. Resolve
+	// into a fresh list before sorting and merging equivalent network aliases.
+	var allowlist []IPSAllowlistEntry
+	for _, entry := range settings.IPSAllowlist {
+		if entry.Mode == "network" {
+			entry.Value = networkIDs.settingsNetworkID(entry.Value, s.Visibility)
+			if entry.Value == "" {
+				continue
+			}
+		}
+		allowlist = append(allowlist, entry)
+	}
+	slices.SortFunc(allowlist, func(a, b IPSAllowlistEntry) int {
+		return cmp.Or(cmp.Compare(a.Mode, b.Mode), cmp.Compare(a.Value, b.Value), cmp.Compare(a.Direction, b.Direction))
+	})
+	settings.IPSAllowlist = slices.Compact(allowlist)
 	settings.MDNSNetworkIDs = resolve(settings.MDNSNetworkIDs)
 	settings.IGMPSnoopingNetworkIDs = resolve(settings.IGMPSnoopingNetworkIDs)
 	for i := range s.Networks {

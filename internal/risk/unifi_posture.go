@@ -8,6 +8,7 @@ package risk
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -37,6 +38,18 @@ type UniFiPostureSummary struct {
 	// Settings holds non-secret site-wide security controls (SSH, SNMP, UPnP, IDS/IPS, Honeypot, DoH, Teleport, Guest Access, and global switch/multicast settings).
 	Settings *unifi.SiteSecuritySettings `json:"settings,omitempty"`
 
+	// ScannerIPSAllowlistMissing reports whether posture analysis flagged a missing scanner source exception.
+	ScannerIPSAllowlistMissing bool `json:"scanner_ips_allowlist_missing,omitempty"`
+
+	// HoneypotCoveredLANs counts eligible LANs with an internal honeypot.
+	HoneypotCoveredLANs int `json:"honeypot_covered_lans,omitempty"`
+
+	// HoneypotEligibleLANs counts active gateway-routed IPv4 LANs when the honeypot is enabled.
+	HoneypotEligibleLANs int `json:"honeypot_eligible_lans,omitempty"`
+
+	// HoneypotMissingLANs lists the names of eligible LANs without a honeypot.
+	HoneypotMissingLANs []string `json:"honeypot_missing_lans,omitempty"`
+
 	// Health holds gateway WAN status, per-WAN interfaces/IPs, and active VPN session details.
 	Health *unifi.SystemHealth `json:"health,omitempty"`
 
@@ -53,10 +66,14 @@ type UniFiPostureSummary struct {
 	RecentLogs []unifi.ControllerLogEvent `json:"recent_logs,omitempty"`
 }
 
-// PostureLogCounts holds the controller event totals used in posture notes and findings.
+// PostureLogCounts summarizes the controller events used in posture notes and findings.
 type PostureLogCounts struct {
 	// Threats counts IDS/IPS detections in the controller's reporting window.
 	Threats int
+	// ScannerBlockedHits counts IDS/IPS events attributed to UniBlue's own probes.
+	ScannerBlockedHits int
+	// ScannerSources lists the distinct logged scanner IPs in stable, comma-separated order.
+	ScannerSources string
 	// HoneypotHits counts attempts to access the gateway's internal honeypot.
 	HoneypotHits int
 	// AdminActivity counts administrator access and configuration events.
@@ -66,16 +83,24 @@ type PostureLogCounts struct {
 // CountPostureLogs lets polling detect changes to posture even when an alert ages out.
 func CountPostureLogs(logs []unifi.ControllerLogEvent) PostureLogCounts {
 	var counts PostureLogCounts
+	var sources []string
 	for _, ev := range logs {
 		switch ev.LogKind() {
 		case "honeypot_hit":
 			counts.HoneypotHits++
 		case "ids_threat":
 			counts.Threats++
+		case "scanner_ips_blocked":
+			counts.ScannerBlockedHits++
+			if ip, err := netip.ParseAddr(ev.SrcIP); err == nil {
+				sources = append(sources, ip.Unmap().String())
+			}
 		case "admin_activity":
 			counts.AdminActivity++
 		}
 	}
+	slices.Sort(sources)
+	counts.ScannerSources = strings.Join(slices.Compact(sources), ", ")
 	return counts
 }
 
@@ -420,7 +445,10 @@ func AnalyzeUniFiPosture(
 		}
 	}
 
-	notes = append(notes, networkSettingsNotes(snap, hasGateway, trustedSet, isolatedSet, toLowerSet(mgmtVLANs))...)
+	if hasGateway && summary.Settings != nil {
+		notes = append(notes, summary.gatewayCoverageNotes(snap.Networks)...)
+	}
+	notes = append(notes, networkSettingsNotes(snap.Networks, trustedSet, isolatedSet, toLowerSet(mgmtVLANs))...)
 
 	// 3. Audit UniFi Site/Gateway Security Controls (SNMP, Guest Access, global 802.1X/STP, SSH, UPnP, IDS/IPS, Honeypot, DoH, Teleport).
 	if s := snap.SecuritySettings; s != nil && !s.GlobalNetworkOnly {
@@ -605,6 +633,10 @@ func AnalyzeUniFiPosture(
 
 	// 4. Summarize recent 24h IDS/IPS threat & admin highlights cleanly in Posture Notes.
 	counts := CountPostureLogs(summary.RecentLogs)
+	if note := scannerAllowlistPostureNote(snap, counts); note != nil {
+		summary.ScannerIPSAllowlistMissing = true
+		notes = append(notes, *note)
+	}
 	if counts.HoneypotHits > 0 {
 		findings = append(findings, checks.Finding{
 			CheckID:           "UB-UNIFI-HONEYPOT-HIT",
@@ -674,6 +706,126 @@ func AnalyzeUniFiPosture(
 	return summary, findings, notes
 }
 
+// scannerAllowlistPostureNote reports a missing source exception when a routed
+// probe could encounter inspection or the gateway has already detected one.
+func scannerAllowlistPostureNote(snap *unifi.Snapshot, counts PostureLogCounts) *PostureNote {
+	s := snap.SecuritySettings
+	if s == nil || s.GlobalNetworkOnly || !s.IPSSuppressionKnown || (s.IPSMode != "ips" && s.IPSMode != "ids") || len(snap.ScannerIPs) == 0 {
+		return nil
+	}
+	if !slices.ContainsFunc(snap.Devices, func(d unifi.Device) bool {
+		return d.IsGateway() && !d.IsUnadopted() && !d.IsOffline()
+	}) {
+		return nil
+	}
+
+	local, crossVLAN := scannerLANs(snap)
+	if counts.ScannerBlockedHits == 0 && (len(local) == 0 || !crossVLAN) {
+		return nil
+	}
+	note := PostureNote{Severity: checks.SeverityLow, Title: "UniBlue scanner IP is not on the UniFi " + strings.ToUpper(s.IPSMode) + " allow list"}
+	if len(local) == 0 {
+		if s.IPSMode == "ids" {
+			note.Title = "UniFi IDS flagged recent UniBlue scanner probes"
+		} else {
+			note.Title = "UniFi IPS blocked recent UniBlue scanner probes"
+		}
+		sources := counts.ScannerSources
+		if sources == "" {
+			sources = strings.Join(snap.ScannerIPs, ", ")
+		}
+		note.Detail = "UniBlue scans from " + sources + ", outside the configured UniFi LAN prefixes."
+	} else {
+		// Native IPv4 addresses sort first. Prefer them to IPv6 SLAAC addresses
+		// on dual-stack hosts, but retain IPv6 coverage for IPv6-only scanners.
+		ips := slices.SortedFunc(maps.Keys(local), netip.Addr.Compare)
+		var sources []string
+		for _, ip := range ips {
+			if ips[0].Is4() && ip.Is6() {
+				break
+			}
+			if slices.ContainsFunc(s.IPSAllowlist, func(e unifi.IPSAllowlistEntry) bool {
+				return coversScannerIP(e, ip, local[ip])
+			}) {
+				return nil
+			}
+			sources = append(sources, ip.String())
+		}
+		note.Detail = "UniBlue scans from " + strings.Join(sources, ", ") + "."
+	}
+	if s.IPSMode == "ids" {
+		if counts.ScannerBlockedHits > 0 {
+			note.Detail += fmt.Sprintf(" IDS flagged scanner probes in %d of the recent log entries (alert-only mode does not drop traffic).", counts.ScannerBlockedHits)
+		} else {
+			note.Severity = checks.SeverityInfo
+			note.Detail += " Cross-VLAN probes can trigger IDS alerts."
+		}
+	} else {
+		note.Detail += " Cross-VLAN probes can trigger router threat logs. In IPS blocking mode the gateway can drop those probes, leaving scan blind spots on other VLANs."
+		if counts.ScannerBlockedHits > 0 {
+			note.Detail += fmt.Sprintf(" IPS blocked scanner probes in %d of the recent log entries.", counts.ScannerBlockedHits)
+		}
+	}
+	note.Detail += " Add the scanner IP as a source allowlist entry only if UniBlue has its own dedicated IP on a VM, LXC, appliance, or Docker macvlan. Do not allowlist a shared workstation or multi-container Docker host."
+	return &note
+}
+
+// scannerLANs maps scanner addresses to every matching LAN before applying any
+// address-family preference. A switch-routed LAN can be a remote probe target,
+// but only a gateway-routed LAN can establish inspection on the path.
+func scannerLANs(snap *unifi.Snapshot) (map[netip.Addr][]string, bool) {
+	var ips []netip.Addr
+	for _, raw := range snap.ScannerIPs {
+		if ip, err := netip.ParseAddr(raw); err == nil {
+			ips = append(ips, ip.Unmap())
+		}
+	}
+	local := make(map[netip.Addr][]string)
+	var hasRemote, inspected bool
+	s := snap.SecuritySettings
+	for _, n := range snap.Networks {
+		if n.Disabled || !n.IsLAN() || n.IsThirdPartyGateway() {
+			continue
+		}
+		prefixes := n.Prefixes()
+		if len(prefixes) == 0 {
+			continue
+		}
+		attached := false
+		for _, ip := range ips {
+			if slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) }) {
+				local[ip] = append(local[ip], n.ID)
+				attached = true
+			}
+		}
+		hasRemote = hasRemote || !attached
+		if n.RouterDeviceMAC == "" && !n.RouterUnresolved && (!s.IPSEnabledNetworksPresent || slices.Contains(s.IPSEnabledNetworkIDs, n.ID)) {
+			inspected = true
+		}
+	}
+	return local, hasRemote && inspected
+}
+
+// coversScannerIP tests only source exceptions because the scanner originates the probes.
+func coversScannerIP(e unifi.IPSAllowlistEntry, ip netip.Addr, networkIDs []string) bool {
+	if e.Direction != "src" && e.Direction != "both" {
+		return false
+	}
+	if e.Mode == "network" {
+		return e.Value != "" && slices.Contains(networkIDs, e.Value)
+	}
+	if e.Mode == "ip" || e.Mode == "" {
+		if addr, err := netip.ParseAddr(e.Value); err == nil {
+			return addr.Unmap() == ip
+		}
+	}
+	if e.Mode == "subnet" || e.Mode == "" {
+		p, err := netip.ParsePrefix(e.Value)
+		return err == nil && p.Contains(ip)
+	}
+	return false
+}
+
 // apsWithoutMesh checks both uplink observations because some APs report only their parent.
 func apsWithoutMesh(devices []unifi.Device) bool {
 	var aps []unifi.Device
@@ -697,21 +849,68 @@ func apsWithoutMesh(devices []unifi.Device) bool {
 	return len(aps) > 0
 }
 
+// gatewayCoverageNotes audits the LANs routed by the gateway and records the
+// honeypot counts even when every eligible LAN is covered.
+func (summary *UniFiPostureSummary) gatewayCoverageNotes(networks []unifi.Network) []PostureNote {
+	s := summary.Settings
+	scopedIPS := s.IPSEnabledNetworksPresent && (s.IPSMode == "ids" || s.IPSMode == "ips")
+	if !scopedIPS && !s.HoneypotEnabled {
+		return nil
+	}
+	// Older controllers report only the honeypot addresses. Match IPv4
+	// addresses so an IPv6 assignment cannot imply coverage on a dual-stack LAN.
+	var ips []netip.Addr
+	for _, raw := range s.HoneypotIPs {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.Unmap().Is4() {
+			ips = append(ips, ip.Unmap())
+		}
+	}
+	containsHoneypot := func(p netip.Prefix) bool { return slices.ContainsFunc(ips, p.Contains) }
+	var uncovered []string
+	for _, n := range networks {
+		if n.Disabled || !n.IsLAN() || n.IsThirdPartyGateway() || n.RouterDeviceMAC != "" || n.RouterUnresolved {
+			continue
+		}
+		name := firstNonEmptyStr(n.Name, n.ID)
+		if scopedIPS && !slices.Contains(s.IPSEnabledNetworkIDs, n.ID) {
+			uncovered = append(uncovered, name)
+		}
+		if !s.HoneypotEnabled {
+			continue
+		}
+		prefixes := n.Prefixes()
+		if !slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Addr().Is4() }) {
+			continue
+		}
+		summary.HoneypotEligibleLANs++
+		if slices.Contains(s.HoneypotNetworkIDs, n.ID) || slices.ContainsFunc(prefixes, containsHoneypot) {
+			summary.HoneypotCoveredLANs++
+		} else {
+			summary.HoneypotMissingLANs = append(summary.HoneypotMissingLANs, name)
+		}
+	}
+	var notes []PostureNote
+	if len(uncovered) > 0 {
+		notes = append(notes, PostureNote{checks.SeverityLow, "IDS/IPS coverage excludes some LANs",
+			"IDS/IPS inspection excludes " + strings.Join(dedupeSortedStrings(uncovered), ", ") + "."})
+	}
+	if len(summary.HoneypotMissingLANs) > 0 {
+		summary.HoneypotMissingLANs = dedupeSortedStrings(summary.HoneypotMissingLANs)
+		notes = append(notes, PostureNote{checks.SeverityLow, "Honeypot coverage excludes some LANs",
+			fmt.Sprintf("UniFi Honeypot covers %d of %d gateway-routed IPv4 LANs; missing on %s.", summary.HoneypotCoveredLANs, summary.HoneypotEligibleLANs, strings.Join(summary.HoneypotMissingLANs, ", "))})
+	}
+	return notes
+}
+
 // networkSettingsNotes groups VLANs by their effective controls so a site with
 // many networks sees a single observation for each configuration choice.
-func networkSettingsNotes(snap *unifi.Snapshot, hasGateway bool, trusted, isolated, management map[string]struct{}) []PostureNote {
-	var uncovered, unguarded, emptyGuard, trustedMDNS, isolatedMDNS []string
-	s := snap.SecuritySettings
-	scopedIPS := hasGateway && s != nil && s.IPSEnabledNetworksPresent && (s.IPSMode == "ids" || s.IPSMode == "ips")
-	for _, n := range snap.Networks {
+func networkSettingsNotes(networks []unifi.Network, trusted, isolated, management map[string]struct{}) []PostureNote {
+	var unguarded, emptyGuard, trustedMDNS, isolatedMDNS []string
+	for _, n := range networks {
 		if n.Disabled || !n.IsLAN() {
 			continue
 		}
 		name := firstNonEmptyStr(n.Name, n.ID)
-		if scopedIPS && !n.IsThirdPartyGateway() &&
-			n.RouterDeviceMAC == "" && !n.RouterUnresolved && !slices.Contains(s.IPSEnabledNetworkIDs, n.ID) {
-			uncovered = append(uncovered, name)
-		}
 		isolatedLAN := n.IsolationEnabled || networkInTier(n, isolated) || strings.EqualFold(n.Purpose, "guest") || strings.EqualFold(n.ZoneName, "Hotspot")
 		if n.DHCPGuardEnabled != nil {
 			if *n.DHCPGuardEnabled && len(n.DHCPGuardServers) == 0 {
@@ -731,10 +930,6 @@ func networkSettingsNotes(snap *unifi.Snapshot, hasGateway bool, trusted, isolat
 	}
 	names := func(list []string) string { return strings.Join(dedupeSortedStrings(list), ", ") }
 	var notes []PostureNote
-	if len(uncovered) > 0 {
-		notes = append(notes, PostureNote{checks.SeverityLow, "IDS/IPS coverage excludes some LANs",
-			"IDS/IPS inspection excludes " + names(uncovered) + "."})
-	}
 	if len(unguarded) > 0 {
 		notes = append(notes, PostureNote{checks.SeverityInfo, "DHCP guarding is disabled on isolated or guest LANs",
 			"DHCP offers are unrestricted by DHCP guarding on " + names(unguarded) + "."})

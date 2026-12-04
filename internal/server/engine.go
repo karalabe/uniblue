@@ -1530,7 +1530,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		}
 		changed = deviceInventoryChanged(prevSnap.Devices, snap.Devices) || missingPolicyFeed(prevSnap.Visibility) != missingPolicyFeed(snap.Visibility) ||
 			siteVisibilityChanged(prevSnap.Visibility, snap.Visibility) || hadNAT != hasNAT || wanScopeChanged(prevSnap, snap) || hadSettings != hasSettings || vpnTelemetryChanged(prevSnap, snap) ||
-			risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
+			!slices.Equal(prevSnap.ScannerIPs, snap.ScannerIPs) || risk.CountPostureLogs(prevSnap.SiteLogs()) != risk.CountPostureLogs(logs)
 	}
 	e.deltaGen++
 	e.lastPorts = currPorts
@@ -2621,13 +2621,12 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	now := time.Now().UTC()
 	e.mu.Lock()
 	// A concurrent poll may have published newer logs during this assessment.
-	// Keep the newer window when its counts agree with the findings and notes.
-	scannerIPs := snap.ScannerIPs
+	// Keep the newer window when its scanner addresses, detections and logged
+	// sources still agree with the findings and notes.
 	if e.snap != nil && e.snap != scan.source {
 		logs := e.snap.SiteLogs()
-		if risk.CountPostureLogs(report.UniFiPosture.RecentLogs) == risk.CountPostureLogs(logs) {
+		if slices.Equal(snap.ScannerIPs, e.snap.ScannerIPs) && risk.CountPostureLogs(report.UniFiPosture.RecentLogs) == risk.CountPostureLogs(logs) {
 			report.UniFiPosture.RecentLogs = logs
-			scannerIPs = e.snap.ScannerIPs
 		}
 	}
 	if nextState != nil {
@@ -2655,7 +2654,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		EventMode:      e.eventMode,
 		Site:           snap.Site,
 		ControllerType: snap.ControllerType,
-		ScannerIPs:     scannerIPs,
+		ScannerIPs:     snap.ScannerIPs,
 		CVELoaded:      cveLoaded,
 		Report:         report,
 		ExactCVEs:      exactCVEs,

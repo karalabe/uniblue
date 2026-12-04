@@ -531,10 +531,23 @@ func TestScannerIPSPolls(t *testing.T) {
 		t.Fatal(err)
 	}
 	const scanner = "192.0.2.20"
-	snap := unifi.Snapshot{ScannerIPs: []string{scanner}}
-	e.snap = &snap
+	base := unifi.Snapshot{
+		ScannerIPs: []string{"192.0.2.21"}, Devices: []unifi.Device{{Type: "udm"}},
+		Networks: []unifi.Network{{ID: "scanner", Subnet: "192.0.2.1/24"}, {ID: "remote", Subnet: "198.51.100.1/24"}},
+		SecuritySettings: &unifi.SiteSecuritySettings{IPSMode: "ids", IPSSuppressionKnown: true,
+			IPSAllowlist: []unifi.IPSAllowlistEntry{{Mode: "ip", Value: "192.0.2.21", Direction: "src"}}},
+	}
+	e.snap = &base
 	e.recomputeAndPublish(t.Context(), true, nil)
 	now := time.Now().UTC()
+	snap := base
+	snap.ScannerIPs = []string{scanner}
+	e.applySnapshotDelta(t.Context(), &snap, now)
+	if !slices.ContainsFunc(e.Snapshot().Report.PostureNotes, func(n risk.PostureNote) bool {
+		return n.Title == "UniBlue scanner IP is not on the UniFi IDS allow list"
+	}) {
+		t.Fatal("scanner address change did not refresh the allow list note")
+	}
 	hit := unifi.ControllerLogEvent{
 		ID: "lan", Timestamp: now, Category: "THREATS", Severity: "high",
 		SrcIP: scanner, DstIP: "10.0.0.12", Message: "Signature matched",
@@ -543,6 +556,12 @@ func TestScannerIPSPolls(t *testing.T) {
 	first.RecentLogs = []unifi.ControllerLogEvent{hit}
 	e.applySnapshotDelta(t.Context(), &first, now)
 	state := e.Snapshot()
+	if !slices.ContainsFunc(state.Report.PostureNotes, func(n risk.PostureNote) bool {
+		return n.Title == "UniBlue scanner IP is not on the UniFi IDS allow list" && n.Severity == checks.SeverityLow &&
+			strings.Contains(n.Detail, "IDS flagged scanner probes in 1 of the recent log entries (alert-only mode does not drop traffic).")
+	}) {
+		t.Fatal("first IDS detection did not refresh the allow list note")
+	}
 	if !slices.Equal(state.ScannerIPs, []string{scanner}) || len(state.Events) == 0 ||
 		state.Events[0].Type != "scanner_ips_blocked" || state.Events[0].Severity != "info" ||
 		!strings.Contains(state.Events[0].Summary, hit.DstIP) {
@@ -574,6 +593,22 @@ func TestScannerIPSPolls(t *testing.T) {
 		return n.Title == "Gateway IDS/IPS blocked 1 intrusion attempt(s) in the last 24h"
 	}) {
 		t.Fatalf("notices=%d threats=%d posture=%+v", notices, threats, state.Report.PostureNotes)
+	}
+
+	// A rolling log window can change the scanner source while retaining one detection.
+	sources := []string{"203.0.113.10", "203.0.113.11"}
+	for i, source := range sources {
+		poll := snap
+		poll.ScannerIPs = sources
+		event := hit
+		event.ID, event.SrcIP, event.Timestamp = source, source, now.Add(time.Duration(i+2)*time.Second)
+		poll.RecentLogs = []unifi.ControllerLogEvent{event}
+		e.applySnapshotDelta(t.Context(), &poll, event.Timestamp)
+		if !slices.ContainsFunc(e.Snapshot().Report.PostureNotes, func(n risk.PostureNote) bool {
+			return n.Title == "UniFi IDS flagged recent UniBlue scanner probes" && strings.Contains(n.Detail, "from "+source+", outside")
+		}) {
+			t.Fatalf("allow list note did not follow logged scanner source %s", source)
+		}
 	}
 }
 

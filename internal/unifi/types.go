@@ -1211,6 +1211,16 @@ type L3IsolationRule struct {
 	DestinationNetworkIDs []string `json:"destination_network_ids,omitempty"`
 }
 
+// IPSAllowlistEntry identifies traffic that the gateway exempts from IDS/IPS inspection.
+type IPSAllowlistEntry struct {
+	// Direction selects the source, destination, or both ("src", "dest", or "both").
+	Direction string `json:"direction"`
+	// Mode selects an address, subnet, or network ("ip", "subnet", or "network").
+	Mode string `json:"mode"`
+	// Value is the canonical address, CIDR, or network ID selected by Mode.
+	Value string `json:"value"`
+}
+
 // SiteSecuritySettings summarizes non-secret controller, gateway, and switch
 // security settings collected from /rest/setting and /v2/api/site/{site}/global/config/network.
 type SiteSecuritySettings struct {
@@ -1226,10 +1236,14 @@ type SiteSecuritySettings struct {
 	IPSEnabledNetworksPresent bool `json:"ips_enabled_networks_present,omitempty"`
 	// IPSEnabledNetworkIDs lists networks selected for IDS/IPS inspection.
 	IPSEnabledNetworkIDs []string `json:"ips_enabled_network_ids,omitempty"`
+	// IPSSuppressionKnown distinguishes an empty allow list from unreported settings.
+	IPSSuppressionKnown bool `json:"ips_suppression_known,omitempty"`
 	// IPSSuppressedAlerts counts configured IDS/IPS alert suppressions.
 	IPSSuppressedAlerts int `json:"ips_suppressed_alerts,omitempty"`
-	// IPSAllowlistedEntries counts entries on the IDS/IPS allowlist.
+	// IPSAllowlistedEntries counts all entries in the controller's raw allow list.
 	IPSAllowlistedEntries int `json:"ips_allowlisted_entries,omitempty"`
+	// IPSAllowlist lists the distinct, recognized IDS/IPS exceptions for addresses and networks.
+	IPSAllowlist []IPSAllowlistEntry `json:"ips_allowlist,omitempty"`
 	// WirelessMeshingEnabled reports whether APs can use wireless uplinks.
 	WirelessMeshingEnabled bool `json:"wireless_meshing_enabled,omitempty"`
 	// ElementAdoptEnabled reports whether the hidden auto-adoption SSID is enabled.
@@ -1327,6 +1341,9 @@ type SiteSecuritySettings struct {
 
 	// HoneypotIPs lists sorted internal IP addresses assigned to the UniFi honeypot.
 	HoneypotIPs []string `json:"honeypot_ips,omitempty"`
+
+	// HoneypotNetworkIDs lists the networks selected for an IPv4 UniFi honeypot.
+	HoneypotNetworkIDs []string `json:"honeypot_network_ids,omitempty"`
 
 	// DNSFiltering reports whether gateway content/DNS filtering is enabled.
 	DNSFiltering bool `json:"dns_filtering"`

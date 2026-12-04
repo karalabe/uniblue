@@ -1740,3 +1740,65 @@ assert.match(portBody(5), /MAC Restriction · 802\.1X \(mac-based\) - site setti
 assert.match(state.view.wall_gates[0].inline_fact, /Verify device lock/);
 `)
 }
+
+// TestDashboardSafetyHoneypotAndPostureNotes verifies partial/full honeypot
+// VLAN coverage, Intrusion Shield scanner-allowlist hint, and Good-to-know
+// warning sorting and badges in Checkup.
+func TestDashboardSafetyHoneypotAndPostureNotes(t *testing.T) {
+	runDashboardScript(t, `
+state = {
+  view: { entities: {}, blast: { actions: [] } },
+  report: {
+    unifi_posture: {
+      settings: { ips_mode: "ips", honeypot_enabled: true, honeypot_ips: ["10.0.0.2", "10.99.0.2", "10.100.0.2"] },
+      health: { wan_status: "ok" },
+      honeypot_covered_lans: 3,
+      honeypot_eligible_lans: 5,
+      honeypot_missing_lans: ["Cameras", "Servers"],
+      scanner_ips_allowlist_missing: true
+    },
+    posture_notes: [
+      { severity: "info", title: "Wireless meshing is enabled", detail: "Info detail" },
+      { severity: "low", title: "Honeypot coverage excludes some LANs", detail: "Missing on Cameras, Servers." },
+      { severity: "low", title: "UniBlue scanner IP is not on the UniFi IPS allow list", detail: "Scanner detail" }
+    ]
+  }
+};
+renderCheckup();
+let html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Intrusion Shield[\s\S]*?Blocks attacks; scanner IP not allowlisted[\s\S]*?chk-val ok">Blocking threats/);
+assert.match(html, /Intruder Trap[\s\S]*?Missing on Cameras, Servers[\s\S]*?chk-val warn">Partial \(3\/5 VLANs\)/);
+assert.match(html, /Good to know \(3 notes\)<\/span><span class="nav-cnt warn"[^>]*>2 warnings<\/span>/);
+assert.ok(html.indexOf("Honeypot coverage excludes some LANs") < html.indexOf("Wireless meshing is enabled"), "warnings should sort before info notes");
+assert.match(html, /posture-note-tag">Warning<\/span><div class="posture-note-title">Honeypot coverage excludes some LANs/);
+assert.doesNotMatch(html, /posture-note-tag">[^<]+<\/span><div class="posture-note-title">Wireless meshing is enabled/);
+
+state.report.unifi_posture.settings.ips_mode = "ids";
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Intrusion Shield[\s\S]*?Logs threats; scanner IP not allowlisted[\s\S]*?chk-val ok">Alerting only/);
+
+state.report.unifi_posture.scanner_ips_allowlist_missing = false;
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Intrusion Shield[\s\S]*?Logs threats without blocking[\s\S]*?chk-val ok">Alerting only/);
+
+state.report.unifi_posture.settings.ips_mode = "ips";
+state.report.unifi_posture.honeypot_covered_lans = 0;
+state.report.unifi_posture.honeypot_eligible_lans = 4;
+state.report.unifi_posture.honeypot_missing_lans = ["Cameras", "Guest", "IoT", "Servers"];
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Intruder Trap[\s\S]*?Missing on Cameras, Guest \+2 more[\s\S]*?chk-val warn">None \(0\/4 VLANs\)/);
+
+state.report.unifi_posture.honeypot_covered_lans = 5;
+state.report.unifi_posture.honeypot_eligible_lans = 5;
+state.report.unifi_posture.honeypot_missing_lans = [];
+state.report.posture_notes = [{ severity: "info", title: "Wireless meshing is enabled", detail: "Info detail" }];
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Intrusion Shield[\s\S]*?Blocks attacks automatically[\s\S]*?chk-val ok">Blocking threats/);
+assert.match(html, /Intruder Trap[\s\S]*?Decoy address catches scans[\s\S]*?chk-val ok">Active \(5\/5 VLANs\)/);
+assert.match(html, /Good to know \(1 note\)<\/span><\/summary>/);
+`)
+}

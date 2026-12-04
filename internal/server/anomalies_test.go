@@ -61,6 +61,58 @@ func TestSecuritySettingsDrift(t *testing.T) {
 	}
 }
 
+// TestIPSAllowlistDrift checks that a same-size edit changes the baseline
+// while reordered controller responses leave the baseline intact.
+func TestIPSAllowlistDrift(t *testing.T) {
+	s := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{
+		IPSSuppressionKnown: true, IPSAllowlistedEntries: 2,
+		IPSAllowlist: []unifi.IPSAllowlistEntry{
+			{Mode: "network", Value: "lan", Direction: "both"},
+			{Mode: "ip", Value: "192.0.2.10", Direction: "src"},
+		},
+	}}
+	unifi.SyncSiteNetworkSettings(s)
+	tr := newAnomalyTracker()
+	tr.Seed(s, nil, time.Now())
+	for _, edit := range []bool{false, true, false} {
+		if edit {
+			s.SecuritySettings.IPSAllowlist[0].Direction = "dest"
+		}
+		slices.Reverse(s.SecuritySettings.IPSAllowlist)
+		unifi.SyncSiteNetworkSettings(s)
+		events := tr.EvaluateSiteTelemetry(s, nil)
+		if edit && (len(events) != 1 || events[0].Type != "config_drift") || !edit && len(events) != 0 {
+			t.Fatalf("edit %t: events %+v", edit, events)
+		}
+	}
+}
+
+// TestHoneypotNetworkDrift checks that moving a honeypot changes the settings
+// baseline even when the addresses and the number of assignments stay the same.
+func TestHoneypotNetworkDrift(t *testing.T) {
+	s := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{
+		HoneypotEnabled: true, HoneypotNetworkIDs: []string{"lab", "office"},
+	}}
+	unifi.SyncSiteNetworkSettings(s)
+	tr := newAnomalyTracker()
+	tr.Seed(s, nil, time.Now())
+	for _, poll := range []struct {
+		ids   []string
+		drift bool
+	}{
+		{[]string{"office", "lab"}, false},
+		{[]string{"office", "guest"}, true},
+		{[]string{"guest", "office"}, false},
+	} {
+		s.SecuritySettings.HoneypotNetworkIDs = poll.ids
+		unifi.SyncSiteNetworkSettings(s)
+		events := tr.EvaluateSiteTelemetry(s, nil)
+		if poll.drift && (len(events) != 1 || events[0].Type != "config_drift") || !poll.drift && len(events) != 0 {
+			t.Fatalf("honeypot networks %v: events %+v", poll.ids, events)
+		}
+	}
+}
+
 // TestVPNMergedFeedHiccupsDoNotFlap checks that a partial list from either
 // endpoint cannot replace the complete baseline, even if its session IDs differ.
 func TestVPNMergedFeedHiccupsDoNotFlap(t *testing.T) {
