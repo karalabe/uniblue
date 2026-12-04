@@ -134,10 +134,20 @@
   actions: []
 
 - id: generic-p2p-expected
-  name: Peer-to-Peer Network Port (Bitcoin / IPFS)
+  name: Bitcoin or Lightning Peer Port
   class: expected-p2p
   severity: info
-  ports: [4001, 8333, 9735]
+  proto: tcp
+  ports: [8333, 9735]
   summary: >
-    Standard peer-to-peer protocol port (Bitcoin, Lightning, or IPFS Swarm).
+    Bitcoin or Lightning peer port over TCP.
+  actions: []
+
+- id: ipfs-swarm-expected
+  name: IPFS Swarm Peer Port
+  class: expected-p2p
+  severity: info
+  ports: [4001]
+  summary: >
+    IPFS Swarm peer port over TCP or UDP.
   actions: []

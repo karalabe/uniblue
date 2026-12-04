@@ -201,6 +201,27 @@ func TestExposureClassificationAndPostureNotes(t *testing.T) {
 	}
 }
 
+// TestBenignForwardCoverage checks that a benign class rates a forward only when it covers every
+// backend port and transport.
+func TestBenignForwardCoverage(t *testing.T) {
+	for _, tc := range []struct{ ports, proto, class string }{
+		{"4001-4002", "tcp", "unclassified-wan"},
+		{"8333,8080", "tcp", "unclassified-wan"},
+		{"8333", "tcp_udp", "unclassified-wan"},
+		{"8333", "tcp", "expected-p2p"},
+		{"4001", "tcp_udp", "expected-p2p"},
+		{"51820", "tcp_udp", "unclassified-wan"},
+		{"51820", "udp", "vpn-entrypoint"},
+		{"30303-30304", "tcp_udp", "expected-p2p"},
+	} {
+		pf := unifi.PortForward{Enabled: true, FwdIP: "192.0.2.4", FwdPort: tc.ports, DstPort: tc.ports, Proto: tc.proto}
+		report := Evaluate(&unifi.Snapshot{PortForwards: []unifi.PortForward{pf}}, nil, config.NetworkConfig{})
+		if got := report.WANSurface[0].Class; got != tc.class {
+			t.Errorf("%s/%s: got %s, want %s", tc.proto, tc.ports, got, tc.class)
+		}
+	}
+}
+
 // TestStructuralZoneIsolationAndFlatTopology verifies zone-based isolation
 // resolution without relying on VLAN names, plus flat-topology posture reporting.
 func TestStructuralZoneIsolationAndFlatTopology(t *testing.T) {
@@ -339,6 +360,45 @@ func TestFirewallPolicyAuditing(t *testing.T) {
 	// System WireGuard and pinpoint MQTT pinhole should NOT generate findings.
 	if len(report.Findings) != 2 {
 		t.Fatalf("expected exactly 2 firewall findings, got %d: %+v", len(report.Findings), report.Findings)
+	}
+}
+
+// TestNegatedPolicyAudit checks that equivalent wide lists get the same grade. Positive lists
+// are broad above 1024 allowed ports and exclusions above four.
+func TestNegatedPolicyAudit(t *testing.T) {
+	span := func(lo, hi int) []unifi.PortRange { return []unifi.PortRange{{Start: lo, End: hi}} }
+	for _, tc := range []struct {
+		src, dst string
+		ranges   []unifi.PortRange
+		negate   bool
+		want     checks.Severity
+	}{
+		{"External", "Internal", span(22, 22), true, checks.SeverityCritical},
+		{"External", "Internal", span(2, 65535), true, checks.SeverityHigh},
+		{"External", "Internal", span(1, 1023), true, checks.SeverityCritical},
+		{"External", "Internal", span(1024, 65535), false, checks.SeverityCritical},
+		{"Hotspot", "Internal", span(22, 22), true, checks.SeverityHigh},
+		{"Hotspot", "Internal", []unifi.PortRange{{Start: 1, End: 21}, {Start: 23, End: 65535}}, false, checks.SeverityHigh},
+		{"External", "Internal", span(8000, 9023), false, checks.SeverityHigh},
+		{"External", "Internal", span(8000, 9024), false, checks.SeverityCritical},
+		{"Hotspot", "Internal", span(8000, 8004), false, checks.SeverityInfo},
+		{"External", "Gateway", span(22, 22), true, checks.SeverityCritical},
+		{"External", "Gateway", span(5, 65535), true, checks.SeverityHigh},
+		{"External", "Gateway", span(8000, 8004), false, checks.SeverityHigh},
+	} {
+		snap := &unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{{ID: "except", Enabled: true, Action: "ALLOW", Protocol: "tcp",
+			Source:      unifi.PolicyEndpoint{ZoneName: tc.src, AnyTarget: true, AnyPort: true},
+			Destination: unifi.PolicyEndpoint{ZoneName: tc.dst, AnyTarget: tc.dst == "Gateway", IPs: []string{"192.0.2.8"}, PortRanges: tc.ranges, NegatePort: tc.negate}}}}
+		got := auditFirewallPolicies(snap, nil)
+		if tc.want == checks.SeverityInfo {
+			if len(got) != 0 {
+				t.Errorf("explicit Hotspot pinhole: %+v", got)
+			}
+			continue
+		}
+		if len(got) != 1 || got[0].EffectiveSeverity != tc.want || strings.Contains(got[0].Evidence, "ports=except ") != tc.negate {
+			t.Errorf("%s -> %s, negate=%t ports %v: %+v", tc.src, tc.dst, tc.negate, tc.ranges, got)
+		}
 	}
 }
 

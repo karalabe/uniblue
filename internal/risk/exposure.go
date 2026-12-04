@@ -316,33 +316,16 @@ func (r *ExposureRule) matches(pf unifi.PortForward) bool {
 		return false
 	}
 
-	// Never allow WAN-side DstPort fallback to classify an unrelated internal
-	// service as a benign/informational P2P or VPN listener (for example,
-	// forwarding WAN 4001 -> internal 8096 must stay unclassified medium).
-	isBenign := r.Class == "expected-p2p" || r.Class == "vpn-entrypoint" || r.Severity <= checks.SeverityInfo
-
-	portHit := false
+	// A benign class rates a forward only when it covers every backend port and transport, so one
+	// P2P or VPN port cannot hide the rest of a multi-port forward
+	if r.Class == "expected-p2p" || r.Class == "vpn-entrypoint" || r.Severity <= checks.SeverityInfo {
+		return pf.Enabled && (r.Proto == "" || strings.EqualFold(pf.Proto, r.Proto)) &&
+			pf.OnlyBackendPort(r.Ports...) && (r.nameRe == nil || r.nameRe.MatchString(pf.Name))
+	}
 	for _, p := range r.Ports {
-		if pf.ExposesPort(p) || (!isBenign && portSpecMatches(pf.DstPort, p)) {
-			portHit = true
-			break
+		if pf.ExposesPort(p) || portSpecMatches(pf.DstPort, p) {
+			return true
 		}
-	}
-
-	// On benign expected-p2p / vpn-entrypoint rules, require portHit AND
-	// name_regex when name_regex is specified so ambiguous ports (like 9000 for
-	// Portainer/MinIO/php-fpm) are never misclassified as safe P2P listeners.
-	if isBenign {
-		if !portHit {
-			return false
-		}
-		if r.nameRe != nil {
-			return r.nameRe.MatchString(pf.Name)
-		}
-		return true
-	}
-	if portHit {
-		return true
 	}
 	if r.nameRe != nil && r.nameRe.MatchString(pf.Name) {
 		return true
@@ -596,12 +579,27 @@ func auditFirewallPolicies(snap *unifi.Snapshot, trustedSet map[string]struct{},
 		if partialReason != "" {
 			partialNote = fmt.Sprintf("; partially evaluated (%s)", partialReason)
 		}
+		// A positive list can describe a deliberate multi-port pinhole. It counts as broad above
+		// 1024 allowed ports, while an exclusion list is broad above four allowed ports.
+		broadPorts := pol.Destination.CoversAllPorts()
+		if pol.Destination.HasPortConstraint() && !pol.Destination.AnyPort {
+			ranges, _ := endpointPortIntervals(pol.Destination)
+			if len(ranges) == 0 {
+				continue
+			}
+			allowed := 0
+			for _, r := range ranges {
+				allowed += r.hi - r.lo + 1
+			}
+			broadPorts = allowed > 1024 || pol.Destination.NegatePort && allowed > 4
+		}
+		broadDestination := broadPorts || pol.Destination.AnyTarget || pol.Destination.NegateTarget
 
 		switch {
 		case srcZone == "external" && dstZone == "gateway":
 			sev := checks.SeverityHigh
 			title := fmt.Sprintf("WAN-to-Gateway Firewall Policy Allows Direct Access (%s)", pol.Name)
-			if partialReason == "" && pol.Source.AnyTarget && pol.Destination.AnyTarget && pol.Source.CoversAllPorts() && !pol.Source.NegatePort && pol.Destination.CoversAllPorts() && !pol.Destination.NegatePort {
+			if partialReason == "" && pol.Source.AnyTarget && pol.Destination.AnyTarget && pol.Source.CoversAllPorts() && !pol.Source.NegatePort && broadPorts {
 				sev = checks.SeverityCritical
 				title = fmt.Sprintf("Unrestricted WAN-to-Gateway Firewall Policy (%s)", pol.Name)
 			}
@@ -633,7 +631,7 @@ func auditFirewallPolicies(snap *unifi.Snapshot, trustedSet map[string]struct{},
 		case srcZone == "external" && dstZone != "external":
 			sev := checks.SeverityHigh
 			title := fmt.Sprintf("WAN-to-LAN Firewall Policy Allows Inbound Traffic (%s)", pol.Name)
-			if partialReason == "" && (pol.Destination.AnyPort || pol.Destination.CoversAllPorts() || pol.Destination.AnyTarget) {
+			if partialReason == "" && broadDestination {
 				sev = checks.SeverityCritical
 				title = fmt.Sprintf("Broad WAN-to-LAN Firewall Policy (%s)", pol.Name)
 			}
@@ -666,7 +664,7 @@ func auditFirewallPolicies(snap *unifi.Snapshot, trustedSet map[string]struct{},
 			// Allow pinpoint pinholes (explicit destination IP + explicit port),
 			// but flag broad ALLOW rules into trusted zones (including 1-65535 ranges)
 			// that defeat isolation.
-			if !pol.Destination.AnyTarget && !pol.Destination.CoversAllPorts() {
+			if !broadDestination {
 				continue
 			}
 			findings = append(findings, checks.Finding{
@@ -724,6 +722,9 @@ func formatPolicyPorts(ep unifi.PolicyEndpoint) string {
 	if len(parts) == 0 {
 		return "any"
 	}
+	if ep.NegatePort {
+		return "except " + strings.Join(parts, ",")
+	}
 	return strings.Join(parts, ",")
 }
 
@@ -733,6 +734,9 @@ func formatPolicyTarget(ep unifi.PolicyEndpoint) string {
 		return "any"
 	}
 	if len(ep.IPs) > 0 {
+		if ep.NegateTarget {
+			return "except " + strings.Join(ep.IPs, ",")
+		}
 		return strings.Join(ep.IPs, ",")
 	}
 	return "filtered"
