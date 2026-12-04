@@ -495,21 +495,63 @@ func CompareSSHHostKeys(profiles []HostProfile, previous map[string]string) map[
 	return next
 }
 
-// SSHKeyAuditCache shares per-listener results between full and targeted scans.
+// sshAuditListener identifies a device and the address of its observed SSH listener.
+type sshAuditListener struct{ host, listener string }
+
+// SSHKeyAuditCache shares per-listener results and retry deadlines between scans.
 type SSHKeyAuditCache struct {
-	entries sync.Map // Stable listener identity to *SSHKeyAuditCacheEntry.
+	mu        sync.Mutex
+	entries   map[sshAuditListener]*SSHKeyAuditCacheEntry
+	nextPrune time.Time
 }
 
 // SSHKeyAuditCacheEntry serializes queries for one listener across concurrent
 // scans and tracks whether cached results cover auth methods only or a full
 // key audit, along with positive TTL expiry and failure backoff deadlines.
 type SSHKeyAuditCacheEntry struct {
+	// users counts callers holding or waiting for mu, under the cache lock.
+	users          int
 	mu             sync.Mutex
 	result         SSHInfo
 	methodsQueried bool
 	keysAudited    bool
 	expiresAt      time.Time
 	retryAfter     time.Time
+}
+
+// acquire locks the listener's record and periodically prunes idle records after
+// both deadlines pass. A full cache skips new listeners rather than sacrificing
+// another listener's cooldown or opening an untracked connection.
+func (c *SSHKeyAuditCache) acquire(key sshAuditListener) (*SSHKeyAuditCacheEntry, func()) {
+	c.mu.Lock()
+	now := time.Now()
+	if !now.Before(c.nextPrune) {
+		maps.DeleteFunc(c.entries, func(_ sshAuditListener, e *SSHKeyAuditCacheEntry) bool {
+			return e.users == 0 && !now.Before(e.expiresAt) && !now.Before(e.retryAfter)
+		})
+		c.nextPrune = now.Add(5 * time.Minute)
+	}
+	entry := c.entries[key]
+	if entry == nil {
+		if len(c.entries) >= 4096 {
+			c.mu.Unlock()
+			return nil, nil
+		}
+		if c.entries == nil {
+			c.entries = make(map[sshAuditListener]*SSHKeyAuditCacheEntry)
+		}
+		entry = new(SSHKeyAuditCacheEntry)
+		c.entries[key] = entry
+	}
+	entry.users++
+	c.mu.Unlock()
+	entry.mu.Lock()
+	return entry, func() {
+		entry.mu.Unlock()
+		c.mu.Lock()
+		entry.users--
+		c.mu.Unlock()
+	}
 }
 
 // auditSSH queries advertised SSH authentication methods and, when opt-in key
@@ -537,11 +579,11 @@ func (f *Fingerprinter) auditSSH(ctx context.Context, hp *HostProfile) {
 		return
 	}
 	addr := net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(info.Port))
-	cacheKey := struct{ host, listener string }{key, addr}
-	cached, _ := f.auditedSSHHosts.entries.LoadOrStore(cacheKey, new(SSHKeyAuditCacheEntry))
-	entry := cached.(*SSHKeyAuditCacheEntry)
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	entry, release := f.auditedSSHHosts.acquire(sshAuditListener{key, addr})
+	if entry == nil {
+		return
+	}
+	defer release()
 	if ctx.Err() != nil {
 		return
 	}
@@ -572,9 +614,13 @@ func (f *Fingerprinter) auditSSH(ctx context.Context, hp *HostProfile) {
 			entry.expiresAt = now.Add(time.Hour)
 			entry.retryAfter = time.Time{}
 		} else if ctx.Err() == nil {
-			// Keep the previous answer while backing off, even if successive probes fail.
 			entry.retryAfter = now.Add(5 * time.Minute)
 		}
+	}
+	// A failed or cancelled refresh cannot extend the lifetime of earlier evidence
+	if !time.Now().Before(entry.expiresAt) {
+		entry.result = SSHInfo{HostKeyFingerprint: info.HostKeyFingerprint}
+		entry.methodsQueried, entry.keysAudited = false, false
 	}
 	result := &entry.result
 	info.AuthObservedAt = result.AuthObservedAt
@@ -686,7 +732,6 @@ func probeSSHKeyBatch(ctx context.Context, addr, expectedHostKeyFP, user string,
 	if err != nil {
 		return false, -1, true
 	}
-	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	rawSigners := make([]ssh.Signer, len(signers))
@@ -697,7 +742,7 @@ func probeSSHKeyBatch(ctx context.Context, addr, expectedHostKeyFP, user string,
 	if len(rawSigners) > 0 {
 		auth = []ssh.AuthMethod{ssh.PublicKeys(rawSigners...)}
 	}
-	cc, _, _, err := ssh.NewClientConn(conn, addr, &ssh.ClientConfig{
+	err = closeSSHProbeConn(ssh.NewClientConn(conn, addr, &ssh.ClientConfig{
 		User:          user,
 		ClientVersion: sshClientVersion(),
 		Auth:          auth,
@@ -716,11 +761,10 @@ func probeSSHKeyBatch(ctx context.Context, addr, expectedHostKeyFP, user string,
 			return nil
 		},
 		Timeout: timeout,
-	})
+	}))
 	if err == nil {
 		// Because pkQuerySigner never signs, a nil error means the server
 		// accepted "none" authentication without any key or password.
-		_ = cc.Close()
 		return true, -1, false
 	}
 	for i, s := range signers {
@@ -736,6 +780,15 @@ func probeSSHKeyBatch(ctx context.Context, addr, expectedHostKeyFP, user string,
 		return false, -1, true
 	}
 	return false, -1, false
+}
+
+// closeSSHProbeConn gives both mux streams to the SSH client before closing the
+// transport. A failed handshake already closes the transport and returns its error.
+func closeSSHProbeConn(conn ssh.Conn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request, err error) error {
+	if err == nil {
+		_ = ssh.NewClient(conn, chans, reqs).Close()
+	}
+	return err
 }
 
 // AuditSSHKeys runs a strictly opt-in SSH "none" and PK_OK audit against one

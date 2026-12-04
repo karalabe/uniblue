@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,8 +36,71 @@ import (
 
 	"github.com/karalabe/uniblue/internal/unifi"
 	"github.com/praetorian-inc/nerva/pkg/plugins"
+	"github.com/praetorian-inc/nerva/pkg/scan"
 	"gopkg.in/yaml.v3"
 )
+
+// TestUnmatchedTLSConnectionReleased checks the peer sees a close after an unmatched TLS pass.
+func TestUnmatchedTLSConnectionReleased(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	var accepted atomic.Int32
+	closed := make(chan struct{}, 1)
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			accepted.Add(1)
+		case http.StateClosed:
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	for _, transport := range []plugins.Protocol{plugins.TCP, plugins.TCPTLS} {
+		for _, plugin := range plugins.Plugins[transport] {
+			if plugin.PortPriority(uint16(port)) {
+				t.Skipf("test listener uses a registered plugin port: %d", port)
+			}
+		}
+	}
+	f := NewFingerprinter(nil, 1, time.Second, nil)
+	profiles := []HostProfile{{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{port}}}
+	f.enrichWithNervaFastMode(t.Context(), profiles, time.Second, scan.ScanTargets)
+	if accepted.Load() != 1 || len(profiles[0].Services) != 0 {
+		t.Fatalf("expected one unmatched TLS connection, got %d connections and %d services", accepted.Load(), len(profiles[0].Services))
+	}
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("unmatched connection remained open after the Nerva pass")
+	}
+}
+
+// TestNervaIdentificationOnly checks the scope passed to Nerva without contacting a host.
+func TestNervaIdentificationOnly(t *testing.T) {
+	f := NewFingerprinter(nil, 1, time.Second, nil)
+	profiles := []HostProfile{{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 443, 9191, 9192, 5672, 3306}}}
+	var ports []uint16
+	f.enrichWithNervaFastMode(t.Context(), profiles, time.Second, func(_ context.Context, targets []plugins.Target, cfg scan.Config) ([]plugins.Service, error) {
+		if cfg.Misconfigs {
+			t.Error("recognition requested additional access checks")
+		}
+		for _, target := range targets {
+			if target.Misconfigs {
+				t.Errorf("listener %d enables access checks", target.Address.Port())
+			}
+			ports = append(ports, target.Address.Port())
+		}
+		return nil, nil
+	})
+	if !slices.Equal(ports, []uint16{5672, 3306}) {
+		t.Errorf("plugin targets %v, want service identification without web path probes", ports)
+	}
+}
 
 // TestForgedMDNSRawPrintCannotHideVictimPort verifies that a forged or
 // reflected mDNS raw-print advertisement from another host cannot mark an

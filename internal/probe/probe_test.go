@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/karalabe/uniblue/internal/config"
@@ -974,11 +975,11 @@ func TestSSHAuthOptOut(t *testing.T) {
 		if advertised {
 			// A previous unrestricted scan's evidence must stay in the cache.
 			addr := net.JoinHostPort(cl.IP, strconv.Itoa(port))
-			fp.auditedSSHHosts.entries.Store(struct{ host, listener string }{baseline, addr}, &SSHKeyAuditCacheEntry{
+			fp.auditedSSHHosts.entries = map[sshAuditListener]*SSHKeyAuditCacheEntry{{baseline, addr}: {
 				methodsQueried: true, keysAudited: true, expiresAt: time.Now().Add(time.Hour),
 				result: SSHInfo{HostKeyFingerprint: hostKey, NoneAuthAccepted: true,
 					AuthMethods: []string{"publickey"}, AcceptedKeys: []SSHAcceptedKey{{Username: "fixture"}}},
-			})
+			}}
 		}
 		fp.SetProgressFunc(func(phase string, _, _ int, _ string) {
 			if phase == "fingerprinting" {
@@ -1041,6 +1042,63 @@ func TestSSHAuthOptOut(t *testing.T) {
 	if !rawHP.HasPort(rawPort) || rawHP.SSH != nil || rawBytes.Load() != 0 {
 		t.Fatalf("skip-active-probe SSH listener sent %d bytes (SSH=%+v)", rawBytes.Load(), rawHP.SSH)
 	}
+}
+
+// TestSSHKeyAuditCacheRetention checks that departed listeners cannot grow the cache
+// indefinitely or outlive their cooldown under continuing scans.
+func TestSSHKeyAuditCacheRetention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fp := NewFingerprinter(nil, 1, time.Second, nil)
+		enabled := true
+		// An empty username list yields no audit evidence without contacting a device
+		fp.sshKeyAudit = &config.SSHKeyAuditConfig{Enabled: &enabled}
+		fp.sshAuditKeys = []SSHPublicKey{{}}
+		scan := func(id string) {
+			hp := HostProfile{Client: unifi.Client{ID: id}, ProbeIP: "127.0.0.1", SSH: &SSHInfo{HostKeyFingerprint: "observed"}}
+			fp.auditSSH(t.Context(), &hp)
+		}
+		for i := range 4097 {
+			scan(strconv.Itoa(i))
+		}
+		if n := len(fp.auditedSSHHosts.entries); n != 4096 {
+			t.Fatalf("retained %d listener cooldowns, want 4096", n)
+		}
+		time.Sleep(6 * time.Minute)
+		scan("current")
+		if n := len(fp.auditedSSHHosts.entries); n != 1 {
+			t.Fatalf("retained %d listeners after their cooldown, want only the current one", n)
+		}
+	})
+}
+
+// auditTestConn records transport closure without performing an SSH handshake.
+type auditTestConn struct {
+	ssh.Conn
+	closed bool
+}
+
+// Close records that the client closes the transport.
+func (c *auditTestConn) Close() error { c.closed = true; return nil }
+
+// Wait returns immediately because the fixture has no transport goroutines.
+func (c *auditTestConn) Wait() error { return nil }
+
+// TestSSHProbeConnOwnership checks that closing the transport drains pending global requests.
+func TestSSHProbeConnOwnership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := new(auditTestConn)
+		chans, reqs := make(chan ssh.NewChannel), make(chan *ssh.Request, 1)
+		reqs <- &ssh.Request{Type: "keepalive"}
+		close(chans)
+		close(reqs)
+		if err := closeSSHProbeConn(conn, chans, reqs, nil); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if !conn.closed || len(reqs) != 0 {
+			t.Fatalf("transport closed=%t, pending requests=%d", conn.closed, len(reqs))
+		}
+	})
 }
 
 // TestSSHAuthCacheLifetime exercises one listener through a drop, a retry and a policy change.
@@ -1114,8 +1172,7 @@ func TestSSHAuthCacheLifetime(t *testing.T) {
 	ctx := context.Background()
 	const ip = "127.0.0.1"
 	scan(ctx, ip)
-	var entry *SSHKeyAuditCacheEntry
-	cache.entries.Range(func(_, value any) bool { entry = value.(*SSHKeyAuditCacheEntry); return false })
+	entry := cache.entries[sshAuditListener{"fixture/" + strconv.Itoa(port), net.JoinHostPort(ip, strconv.Itoa(port))}]
 	if entry == nil || entry.methodsQueried || !entry.retryAfter.After(time.Now()) {
 		t.Fatal("drop recorded as a completed answer")
 	}
@@ -1143,23 +1200,20 @@ func TestSSHAuthCacheLifetime(t *testing.T) {
 	if got := scan(ctx, "::1"); got.NoneAuthAccepted || len(got.AuthMethods) > 0 {
 		t.Fatal(got)
 	}
-	count := 0
-	cache.entries.Range(func(_, v any) bool {
-		count++
-		if v != entry && (v.(*SSHKeyAuditCacheEntry).methodsQueried || !v.(*SSHKeyAuditCacheEntry).retryAfter.After(time.Now())) {
+	for _, v := range cache.entries {
+		if v != entry && (v.methodsQueried || !v.retryAfter.After(time.Now())) {
 			t.Error("dial error should back off")
 		}
-		return true
-	})
-	if count != 2 {
+	}
+	if count := len(cache.entries); count != 2 {
 		t.Fatal("listener cache entries", count)
 	}
 	drop.Store(true)
 	entry.expiresAt = time.Now().Add(-time.Second)
 	before := connects.Load()
 	for range 2 {
-		if got := scan(ctx, ip); !got.NoneAuthAccepted || connects.Load() != before+1 {
-			t.Fatal("failed refresh lost the last answer or retried during cooldown", got)
+		if got := scan(ctx, ip); got.NoneAuthAccepted || connects.Load() != before+1 {
+			t.Fatal("failed refresh replayed an expired answer or retried during cooldown", got)
 		}
 	}
 	if ttl := time.Until(entry.retryAfter); ttl < 4*time.Minute || ttl > 5*time.Minute {
@@ -1169,7 +1223,7 @@ func TestSSHAuthCacheLifetime(t *testing.T) {
 	allowNone.Store(false)
 	cancelOnReply.Store(true)
 	entry.retryAfter = time.Time{}
-	if got := scan(cancelled, ip); !got.NoneAuthAccepted || len(got.AuthMethods) != 0 || !entry.retryAfter.IsZero() || requests.Load() != 3 {
+	if got := scan(cancelled, ip); got.NoneAuthAccepted || len(got.AuthMethods) != 0 || !entry.retryAfter.IsZero() || requests.Load() != 3 {
 		t.Fatal("cancelled reply was cached", got)
 	}
 	cancelOnReply.Store(false)
@@ -1218,8 +1272,8 @@ func TestSSHAuthCacheLifetime(t *testing.T) {
 	entry.expiresAt = time.Time{}
 	start := time.Now()
 	got := audit("fixture")
-	if got.BruteForceProtected || !slices.Equal(got.AcceptedKeys, cached.AcceptedKeys) || !slices.Equal(got.AuthMethods, cached.AuthMethods) || !entry.expiresAt.IsZero() {
-		t.Fatal("refused refresh replaced the cached audit or renewed its TTL", got)
+	if got.BruteForceProtected || len(got.AcceptedKeys) != 0 || len(got.AuthMethods) != 0 || !entry.expiresAt.IsZero() {
+		t.Fatal("refused refresh replayed the expired audit or renewed its TTL", got)
 	}
 	if entry.retryAfter.Before(start.Add(5*time.Minute)) || entry.retryAfter.After(time.Now().Add(5*time.Minute)) {
 		t.Fatal("refused refresh retry time", entry.retryAfter)

@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/praetorian-inc/nerva/pkg/plugins"
+	nervahttp "github.com/praetorian-inc/nerva/pkg/plugins/services/http"
 	"github.com/praetorian-inc/nerva/pkg/scan"
 )
 
@@ -59,13 +61,13 @@ func (f *Fingerprinter) enrichWithNerva(ctx context.Context, profiles []HostProf
 	}
 
 	nervaTimeout := min(f.timeout, 2*time.Second)
-	f.enrichWithNervaFastMode(ctx, profiles, nervaTimeout)
+	f.enrichWithNervaFastMode(ctx, profiles, nervaTimeout, scan.ScanTargets)
 	f.enrichAlternatePorts(ctx, profiles, nervaTimeout)
 }
 
 // enrichWithNervaFastMode runs protocol plugins only on eligible listeners.
 // Other open ports can still contribute observations during the fallback pass.
-func (f *Fingerprinter) enrichWithNervaFastMode(ctx context.Context, profiles []HostProfile, nervaTimeout time.Duration) {
+func (f *Fingerprinter) enrichWithNervaFastMode(ctx context.Context, profiles []HostProfile, nervaTimeout time.Duration, dispatch func(context.Context, []plugins.Target, scan.Config) ([]plugins.Service, error)) {
 	idxByIP := make(map[string]int, len(profiles))
 	var targets []plugins.Target
 	for i, hp := range profiles {
@@ -98,10 +100,13 @@ func (f *Fingerprinter) enrichWithNervaFastMode(ctx context.Context, profiles []
 			if hp.IsSSHAuthOptedOut(port) {
 				continue
 			}
+			// The HTTP plugins enumerate product paths even with misconfiguration checks off
+			if new(nervahttp.HTTPPlugin).PortPriority(uint16(port)) || new(nervahttp.HTTPSPlugin).PortPriority(uint16(port)) {
+				continue
+			}
 			targets = append(targets, plugins.Target{
-				Address:    netip.AddrPortFrom(addr, uint16(port)),
-				Host:       canonIP,
-				Misconfigs: true,
+				Address: netip.AddrPortFrom(addr, uint16(port)),
+				Host:    canonIP,
 			})
 		}
 	}
@@ -112,11 +117,10 @@ func (f *Fingerprinter) enrichWithNervaFastMode(ctx context.Context, profiles []
 	// Report live per-port service identification progress as Nerva workers
 	// complete each target so startup never appears stalled on large LANs.
 	f.reportProgress("fingerprinting", 0, len(targets), "")
-	services, err := scan.ScanTargets(ctx, targets, scan.Config{
+	services, err := dispatch(ctx, targets, scan.Config{
 		DefaultTimeout: nervaTimeout,
 		Workers:        f.concurrency,
 		MaxHostConn:    1,
-		Misconfigs:     true,
 		FastMode:       true,
 		ScanDepth:      scan.ScanDepthFast,
 		OnProgress: func(target plugins.Target, results []plugins.Service, completed int64) {
@@ -135,6 +139,8 @@ func (f *Fingerprinter) enrichWithNervaFastMode(ctx context.Context, profiles []
 			f.reportProgress("fingerprinting", done, len(targets), label)
 		},
 	})
+	// Nerva FastMode leaves unmatched TLS connections for the runtime to close
+	runtime.GC()
 	if err == nil {
 		for _, rawSvc := range services {
 			idx, ok := idxByIP[rawSvc.IP]
