@@ -59,7 +59,7 @@ type Confidence string
 const (
 	// ConfidenceHigh indicates direct protocol/port proof or an unambiguous hardware OUI.
 	ConfidenceHigh Confidence = "high"
-	// ConfidenceMedium indicates classification from hostname, silicon OUI, or MAC bits.
+	// ConfidenceMedium indicates classification from a hostname, a generic service, a fallback vendor OUI, or MAC bits.
 	ConfidenceMedium Confidence = "medium"
 	// ConfidenceLow indicates a weak or fallback classification.
 	ConfidenceLow Confidence = "low"
@@ -86,9 +86,9 @@ type Result struct {
 
 // taxonomyFile mirrors the structure of classify/taxonomy.yaml.
 type taxonomyFile struct {
-	VendorRules        []vendorRule   `yaml:"vendor_rules"`
-	SiliconVendorRules []vendorRule   `yaml:"silicon_vendor_rules"`
-	HostnameRules      []hostnameRule `yaml:"hostname_rules"`
+	VendorRules         []vendorRule   `yaml:"vendor_rules"`
+	FallbackVendorRules []vendorRule   `yaml:"fallback_vendor_rules"`
+	HostnameRules       []hostnameRule `yaml:"hostname_rules"`
 }
 
 type vendorRule struct {
@@ -108,10 +108,10 @@ type hostnameRule struct {
 // Classifier evaluates LAN clients against compiled YAML taxonomy rules, an
 // optional local IEEE OUI database, and active host probe results.
 type Classifier struct {
-	ouiDB        *oui.DB
-	vendorRules  []vendorRule
-	siliconRules []vendorRule
-	hostRules    []hostnameRule
+	ouiDB         *oui.DB
+	vendorRules   []vendorRule
+	fallbackRules []vendorRule
+	hostRules     []hostnameRule
 }
 
 // Load reads and compiles all taxonomy YAML files from fsys and attaches ouiDB
@@ -154,11 +154,11 @@ func Load(fsys fs.FS, ouiDB *oui.DB) (*Classifier, error) {
 			}
 			c.vendorRules = append(c.vendorRules, r)
 		}
-		for _, r := range tf.SiliconVendorRules {
+		for _, r := range tf.FallbackVendorRules {
 			if r.re, err = regexp.Compile(r.VendorRegex); err != nil {
-				return nil, fmt.Errorf("compile silicon rule %q: %w", r.Role, err)
+				return nil, fmt.Errorf("compile fallback vendor rule %q: %w", r.Role, err)
 			}
-			c.siliconRules = append(c.siliconRules, r)
+			c.fallbackRules = append(c.fallbackRules, r)
 		}
 		for _, r := range tf.HostnameRules {
 			if r.re, err = regexp.Compile(r.Regex); err != nil {
@@ -299,7 +299,7 @@ func (c *Classifier) matchName(name string) *hostnameRule {
 //  2. Known virtualization MAC prefixes (QEMU, VMware, Proxmox, Docker, etc.)
 //  3. Remaining hardware manufacturer OUI (IEEE MA-S -> MA-M -> MA-L)
 //  4. DHCP hostname / controller display name patterns
-//  5. Generic embedded Wi-Fi/MCU silicon OUIs (e.g., Espressif)
+//  5. Smart home and embedded chip vendor OUIs
 //  6. IEEE locally-administered MAC bit (wired -> virtual NIC, Wi-Fi -> private mobile/laptop)
 //  7. Ambient AirPlay/RAOP mDNS media receiver fallback
 func (c *Classifier) ClassifyClient(cl unifi.Client, hp *probe.HostProfile, isWANWeb bool) Result {
@@ -390,17 +390,37 @@ func (c *Classifier) ClassifyClient(cl unifi.Client, hp *probe.HostProfile, isWA
 		}
 	}
 
-	// 5. Generic embedded Wi-Fi / MCU silicon OUIs (evaluated after hostname
-	// rules so named ESP32 printers/cameras keep their specific role).
+	// 4b. Generic SMB/VNC, HomeKit, and DNS services classify hosts with no specific identity
+	if hp != nil {
+		var shares []string
+		for _, p := range []int{445, 5900} {
+			if hp.HasPort(p) {
+				shares = append(shares, fmt.Sprintf("port %d", p))
+			}
+		}
+		if len(shares) != 0 {
+			return Result{Category: CategoryServer, Role: "Server / File Share", Vendor: vendor, Confidence: ConfidenceMedium, Signals: shares}
+		}
+		for _, md := range hp.MDNSServices {
+			if !md.Withdrawn && (!md.Reflected || md.TrustedReflector) && strings.EqualFold(md.Type, "_hap._tcp") {
+				return Result{Category: CategoryIoT, Role: "HomeKit Accessory", Vendor: vendor, Confidence: ConfidenceMedium, Signals: []string{"mDNS _hap._tcp"}}
+			}
+		}
+		if hp.HasPort(53) {
+			return Result{Category: CategoryNetService, Role: "DNS Server", Vendor: vendor, Confidence: ConfidenceMedium, Signals: []string{"port 53"}}
+		}
+	}
+
+	// 5. Use the vendor when no specific device or service matched
 	if vendor != "" {
-		for _, r := range c.siliconRules {
+		for _, r := range c.fallbackRules {
 			if r.re.MatchString(vendor) {
 				return Result{
 					Category:   r.Category,
 					Role:       r.Role,
 					Vendor:     vendor,
 					Confidence: ConfidenceMedium,
-					Signals:    []string{fmt.Sprintf("embedded silicon OUI (%s)", vendor)},
+					Signals:    []string{fmt.Sprintf("vendor OUI (%s)", vendor)},
 				}
 			}
 		}
@@ -488,14 +508,14 @@ func classifyByProtocol(hp *probe.HostProfile, vendor string) (Result, bool) {
 		}, true
 	}
 
-	// DNS appliances (Pi-hole, AdGuard, or port 53 resolver).
-	if hp.HasPort(53) || containsAny(titlesLower, "pi-hole", "adguard", "technitium") {
+	// DNS appliances by their admin interface (Pi-hole, AdGuard, Technitium)
+	if containsAny(titlesLower, "pi-hole", "adguard", "technitium") {
 		return Result{
 			Category:   CategoryNetService,
 			Role:       "DNS Server",
 			Vendor:     vendor,
 			Confidence: ConfidenceHigh,
-			Signals:    []string{"port 53 / DNS admin interface"},
+			Signals:    []string{"DNS admin interface"},
 		}, true
 	}
 
@@ -510,10 +530,8 @@ func classifyByProtocol(hp *probe.HostProfile, vendor string) (Result, bool) {
 		}, true
 	}
 
-	// Network & 3D printers (JetDirect 9100, IPP/IPPS 631, Prusa/LaserJet/OctoPrint/Bambu).
-	// Evaluated BEFORE generic SMB (445) so multifunction printers with Scan-to-SMB
-	// retain their printer identity instead of becoming a NAS/file server.
-	if hp.HasPort(9100) || hp.HasPort(631) || containsAny(titlesLower, "laserjet", "prusalink", "octoprint", "bambu") {
+	// Network and 3D printers by JetDirect fingerprint or printer web panel
+	if hasObservedProtocol(hp, "jetdirect") || containsAny(titlesLower, "laserjet", "prusalink", "octoprint", "bambu") {
 		role := "Network Printer"
 		if containsAny(titlesLower, "prusa", "octoprint", "bambu") {
 			role = "3D Printer"
@@ -546,7 +564,7 @@ func classifyByProtocol(hp *probe.HostProfile, vendor string) (Result, bool) {
 	}
 
 	// Hypervisors, backup appliances, NAS boxes, and file/compute servers.
-	if hp.HasPort(8006) || hp.HasPort(8007) || hp.HasPort(445) || hp.HasPort(2049) || hp.HasPort(5900) ||
+	if hp.HasPort(8006) || hp.HasPort(8007) || hp.HasPort(2049) ||
 		containsAny(titlesLower, "proxmox backup", "veeam", "urbackup", "truenas", "unraid", "proxmox", "esxi", "synology", "diskstation", "qnap") {
 		var sigs []string
 		for _, p := range []int{445, 2049, 5900, 8006, 8007} {
@@ -557,14 +575,12 @@ func classifyByProtocol(hp *probe.HostProfile, vendor string) (Result, bool) {
 		if len(sigs) == 0 && titles != "" {
 			sigs = append(sigs, fmt.Sprintf("HTTP title %q", titles))
 		}
-		role := "Server / File Share"
+		role := "NAS / File Server"
 		switch {
 		case hp.HasPort(8007) || containsAny(titlesLower, "proxmox backup", "veeam", "urbackup"):
 			role = "Backup Server"
 		case hp.HasPort(8006) || containsAny(titlesLower, "proxmox", "esxi"):
 			role = "Hypervisor"
-		case hp.HasPort(2049) || containsAny(titlesLower, "truenas", "unraid", "synology", "diskstation", "qnap"):
-			role = "NAS / File Server"
 		}
 		return Result{
 			Category:   CategoryServer,
@@ -691,14 +707,6 @@ func classifyByDiscovery(hp *probe.HostProfile, vendor string) (Result, bool) {
 				Vendor:     firstNonEmptyVendor(vendor, "Signify / Philips Hue"),
 				Confidence: ConfidenceHigh,
 				Signals:    []string{"mDNS _hue._tcp"},
-			}, true
-		case "_hap._tcp":
-			return Result{
-				Category:   CategoryIoT,
-				Role:       "HomeKit Accessory",
-				Vendor:     vendor,
-				Confidence: ConfidenceHigh,
-				Signals:    []string{"mDNS _hap._tcp"},
 			}, true
 		case "_home-assistant._tcp":
 			return Result{

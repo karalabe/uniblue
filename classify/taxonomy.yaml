@@ -39,12 +39,12 @@ vendor_rules:
 
   - category: media
     role: Streaming / Media / Console
-    vendor_regex: "(?i)(roku|vizio|nvidia|nintendo|sony interactive|valve corp|tiVo)"
+    vendor_regex: "(?i)(roku|vizio|nintendo|sony interactive|valve corp|tiVo)"
 
   # --- IoT, HVAC, Appliances & Smart Home ---
   - category: iot
     role: Smart Home / Appliance
-    vendor_regex: "(?i)(irobot|roborock|ecovacs|dreame|zehnder|daikin|tuya|shelly|allterco|signify|philips lighting|aqara|lumi united|ecobee|lutron|netatmo|tado|fibaro|nanoleaf|lifx|wiz|yeelight|switchbot|meross|kasa|tapo|govee|sonoff|itead|chamberlain|myq|rachio|bsh hausgeraete|miele|dyson|whirlpool|nest labs|homewizard)"
+    vendor_regex: "(?i)(irobot|roborock|ecovacs|dreame|zehnder|daikin|tuya|shelly|allterco|signify|philips lighting|aqara|lumi united|ecobee|lutron|tado|fibaro|nanoleaf|lifx|wiz|yeelight|switchbot|meross|kasa|tapo|govee|sonoff|itead|chamberlain|myq|rachio|bsh hausgeraete|miele|dyson|whirlpool|homewizard)"
 
   - category: iot
     role: Solar / Energy / Industrial
@@ -60,10 +60,12 @@ vendor_rules:
     role: Network Infrastructure
     vendor_regex: "(?i)(mikrotik|cisco|juniper|arista|aruba|ruckus|fortinet|palo alto|zyxel|tp-link omada|netgate|firewalla)"
 
-# Embedded Wi-Fi / MCU chipmakers evaluated after specific product hostname
-# rules so devices like an ESP32-based 3D printer keep their specific category
-# while unnamed ESP32/MCU boards still classify cleanly as IoT.
-silicon_vendor_rules:
+# Vendor fallbacks apply when a more specific device identity is unavailable.
+fallback_vendor_rules:
+  - category: iot
+    role: Smart Home / Appliance
+    vendor_regex: "(?i)(nest labs|netatmo)"
+
   - category: iot
     role: Embedded Wi-Fi / MCU Device
     vendor_regex: "(?i)(espressif|shanghai high-flying|shenzhen bilian|texas instruments|microchip technology|nordic semiconductor|silicon laboratories|realtek semiconductor.*iot|telink|beken)"
@@ -71,7 +73,7 @@ silicon_vendor_rules:
 hostname_rules:
   - category: bmc
     role: Out-of-Band BMC / IPMI
-    regex: "(?i)(^|[-_.\\s])(ipmi|idrac|ilo|ikvm|bmc|mgmt[-_]?console|management console)($|[-_.\\s])"
+    regex: "(?i)(^|[-_.\\s])(ipmi|idrac|ilo([a-z0-9]{10})?|ikvm|bmc|mgmt[-_]?console|management console)($|[-_.\\s])"
 
   # Evaluate personal workstation/mobile hostnames before generic camera/NAS
   # patterns so names like "Camerons-iPhone" or "Jonass-iPhone" are never
@@ -86,7 +88,7 @@ hostname_rules:
 
   - category: printer
     role: 3D Printer
-    regex: "(?i)(prusa|bambu|octoprint|klipper|voron|ender[-_]?[0-9]|mk[34]s?)"
+    regex: "(?i)(^|[-_.\\s])(prusa|bambu|octoprint|klipper|voron|ender[-_]?[0-9]|mk[34]s?)"
 
   - category: printer
     role: Network Printer

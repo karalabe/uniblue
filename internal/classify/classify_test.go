@@ -36,6 +36,19 @@ func TestClassifyDeterministicSignals(t *testing.T) {
 		isWANWeb bool
 		wantCat  Category
 	}{
+		{name: "hypervisor with DNS", profile: &probe.HostProfile{OpenPorts: []int{53, 8006}}, wantCat: CategoryServer},
+		{name: "NAS with metrics", profile: &probe.HostProfile{OpenPorts: []int{2049, 9100}}, wantCat: CategoryServer},
+		{name: "named printer with file sharing", client: unifi.Client{Hostname: "mfc-l2750"}, profile: &probe.HostProfile{OpenPorts: []int{445, 631}}, wantCat: CategoryPrinter},
+		{name: "laptop with print sharing", client: unifi.Client{Hostname: "office-macbook"}, profile: &probe.HostProfile{OpenPorts: []int{631}}, wantCat: CategoryPersonal},
+		{name: "HomeKit doorbell", client: unifi.Client{OUI: "Eufy", Hostname: "doorbell"}, profile: &probe.HostProfile{MDNSServices: []probe.MDNSService{{Type: "_hap._tcp"}}}, wantCat: CategoryCamera},
+		{name: "untrusted reflected HomeKit", profile: &probe.HostProfile{MDNSServices: []probe.MDNSService{{Type: "_hap._tcp", Reflected: true}}}, wantCat: CategoryUnknown},
+		{name: "trusted reflected HomeKit", profile: &probe.HostProfile{MDNSServices: []probe.MDNSService{{Type: "_hap._tcp", Reflected: true, TrustedReflector: true}}}, wantCat: CategoryIoT},
+		{name: "Nest doorbell", client: unifi.Client{OUI: "Nest Labs", Hostname: "nest-doorbell"}, wantCat: CategoryCamera},
+		{name: "unnamed Nest thermostat", client: unifi.Client{OUI: "Nest Labs"}, wantCat: CategoryIoT},
+		{name: "Netatmo camera", client: unifi.Client{OUI: "Netatmo", Hostname: "netatmo-cam"}, wantCat: CategoryCamera},
+		{name: "NVIDIA server", client: unifi.Client{OUI: "NVIDIA Corporation", Hostname: "pve02"}, wantCat: CategoryServer},
+		{name: "printer substring", client: unifi.Client{Hostname: "render01"}, wantCat: CategoryUnknown},
+		{name: "default iLO hostname", client: unifi.Client{Hostname: "ILOMXQ1234567"}, wantCat: CategoryBMC},
 		{
 			name:    "ipmi bmc",
 			client:  unifi.Client{IP: "192.168.1.5", MAC: "d4:5d:64:00:00:01", OUI: "ASUSTek COMPUTER INC.", IsWired: true},
