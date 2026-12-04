@@ -430,6 +430,34 @@ func TestGreedyComplementaryCuts(t *testing.T) {
 	}
 }
 
+// BenchmarkEvaluateRemediations ranks many listener fixes against a shared VLAN control
+// and checks that every listener fix still earns credit.
+func BenchmarkEvaluateRemediations(b *testing.B) {
+	in := Input{Snapshot: &unifi.Snapshot{
+		Networks:         []unifi.Network{network("guest"), network("servers")},
+		FirewallPolicies: []unifi.FirewallPolicy{allow("guest", "servers")},
+		WLANs:            []unifi.WLANConfig{{Name: "Visitors", NetworkID: "guest", Security: "open", Enabled: true}},
+	}}
+	for i := range 64 {
+		cl := client(fmt.Sprintf("server-%02d", i), fmt.Sprintf("192.0.2.%d", i+1), "servers")
+		in.Snapshot.Clients = append(in.Snapshot.Clients, cl)
+		observed(&in, cl, 80, checks.GrantControl)
+		observed(&in, cl, 445, checks.GrantRead)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		credited := 0
+		for _, a := range Evaluate(in).Actions {
+			if strings.HasPrefix(a.ID, "act:check:") && a.HighestTierReduced != "" {
+				credited++
+			}
+		}
+		if want := len(in.Findings); credited != want {
+			b.Fatalf("got %d credited listener fixes, want %d", credited, want)
+		}
+	}
+}
+
 // TestAutoPortForwardAndScopedPolicyPorts verifies that UniFi's auto-generated
 // "Allow Port Forward" policy does not steal credit from closing the forward,
 // and that ports from an External rule for one zone do not bleed onto other hosts.

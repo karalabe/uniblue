@@ -9,16 +9,21 @@ package blast
 import (
 	"cmp"
 	"slices"
+	"sort"
 	"strings"
 )
+
+// priorityWitness names a start root and a fact that attain a pair's current priority.
+type priorityWitness struct{ root, node int }
 
 // prioritiesByFact computes the highest urgency for each distinct (asset,
 // consequence) pair along with whether a high-profile target signal backs that
 // winning pair and whether that signal applies on an untrusted-LAN entry point.
+// When witnesses is non-nil, it records the root and fact behind each winning priority.
 // When baseline is non-nil (counterfactual evaluation), any confirmed path that
 // only degrades to unknown retains its prior difficulty so leaving an
 // unresolved route behind never earns mitigation credit.
-func (g *graph) prioritiesByFact(baseline, states [][]uint8, cuts []bool, pairs []int) ([]Priority, []bool, []bool) {
+func (g *graph) prioritiesByFact(baseline, states [][]uint8, cuts []bool, pairs []int, witnesses []priorityWitness) ([]Priority, []bool, []bool) {
 	out := make([]Priority, len(g.facts))
 	hp := make([]bool, len(g.facts))
 	untrustedHP := make([]bool, len(g.facts))
@@ -56,6 +61,9 @@ func (g *graph) prioritiesByFact(baseline, states [][]uint8, cuts []bool, pairs 
 				out[key] = p
 				hp[key] = isHP
 				untrustedHP[key] = isUntrusted
+				if witnesses != nil {
+					witnesses[key] = priorityWitness{i, n}
+				}
 			} else if p == out[key] {
 				if isHP {
 					hp[key] = true
@@ -126,7 +134,7 @@ func laneOrder(l Lane) int {
 //  3. Lane precedence (LaneFixNow < LaneReduceExposure < LaneVerify)
 //  4. Lower effort
 //  5. Lexicographically smaller action ID
-func precedes(a, b candidate) bool {
+func precedes(a, b *candidate) bool {
 	for i, n := range a.PairsByTier {
 		if n != b.PairsByTier[i] {
 			return n > b.PairsByTier[i]
@@ -136,6 +144,81 @@ func precedes(a, b candidate) bool {
 		return a.tieBreakHP
 	}
 	return cmp.Or(cmp.Compare(laneOrder(a.Lane), laneOrder(b.Lane)), cmp.Compare(a.effort, b.effort), cmp.Compare(a.ID, b.ID)) < 0
+}
+
+// boundImpact credits each action with every pair whose witness path or high-profile
+// evidence it cuts, and credits every action when no witness path can be traced. Any
+// other cut leaves a path at the same difficulty, so the bound never undercounts.
+func (g *graph) boundImpact(bounds []candidate, states [][]uint8, cuts []bool, before []Priority, untrustedHP []bool, witnesses []priorityWitness) {
+	for i := range bounds {
+		bounds[i].PairsByTier = [5]int{}
+		bounds[i].tieBreakHP = false
+	}
+	type step struct{ from, edge int }
+	parent := make([]step, len(g.facts))
+	queue := make([]int, 0, len(g.facts))
+	counted := make([]int, len(bounds))
+	for i, dist := range states {
+		// Record one parent edge per fact that keeps its current difficulty, unknown edges included
+		clear(parent)
+		root := g.roots[i]
+		queue = append(queue[:0], root)
+		for head := 0; head < len(queue); head++ {
+			n := queue[head]
+			for j, e := range g.edges[n] {
+				if e.policyOnly || cuts[e.cut] || cuts[e.bundle] || cuts[e.tagCut] {
+					continue
+				}
+				if e.to == root || parent[e.to].from != 0 || max(dist[n], e.level) != dist[e.to] {
+					continue
+				}
+				parent[e.to] = step{n + 1, j}
+				queue = append(queue, e.to)
+			}
+		}
+		for pair, w := range witnesses {
+			if before[pair] == "" || w.root != i {
+				continue
+			}
+			credit := func(id int) {
+				if id == 0 || counted[id] == pair+1 {
+					return
+				}
+				counted[id] = pair + 1
+				c := &bounds[id]
+				tier := max(before[pair], c.priorityCap)[1] - '1'
+				c.PairsByTier[tier] = min(3, c.PairsByTier[tier]+1)
+				c.tieBreakHP = c.tieBreakHP || untrustedHP[pair]
+			}
+			trace := func(n int) {
+				for n != root {
+					p := parent[n]
+					if p.from == 0 {
+						// A reused root state can keep an unknown route through a cut edge.
+						// Without a traced path, credit every action rather than prune.
+						for id := range bounds {
+							credit(id)
+						}
+						return
+					}
+					n = p.from - 1
+					e := g.edges[n][p.edge]
+					credit(e.cut)
+					credit(e.bundle)
+					credit(e.tagCut)
+				}
+			}
+			trace(w.node)
+			for _, hp := range g.highProfileSources[w.node] {
+				e := g.edges[hp.from][hp.index]
+				credit(e.cut)
+				credit(e.bundle)
+				if dist[hp.src] < unreachable {
+					trace(hp.src)
+				}
+			}
+		}
+	}
 }
 
 // activeByRoot reports, for each starting root, which action IDs currently
@@ -260,7 +343,8 @@ func (g *graph) rank(states [][]uint8) []Action {
 	pairs := g.pairIndexes()
 	initialStates := states
 	currentStates := states
-	before, beforeHP, beforeUntrustedHP := g.prioritiesByFact(nil, currentStates, cuts, pairs)
+	witnesses := make([]priorityWitness, len(g.facts))
+	before, beforeHP, beforeUntrustedHP := g.prioritiesByFact(nil, currentStates, cuts, pairs, witnesses)
 	out := make([]Action, 0, len(remaining)+len(verify))
 
 	// Reuse scratch buffers across candidate evaluations to avoid heap churn.
@@ -270,12 +354,19 @@ func (g *graph) rank(states [][]uint8) []Action {
 	}
 	queue := make([]int, 0, len(g.facts))
 	trial := make([][]uint8, len(starts))
+	bounds := slices.Clone(g.actions)
 
 	for len(remaining) > 0 {
+		// Score candidates in bound order until no remaining bound beats the best exact score
+		g.boundImpact(bounds, currentStates, cuts, before, beforeUntrustedHP, witnesses)
+		sort.Slice(remaining, func(i, j int) bool { return precedes(&bounds[remaining[i]], &bounds[remaining[j]]) })
 		best := -1
 		var winning []Priority
 		for j, id := range remaining {
 			c := &g.actions[id]
+			if bounds[id].PairsByTier == [5]int{} || best >= 0 && !precedes(&bounds[id], &g.actions[remaining[best]]) {
+				break
+			}
 			c.HighestTierReduced, c.PairsByTier = "", [5]int{}
 			touchedAny := false
 			for i := range starts {
@@ -298,7 +389,7 @@ func (g *graph) rank(states [][]uint8) []Action {
 					trial[i] = currentStates[i]
 				}
 			}
-			after, _, _ := g.prioritiesByFact(initialStates, trial, cuts, pairs)
+			after, _, _ := g.prioritiesByFact(initialStates, trial, cuts, pairs, nil)
 			cuts[id] = false
 			c.HighestTierReduced, c.PairsByTier = impact(before, after, c.priorityCap)
 			c.HighProfile = false
@@ -315,7 +406,7 @@ func (g *graph) rank(states [][]uint8) []Action {
 					}
 				}
 			}
-			if c.HighestTierReduced != "" && (best < 0 || precedes(*c, g.actions[remaining[best]])) {
+			if c.HighestTierReduced != "" && (best < 0 || precedes(c, &g.actions[remaining[best]])) {
 				best = j
 				winning = after
 			}
@@ -388,7 +479,7 @@ func (g *graph) rank(states [][]uint8) []Action {
 			}
 		}
 		currentStates = nextStates
-		before, beforeHP, beforeUntrustedHP = g.prioritiesByFact(initialStates, currentStates, cuts, pairs)
+		before, beforeHP, beforeUntrustedHP = g.prioritiesByFact(initialStates, currentStates, cuts, pairs, witnesses)
 		byRoot, _ = g.activeByRoot(currentStates, cuts)
 		remaining = slices.Delete(remaining, best, best+1)
 	}
