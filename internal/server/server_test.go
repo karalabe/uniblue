@@ -1607,6 +1607,33 @@ assert.match(html("view-activity"), /Blocked threat/);
 assert.doesNotMatch(html("view-activity"), /Scan blocked by IPS|Live scan notice/);`)
 }
 
+// TestDashboardRecheckEvidence verifies that recheck_inconclusive marks
+// finding evidence as coming from a previous check and that UB-0012 omits the
+// literal default community string.
+func TestDashboardRecheckEvidence(t *testing.T) {
+	runDashboardScript(t, `
+const host = {
+  id: "host:cam", kind: "host", label: "Hall Camera", ip: "192.0.2.40", state: "exposed", max_severity: "high",
+  reasons: [
+    {id: "f1", kind: "check", ref: "UB-0040", port: 8080, state: "exposed", severity: "high", title: "Embedded Panel", evidence: "Panel responded", recheck_inconclusive: true},
+    {id: "f2", kind: "check", ref: "UB-0012", port: 161, state: "exposed", severity: "medium", title: "SNMP", evidence: "SNMPv2c accepted the configured community without returning a system description"}
+  ]
+};
+state = {view: {entities: {[host.id]: host}}};
+drawerStack = [host.id];
+renderDrawer();
+const body = document.getElementById("drawer-body").innerHTML;
+assert.match(body, /Previous check/);
+assert.match(body, /Latest recheck was inconclusive; showing evidence from a previous check\./);
+assert.match(body, /UB-0040 :8080 · high · Previous check \(recheck inconclusive\)/);
+assert.match(body, /Accepts the default SNMP community/);
+assert.doesNotMatch(body, /default 'public'/);
+host.reasons[0].recheck_inconclusive = false;
+renderDrawer();
+const fresh = document.getElementById("drawer-body").innerHTML;
+assert.doesNotMatch(fresh, /Previous check|Latest recheck was inconclusive/);`)
+}
+
 // TestDashboardPatchAdvisories renders the drawer fragment with each kind of
 // advisory so known versions and client-specific guidance stay visible.
 func TestDashboardPatchAdvisories(t *testing.T) {

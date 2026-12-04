@@ -2307,8 +2307,8 @@ function humanReason(r, ent) {
       fix: r.remediation || "Verify only authorized internal subnets can query UDP/TCP 53 and keep port 53 blocked from WAN."
     },
     "UB-0012": {
-      title: "Uses default 'public' status password (SNMP)",
-      why: "Other devices on the network can read detailed system info using the factory-default community password.",
+      title: "Accepts the default SNMP community",
+      why: "The device responded to an SNMPv2c request using the default community.",
       fix: r.remediation || "Turn off SNMP in the device settings, or switch to SNMPv3 with a private password."
     },
     "UB-2026-0039": {
@@ -6041,10 +6041,12 @@ function renderDrawer() {
         <div class="ov-card-hd">
           <strong style="font-size:14.5px">${esc(findingTitle(r, hr.title))}</strong>
           <div class="ov-head-tags">${ref.status === "active" ? "" : blastTag(rTone, r.severity === "critical" ? "Urgent" : (r.state === "review" ? "Review" : "Fix"))}
+            ${r.recheck_inconclusive ? blastTag("unk", "Previous check") : ""}
             ${riskStatusTag(ref)}</div>
         </div>
         ${hr.why ? `<div class="small" style="margin-top:6px;color:var(--text-2)">${esc(hr.why)}</div>` : ""}
-        ${showEvidence ? `<div class="small mono" style="margin-top:5px;color:var(--muted)">Observed: ${esc(r.evidence)}</div>` : ""}
+        ${showEvidence ? `<div class="small mono" style="margin-top:5px;color:var(--muted)">${r.recheck_inconclusive ? "Observed (previous check):" : "Observed:"} ${esc(r.evidence)}</div>` : ""}
+        ${r.recheck_inconclusive ? `<div class="small" style="margin-top:4px;color:var(--muted)">Latest recheck was inconclusive; showing evidence from a previous check.</div>` : ""}
         ${hr.fix ? `<div class="fix-step"><strong>How to fix:</strong> ${esc(hr.fix)}</div>` : ""}
         ${drawerRiskFooter(vm, ref, `data-action="ov-open-drawer-reason" data-value="${esc(r.action_id)}" data-reason-idx="${esc(idx)}"`)}
       </div>`;
@@ -6192,10 +6194,10 @@ function renderDrawer() {
     b += `<div class="dsec-t" style="margin-top:8px">Raw Check Evidence</div>`;
     for (const r of nonCVE) {
       b += `<div style="padding:9px 11px;border-radius:9px;background:var(--surface);border:1px solid var(--border);margin-bottom:8px;font-size:12px">
-        <div class="mono" style="font-weight:700">${esc(r.ref)}${r.port ? " :" + r.port : ""} · ${esc(r.severity)}</div>
+        <div class="mono" style="font-weight:700">${esc(r.ref)}${r.port ? " :" + r.port : ""} · ${esc(r.severity)}${r.recheck_inconclusive ? " · Previous check (recheck inconclusive)" : ""}</div>
         ${r.observed ? `<div class="small" style="margin-top:3px"><strong>Observed:</strong> ${esc(r.observed)}</div>` : ""}
         ${r.expected ? `<div class="small"><strong>Expected:</strong> ${esc(r.expected)}</div>` : ""}
-        ${r.evidence ? `<div class="small" style="margin-top:3px">${esc(r.evidence)}</div>` : ""}
+        ${r.evidence ? `<div class="small" style="margin-top:3px">${r.recheck_inconclusive ? "<strong>Previous check:</strong> " : ""}${esc(r.evidence)}</div>` : ""}
       </div>`;
     }
   }
