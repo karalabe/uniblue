@@ -665,14 +665,28 @@ func localConsoleHost(host string) bool {
 // bare 12-hex-digit form and returns lowercase colon-separated aa:bb:cc:dd:ee:ff.
 func ParseCanonicalMAC(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	var stride int
+	var sep byte
+	switch len(s) {
+	case 12:
+	case 14:
+		stride, sep = 5, '.'
+	case 17:
+		stride, sep = 3, s[2]
+		if sep != ':' && sep != '-' {
+			return "", false
+		}
+	default:
 		return "", false
 	}
 	var hexBuf [12]byte
 	n := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if c == ':' || c == '-' || c == '.' {
+		if stride != 0 && (i+1)%stride == 0 {
+			if c != sep {
+				return "", false
+			}
 			continue
 		}
 		switch {
@@ -683,14 +697,8 @@ func ParseCanonicalMAC(raw string) (string, bool) {
 		default:
 			return "", false
 		}
-		if n >= 12 {
-			return "", false
-		}
 		hexBuf[n] = c
 		n++
-	}
-	if n != 12 {
-		return "", false
 	}
 	// Reuse canonical controller addresses on repeated packet-path lookups.
 	formatted := [17]byte{2: ':', 5: ':', 8: ':', 11: ':', 14: ':'}

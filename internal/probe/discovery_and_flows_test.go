@@ -27,6 +27,52 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
+// TestEmptyTelemetryWrappers accepts empty lists in the documented export shapes.
+func TestEmptyTelemetryWrappers(t *testing.T) {
+	for _, raw := range []string{"flows: []", `{"records":[]}`, "services: []"} {
+		if rows, err := ParsePassiveFlows([]byte(raw)); err != nil || len(rows) != 0 {
+			t.Errorf("%s: got %d flows, err %v", raw, len(rows), err)
+		}
+	}
+	for _, raw := range []string{"devices: []", `{"children":[]}`} {
+		if rows, err := ParseBridgeInventory([]byte(raw), BridgeInventorySpec{Format: "nvr"}); err != nil || len(rows) != 0 {
+			t.Errorf("%s: got %d children, err %v", raw, len(rows), err)
+		}
+	}
+}
+
+// TestBridgeParentAddressForms verifies that client and infrastructure parents match by MAC.
+func TestBridgeParentAddressForms(t *testing.T) {
+	const mac = "02:00:00:ab:cd:ef"
+	profiles := []HostProfile{{Client: unifi.Client{MAC: mac, IP: "192.0.2.2"}}}
+	devices := []unifi.Device{{MAC: mac, IP: "192.0.2.2"}}
+	children := []ChildDevice{{ID: "matched", ParentMAC: "02-00-00-AB-CD-EF"}, {ID: "other", ParentMAC: "02-00-00-AB-CD-EE", ParentIP: "192.0.2.2"}}
+	AttachBridgeChildren(profiles, children)
+	for _, attached := range [][]ChildDevice{profiles[0].Children, MatchDeviceBridgeChildren(devices, children)[mac]} {
+		if len(attached) != 1 || attached[0].ID != "matched" {
+			t.Errorf("matched children = %+v, want only matched", attached)
+		}
+	}
+	profiles[0].Client.MAC, devices[0].MAC = "invalid", "invalid"
+	profiles[0].Children = nil
+	children = []ChildDevice{{ID: "unbound", ParentMAC: "invalid", ParentIP: "192.0.2.2"}}
+	AttachBridgeChildren(profiles, children)
+	if len(profiles[0].Children) != 0 || len(MatchDeviceBridgeChildren(devices, children)) != 0 {
+		t.Error("an invalid parent MAC matched a device")
+	}
+}
+
+// TestDiscoveryEndpointCoverage counts each advertised or scanned endpoint under its own family.
+func TestDiscoveryEndpointCoverage(t *testing.T) {
+	hp := HostProfile{Client: unifi.Client{IP: "192.0.2.2", IPv6: []string{"fd00::2"}}, ProbeIP: "fd00::2", OpenPorts: []int{8123, 443},
+		UPnPDevices: []UPnPDevice{{Port: 8123, AddressFamily: "ipv4"}, {Port: 8123, AddressFamily: "ipv4"}, {Port: 8080, Withdrawn: true}, {}},
+		WSDiscovery: []WSDiscoveryRecord{{Ports: []int{8123, 9091}, AddressFamily: "ipv6"}}}
+	rep := ComputeServiceCoverage([]HostProfile{hp, {ProbeIP: "::ffff:192.0.2.3", OpenPorts: []int{22}}})
+	if rep.TotalObservedEndpoints != 5 || rep.ByAddressFamily["ipv4"] != 2 || rep.ByAddressFamily["ipv6"] != 3 || rep.ByState[ServiceStateAdvertisedService] != 3 || rep.ByState[ServiceStateCandidatePort] != 2 {
+		t.Errorf("coverage = %+v, want three advertisements and two candidates over two families", rep)
+	}
+}
+
 func buildMDNSTestPacket(svcType, instance, targetHost string, port uint16, ttl uint32, ipv4 []byte, ipv6 []byte, txt []string) []byte {
 	var pkt bytes.Buffer
 	anCount := uint16(3)

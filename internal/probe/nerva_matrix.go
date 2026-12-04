@@ -189,7 +189,7 @@ func ComputeServiceCoverage(profiles []HostProfile) ServiceCoverageReport {
 		rep.OutboundDependencies += len(hp.OutboundDependencies)
 		// Default to "ipv4" when a host profile has no parseable primary IP so
 		// coverage buckets remain populated rather than keyed by an empty string.
-		hostFamily := ipFamilyOf(hp.Client.PrimaryIP())
+		hostFamily := ipFamilyOf(firstNonEmpty(hp.ProbeIP, hp.Client.PrimaryIP()))
 		if hostFamily == "" {
 			hostFamily = "ipv4"
 		}
@@ -252,6 +252,16 @@ func ComputeServiceCoverage(profiles []HostProfile) ServiceCoverageReport {
 				fam = hostFamily
 			}
 			record(t, md.Port, fam, ServiceStateAdvertisedService)
+		}
+		for _, dev := range hp.UPnPDevices {
+			if !dev.Withdrawn {
+				record("tcp", dev.Port, dev.AddressFamily, ServiceStateAdvertisedService)
+			}
+		}
+		for _, rec := range hp.WSDiscovery {
+			for _, port := range rec.Ports {
+				record("tcp", port, rec.AddressFamily, ServiceStateAdvertisedService)
+			}
 		}
 
 		// Open TCP ports with no higher-ranked protocol or advertisement remain candidate ports.

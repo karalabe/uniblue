@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/unifi"
 	"gopkg.in/yaml.v3"
 )
@@ -154,7 +155,7 @@ func parseGenericBridgeInventory(raw []byte, spec BridgeInventorySpec, format st
 		Children     []ChildDevice `json:"children" yaml:"children"`
 	}
 	var list []ChildDevice
-	if err := yaml.Unmarshal(raw, &wrapper); err == nil && (len(wrapper.Devices) > 0 || len(wrapper.Children) > 0) {
+	if err := yaml.Unmarshal(raw, &wrapper); err == nil && (wrapper.Devices != nil || wrapper.Children != nil) {
 		list = append(wrapper.Devices, wrapper.Children...)
 	} else if err := yaml.Unmarshal(raw, &list); err != nil {
 		return nil, fmt.Errorf("parse %s bridge inventory: %w", format, err)
@@ -373,7 +374,7 @@ func AttachBridgeChildren(profiles []HostProfile, children []ChildDevice) {
 	byMAC := make(map[string]int, len(profiles))
 	byIP := make(map[string]int, len(profiles)*2)
 	for i, hp := range profiles {
-		if m := strings.ToLower(strings.TrimSpace(hp.Client.MAC)); m != "" {
+		if m, ok := config.ParseCanonicalMAC(hp.Client.MAC); ok {
 			byMAC[m] = i
 		}
 		for _, ip := range hp.Client.AllIPs() {
@@ -384,9 +385,10 @@ func AttachBridgeChildren(profiles []HostProfile, children []ChildDevice) {
 	}
 	for _, ch := range children {
 		idx := -1
-		if m := strings.ToLower(strings.TrimSpace(ch.ParentMAC)); m != "" {
+		if ch.ParentMAC != "" {
 			// When ParentMAC is explicitly supplied, require a MAC match so DHCP
 			// lease reuse on ParentIP can never attach children to the wrong device.
+			m, _ := config.ParseCanonicalMAC(ch.ParentMAC)
 			if i, ok := byMAC[m]; ok {
 				idx = i
 			}
@@ -429,10 +431,11 @@ func MatchDeviceBridgeChildren(devices []unifi.Device, children []ChildDevice) m
 	byIP := make(map[string]string, len(devices))
 	for _, d := range devices {
 		m := strings.ToLower(strings.TrimSpace(d.MAC))
-		if m == "" {
+		key, ok := config.ParseCanonicalMAC(m)
+		if !ok {
 			continue
 		}
-		byMAC[m] = m
+		byMAC[key] = m
 		if k := canonicalIPKey(d.IP); k != "" {
 			byIP[k] = m
 		}
@@ -440,9 +443,10 @@ func MatchDeviceBridgeChildren(devices []unifi.Device, children []ChildDevice) m
 	out := make(map[string][]ChildDevice)
 	for _, ch := range children {
 		devMAC := ""
-		if m := strings.ToLower(strings.TrimSpace(ch.ParentMAC)); m != "" {
+		if ch.ParentMAC != "" {
 			// Require a strict MAC match when ParentMAC is set rather than falling
 			// back to ParentIP so DHCP lease reuse cannot attach children to the wrong device.
+			m, _ := config.ParseCanonicalMAC(ch.ParentMAC)
 			devMAC = byMAC[m]
 		} else if ch.ParentIP != "" {
 			devMAC = byIP[canonicalIPKey(ch.ParentIP)]

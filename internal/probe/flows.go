@@ -166,7 +166,7 @@ func ParsePassiveFlows(raw []byte) ([]PassiveFlowRecord, error) {
 		Services []PassiveFlowRecord `json:"services" yaml:"services"`
 	}
 	if err := yaml.Unmarshal(raw, &wrapper); err == nil &&
-		(len(wrapper.Flows) > 0 || len(wrapper.Records) > 0 || len(wrapper.Services) > 0) {
+		(wrapper.Flows != nil || wrapper.Records != nil || wrapper.Services != nil) {
 		var out []PassiveFlowRecord
 		out = append(out, wrapper.Flows...)
 		out = append(out, wrapper.Records...)
@@ -442,7 +442,7 @@ func ipFamilyOf(ipStr string) string {
 	if err != nil {
 		return ""
 	}
-	if addr.Is6() {
+	if addr.Unmap().Is6() {
 		return "ipv6"
 	}
 	return "ipv4"

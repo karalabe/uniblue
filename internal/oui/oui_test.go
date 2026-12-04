@@ -17,6 +17,21 @@ import (
 	"time"
 )
 
+// TestHardwareAddressSyntax rejects prefixes and malformed delimiters as hardware identities.
+func TestHardwareAddressSyntax(t *testing.T) {
+	var db *DB
+	for _, bad := range []string{"52!54!00zz", "525400", "52:54:001:23:456", "52:54-00:12:34:56"} {
+		if got := db.Lookup(bad); got != (Result{}) {
+			t.Errorf("invalid address %q resolved to %+v", bad, got)
+		}
+	}
+	for _, valid := range []string{"52-54-00-12-34-56", "5254.0012.3456", "525400123456"} {
+		if got := db.Lookup(valid); got.Vendor != "QEMU/KVM" {
+			t.Errorf("valid address %q resolved to %+v", valid, got)
+		}
+	}
+}
+
 // TestSyncAndLongestPrefixLookup verifies IEEE CSV syncing, gzipped persistence,
 // longest-prefix matching (36-bit MA-S over 28-bit MA-M over 24-bit MA-L),
 // built-in virtual MAC detection, and locally-administered bit decoding.

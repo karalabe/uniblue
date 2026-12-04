@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/karalabe/uniblue/internal/config"
 )
 
 const (
@@ -415,10 +417,11 @@ func isValidIEEEHeader(header []string) bool {
 // (MA-S/IAB), 28-bit (MA-M), 24-bit (MA-L), and built-in virtualization OUIs,
 // while also checking the IEEE locally-administered address bit.
 func (d *DB) Lookup(mac string) Result {
-	hexMAC := normalizeHex(mac)
-	if len(hexMAC) < 6 {
+	canonical, ok := config.ParseCanonicalMAC(mac)
+	if !ok {
 		return Result{}
 	}
+	hexMAC := strings.ReplaceAll(canonical, ":", "")
 
 	res := Result{
 		IsLocallyAdministered: isLocallyAdministered(hexMAC),
