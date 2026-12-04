@@ -134,6 +134,12 @@ func (t targets) forwardTargets(pf unifi.PortForward, visit func(id string, l li
 	if id == "" && t.names[RiskKey(pf.Name)] <= 1 {
 		id = pf.Name
 	}
+	if pf.TargetUnknown {
+		if id != "" {
+			visit("act:wan-pf:"+id, listener{host: address(pf.FwdIP)}, "")
+		}
+		return
+	}
 	tokens := normalizedPortTokens(cmp.Or(pf.FwdPort, pf.DstPort))
 	if len(tokens) == 0 {
 		tokens = []string{""}

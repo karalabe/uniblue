@@ -523,7 +523,10 @@ func (o *Oracle) Internet(dst unifi.Client, proto string, port int, fam string) 
 		}
 	}
 	for _, f := range o.snap.AllWANForwards() {
-		if f.Enabled && f.TargetUnknown {
+		if f.TargetUnknown {
+			if !f.MayTargetEndpoint(port, proto) || !matchesIPFamily(f.IPVersion, fam) {
+				continue
+			}
 			if ip, err := netip.ParseAddr(f.FwdIP); err != nil {
 				unknown("dnat", "Custom NAT destination unresolved for "+f.Name, "")
 			} else if slices.Contains(routableIPs, ip.Unmap().String()) {

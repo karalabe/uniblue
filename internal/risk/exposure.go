@@ -71,6 +71,9 @@ type ExposureAssessment struct {
 	// Client is the resolved internal host receiving the forwarded traffic.
 	Client unifi.Client `json:"client"`
 
+	// BackendClaimants lists competing identities when the backend has no unique owner.
+	BackendClaimants []string `json:"backend_claimants,omitempty"`
+
 	// Class is the matched category (e.g., "expected-p2p", "web-entrypoint", "dangerous-rpc").
 	Class string `json:"class"`
 
@@ -154,6 +157,10 @@ func LoadExposureClassifier(fsys fs.FS) (*ExposureClassifier, error) {
 // Optional probe profiles let SSH entrypoints escalate severity via
 // ObservedSSHAccess when password or credential-free login is observed.
 func (c *ExposureClassifier) Classify(pf unifi.PortForward, cl unifi.Client, profiles ...probe.HostProfile) ExposureAssessment {
+	if pf.TargetUnknown {
+		return ExposureAssessment{Forward: pf, Client: cl, Class: "unclassified-wan", RuleName: "Unresolved translation",
+			Severity: checks.SeverityMedium, Summary: "Verify the destination filter and translated address on the gateway.", Actions: []string{"review_port_forward"}}
+	}
 	if pf.AllPorts {
 		sev := checks.SeverityCritical
 		if pf.IsSourceRestricted() {
@@ -161,10 +168,6 @@ func (c *ExposureClassifier) Classify(pf unifi.PortForward, cl unifi.Client, pro
 		}
 		return ExposureAssessment{Forward: pf, Client: cl, Class: "one-to-one-nat", RuleName: "1:1 NAT exposes all ports",
 			Severity: sev, Summary: "Limit the destination translation to the ports required by this host.", Actions: []string{"review_port_forward"}}
-	}
-	if pf.TargetUnknown {
-		return ExposureAssessment{Forward: pf, Client: cl, Class: "unclassified-wan", RuleName: "Unresolved translation",
-			Severity: checks.SeverityMedium, Summary: "Verify the destination filter and translated address on the gateway.", Actions: []string{"review_port_forward"}}
 	}
 	if port, ok := pf.SingleBackendPort(); ok && pf.Enabled && strings.EqualFold(pf.Proto, "tcp") &&
 		ObservedTLSClientAuth(profiles, cl, pf.FwdIP, port) == "required" {
@@ -189,14 +192,7 @@ func (c *ExposureClassifier) Classify(pf unifi.PortForward, cl unifi.Client, pro
 				// ssh-entrypoint rules confine the backend strictly to port 22,
 				// so query observed SSH auth methods on that listener directly.
 				if assessment.Class == "ssh-entrypoint" {
-					switch ObservedSSHAccess(profiles, cl, pf.FwdIP, 22) {
-					case "none":
-						assessment.Severity = checks.SeverityCritical
-						assessment.Summary = "The SSH server accepted login without credentials. Require authentication and restrict WAN access."
-					case "password":
-						assessment.Severity = checks.SeverityHigh
-						assessment.Summary = "SSH offers password or keyboard-interactive authentication. Restrict WAN access and verify account authentication settings."
-					}
+					assessment.applySSHAccess(ObservedSSHAccess(profiles, cl, pf.FwdIP, 22))
 				}
 
 				return assessment
@@ -212,6 +208,20 @@ func (c *ExposureClassifier) Classify(pf unifi.PortForward, cl unifi.Client, pro
 		Severity: checks.SeverityMedium,
 		Summary:  "Verify this service truly needs public internet exposure. Prefer WireGuard VPN access or restrict allowed source IPs.",
 		Actions:  []string{"review_port_forward", "restrict_wan_source_ip"},
+	}
+}
+
+// applySSHAccess raises the assessment to the worst authentication exposure observed.
+func (a *ExposureAssessment) applySSHAccess(access string) {
+	switch access {
+	case "none":
+		a.Severity = checks.SeverityCritical
+		a.Summary = "The SSH server accepted login without credentials. Require authentication and restrict WAN access."
+	case "password":
+		if a.Severity <= checks.SeverityHigh {
+			a.Severity = checks.SeverityHigh
+			a.Summary = "SSH offers password or keyboard-interactive authentication. Restrict WAN access and verify account authentication settings."
+		}
 	}
 }
 

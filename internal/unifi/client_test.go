@@ -3336,18 +3336,24 @@ func TestDNATFilters(t *testing.T) {
 		src, dst                    rawNATFilter
 		target                      string
 		wantSrc, wantDst, wantPort  string
+		wantSrcPort                 string
 		srcUnknown, dstUnknown, all bool
 	}{
 		{label: "inline", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "198.51.100.0/24"}, dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "203.0.113.1", Port: "80"}, wantSrc: "198.51.100.0/24", wantDst: "203.0.113.1", wantPort: "80"},
 		{label: "empty source", src: rawNATFilter{Type: "ADDRESS_AND_PORT"}, wantSrc: "any", all: true},
-		{label: "remote port", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "198.51.100.8", Port: "1024-2048"}, wantSrc: "198.51.100.8", all: true},
+		{label: "remote port", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "198.51.100.8", Port: "1024-2048"}, wantSrc: "198.51.100.8", wantSrcPort: "1024-2048", all: true},
+		{label: "inverted remote port", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "1024-2048", InvertPort: true}, wantSrcPort: "1-1023,2049-65535", all: true},
 		{label: "groups", src: rawNATFilter{Type: "FIREWALL_GROUPS", AddressGroup: "a"}, dst: rawNATFilter{Type: "FIREWALL_GROUPS", GroupIDs: []string{"p", "a"}}, wantSrc: "198.51.100.8", wantDst: "198.51.100.8", wantPort: "443,80"},
 		{label: "empty port group member", dst: rawNATFilter{Type: "FIREWALL_GROUPS", PortGroup: "blank"}, dstUnknown: true},
 		{label: "missing port group", dst: rawNATFilter{Type: "FIREWALL_GROUPS", PortGroup: "missing"}, dstUnknown: true},
 		{label: "wrong group type", dst: rawNATFilter{Type: "FIREWALL_GROUPS", AddressGroup: "p"}, dstUnknown: true},
 		{label: "partial group", src: rawNATFilter{Type: "FIREWALL_GROUPS", GroupIDs: []string{"a", "missing"}}, srcUnknown: true, all: true},
 		{label: "inverted address", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "203.0.113.4", InvertAddress: true}, dst: rawNATFilter{Type: "ADDRESS_AND_PORT", InvertAddress: true}, srcUnknown: true, dstUnknown: true, all: true},
-		{label: "inverted port", dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "53", InvertPort: true}, dstUnknown: true},
+		{label: "inverted port", dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "53", InvertPort: true}, wantPort: "1-52,54-65535"},
+		{label: "inverted group", dst: rawNATFilter{Type: "FIREWALL_GROUPS", PortGroup: "p", InvertPort: true}, wantPort: "1-79,81-442,444-65535"},
+		{label: "inverted overlapping ranges", dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "65535,1-20,5-50,52-65533", InvertPort: true}, wantPort: "51,65534"},
+		{label: "invalid inverted ports", dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "443,bad", InvertPort: true}, dstUnknown: true},
+		{label: "missing inverted port", dst: rawNATFilter{Type: "ADDRESS_AND_PORT", InvertPort: true}, dstUnknown: true},
 		{label: "invalid selectors", src: rawNATFilter{Type: "ADDRESS_AND_PORT", Address: "invalid"}, dst: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "65536"}, srcUnknown: true, dstUnknown: true},
 		{label: "unknown type", src: rawNATFilter{Type: "FUTURE"}, dst: rawNATFilter{Type: "FUTURE"}, srcUnknown: true, dstUnknown: true},
 		{label: "missing network", src: rawNATFilter{Type: "NETWORK_CONF", NetworkID: "missing"}, srcUnknown: true, all: true},
@@ -3362,10 +3368,27 @@ func TestDNATFilters(t *testing.T) {
 			s := &Snapshot{Visibility: new(SiteVisibility)}
 			s.applyNAT(feed[rawNATRule]{items: []rawNATRule{r}}, groups, nil, nil, nil, nil)
 			f := s.AllWANForwards()[0]
-			if f.SrcPort != string(tc.src.Port) || f.SourceUnknown != tc.srcUnknown || f.TargetUnknown != tc.dstUnknown || f.AllPorts != tc.all || tc.wantSrc != "" && f.Src != tc.wantSrc || f.DestinationIP != tc.wantDst || tc.wantPort != "" && (f.DstPort != tc.wantPort || f.FwdPort != tc.wantPort) {
+			if f.SrcPort != tc.wantSrcPort || f.SourceUnknown != tc.srcUnknown || f.TargetUnknown != tc.dstUnknown || f.AllPorts != tc.all || tc.wantSrc != "" && f.Src != tc.wantSrc || f.DestinationIP != tc.wantDst || tc.wantPort != "" && (f.DstPort != tc.wantPort || f.FwdPort != tc.wantPort) {
 				t.Fatal(f)
 			}
 		})
+	}
+	r := rawNATRule{ID: "translated", Enabled: true, Type: "DNAT", IPAddress: "192.0.2.7", Port: "9443",
+		Destination: rawNATFilter{Type: "ADDRESS_AND_PORT", Port: "25", InvertPort: true}}
+	snapshot := &Snapshot{Visibility: new(SiteVisibility)}
+	snapshot.applyNAT(feed[rawNATRule]{items: []rawNATRule{r}}, groups, nil, nil, nil, nil)
+	if f := snapshot.AllWANForwards()[0]; f.DstPort != "1-24,26-65535" || f.FwdPort != "9443" || !f.ExposesPort(9443) || f.ExposesPort(26) {
+		t.Errorf("inverted WAN selector with fixed translation: %+v", f)
+	}
+	r.Port = ""
+	snapshot.applyNAT(feed[rawNATRule]{items: []rawNATRule{r}}, groups, nil, nil, nil, nil)
+	if f := snapshot.AllWANForwards()[0]; f.ExposesPort(25) || !f.ExposesPort(3389) {
+		t.Errorf("preserved backend ports: %+v", f)
+	}
+	r.Destination.Port = "1-65535"
+	snapshot.applyNAT(feed[rawNATRule]{items: []rawNATRule{r}}, groups, nil, nil, nil, nil)
+	if fs := snapshot.AllWANForwards(); len(fs) != 0 {
+		t.Errorf("empty destination port set publishes a forward: %+v", fs)
 	}
 	s := &Snapshot{Networks: []Network{{ID: "outside", ZoneName: "External"}, {ID: "uplink", Purpose: "wan-backup"}, {ID: "inside", ZoneName: "Internal"}}}
 	for _, iface := range []string{"", "both", "all", "wan", "wan2", "outside", "uplink", "inside", "unknown"} {

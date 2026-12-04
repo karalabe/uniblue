@@ -410,7 +410,8 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 		} else if l.host != "" && l.proto != "" && l.port > 0 {
 			b.Targets = append(b.Targets, l.suffix())
 		}
-		if service := services[l]; service != nil && !isRange {
+		owner, claimed := t.owners[l.host]
+		if service := services[l]; service != nil && !isRange && (!claimed || owner != "") {
 			b.MTLSEnforced = service.MTLSEnforced
 		}
 		e := o.observe(id)

@@ -2031,6 +2031,13 @@ func (p PortForward) ExposesEndpoint(port int, transport string) bool {
 	return p.MatchesTransport(transport)
 }
 
+// MayTargetEndpoint reports whether an unresolved forward could reach the given socket.
+// Port zero tests the transport without selecting a port.
+func (p PortForward) MayTargetEndpoint(port int, transport string) bool {
+	return p.Enabled && p.TargetUnknown && p.MatchesTransport(transport) &&
+		(port == 0 || p.FwdPort == "" || portMatchesSpec(p.FwdPort, port))
+}
+
 // IPSelectorBounds returns the inclusive bounds of a controller address, prefix, or range. An
 // IPv4-mapped prefix reports IPv4 bounds, and one shorter than /96 is rejected.
 func IPSelectorBounds(selector string) ([2]netip.Addr, bool) {

@@ -1278,7 +1278,7 @@ func TestWANActionsAcrossDualStackDisconnect(t *testing.T) {
 	rule := unifi.FirewallPolicy{Name: "v6", Enabled: true, Action: "ALLOW", IPVersion: "ipv6", Protocol: "tcp",
 		Source: unifi.PolicyEndpoint{ZoneName: "External"}, Destination: unifi.PolicyEndpoint{ZoneName: "Internal", IPs: cl.IPv6, Ports: []int{443}}}
 	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}, FirewallPolicies: []unifi.FirewallPolicy{rule},
-		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Visibility: &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true}}
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Visibility: &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true}}
 	bundle := ActionAlert{ID: "act:wan-service:" + cl.MAC + ":tcp/443", Priority: "P2"}
 	routed := ActionAlert{ID: "act:gateway-routed:v6", Priority: "P2", AffectedAssets: []string{
 		"child:" + cl.MAC + ":zigbee2mqtt:item-1", "managed:" + cl.IPv6[0], "server",
@@ -1438,11 +1438,88 @@ func TestOfflineWANInventory(t *testing.T) {
 	}
 }
 
+// TestOfflineWANPolicyOrder retains an offline service through an uncertain poll
+// but resolves it when a decisive earlier block closes its last public route.
+func TestOfflineWANPolicyOrder(t *testing.T) {
+	const mac, ip = "00:00:5e:00:53:01", "2001:db8:1::7"
+	const id = "act:wan-service:" + mac + ":tcp/443"
+	settings := &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}
+	seen := time.Now().UTC().Add(-time.Hour)
+	prev := &State{ScoringVersion: CurrentScoringVersion, UpdatedAt: seen, Actions: map[string]string{id: "P1"}, KnownClientIPs: map[string]string{ip: mac}}
+	allow := unifi.FirewallPolicy{ID: "allow", Index: 20, Enabled: true, Action: "ALLOW", Protocol: "tcp", IPVersion: "ipv6",
+		Source: unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true}, Destination: unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{ip}, Ports: []int{443}}}
+	for _, tc := range []struct {
+		name                  string
+		blockIndex            int
+		source                string
+		unavailable, resolved bool
+	}{
+		{"earlier deny", 10, "", false, true}, {"later deny", 30, "", false, false},
+		{"source-specific deny", 10, "2001:db8:2::1", false, false}, {"missing policy feed", 10, "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deny := allow
+			deny.ID, deny.Index, deny.Action = "deny", tc.blockIndex, "BLOCK"
+			if tc.source != "" {
+				deny.Source.AnyTarget, deny.Source.IPs = false, []string{tc.source}
+			}
+			s := &unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", IPv6Subnet: "2001:db8:1::/64", ZoneName: "Internal"}},
+				SecuritySettings: settings, Visibility: &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: !tc.unavailable, PortForwardsAvailable: true, NATRulesAvailable: true}, FirewallPolicies: []unifi.FirewallPolicy{allow, deny}}
+			if tc.unavailable {
+				s.FirewallPolicies = nil
+			}
+			next, diff := actionCycle(prev, s, nil, nil, true)
+			if (next.Actions[id] == "") != tc.resolved || slices.Contains(diff.ResolvedActionIDs, id) != tc.resolved || !tc.resolved && !next.ActionLastSeen[id].Equal(seen) {
+				t.Errorf("actions=%v resolved=%v last seen=%v", next.Actions, diff.ResolvedActionIDs, next.ActionLastSeen)
+			}
+		})
+	}
+	for _, feed := range []string{"firewall-policies (timeout)", "nat-rules (timeout)", "site-supplement (read error)"} {
+		v := &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, MissingFeeds: []string{feed}}
+		next, diff := actionCycle(prev, &unifi.Snapshot{Visibility: v, SecuritySettings: settings}, nil, nil, true)
+		if next.Actions[id] == "" || !next.ActionLastSeen[id].Equal(seen) || len(diff.ResolvedActionIDs) != 0 {
+			t.Errorf("cached %s: actions=%v resolved=%v last seen=%v", feed, next.Actions, diff.ResolvedActionIDs, next.ActionLastSeen)
+		}
+	}
+	// LAN policy does not publish a removed forward's socket
+	v := &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, ActiveTrafficAllowRules: 1, ActiveObjectPolicies: 1}
+	for _, missing := range [][]string{nil, {"trafficrules (timeout)", "object-oriented-network-configs (timeout)"}} {
+		v.MissingFeeds = missing
+		next, diff := actionCycle(prev, &unifi.Snapshot{Visibility: v, SecuritySettings: settings}, nil, nil, true)
+		if next.Actions[id] != "" || !slices.Contains(diff.ResolvedActionIDs, id) {
+			t.Errorf("removed forward with LAN policy: actions=%v resolved=%v", next.Actions, diff.ResolvedActionIDs)
+		}
+	}
+	// A missing feed must not erase which addresses a multihomed backend owned
+	prev.KnownClientIPs["192.0.2.7"] = mac
+	s := &unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", ZoneName: "Internal", IPv6Subnet: "2001:db8:1::/64"}}}
+	carried, _ := actionCycle(prev, s, nil, nil, true)
+	s.SecuritySettings = settings
+	s.Visibility = &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true}
+	s.FirewallPolicies = []unifi.FirewallPolicy{allow}
+	recovered, diff := actionCycle(carried, s, nil, nil, true)
+	if recovered.Actions[id] != "P1" || recovered.KnownClientIPs[ip] != mac || len(diff.ResolvedActionIDs) != 0 {
+		t.Errorf("recovered publication: actions=%v owners=%v resolved=%v", recovered.Actions, recovered.KnownClientIPs, diff.ResolvedActionIDs)
+	}
+	// The controller cannot verify a third-party router's policy for a remembered address
+	s.Networks[0].Purpose, s.Networks[0].ZoneName = "vlan-only", ""
+	s.FirewallPolicies = nil
+	for range 2 {
+		prev, diff = actionCycle(prev, s, nil, nil, true)
+		if prev.Actions[id] != "P1" || prev.KnownClientIPs[ip] != mac || !prev.ActionLastSeen[id].Equal(seen) || len(diff.ResolvedActionIDs) != 0 {
+			t.Fatalf("third-party router: actions=%v owners=%v resolved=%v", prev.Actions, prev.KnownClientIPs, diff.ResolvedActionIDs)
+		}
+	}
+}
+
 func TestOfflineWANBundleRequiresPublicSocket(t *testing.T) {
 	const ip = "192.0.2.10"
 	a := ActionAlert{ID: "act:wan-service:" + ip + ":tcp/443", Priority: "P2"}
 	prev, _ := actionCycle(nil, &unifi.Snapshot{}, []ActionAlert{a}, nil, true)
 	now := time.Now()
+	v6 := unifi.NATRule{Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{Enabled: true, IPVersion: "ipv6", TargetUnknown: true, Proto: "tcp", FwdPort: "443"}}
+	v4 := v6
+	v4.IPVersion = "ipv4"
 	for _, tc := range []struct {
 		name string
 		snap unifi.Snapshot
@@ -1456,12 +1533,27 @@ func TestOfflineWANBundleRequiresPublicSocket(t *testing.T) {
 		{"other port", unifi.Snapshot{PublishedTunnels: []unifi.PublishedTunnel{{BackendIP: ip, BackendPort: 80}}}, false},
 		{"other transport", unifi.Snapshot{PortForwards: []unifi.PortForward{{Enabled: true, Proto: "udp", FwdIP: ip, FwdPort: "443"}}}, false},
 		{"disabled forward", unifi.Snapshot{PortForwards: []unifi.PortForward{{Proto: "tcp", FwdIP: ip, FwdPort: "443"}}}, false},
+		{"unknown IPv6 target", unifi.Snapshot{NATRules: []unifi.NATRule{v6}}, false},
+		{"unknown IPv4 target", unifi.Snapshot{NATRules: []unifi.NATRule{v4}}, true},
 	} {
 		tc.snap.SecuritySettings = &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}
+		tc.snap.Visibility = &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true}
 		st, d := actionCycle(prev, &tc.snap, nil, nil, true)
 		if (st.Actions[a.ID] != "") != tc.keep || slices.Contains(d.ResolvedActionIDs, a.ID) == tc.keep {
 			t.Errorf("%s: actions=%v resolved=%v", tc.name, st.Actions, d.ResolvedActionIDs)
 		}
+	}
+	// The IPv4 forward retains one address, not the full inventory of the offline host
+	cl := unifi.Client{IP: ip, IPv6: []string{"2001:db8::10"}, MAC: "00:00:5e:00:53:01"}
+	a.ID = "act:wan-service:" + cl.MAC + ":tcp/443"
+	snap := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true},
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Clients: []unifi.Client{cl}, NATRules: []unifi.NATRule{v6},
+		PortForwards: []unifi.PortForward{{Enabled: true, Proto: "tcp", DstPort: "80", FwdIP: ip}}}
+	prev, _ = actionCycle(nil, snap, []ActionAlert{a}, nil, true)
+	snap.Clients = nil
+	st, d := actionCycle(prev, snap, nil, nil, true)
+	if st.Actions[a.ID] != a.Priority || slices.Contains(d.ResolvedActionIDs, a.ID) {
+		t.Errorf("MAC-keyed action with unresolved IPv6 target: actions=%v resolved=%v", st.Actions, d.ResolvedActionIDs)
 	}
 }
 
@@ -1511,8 +1603,9 @@ func TestInfrastructureAndPatchActionResolution(t *testing.T) {
 func TestWANServiceActionIdentity(t *testing.T) {
 	cl := unifi.Client{MAC: "02:00:00:00:00:0a", IPv6: []string{"2001:DB8::A"}}
 	settings := &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}
-	online := &unifi.Snapshot{Clients: []unifi.Client{cl}, SecuritySettings: settings}
-	offline := &unifi.Snapshot{SecuritySettings: settings}
+	coverage := &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true}
+	online := &unifi.Snapshot{Visibility: coverage, Clients: []unifi.Client{cl}, SecuritySettings: settings}
+	offline := &unifi.Snapshot{Visibility: coverage, SecuritySettings: settings}
 	const suffix = ":tcp/443"
 	ipID := "act:wan-service:" + strings.ToLower(cl.IPv6[0]) + suffix
 	macID := "act:wan-service:" + cl.MAC + suffix
@@ -1657,6 +1750,59 @@ func TestSSHForwardAssessment(t *testing.T) {
 	}
 }
 
+// TestAmbiguousWANBackend reports all claimants without assigning an owner.
+// One claimant's authentication evidence can raise the risk but cannot lower it.
+func TestAmbiguousWANBackend(t *testing.T) {
+	const ip = "192.0.2.7"
+	a := unifi.Client{MAC: "00:00:5e:00:53:01", IP: ip}
+	b := unifi.Client{MAC: "00:00:5e:00:53:02", IP: ip}
+	profile := probe.HostProfile{Client: a, ProbeIP: ip, HTTP: map[int]probe.HTTPBanner{443: {TLSClientAuth: "required"}}}
+	pf := unifi.PortForward{ID: "web", Enabled: true, Proto: "tcp", FwdIP: ip, DstPort: "443", FwdPort: "443"}
+	withSwitch := &unifi.Snapshot{Clients: []unifi.Client{a}, Devices: []unifi.Device{{Type: "usw", IP: ip, MAC: b.MAC}}, PortForwards: []unifi.PortForward{pf}}
+	if got := Evaluate(withSwitch, nil, config.NetworkConfig{}, profile).WANSurface[0]; got.Client.MAC != "" || got.Class != "web-entrypoint" || !slices.Equal(got.BackendClaimants, []string{a.MAC, b.MAC}) {
+		t.Errorf("client and switch share an address: %+v", got)
+	}
+	addressOnly := profile
+	addressOnly.Client = unifi.Client{IP: ip}
+	withSwitch.Clients = []unifi.Client{addressOnly.Client}
+	if got := Evaluate(withSwitch, nil, config.NetworkConfig{}, addressOnly).WANSurface[0]; got.Class != "web-entrypoint" {
+		t.Errorf("address-only evidence attributed to a shared backend: %s", got.Class)
+	}
+	openSSH := probe.HostProfile{Client: b, ProbeIP: ip, SSH: &probe.SSHInfo{Port: 22, NoneAuthAccepted: true}}
+	for _, order := range [][]unifi.Client{{a, b}, {b, a}, {a, a}} {
+		report := Evaluate(&unifi.Snapshot{Clients: order, PortForwards: []unifi.PortForward{pf}}, nil, config.NetworkConfig{}, profile, openSSH)
+		got := report.WANSurface[0]
+		if order[0].MAC == order[1].MAC {
+			if got.Class != "mtls-entrypoint" || got.Client.MAC != a.MAC {
+				t.Errorf("duplicate observation of one owner: %+v", got)
+			}
+			continue
+		}
+		if got.Class != "web-entrypoint" || got.Severity != checks.SeverityMedium || got.Client.MAC != "" || got.Client.IP != ip || !strings.Contains(got.Summary, a.MAC+", "+b.MAC) {
+			t.Errorf("ambiguous backend: class=%s severity=%s MAC=%q summary=%q", got.Class, got.Severity, got.Client.MAC, got.Summary)
+		}
+		if !slices.ContainsFunc(report.Findings, func(f checks.Finding) bool {
+			return f.CheckID == "UB-UNIFI-PORTFWD" && f.Client.MAC == "" && strings.Contains(strings.Join(f.RiskReasons, " "), a.MAC+", "+b.MAC)
+		}) {
+			t.Error("missing forward finding with both claimants")
+		}
+	}
+	pf.DstPort, pf.FwdPort = "22", "22"
+	ssh := &unifi.Snapshot{Clients: []unifi.Client{a, b}, PortForwards: []unifi.PortForward{pf}}
+	for _, open := range []unifi.Client{a, b} {
+		hp := probe.HostProfile{Client: open, ProbeIP: ip, SSH: &probe.SSHInfo{Port: 22, NoneAuthAccepted: true}}
+		other := a
+		if open.MAC == a.MAC {
+			other = b
+		}
+		password := probe.HostProfile{Client: other, ProbeIP: ip, SSH: &probe.SSHInfo{Port: 22, AuthMethods: []string{"password"}}}
+		got := Evaluate(ssh, nil, config.NetworkConfig{}, hp, password).WANSurface[0]
+		if got.Class != "ssh-entrypoint" || got.Severity != checks.SeverityCritical || got.Client.MAC != "" {
+			t.Errorf("credential-free SSH on %s: class=%s severity=%s MAC=%q", open.MAC, got.Class, got.Severity, got.Client.MAC)
+		}
+	}
+}
+
 // TestMTLSExposureClassification checks that certificate enforcement on a
 // translated TLS listener cannot relax a wider or mixed-protocol forward.
 func TestMTLSExposureClassification(t *testing.T) {
@@ -1698,6 +1844,85 @@ func TestBuildStatePreservesOverrideEvidence(t *testing.T) {
 	delete(next.RiskOverrideBaselines, "bundle")
 	if original := prev.RiskOverrideBaselines["bundle"]; original.CVEIDs[0] != "CVE-A" || original.MemberIDs[0] != "member" || !*original.MTLSEnforced {
 		t.Fatalf("building a new state mutated previous evidence: %+v", original)
+	}
+}
+
+// TestUnverifiedDNATListener distinguishes an unresolved filter on this backend
+// from confirmed publication, a different host, and a different transport.
+func TestUnverifiedDNATListener(t *testing.T) {
+	const ip = "192.0.2.7"
+	cl := unifi.Client{IP: ip}
+	f := checks.Finding{CheckID: "listener", Port: 3389, Transport: "tcp", Client: cl, BaseSeverity: checks.SeverityHigh}
+	for _, tc := range []struct {
+		backend, proto, family string
+		unknown                bool
+	}{{ip, "tcp", "", true}, {"192.0.2.8", "tcp", "", false}, {ip, "udp", "", false}, {"", "tcp", "", false}, {ip, "tcp", "ipv6", false}} {
+		r := unifi.NATRule{Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{ID: "rule", Enabled: true, TargetUnknown: true, AllPorts: true, Proto: tc.proto, IPVersion: tc.family, FwdIP: tc.backend}}
+		report := Evaluate(&unifi.Snapshot{Clients: []unifi.Client{cl}, NATRules: []unifi.NATRule{r}}, []checks.Finding{f}, config.NetworkConfig{})
+		var listener, forward bool
+		for _, got := range report.Findings {
+			switch got.CheckID {
+			case f.CheckID:
+				listener = true
+				if got.EffectiveSeverity != f.BaseSeverity || strings.Contains(strings.Join(got.RiskReasons, " "), "unknown") != tc.unknown {
+					t.Errorf("%+v: severity=%s reasons=%v", tc, got.EffectiveSeverity, got.RiskReasons)
+				}
+			case "UB-UNIFI-PORTFWD":
+				forward = true
+				if got.EffectiveSeverity != checks.SeverityMedium || strings.Contains(got.Evidence, " forwards ") || !strings.Contains(got.Evidence, "unverified") || slices.Contains(got.RiskReasons, "open to any source IP on WAN") {
+					t.Errorf("%+v: forward severity=%s evidence=%q reasons=%v", tc, got.EffectiveSeverity, got.Evidence, got.RiskReasons)
+				}
+			}
+		}
+		if !listener || !forward {
+			t.Errorf("%+v: listener=%v forward=%v", tc, listener, forward)
+		}
+	}
+	verified := unifi.NATRule{Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{ID: "verified", Enabled: true, Proto: "tcp", FwdIP: ip, FwdPort: "3389", DstPort: "3389"}}
+	unknown := verified
+	unknown.ID, unknown.TargetUnknown = "unknown", true
+	for _, rules := range [][]unifi.NATRule{{verified, unknown}, {unknown, verified}} {
+		r := Evaluate(&unifi.Snapshot{Clients: []unifi.Client{cl}, NATRules: rules}, []checks.Finding{f}, config.NetworkConfig{})
+		if !slices.ContainsFunc(r.Findings, func(got checks.Finding) bool {
+			return got.CheckID == f.CheckID && got.EffectiveSeverity == checks.SeverityCritical && strings.Contains(strings.Join(got.RiskReasons, " "), `exposed to WAN via TCP port forward "verified"`)
+		}) {
+			t.Error("unverified DNAT hid a verified route to the same listener")
+		}
+	}
+}
+
+// TestUnresolvedDNATFixedBackend scopes uncertain ingress to the translated
+// listener in both the current report and the previous offline action set.
+func TestUnresolvedDNATFixedBackend(t *testing.T) {
+	const ip = "192.0.2.7"
+	cl := unifi.Client{IP: ip, NetworkID: "lan"}
+	s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true},
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true},
+		Networks:         []unifi.Network{{ID: "lan", ZoneName: "Internal", Subnet: "192.0.2.0/24"}}, Clients: []unifi.Client{cl},
+		NATRules: []unifi.NATRule{{Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{ID: "rule", Enabled: true, TargetUnknown: true, Proto: "tcp", FwdIP: ip, FwdPort: "9443"}}}}
+	const target = "act:wan-service:" + ip + ":tcp/9443"
+	const other = "act:wan-service:" + ip + ":tcp/3389"
+	seen := time.Now().UTC().Add(-time.Hour)
+	prev := &State{ScoringVersion: CurrentScoringVersion, UpdatedAt: seen, Actions: map[string]string{target: "P1", other: "P1"}}
+	s.NATRules[0].DstPort = "9443"
+	for _, tc := range []struct {
+		port int
+		wan  string
+	}{{9443, "unknown"}, {3389, "deny"}} {
+		if got := NewOracle(s, config.NetworkConfig{}).ListenerWAN(cl, ip, "tcp", tc.port); got != tc.wan {
+			t.Errorf("TCP/%d WAN=%s want %s", tc.port, got, tc.wan)
+		}
+		f := checks.Finding{CheckID: "listener", Client: cl, Port: tc.port, Transport: "tcp", BaseSeverity: checks.SeverityHigh}
+		r := Evaluate(s, []checks.Finding{f}, config.NetworkConfig{})
+		i := slices.IndexFunc(r.Findings, func(g checks.Finding) bool { return g.CheckID == f.CheckID })
+		if i == -1 || r.Findings[i].EffectiveSeverity != f.BaseSeverity || strings.Contains(strings.Join(r.Findings[i].RiskReasons, " "), "unknown") != (tc.wan == "unknown") {
+			t.Errorf("TCP/%d: expected %s at base severity, findings=%+v", tc.port, tc.wan, r.Findings)
+		}
+	}
+	s.Clients = nil
+	next, diff := actionCycle(prev, s, nil, nil, true)
+	if next.Actions[target] != "P1" || !next.ActionLastSeen[target].Equal(seen) || !slices.Equal(diff.ResolvedActionIDs, []string{other}) {
+		t.Errorf("offline: actions=%v resolved=%v", next.Actions, diff.ResolvedActionIDs)
 	}
 }
 

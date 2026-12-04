@@ -476,6 +476,116 @@ func TestWidePortRangeForwardMarksServiceWAN(t *testing.T) {
 	}
 }
 
+// TestForwardWithSharedAddress leaves an ambiguous WAN flow on its IP, not either claimant.
+func TestForwardWithSharedAddress(t *testing.T) {
+	const ip = "2001:db8::7"
+	a := unifi.Client{MAC: "00:00:5e:00:53:01", IP: "192.0.2.7", IPv6: []string{ip}}
+	b := unifi.Client{MAC: "00:00:5e:00:53:02", IP: a.IP, IPv6: []string{"2001:db8:0:0:0:0:0:7"}}
+	s := &unifi.Snapshot{Clients: []unifi.Client{a, b}, PortForwards: []unifi.PortForward{
+		{ID: "media", FwdIP: ip, FwdPort: "5555", DstPort: "5555", Enabled: true, Proto: "udp"},
+		{ID: "web", FwdIP: a.IP, FwdPort: "443", DstPort: "443", Enabled: true, Proto: "tcp"},
+	}}
+	observed := ClientView{Client: a, OpenPorts: []int{443}}
+	profiles := []probe.HostProfile{{Client: a, Services: []probe.Service{{IP: a.IP, Port: 443, Protocol: "https"}}}}
+	for _, clients := range [][]ClientView{{observed, {Client: b}}, {{Client: b}, observed}} {
+		pm := BuildPresentationModel(s, risk.Evaluate(s, nil, config.NetworkConfig{}), config.NetworkConfig{}, nil, clients, nil, nil, profiles)
+		if !slices.ContainsFunc(pm.WANFlows, func(f WANFlow) bool { return f.TargetIP == ip && f.TargetID == "" }) {
+			t.Errorf("ambiguous forward: %+v", pm.WANFlows)
+		}
+		if rows := pm.Entities["host:"+a.MAC].Services; len(rows) != 1 || rows[0].Port != 443 || rows[0].Reachable != "wan" {
+			t.Errorf("observed forwarded listener: %+v", rows)
+		}
+		if rows := pm.Entities["host:"+b.MAC].Services; len(rows) != 0 {
+			t.Errorf("unobserved services on claimant: %+v", rows)
+		}
+	}
+	s.Clients = []unifi.Client{a}
+	s.Devices = []unifi.Device{{Type: "usw", MAC: b.MAC, IP: a.IP}}
+	pm := BuildPresentationModel(s, risk.Evaluate(s, nil, config.NetworkConfig{}), config.NetworkConfig{}, nil, []ClientView{observed}, nil, nil, profiles)
+	if !slices.ContainsFunc(pm.WANFlows, func(f WANFlow) bool { return f.TargetIP == a.IP && f.TargetID == "" }) {
+		t.Errorf("client and switch share a backend: %+v", pm.WANFlows)
+	}
+}
+
+// TestSharedAddressFinding shows an address-only finding on each claimant but
+// counts it once. A MAC-specific observation goes only to that device or client.
+func TestSharedAddressFinding(t *testing.T) {
+	const ip, v6 = "192.0.2.7", "2001:db8::7"
+	nas := unifi.Client{MAC: "00:00:5e:00:53:01", Name: "nas", IP: ip, IPv6: []string{v6}}
+	for _, tc := range []struct {
+		subject          unifi.Client
+		phoneIP, phoneV6 string
+		observed         []string
+		both             bool
+	}{
+		{unifi.Client{IP: ip}, ip, "2001:db8::8", nil, true},
+		{nas, ip, v6, nil, false},
+		{unifi.Client{IP: ip, IPv6: []string{v6}}, ip, "2001:db8::8", []string{v6}, false},
+		{unifi.Client{IP: ip, IPv6: []string{v6}}, "192.0.2.8", v6, []string{v6}, true},
+		{unifi.Client{IP: ip, IPv6: []string{v6}}, ip, "2001:db8::8", []string{ip, v6}, true},
+	} {
+		phone := unifi.Client{MAC: "00:00:5e:00:53:02", Name: "phone", IP: tc.phoneIP, IPv6: []string{tc.phoneV6}}
+		s := &unifi.Snapshot{Clients: []unifi.Client{nas, phone}}
+		f := checks.Finding{CheckID: "UB-0019", Category: "oob-bmc", Client: tc.subject, ObservedIPs: tc.observed, Port: 623, Transport: "udp", EffectiveSeverity: checks.SeverityHigh}
+		pm := BuildPresentationModel(s, risk.Report{Findings: []checks.Finding{f}}, config.NetworkConfig{}, nil, []ClientView{{Client: nas}, {Client: phone}}, nil, nil, nil)
+		if pm.Census.ExposedCount != 1 || len(pm.Queue) != 1 || pm.Queue[0].SubjectID != "host:"+nas.MAC {
+			t.Errorf("MAC=%q endpoints=%v: exposed=%d queue=%+v", tc.subject.MAC, tc.observed, pm.Census.ExposedCount, pm.Queue)
+		}
+		for _, cl := range s.Clients {
+			ent := pm.Entities["host:"+cl.MAC]
+			got := slices.ContainsFunc(ent.Reasons, func(r Reason) bool { return r.Ref == f.CheckID && r.Port == 623 })
+			if got != (cl.MAC == nas.MAC || tc.both) {
+				t.Errorf("IPMI on %s: MAC=%q endpoints=%v attached=%t", cl.Name, tc.subject.MAC, tc.observed, got)
+			}
+			if ent.IsBMC != (cl.MAC == nas.MAC && !tc.both) {
+				t.Errorf("%s BMC=%t with endpoints=%v both=%t", cl.Name, ent.IsBMC, tc.observed, tc.both)
+			}
+			if cl.MAC == phone.MAC && len(tc.observed) == 2 && (len(ent.Services) != 1 || ent.Services[0].AddressFamily != "ipv4") {
+				t.Errorf("IPv4-only listener on phone: %+v", ent.Services)
+			}
+		}
+	}
+	sw := unifi.Device{Type: "usw", Name: "Switch", MAC: nas.MAC, IP: ip}
+	other := unifi.Device{Type: "usw", Name: "Other switch", MAC: "00:00:5e:00:53:03", IP: ip}
+	alias := nas
+	alias.MAC = "00-00-5E-00-53-01"
+	for _, tc := range []struct {
+		name    string
+		mac     string
+		devices []unifi.Device
+		clients []unifi.Client
+		owners  []string
+	}{
+		{"device MAC", alias.MAC, []unifi.Device{sw, other}, nil, []string{"dev:" + sw.MAC}},
+		{"device address", "", []unifi.Device{sw}, nil, []string{"dev:" + sw.MAC}},
+		{"two switches", "", []unifi.Device{other, sw}, nil, []string{"dev:" + sw.MAC, "dev:" + other.MAC}},
+		{"host and switch", "", []unifi.Device{other}, []unifi.Client{nas}, []string{"host:" + nas.MAC, "dev:" + other.MAC}},
+		{"device also a client", "", []unifi.Device{sw}, []unifi.Client{nas}, []string{"host:" + nas.MAC}},
+		{"same MAC in two formats", "", []unifi.Device{sw}, []unifi.Client{alias}, []string{"host:00-00-5e-00-53-01"}},
+		{"distinct management address", "", []unifi.Device{sw}, []unifi.Client{{MAC: sw.MAC, IP: "192.0.2.8"}}, []string{"dev:" + sw.MAC}},
+	} {
+		s := &unifi.Snapshot{Devices: tc.devices, Clients: tc.clients}
+		var clients []ClientView
+		for _, cl := range s.Clients {
+			clients = append(clients, ClientView{Client: cl})
+		}
+		f := checks.Finding{CheckID: "UB-0019", Category: "oob-bmc", Client: unifi.Client{IP: ip, MAC: tc.mac}, Port: 623, Transport: "udp", EffectiveSeverity: checks.SeverityHigh}
+		pm := BuildPresentationModel(s, risk.Report{Findings: []checks.Finding{f}}, config.NetworkConfig{}, nil, clients, nil, nil, nil)
+		if pm.Census.ExposedCount != 1 || len(pm.Queue) != 1 || pm.Queue[0].SubjectID != tc.owners[0] {
+			t.Errorf("%s: exposed=%d queue=%+v", tc.name, pm.Census.ExposedCount, pm.Queue)
+		}
+		for id, ent := range pm.Entities {
+			got := slices.ContainsFunc(ent.Reasons, func(r Reason) bool { return r.Ref == f.CheckID })
+			if got != slices.Contains(tc.owners, id) {
+				t.Errorf("%s: IPMI on %s = %t", tc.name, id, got)
+			}
+			if ent.Kind == "device" && (ent.IsBMC || ent.Role != "switch") {
+				t.Errorf("%s: switch %s: role=%q BMC=%t", tc.name, id, ent.Role, ent.IsBMC)
+			}
+		}
+	}
+}
+
 // TestFirewallPolicyWANFlowRoutingAndHostResolution verifies that
 // UB-UNIFI-FW-ISO-LEAK does not appear in WANFlows, while UB-UNIFI-FW-WAN-LAN
 // sets TargetIP, resolves TargetID to the concrete IPv4/IPv6 host entity, and
@@ -783,6 +893,18 @@ func TestQueueSentenceReportsActualCheckFindingCount(t *testing.T) {
 	pm := BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, exact, nil, nil)
 	if len(pm.Queue) != 1 || !strings.Contains(pm.Queue[0].Sentence, "2 check findings") {
 		t.Fatalf("expected queue sentence to report 2 check findings, got %+v", pm.Queue)
+	}
+	// A critical check on a shared address belongs to the first claimant's queue item
+	other := unifi.Client{MAC: "00:00:5e:00:53:01", IP: "192.0.2.7", IPv6: []string{"2001:db8::7"}}
+	snap.Clients[0].IPv6 = other.IPv6
+	snap.Clients = append(snap.Clients, other)
+	clientViews[0].Client = snap.Clients[0]
+	clientViews = append(clientViews, ClientView{Client: other})
+	exact[0].MaxSeverity = checks.SeverityHigh
+	report.Findings = append(report.Findings, checks.Finding{CheckID: "UB-0001", Port: 23, EffectiveSeverity: checks.SeverityCritical, ObservedIPs: other.IPv6})
+	pm = BuildPresentationModel(snap, report, config.NetworkConfig{}, nil, clientViews, exact, nil, nil)
+	if len(pm.Queue) != 2 || pm.Queue[0].SubjectID != "host:"+other.MAC || pm.Queue[1].Severity != "high" || !strings.Contains(pm.Queue[1].Sentence, "2 check findings") {
+		t.Fatalf("secondary check raised a queue item's severity or count: %+v", pm.Queue)
 	}
 }
 
@@ -1462,6 +1584,11 @@ func TestIPv6ServiceForwardMatchesObservedIP(t *testing.T) {
 		if idx := findMatchingServiceIndex(rows, f); idx != 1-i {
 			t.Errorf("finding on %s matched row %d, want %d", cl.IPv6[1-i], idx, 1-i)
 		}
+	}
+	forward.TargetUnknown = true
+	rows := buildHostServices(ClientView{Client: cl}, hp, []risk.ExposureAssessment{{Forward: forward}}, false, nil)
+	if len(rows) != 2 || rows[0].Reachable != "lan" || rows[1].Reachable != "unknown" {
+		t.Errorf("unresolved forward: %+v", rows)
 	}
 }
 
@@ -2301,12 +2428,15 @@ func TestForwardAddressScopePresentation(t *testing.T) {
 	wan := []risk.ExposureAssessment{
 		{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: v4, FwdPort: "443", Src: "198.51.100.7"}},
 		{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: v6, FwdPort: "443"}},
+		{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: v4, TargetUnknown: true, FwdPort: "443"}},
+		{Forward: unifi.PortForward{Enabled: true, Proto: "tcp", FwdIP: "192.0.2.11", TargetUnknown: true, FwdPort: "443"}},
 	}
 	for _, tc := range []struct {
 		ips   []string
 		reach string
 	}{
 		{[]string{v6}, "wan-ipv6-unknown"}, {[]string{v4, v6}, "wan"}, {[]string{v4}, "wan-restricted"}, {[]string{"192.0.2.10"}, "lan"},
+		{[]string{"192.0.2.11"}, "unknown"},
 	} {
 		var ent Entity
 		i := serviceForFinding(&ent, checks.Finding{Port: 443, ObservedIPs: tc.ips}, wan, false, nil)

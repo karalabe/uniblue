@@ -490,21 +490,12 @@ func IsClientOnTrustedVLAN(snap *unifi.Snapshot, cl unifi.Client, netCfg config.
 func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.NetworkConfig, profiles ...probe.HostProfile) Report {
 	trustedSet, isolatedSet := resolveVLANTiers(snap, netCfg)
 
-	// Index active clients by IP so port-forward rules can link back to client
-	// metadata when generating posture findings.
-	clientsByIP := make(map[string]unifi.Client, len(snap.Clients))
-	for _, cl := range snap.Clients {
-		for _, ip := range cl.AllIPs() {
-			clientsByIP[canonicalIsolationIP(ip)] = cl
-		}
-	}
-
 	// Index enabled port forwards by destination IP for O(1) exposure lookups.
 	forwards := snap.AllWANForwards()
 	forwardsByIP := make(map[string][]unifi.PortForward)
 	for _, pf := range forwards {
-		if pf.Enabled && !pf.TargetUnknown && pf.FwdIP != "" {
-			ip := canonicalIsolationIP(pf.FwdIP)
+		if addr, err := netip.ParseAddr(strings.TrimSpace(pf.FwdIP)); pf.Enabled && err == nil {
+			ip := addr.Unmap().String()
 			forwardsByIP[ip] = append(forwardsByIP[ip], pf)
 		}
 	}
@@ -525,13 +516,32 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 	// Classify every enabled WAN port forward using declarative exposure rules
 	// (distinguishing expected Ethereum P2P / WireGuard listeners from risky web
 	// proxies or critical RPC/RDP/database exposures).
+	deviceClaims := make(map[string][]string)
+	for _, d := range snap.Devices {
+		if ip := canonicalIsolationIP(d.IP); ip != "" && len(forwardsByIP[ip]) > 0 {
+			deviceClaims[ip] = append(deviceClaims[ip], cmp.Or(config.CanonicalMAC(d.MAC), d.ID, ip))
+		}
+	}
 	var wanSurface []ExposureAssessment
 	for _, pf := range forwards {
 		if !pf.Enabled {
 			continue
 		}
-		cl, known := clientsByIP[canonicalIsolationIP(pf.FwdIP)]
-		if !known {
+		var cl unifi.Client
+		var claims []string
+		ip := canonicalIsolationIP(pf.FwdIP)
+		owners := oracle.clientsByIP[ip]
+		if len(owners)+len(deviceClaims[ip]) > 1 {
+			claims = append(claims, deviceClaims[ip]...)
+			for _, owner := range owners {
+				claims = append(claims, profileIdentity(owner))
+			}
+			slices.Sort(claims)
+			claims = slices.Compact(claims)
+		}
+		if len(owners) > 0 && len(claims) <= 1 {
+			cl = owners[0]
+		} else {
 			cl = unifi.Client{IP: pf.FwdIP, Name: pf.Name}
 			if net, ok := lookupNetworkByIP(snap, pf.FwdIP); ok {
 				cl.NetworkID = net.ID
@@ -539,18 +549,32 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 				cl.VLAN = net.VLAN
 			}
 		}
-
-		assessment := classifier.Classify(pf, cl, profiles...)
+		observations := profiles
+		if len(claims) > 1 {
+			observations = nil
+		}
+		assessment := classifier.Classify(pf, cl, observations...)
 		if pf.Kind == "dnat" && !pf.AllPorts {
 			assessment.RuleName = "DNAT: " + assessment.RuleName
 		}
 		var reasons []string
+		if len(claims) > 1 {
+			assessment.BackendClaimants = claims
+			if assessment.Class == "ssh-entrypoint" {
+				for _, id := range claims {
+					assessment.applySSHAccess(ObservedSSHAccess(profiles, unifi.Client{ID: id}, pf.FwdIP, 22))
+				}
+			}
+			issue := fmt.Sprintf("Multiple devices claim the backend address %s: %s.", pf.FwdIP, strings.Join(claims, ", "))
+			assessment.Summary += " " + issue
+			reasons = append(reasons, issue)
+		}
 		if pf.TargetUnknown {
 			reasons = append(reasons, "WAN translation target or destination filter unresolved")
 		}
 		if pf.SourceUnknown {
 			reasons = append(reasons, "WAN source filter unresolved")
-		} else if !pf.IsSourceRestricted() {
+		} else if !pf.TargetUnknown && !pf.IsSourceRestricted() {
 			reasons = append(reasons, "open to any source IP on WAN")
 		}
 		wanSurface = append(wanSurface, assessment)
@@ -568,12 +592,16 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 		}
 		pf.FwdPort = firstNonEmptyStr(pf.FwdPort, pf.DstPort)
 		evidence := fmt.Sprintf("%s rule %q forwards %s WAN:%s to %s:%s (src=%s)", pf.Label(), pf.Name, pf.Proto, pf.DstPort, pf.FwdIP, pf.FwdPort, fallbackAny(pf.Src))
-		if pf.SrcPort != "" {
+		title := fmt.Sprintf("%s (%s -> %s:%s)", assessment.RuleName, pf.DstPort, pf.FwdIP, pf.FwdPort)
+		if pf.TargetUnknown {
+			title = fmt.Sprintf("%s (%s)", assessment.RuleName, pf.Name)
+			evidence = fmt.Sprintf("WAN reachability through rule %q is unverified. Check the destination filter and translated address.", pf.Name)
+		} else if pf.SrcPort != "" {
 			evidence += " with remote source port " + pf.SrcPort
 		}
 		scored = append(scored, checks.Finding{
 			CheckID:           "UB-UNIFI-PORTFWD",
-			Title:             fmt.Sprintf("%s (%s -> %s:%s)", assessment.RuleName, pf.DstPort, pf.FwdIP, pf.FwdPort),
+			Title:             title,
 			Category:          assessment.Class,
 			Property:          fwdProp,
 			Port:              fwdPort,
@@ -763,6 +791,12 @@ func scoreFinding(f checks.Finding, forwards []unifi.PortForward, oracle *Oracle
 	// Check WAN exposure across ALL matching forwards (worst severity wins so an
 	// earlier source-restricted forward never hides a later open src=any forward).
 	for _, pf := range forwards {
+		if pf.TargetUnknown {
+			if f.Port > 0 && pf.MayTargetEndpoint(f.Port, transport) && matchesIPFamily(pf.IPVersion, selectorFamilyTri(pf.FwdIP)) {
+				f.RiskReasons = append(f.RiskReasons, fmt.Sprintf("WAN reachability for this listener is unknown because rule %q has an unresolved destination.", pf.Name))
+			}
+			continue
+		}
 		if pf.FwdPort == "" {
 			pf.FwdPort = pf.DstPort
 		}
@@ -1496,6 +1530,7 @@ func ComputeActionDiff(
 		}
 	}
 	carriedBundles := make(map[wanService]int)
+	var wanOracle *Oracle
 	for id, priority := range prev.Actions {
 		if _, observed := nextActions[id]; observed || migrated[id] {
 			continue
@@ -1503,7 +1538,10 @@ func ComputeActionDiff(
 		lastSeen := observationLastSeen(prev.ActionLastSeen[id], prev.UpdatedAt, now)
 		keep, unprobed, assets := carryMissingAction(id, prev, snap, lastSeen, now, cveMatched, infraHosts, activeHosts, probedHostKeys)
 		if service, ok := parseWANService(id); keep && ok {
-			keep = service.hasPublicRoute(snap, knownOwners)
+			if wanOracle == nil {
+				wanOracle = NewOracle(snap, config.NetworkConfig{})
+			}
+			keep = service.mayHavePublicRoute(wanOracle, knownOwners)
 			if keep {
 				carriedBundles[service] = max(carriedBundles[service], ActionPriorityRank(priority))
 			}
@@ -1773,6 +1811,7 @@ func wanServiceMACID(id string, owners, excludedIPs map[string]string) string {
 // WAN rules and addresses targeted by active or carried WAN service actions.
 func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]string) map[string]string {
 	retained := make(map[string]string)
+	uncertain := snap == nil || !publicationCoverageComplete(snap)
 	add := func(ip string) {
 		ip = canonicalIsolationIP(ip)
 		if mac := owners[ip]; mac != "" {
@@ -1813,9 +1852,9 @@ func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]s
 			continue
 		}
 		add(s.host)
-		// A single-address host identifies the backend even without route
-		// inventory. On a multihomed host, keep the addresses public rules
-		// actually target. Ignore old privacy addresses once a host returns.
+		// A sole address identifies the backend. With multiple addresses, retain possible
+		// routes, or all candidates if an offline host's route inventory is incomplete.
+		// Ignore old privacy addresses once the host returns.
 		var candidate string
 		var candidates int
 		for ip, mac := range owners {
@@ -1823,7 +1862,7 @@ func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]s
 				continue
 			}
 			candidate, candidates = ip, candidates+1
-			if snap != nil && (!onlineMACs[mac] && wanUPnPUnknown(snap) || s.firewallTargets(snap, ip, mac)) {
+			if (!onlineMACs[mac] && uncertain) || (snap != nil && s.mayRouteToAddress(snap, ip, mac)) {
 				retained[ip] = mac
 			}
 		}
@@ -1855,12 +1894,23 @@ func (s wanService) matchesForward(pf unifi.PortForward, owners map[string]strin
 	return pf.ExposesEndpoint(s.port, s.proto) && s.targetsIP(pf.FwdIP, owners)
 }
 
-// hasPublicRoute distinguishes a hidden service from a removed publication.
-func (s wanService) hasPublicRoute(snap *unifi.Snapshot, owners map[string]string) bool {
-	if wanUPnPUnknown(snap) {
+// publicationCoverageComplete requires current forwarding tables, UPnP settings,
+// gateway policy feeds and a readable site supplement when configured.
+func publicationCoverageComplete(s *unifi.Snapshot) bool {
+	v := s.Visibility
+	return v.WANForwardInventoryComplete() && !wanUPnPUnknown(s) && v.GatewayPoliciesAvailable && !slices.ContainsFunc(v.MissingFeeds, unifi.IsGatewayPolicyFeed) &&
+		!v.PolicyInventoryUnavailable("site-supplement")
+}
+
+// mayHavePublicRoute retains a missing service action when publication is still
+// possible or when the controller cannot verify that every path has closed.
+func (s wanService) mayHavePublicRoute(o *Oracle, owners map[string]string) bool {
+	snap := o.snap
+	if !publicationCoverageComplete(snap) {
 		return true
 	}
-	for _, pf := range snap.AllWANForwards() {
+	forwards := snap.AllWANForwards()
+	for _, pf := range forwards {
 		if s.matchesForward(pf, owners) {
 			return true
 		}
@@ -1883,8 +1933,26 @@ func (s wanService) hasPublicRoute(snap *unifi.Snapshot, owners map[string]strin
 			}
 		}
 	}
+	possible := func(ip, mac string) bool {
+		fam := selectorFamilyTri(ip)
+		for _, pf := range forwards {
+			if pf.MayTargetEndpoint(s.port, s.proto) && (ip != s.host || matchesIPFamily(pf.IPVersion, fam)) {
+				if target, err := netip.ParseAddr(pf.FwdIP); err != nil || target.Unmap().String() == ip {
+					return true
+				}
+			}
+		}
+		network, _ := lookupNetworkByIP(snap, ip)
+		if ip == "" || network.ZoneName == "" {
+			return s.mayRouteToAddress(snap, ip, mac)
+		}
+		if len(snap.DynamicMappings) == 0 && snap.UPnPAppliesToNetwork(network) {
+			return true
+		}
+		return len(o.firewallIngress(network, unifi.Client{IP: ip, MAC: mac}, s.proto, s.port, fam)) > 0
+	}
 	if _, err := netip.ParseAddr(s.host); err == nil {
-		return s.firewallTargets(snap, s.host, owners[s.host])
+		return possible(s.host, owners[s.host])
 	}
 	var hasAddress bool
 	for ip, mac := range owners {
@@ -1892,16 +1960,16 @@ func (s wanService) hasPublicRoute(snap *unifi.Snapshot, owners map[string]strin
 			continue
 		}
 		hasAddress = true
-		if s.firewallTargets(snap, ip, mac) {
+		if possible(ip, mac) {
 			return true
 		}
 	}
-	return !hasAddress && s.firewallTargets(snap, "", s.host)
+	return !hasAddress && possible("", s.host)
 }
 
-// firewallTargets checks for an inbound allow or a router or UPnP mapping
-// whose rules the controller cannot verify.
-func (s wanService) firewallTargets(snap *unifi.Snapshot, ip, mac string) bool {
+// mayRouteToAddress checks for a possible inbound allow, an unverified router,
+// or a UPnP mapping the controller cannot enumerate. It does not decide policy order.
+func (s wanService) mayRouteToAddress(snap *unifi.Snapshot, ip, mac string) bool {
 	if isNonRoutableIP(ip) {
 		return false
 	}

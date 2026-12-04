@@ -176,7 +176,7 @@ func inlineSourceRef(raw string) string {
 func (f rawNATFilter) resolve(groups groupIndex, networks map[string]Network, family string) (addr, port string, known bool) {
 	switch strings.ToUpper(f.Type) {
 	case "", "NONE":
-		return "", "", true
+		return "", "", !f.InvertPort
 	case "ADDRESS_AND_PORT":
 		addr, port = strings.TrimSpace(f.Address), strings.TrimSpace(string(f.Port))
 		known = addr == "" || validIPSelector(addr)
@@ -208,9 +208,28 @@ func (f rawNATFilter) resolve(groups groupIndex, networks map[string]Network, fa
 		slices.Sort(ports)
 		addr, port = strings.Join(addresses, ","), strings.Join(ports, ",")
 	}
-	if port != "" {
-		_, _, invalid := parsePolicyPortSpec(port)
+	if port != "" || f.InvertPort {
+		ports, ranges, invalid := parsePolicyPortSpec(port)
 		known = known && !invalid
+		if known && f.InvertPort {
+			for _, n := range ports {
+				ranges = append(ranges, PortRange{Start: n, End: n})
+			}
+			slices.SortFunc(ranges, func(a, b PortRange) int { return cmp.Compare(a.Start, b.Start) })
+			var gaps []string
+			next := 1
+			for _, r := range append(ranges, PortRange{Start: 65536}) {
+				if next < r.Start {
+					gap := strconv.Itoa(next)
+					if next < r.Start-1 {
+						gap += "-" + strconv.Itoa(r.Start-1)
+					}
+					gaps = append(gaps, gap)
+				}
+				next = max(next, r.End+1)
+			}
+			port = strings.Join(gaps, ",")
+		}
 	}
 	return addr, port, known
 }
@@ -273,7 +292,7 @@ func (s *Snapshot) applyNAT(table feed[rawNATRule], groups groupIndex, ids alias
 		if strings.EqualFold(r.Destination.Type, "NETWORK_CONF") {
 			ref := r.Destination.NetworkID
 			if slot := wanRefs[strings.ToLower(ref)]; slot != "" || networks[ref].isWAN() {
-				dst, dstOK = "", true
+				dst, dstOK = "", !r.Destination.InvertPort
 				if !r.Destination.InvertAddress && (iface == "" || iface == "all" || iface == "both") {
 					iface = strings.ToLower(firstNonEmpty(slot, ref))
 				}
@@ -292,8 +311,9 @@ func (s *Snapshot) applyNAT(table feed[rawNATRule], groups groupIndex, ids alias
 				s.Visibility.NATRulesAvailable = false
 			}
 		}
-		srcOK = srcOK && !r.Source.InvertAddress && !r.Source.InvertPort
-		dstOK = dstOK && !r.Destination.InvertAddress && !r.Destination.InvertPort
+		emptyPortSet := srcOK && r.Source.InvertPort && srcPort == "" || dstOK && r.Destination.InvertPort && dstPort == ""
+		srcOK = srcOK && !r.Source.InvertAddress
+		dstOK = dstOK && !r.Destination.InvertAddress
 		f := PortForward{
 			ID:            id,
 			Name:          firstNonEmpty(r.Name, r.Description, id),
@@ -323,14 +343,16 @@ func (s *Snapshot) applyNAT(table feed[rawNATRule], groups groupIndex, ids alias
 		switch {
 		case f.FwdPort != "":
 			_, _, invalid := parsePolicyPortSpec(f.FwdPort)
-			f.TargetUnknown = f.TargetUnknown || invalid
-		case f.DstPort != "":
+			if invalid {
+				f.TargetUnknown, f.FwdPort = true, ""
+			}
+		case dstOK && f.DstPort != "":
 			f.FwdPort = f.DstPort
-		case dstOK || (strings.EqualFold(r.Destination.Type, "ADDRESS_AND_PORT") && r.Destination.Port == "" && !r.Destination.InvertPort):
+		case !emptyPortSet && (dstOK || (strings.EqualFold(r.Destination.Type, "ADDRESS_AND_PORT") && r.Destination.Port == "" && !r.Destination.InvertPort)):
 			f.AllPorts, f.DstPort, f.FwdPort = true, "1-65535", "1-65535"
 		}
 		s.NATRules = append(s.NATRules, NATRule{PortForward: f, Type: kind, Exclude: r.Exclude,
-			ExternalNetwork: wan, WANIngress: new(!lan)})
+			ExternalNetwork: wan, WANIngress: new(!lan && !emptyPortSet)})
 	}
 	if !s.Visibility.NATRulesAvailable {
 		s.NATRules = nil

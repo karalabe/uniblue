@@ -474,6 +474,17 @@ func TestPublicationBaselineLifecycle(t *testing.T) {
 	if b := mix.NextBaselines[mixID]; b.MTLSEnforced == nil || *b.MTLSEnforced {
 		t.Fatalf("mixed TLS endpoints reported mTLS enforced: %+v", b)
 	}
+	conflict := unifi.Client{MAC: "00:00:5e:00:53:02", IP: ip}
+	snap.Clients = []unifi.Client{hpMixed.Client, conflict}
+	hpMTLS.Client = hpMixed.Client
+	if b := CaptureBaseline(id, EvaluateInput{Snapshot: snap, Profiles: []probe.HostProfile{hpMTLS}}); b == nil || b.MTLSEnforced != nil {
+		t.Errorf("shared backend address inherited a claimant's certificate evidence: %+v", b)
+	}
+	snap.Clients = []unifi.Client{conflict}
+	snap.PortForwards[0].TargetUnknown = true
+	if b := CaptureBaseline(id, EvaluateInput{Snapshot: snap}); b == nil || b.BackendOwners[ip] != conflict.MAC || len(b.Targets) != 0 {
+		t.Errorf("unknown socket on known backend: %+v", b)
+	}
 }
 
 // TestSavedDecisionMigration checks that a failed migration reports the changed exposure or
@@ -715,6 +726,34 @@ func TestWANServiceScopingAndRetarget(t *testing.T) {
 	}
 	if evGWHost := EvaluateRisks(EvaluateInput{Merged: Merged{Risks: gwRules}, Snapshot: &unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{gwRetarget}}, PrevBaselines: evGW1.NextBaselines}); evGWHost.DriftedCount != 1 {
 		t.Fatalf("gateway policy destination IP change did not drift: %+v", evGWHost.Rules[0])
+	}
+}
+
+// TestUnverifiedWANDecision checks that a saved listener decision widens only
+// when a forward establishes reachability, not when its destination is unresolved.
+func TestUnverifiedWANDecision(t *testing.T) {
+	const ip, id = "192.0.2.7", "act:check:UB-TEST:192.0.2.7:9443"
+	cl := unifi.Client{IP: ip}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	f := checks.Finding{CheckID: "UB-TEST", Client: cl, Transport: "tcp", Port: 9443, BaseSeverity: checks.SeverityCritical}
+	in := EvaluateInput{Snapshot: snap, Merged: Merged{Risks: []RiskOverride{{ID: id, Disposition: DispositionAccept, Source: SourceConfig}}}}
+	in.Report = risk.Evaluate(snap, []checks.Finding{f}, config.NetworkConfig{})
+	in.PrevBaselines = EvaluateRisks(in).NextBaselines
+	if base := in.PrevBaselines[RiskKey(id)]; base.ExposureScope != "lan" {
+		t.Fatalf("saved baseline: %+v", base)
+	}
+	pf := unifi.PortForward{ID: "translation", Name: "previously unverified", Enabled: true, Proto: "tcp", FwdIP: ip, FwdPort: "9443", TargetUnknown: true}
+	snap.NATRules = []unifi.NATRule{{Type: "DNAT", ExternalNetwork: true, PortForward: pf}}
+	in.Report = risk.Evaluate(snap, []checks.Finding{f}, config.NetworkConfig{})
+	if got := EvaluateRisks(in); got.AcceptedCount != 1 || got.Rules[0].Observed.ExposureScope != "lan" {
+		t.Errorf("unresolved publication: %+v", got.Rules[0])
+	}
+	// A separate verified forward widens scope even while the uncertain one remains
+	pf.ID, pf.TargetUnknown, pf.DstPort = "verified", false, "443"
+	snap.PortForwards = []unifi.PortForward{pf}
+	in.Report = risk.Evaluate(snap, []checks.Finding{f}, config.NetworkConfig{})
+	if got := EvaluateRisks(in); got.DriftedCount != 1 || !slices.Contains(got.Rules[0].DriftReasons, "Exposure widened from lan to wan") {
+		t.Errorf("verified publication: %+v", got.Rules[0])
 	}
 }
 

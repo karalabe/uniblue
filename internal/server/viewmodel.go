@@ -1102,8 +1102,7 @@ func BuildPresentationModel(
 	devByMAC := make(map[string]unifi.Device, len(snap.Devices))
 	devByName := make(map[string]unifi.Device, len(snap.Devices))
 	for _, d := range snap.Devices {
-		mac := strings.ToLower(d.MAC)
-		devByMAC[mac] = d
+		devByMAC[config.CanonicalMAC(d.MAC)] = d
 		devByName[strings.ToLower(d.Name)] = d
 	}
 	swByMAC := make(map[string]risk.SwitchDeviceView, len(report.SwitchPorts))
@@ -1346,28 +1345,38 @@ func BuildPresentationModel(
 	// 2. Register clients and hosts (single source of truth for checks, exact CVEs, BMCs, and scan coverage).
 	clientByIP := make(map[string]ClientView, len(clients))
 	clientByMAC := make(map[string]ClientView, len(clients))
-	hostIDByIP := make(map[string]string, len(clients))
+	hostIDByIP := make(map[netip.Addr]string, len(clients))
 	hostIDByMAC := make(map[string]string, len(clients))
 	apClientCount := make(map[string]int)
 
+	claimantsByIP := make(map[netip.Addr][]string, len(clients))
+	addClaim := func(raw, id string) {
+		if ip := serviceAddr(raw); ip.IsValid() && !slices.Contains(claimantsByIP[ip], id) {
+			claimantsByIP[ip] = append(claimantsByIP[ip], id)
+		}
+	}
+	for _, cv := range clients {
+		cl := cv.Client
+		hid := hostEntityID(cl)
+		for _, raw := range cl.AllIPs() {
+			addClaim(raw, hid)
+		}
+	}
+	for ip, ids := range claimantsByIP {
+		if len(ids) == 1 {
+			hostIDByIP[ip] = ids[0]
+		}
+	}
 	for _, cv := range clients {
 		cl := cv.Client
 		mac := strings.ToLower(cl.MAC)
 		hid := hostEntityID(cl)
 		if cl.IP != "" {
 			clientByIP[cl.IP] = cv
-			hostIDByIP[cl.IP] = hid
-		}
-		for _, v6 := range cl.IPv6 {
-			v6 = strings.TrimSpace(v6)
-			if v6 != "" {
-				hostIDByIP[v6] = hid
-				hostIDByIP[strings.ToLower(v6)] = hid
-			}
 		}
 		if mac != "" {
 			clientByMAC[mac] = cv
-			hostIDByMAC[mac] = hid
+			hostIDByMAC[config.CanonicalMAC(mac)] = hid
 		}
 		if !cl.IsWired && cl.APMAC != "" {
 			apClientCount[strings.ToLower(cl.APMAC)]++
@@ -1514,9 +1523,9 @@ func BuildPresentationModel(
 		}
 
 		// Build structured Services[] with computed reachability.
-		hp := profileByIP[strings.ToLower(strings.TrimSpace(cl.PrimaryIP()))]
-		if hp.Client.MAC == "" && hp.Client.PrimaryIP() == "" && mac != "" {
-			hp = profileByMAC[mac]
+		hp, profiled := profileByMAC[mac]
+		if ip := cl.PrimaryIP(); !profiled && hostIDByIP[serviceAddr(ip)] == hid {
+			hp = profileByIP[strings.ToLower(strings.TrimSpace(ip))]
 		}
 		ent.Services = buildHostServices(cv, hp, lookupWANForIPs(cl.AllIPs()), netIsolated[strings.ToLower(cl.NetworkName)], snap)
 		if len(hp.ConnectOnlyPorts) > 0 {
@@ -1533,6 +1542,12 @@ func BuildPresentationModel(
 
 		pm.Entities[hid] = ent
 	}
+	// Devices claim addresses for findings only and stay out of host lookups
+	for _, d := range snap.Devices {
+		if !slices.Contains(claimantsByIP[serviceAddr(d.IP)], hostIDByMAC[config.CanonicalMAC(d.MAC)]) {
+			addClaim(d.IP, devEntityID(d.MAC))
+		}
+	}
 
 	// 3. Register Switch Ports & Wall Gates.
 	for _, sw := range report.SwitchPorts {
@@ -1543,12 +1558,12 @@ func BuildPresentationModel(
 			side := physicalPortSide(sw, p)
 			peerIDs := make([]string, 0, len(p.Peers))
 			for _, peer := range p.Peers {
-				pmac := strings.ToLower(peer.MAC)
-				if peer.Kind == "device" || devByMAC[pmac].MAC != "" {
-					peerIDs = append(peerIDs, devEntityID(pmac))
+				pmac := config.CanonicalMAC(peer.MAC)
+				if d := devByMAC[pmac]; peer.Kind == "device" || d.MAC != "" {
+					peerIDs = append(peerIDs, devEntityID(cmp.Or(d.MAC, peer.MAC)))
 				} else if hid, ok := hostIDByMAC[pmac]; ok {
 					peerIDs = append(peerIDs, hid)
-				} else if hid, ok := hostIDByIP[peer.IP]; ok {
+				} else if hid := hostIDByIP[serviceAddr(peer.IP)]; hid != "" {
 					peerIDs = append(peerIDs, hid)
 				}
 			}
@@ -1666,20 +1681,10 @@ func BuildPresentationModel(
 
 	// Helper to resolve a host entity by IPv4, IPv6, or MAC.
 	lookupHostID := func(cl unifi.Client) string {
-		if ip := strings.TrimSpace(cl.IP); ip != "" {
-			if hid := hostIDByIP[ip]; hid != "" {
-				return hid
-			}
-			if hid := hostIDByIP[strings.ToLower(ip)]; hid != "" {
-				return hid
-			}
+		if hid := hostIDByIP[serviceAddr(cl.IP)]; hid != "" {
+			return hid
 		}
-		if m := strings.ToLower(strings.TrimSpace(cl.MAC)); m != "" {
-			if hid := hostIDByMAC[m]; hid != "" {
-				return hid
-			}
-		}
-		return ""
+		return hostIDByMAC[config.CanonicalMAC(cl.MAC)]
 	}
 
 	// 4. Attach confirmed findings from report.Findings to their target entities.
@@ -2081,7 +2086,7 @@ func BuildPresentationModel(
 					}
 				}
 				for _, mac := range f.AffectedClientMACs {
-					attach(hostIDByMAC[strings.ToLower(mac)])
+					attach(hostIDByMAC[config.CanonicalMAC(mac)])
 				}
 				for _, ref := range f.AffectedSwitchPorts {
 					attach(portEntityID(ref.SwitchMAC, ref.PortIdx))
@@ -2118,10 +2123,28 @@ func BuildPresentationModel(
 			}
 
 		default:
-			// Host-level LAN service or BMC probe finding.
-			hid := lookupHostID(f.Client)
-			if he, ok := pm.Entities[hid]; ok {
-				if f.Category == "oob-bmc" {
+			// A MAC identifies one host; an address alone can refer to any claimant
+			targets := make(map[string][]string)
+			if mac := config.CanonicalMAC(f.Client.MAC); mac != "" {
+				if id := hostIDByMAC[mac]; id != "" {
+					targets[id] = f.EndpointIPs()
+				} else if d, ok := devByMAC[mac]; ok {
+					targets[devEntityID(d.MAC)] = f.EndpointIPs()
+				}
+			} else {
+				for _, ip := range f.EndpointIPs() {
+					for _, id := range claimantsByIP[serviceAddr(ip)] {
+						targets[id] = append(targets[id], ip)
+					}
+				}
+			}
+			ids := slices.Sorted(maps.Keys(targets))
+			primary := max(0, slices.IndexFunc(ids, func(id string) bool { return strings.HasPrefix(id, "host:") }))
+			for i, id := range ids {
+				he := pm.Entities[id]
+				f := f
+				f.ObservedIPs = targets[id]
+				if f.Category == "oob-bmc" && he.Kind == "host" && len(targets) == 1 {
 					he.IsBMC = true
 					he.Role = "bmc"
 					if he.Weight < 3 {
@@ -2136,14 +2159,15 @@ func BuildPresentationModel(
 					continue
 				}
 				he.Reasons = append(he.Reasons, reasonFor(Reason{
-					ID:       fid,
-					State:    VerdictExposed,
-					Kind:     "check",
-					Title:    f.Title,
-					Expected: "Authenticated / modern protocol / isolated",
-					Observed: f.Evidence,
-					Source:   "probe",
-					Port:     f.Port,
+					ID:        fid,
+					State:     VerdictExposed,
+					Kind:      "check",
+					Title:     f.Title,
+					Expected:  "Authenticated / modern protocol / isolated",
+					Observed:  f.Evidence,
+					Source:    "probe",
+					Port:      f.Port,
+					Secondary: i != primary,
 				}))
 				// Retain the exact listener so an override on one address family cannot hide a finding on the other.
 				idx := serviceForFinding(he, f, lookupWANForIPs(f.EndpointIPs()), netIsolated[strings.ToLower(he.NetworkName)], snap)
@@ -2159,9 +2183,9 @@ func BuildPresentationModel(
 	// 5. Add WAN Port Forwards and missing WAN telemetry coverage indicators to WANFlows.
 	for i, a := range report.WANSurface {
 		targetIP := a.Forward.FwdIP
-		targetID := hostIDByIP[targetIP]
-		if targetID == "" && a.Client.MAC != "" {
-			targetID = hostIDByMAC[strings.ToLower(a.Client.MAC)]
+		var targetID string
+		if len(a.BackendClaimants) == 0 {
+			targetID = cmp.Or(hostIDByIP[serviceAddr(targetIP)], hostIDByMAC[config.CanonicalMAC(a.Client.MAC)])
 		}
 		isExpected := a.Severity < checks.SeverityMedium
 		st := VerdictReview
@@ -2542,7 +2566,7 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 		if ent.Kind == "device" {
 			seenKey := make(map[string]bool)
 			for _, r := range ent.Reasons {
-				if r.OverrideStatus == "active" || r.State != VerdictExposed {
+				if r.Secondary || r.OverrideStatus == "active" || r.State != VerdictExposed {
 					continue
 				}
 				if r.Ref == "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
@@ -2650,7 +2674,7 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 				cat = "service"
 				checkCount := 0
 				for _, r := range ent.Reasons {
-					if r.OverrideStatus != "active" && r.Kind == "check" {
+					if !r.Secondary && r.OverrideStatus != "active" && r.Kind == "check" {
 						checkCount++
 					}
 				}
@@ -2667,7 +2691,7 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 			}
 		}
 
-		score := sevStrRank(ent.MaxSeverity) * 10 * ent.Weight
+		score := sevStrRank(top.Severity) * 10 * ent.Weight
 		if cat == "wan" {
 			score += 25
 		} else if cat == "bmc" {
@@ -2679,7 +2703,7 @@ func buildFixNextQueue(pm *PresentationModel) []QueueItem {
 		items = append(items, QueueItem{
 			Sentence:  sentence,
 			Category:  cat,
-			Severity:  ent.MaxSeverity,
+			Severity:  top.Severity,
 			State:     ent.State,
 			Score:     score,
 			SubjectID: ent.ID,
@@ -3059,6 +3083,7 @@ type wanSourceScope struct {
 // WAN address scopes ascend by reach, so wider keeps the broadest across forwards.
 const (
 	wanNoForward = iota
+	wanTargetUnresolved
 	wanCGNAT
 	wanIPv6Nonpublic
 	wanIPv6Unknown
@@ -3110,6 +3135,8 @@ func (s wanSourceScope) reachLabel(fallback string) string {
 	switch s.address {
 	case wanNoForward:
 		return fallback
+	case wanTargetUnresolved:
+		return "unknown"
 	case wanCGNAT:
 		return "wan-cgnat"
 	case wanIPv6Unknown:
@@ -3129,6 +3156,25 @@ func (s wanSourceScope) reachLabel(fallback string) string {
 	}
 }
 
+// listenerForwardScope resolves the forwarding scope of an observed socket at one address.
+func listenerForwardScope(wan []risk.ExposureAssessment, port int, transport, family string, ip netip.Addr, snap *unifi.Snapshot) wanSourceScope {
+	var scope wanSourceScope
+	if !ip.IsValid() {
+		return scope
+	}
+	for _, a := range wan {
+		if !forwardMatchesAddressFamily(a.Forward, family) || serviceAddr(firstStr(a.Forward.FwdIP, a.Client.PrimaryIP())) != ip {
+			continue
+		}
+		if a.Forward.MayTargetEndpoint(port, transport) {
+			scope.address = max(scope.address, wanTargetUnresolved)
+		} else if a.Forward.ExposesEndpoint(port, transport) {
+			scope = scope.wider(forwardSourceScope(snap, a.Forward))
+		}
+	}
+	return scope
+}
+
 // buildHostServices builds the deduplicated per-host service rows with computed
 // WAN, LAN, and VLAN reachability labels.
 func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureAssessment, vlanIsolated bool, snap *unifi.Snapshot) []ServiceView {
@@ -3139,7 +3185,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 	configuredUDP := make(map[udpRange]wanSourceScope)
 	const maxExpandedUDPPorts = 64
 	for _, a := range wan {
-		if !a.Forward.Enabled || a.Forward.TargetUnknown {
+		if !a.Forward.Enabled || a.Forward.TargetUnknown || len(a.BackendClaimants) > 0 {
 			continue
 		}
 		if a.Forward.MatchesTransport("udp") {
@@ -3180,26 +3226,6 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 	if vlanIsolated {
 		defaultReach = "vlan-only"
 	}
-	// A forward targets one listener address even when several share a port and family.
-	wanReachForEndpoint := func(port int, transport, addrFamily string, ip netip.Addr) wanSourceScope {
-		var scope wanSourceScope
-		if !ip.IsValid() {
-			return scope
-		}
-		for _, a := range wan {
-			if !a.Forward.ExposesEndpoint(port, transport) {
-				continue
-			}
-			if !forwardMatchesAddressFamily(a.Forward, addrFamily) {
-				continue
-			}
-			if target := serviceAddr(firstStr(a.Forward.FwdIP, a.Client.PrimaryIP())); target != ip {
-				continue
-			}
-			scope = scope.wider(forwardSourceScope(snap, a.Forward))
-		}
-		return scope
-	}
 
 	// Merge observations only after each listener has its own reachability label.
 	servicesByEndpoint := make(map[string][]ServiceView)
@@ -3215,7 +3241,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		listenerIP := hp.ServiceIP(svc)
 		normFam := cmp.Or(probe.IPFamily([]string{listenerIP}), strings.ToLower(strings.TrimSpace(svc.AddressFamily)))
 		ip := serviceAddr(listenerIP)
-		scope := wanReachForEndpoint(svc.Port, t, normFam, ip)
+		scope := listenerForwardScope(wan, svc.Port, t, normFam, ip, snap)
 		reach, restricted, unknown := scope.reachLabel(defaultReach), scope.source == wanRestricted, scope.source == wanUnresolved
 		name := strings.TrimSpace(svc.Protocol)
 		existing := servicesByEndpoint[epKey]
@@ -3279,7 +3305,7 @@ func buildHostServices(cv ClientView, hp probe.HostProfile, wan []risk.ExposureA
 		seen[epKey] = true
 		svcs := servicesByEndpoint[epKey]
 		if open {
-			scope := wanReachForEndpoint(port, transport, openFamily, openAddr)
+			scope := listenerForwardScope(wan, port, transport, openFamily, openAddr, snap)
 			// Treat openAddr as already represented only if an observed service row
 			// explicitly recorded openAddr, or if an addressless row of matching family
 			// shares default reachability (never letting an addressless row inherit a
@@ -3470,12 +3496,8 @@ func serviceForFinding(ent *Entity, f checks.Finding, endpointWAN []risk.Exposur
 	}
 	ips := serviceAddrs(f.EndpointIPs()...)
 	var scope wanSourceScope
-	for _, a := range endpointWAN {
-		target := firstStr(a.Forward.FwdIP, a.Client.PrimaryIP())
-		if !a.Forward.ExposesEndpoint(f.Port, proto) || !slices.Contains(ips, serviceAddr(target)) || !forwardMatchesAddressFamily(a.Forward, probe.IPFamily([]string{target})) {
-			continue
-		}
-		scope = scope.wider(forwardSourceScope(snap, a.Forward))
+	for _, ip := range ips {
+		scope = scope.wider(listenerForwardScope(endpointWAN, f.Port, proto, probe.IPFamily([]string{ip.String()}), ip, snap))
 	}
 	ent.Services = append(ent.Services, ServiceView{
 		Port:             f.Port,
