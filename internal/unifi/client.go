@@ -221,6 +221,7 @@ func New(cfg config.UniFiConfig) (*Controller, error) {
 	transport := &http.Transport{
 		MaxIdleConnsPerHost: maxControllerConns,
 		MaxConnsPerHost:     maxControllerConns,
+		IdleConnTimeout:     90 * time.Second,
 		DialTLSContext:      dialTLS,
 	}
 
@@ -252,6 +253,11 @@ func New(cfg config.UniFiConfig) (*Controller, error) {
 			},
 		},
 	}, nil
+}
+
+// CloseIdleConnections closes pooled connections so a short-lived controller leaves none open.
+func (c *Controller) CloseIdleConnections() {
+	c.httpClient.CloseIdleConnections()
 }
 
 func (c *Controller) currentControllerType() string {

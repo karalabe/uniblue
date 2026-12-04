@@ -1857,13 +1857,13 @@ func LoadState(path string) (*State, error) {
 		}
 		return nil, fmt.Errorf("read state %q: %w", path, err)
 	}
-	var st State
+	var st *State
 	if err := json.Unmarshal(raw, &st); err != nil {
 		// Older baselines stored host lists with a single timestamp per action.
 		legacy := struct {
 			*State
 			Hosts map[string][]string `json:"action_assets"`
-		}{State: &st}
+		}{State: st}
 		if json.Unmarshal(raw, &legacy) != nil {
 			return nil, fmt.Errorf("parse state %q: %w", path, err)
 		}
@@ -1878,7 +1878,10 @@ func LoadState(path string) (*State, error) {
 			st.ActionAssets[id] = assets
 		}
 	}
-	return &st, nil
+	if st == nil {
+		return nil, fmt.Errorf("parse state %q: expected a JSON object, got null", path)
+	}
+	return st, nil
 }
 
 // SaveState writes st atomically to path using a temp file + rename so an

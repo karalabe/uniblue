@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -61,7 +62,7 @@ func TestNotifierFormatsAndFiltering(t *testing.T) {
 			{CheckID: "UB-0006", Title: "Panel", EffectiveSeverity: checks.SeverityMedium, Client: unifi.Client{IP: "192.168.1.20"}},
 		},
 	}
-	if err := n.Send(context.Background(), "default", lowDiff); err != nil {
+	if err := n.SendWithID(context.Background(), "", "default", lowDiff); err != nil {
 		t.Fatalf("Send(lowDiff): %v", err)
 	}
 	if calls != 0 {
@@ -80,7 +81,7 @@ func TestNotifierFormatsAndFiltering(t *testing.T) {
 			},
 		},
 	}
-	if err := n.Send(context.Background(), "default", critDiff); err != nil {
+	if err := n.SendWithID(context.Background(), "", "default", critDiff); err != nil {
 		t.Fatalf("Send(critDiff): %v", err)
 	}
 	if calls != 1 {
@@ -121,18 +122,32 @@ func TestNotifierRejectsRedirects(t *testing.T) {
 			{CheckID: "UB-0001", Title: "Open Admin", EffectiveSeverity: checks.SeverityHigh, Client: unifi.Client{IP: "192.168.1.10"}},
 		},
 	}
-	err = n.Send(context.Background(), "default", diff)
+	err = n.SendWithID(context.Background(), "", "default", diff)
 	if err == nil {
 		t.Fatal("expected error on 301 redirect, got nil")
 	}
 	if !strings.Contains(err.Error(), "301") {
 		t.Fatalf("expected error to mention HTTP 301, got: %v", err)
 	}
+	var status *HTTPStatusError
+	if !errors.As(err, &status) || !status.Permanent() {
+		t.Fatalf("expected permanent redirect rejection, got %v", err)
+	}
 	if strings.Contains(err.Error(), "secret-topic") {
 		t.Fatalf("redirect error leaked webhook path: %v", err)
 	}
 	if targetHits != 0 {
 		t.Fatalf("expected redirect target not to be requested, got %d hits", targetHits)
+	}
+	unexpected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "%")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer unexpected.Close()
+	n.webhookURL = unexpected.URL
+	err = n.SendWithID(t.Context(), "", "default", diff)
+	if !errors.As(err, &status) || !status.Permanent() || status.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("invalid Location changed the redirect classification: %v", err)
 	}
 }
 
@@ -161,7 +176,7 @@ func TestNotifierSanitizesTransportErrors(t *testing.T) {
 			{CheckID: "UB-0001", Title: "Alert", EffectiveSeverity: checks.SeverityHigh, Client: unifi.Client{IP: "192.168.1.10"}},
 		},
 	}
-	err = n.Send(context.Background(), "default", diff)
+	err = n.SendWithID(context.Background(), "", "default", diff)
 	if err == nil {
 		t.Fatal("expected transport error against closed server, got nil")
 	}
@@ -205,7 +220,7 @@ func TestNotifierEscapesDiscordAndSlackPayloads(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if err := n.Send(context.Background(), "default", maliciousDiff); err != nil {
+		if err := n.SendWithID(context.Background(), "", "default", maliciousDiff); err != nil {
 			t.Fatalf("Send: %v", err)
 		}
 
@@ -240,7 +255,7 @@ func TestNotifierEscapesDiscordAndSlackPayloads(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if err := n.Send(context.Background(), "default", maliciousDiff); err != nil {
+		if err := n.SendWithID(context.Background(), "", "default", maliciousDiff); err != nil {
 			t.Fatalf("Send: %v", err)
 		}
 
@@ -292,7 +307,7 @@ func TestNotifierTruncatesNtfyBody(t *testing.T) {
 		})
 	}
 
-	if err := n.Send(context.Background(), "default", diff); err != nil {
+	if err := n.SendWithID(context.Background(), "", "default", diff); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if len(receivedBody) >= 4096 || len(receivedBody) > maxNtfyBodyBytes {
@@ -355,7 +370,7 @@ func TestNotifierStandardWebhooksSigning(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if err := n.Send(context.Background(), "default", diff); err != nil {
+		if err := n.SendWithID(context.Background(), "", "default", diff); err != nil {
 			t.Fatalf("Send: %v", err)
 		}
 		for _, h := range []string{"webhook-id", "webhook-timestamp", "webhook-signature"} {
@@ -384,7 +399,7 @@ func TestNotifierStandardWebhooksSigning(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if err := n.Send(context.Background(), "default", diff); err != nil {
+		if err := n.SendWithID(context.Background(), "", "default", diff); err != nil {
 			t.Fatalf("Send: %v", err)
 		}
 		verifySig(t, []byte("my-plain-shared-secret"), hdr, body)
@@ -517,7 +532,7 @@ func TestNotifierFormatsNewCVEsAndSecurityEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(json): %v", err)
 	}
-	if err := nJSON.Send(context.Background(), "Home", diff); err != nil {
+	if err := nJSON.SendWithID(context.Background(), "", "Home", diff); err != nil {
 		t.Fatalf("Send(json): %v", err)
 	}
 	var payload WebhookPayload
@@ -551,7 +566,7 @@ func TestNotifierFormatsNewCVEsAndSecurityEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(ntfy): %v", err)
 	}
-	if err := nNtfy.Send(context.Background(), "Home", diff); err != nil {
+	if err := nNtfy.SendWithID(context.Background(), "", "Home", diff); err != nil {
 		t.Fatalf("Send(ntfy): %v", err)
 	}
 	if priority != "urgent" {
@@ -604,7 +619,7 @@ func TestActionWebhookSummaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := n.Send(context.Background(), "lab", diff); err != nil {
+			if err := n.SendWithID(context.Background(), "", "lab", diff); err != nil {
 				t.Fatal(err)
 			}
 			for _, want := range []string{"[NEW URGENT ACTION]", "[ESCALATED HIGH ACTION]", "(was Medium)", "(was Low)", "[NEW MEDIUM ACTION]", "[NEW LOW ACTION] Review\n", "protects ", "Block "} {

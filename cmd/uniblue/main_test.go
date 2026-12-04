@@ -229,7 +229,7 @@ func TestWatchSessionRetainsInMemoryBaselineOnSaveFailure(t *testing.T) {
 		scanFn: func(context.Context) (*scanResult, error) {
 			return &scanResult{snap: snap, profiles: profiles, netCfg: cfg.Network, report: report}, nil
 		},
-		sendFn: func(context.Context, string, risk.Diff) error {
+		sendWithIDFn: func(context.Context, string, string, risk.Diff) error {
 			sendCalls++
 			return sendErr
 		},
@@ -246,19 +246,18 @@ func TestWatchSessionRetainsInMemoryBaselineOnSaveFailure(t *testing.T) {
 		},
 	}
 
-	// Cycle 1: notification fails -> previous baseline preserved so next cycle retries.
+	// Cycle 1: a failed delivery skips the save, so the disk keeps the old baseline
 	sendErr = errors.New("webhook down")
 	sess.runCycle(context.Background())
 	if sendCalls != 1 || saveCalls != 0 {
 		t.Fatalf("cycle 1: sendCalls=%d saveCalls=%d, want 1 and 0", sendCalls, saveCalls)
 	}
 
-	// Cycle 2: notification succeeds, SaveState fails -> alert sent once,
-	// baseline retained in memory despite persistence failure.
+	// Cycle 2: the acknowledged retry and the new scan each attempt a save
 	sendErr = nil
 	sess.runCycle(context.Background())
-	if sendCalls != 2 || saveCalls != 1 {
-		t.Fatalf("cycle 2: sendCalls=%d saveCalls=%d, want 2 and 1", sendCalls, saveCalls)
+	if sendCalls != 2 || saveCalls != 2 {
+		t.Fatalf("cycle 2: sendCalls=%d saveCalls=%d, want 2 and 2", sendCalls, saveCalls)
 	}
 	if !strings.Contains(logBuf.String(), "retaining updated baseline in memory") {
 		t.Fatalf("expected runtime persistence warning in watch log, got:\n%s", logBuf.String())
@@ -620,7 +619,7 @@ func TestWatchSessionPreservesUnavailableSettingsAcrossTransientOutage(t *testin
 			rep := risk.Evaluate(snap, nil, cfg.Network)
 			return &scanResult{snap: snap, netCfg: cfg.Network, report: rep}, nil
 		},
-		sendFn: func(_ context.Context, _ string, diff risk.Diff) error {
+		sendWithIDFn: func(_ context.Context, _, _ string, diff risk.Diff) error {
 			sentDiffs = append(sentDiffs, diff)
 			return nil
 		},
@@ -937,6 +936,259 @@ func TestCLIOverrideSidecar(t *testing.T) {
 	}
 }
 
+// TestWatchStartupErrors stops watch before any controller request on a corrupt or null
+// baseline or a missing SSH audit key, and leaves the state file untouched.
+func TestWatchStartupErrors(t *testing.T) {
+	t.Setenv("UNIBLUE_UNIFI_URL", "")
+	t.Setenv("UNIBLUE_WEBHOOK_URL", "")
+	for _, tc := range []struct{ name, state, want string }{
+		{"corrupt state", "{", "parse state"},
+		{"null state", "null", "expected a JSON object, got null"},
+		{"missing audit key", `{"findings":{}}`, "read ssh public key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls atomic.Int32
+			ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				polls.Add(1)
+				if strings.HasSuffix(r.URL.Path, "/sites") {
+					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+					return
+				}
+				io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+			}))
+			defer ctrl.Close()
+			dir := t.TempDir()
+			path, state := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "state.json")
+			cfg := "unifi:\n  url: " + ctrl.URL + "\n  api_key: fixture\nstate:\n  path: " + state + "\n"
+			badPath := state
+			if tc.name == "missing audit key" {
+				badPath = filepath.Join(dir, "missing.pub")
+				cfg += "scan:\n  ssh_key_audit:\n    usernames: [audit]\n    public_key_files: [" + badPath + "]\n"
+			}
+			if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(state, []byte(tc.state), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			err := runWatch(ctx, []string{"-config", path}, io.Discard, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), badPath) {
+				t.Errorf("want %q error naming %s; got %v", tc.want, badPath, err)
+			}
+			if tc.name == "corrupt state" && (err == nil || !strings.Contains(err.Error(), "reset")) {
+				t.Errorf("missing explicit reset instruction: %v", err)
+			}
+			if raw, err := os.ReadFile(state); err != nil || string(raw) != tc.state || polls.Load() != 0 {
+				t.Errorf("state=%q err=%v controller requests=%d", raw, err, polls.Load())
+			}
+		})
+	}
+}
+
+// TestWatchControllerPinStorage stops watch on an unusable trust record before any
+// request reaches the controller, but keeps watching through an unreachable controller.
+func TestWatchControllerPinStorage(t *testing.T) {
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("request reached controller despite unsafe pin storage")
+	}))
+	t.Cleanup(ctrl.Close)
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cfg.UniFi.PinPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	w := &watchSession{cfg: cfg, logger: slog.New(slog.NewTextHandler(&logs, nil)), loadFn: risk.LoadState}
+	w.scanFn = func(ctx context.Context) (*scanResult, error) {
+		return executeCycle(ctx, cfg, nil, w, w.prevState, false)
+	}
+	err := w.runCycle(t.Context())
+	var fileErr *os.PathError
+	if !errors.As(err, &fileErr) || fileErr.Path != cfg.UniFi.PinPath || !errors.Is(err, os.ErrPermission) {
+		t.Errorf("unsafe pin: want filesystem error for %s, got %v", cfg.UniFi.PinPath, err)
+	}
+	ctrl.Close()
+	if err := w.runCycle(t.Context()); err != nil || !strings.Contains(logs.String(), "connection refused") {
+		t.Fatalf("unreachable controller: err=%v logs=%s", err, &logs)
+	}
+}
+
+// TestWatchExactCVEAlerts follows a gateway firmware match through quiet seeding, a new
+// advisory, cache loss, a restart, and KEV promotion. A burst of 151 advisories then
+// splits into two deliveries, and the baseline advances only once both arrive.
+func TestWatchExactCVEAlerts(t *testing.T) {
+	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sites"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/devices"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"d1","macAddress":"02:00:00:00:00:01","ipAddress":"192.0.2.1","name":"Gateway","model":"UCG-Ultra","state":"ONLINE","firmwareVersion":"5.1.10","firmwareUpdatable":false}]}`)
+		default:
+			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+		}
+	}))
+	defer ctrl.Close()
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.State.Path, cfg.CVE.CacheDir = filepath.Join(t.TempDir(), "state.json"), t.TempDir()
+	shards := filepath.Join(cfg.CVE.CacheDir, "vendors")
+	if err := os.Mkdir(shards, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stats := filepath.Join(cfg.CVE.CacheDir, "stats.json")
+	writeCache := func(records ...cve.Record) {
+		t.Helper()
+		if err := os.WriteFile(stats, []byte(`{"vendor_count":1}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		if err := json.NewEncoder(gz).Encode(records); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shards, "ui.json.gz"), buf.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := cve.Record{ID: "CVE-2026-55111", Severity: checks.SeverityHigh, CVSS: 7.5,
+		Matches: []cve.CPEMatch{{Part: "o", Vendor: "ui", Product: "unifi_cloud_gateway_ultra_firmware", EndExcl: "5.1.15"}}}
+	added := old
+	added.ID, added.KEV = "CVE-2026-55112", true
+	var sent []risk.CVEAlert
+	w := &watchSession{cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), minSev: checks.SeverityHigh,
+		loadFn: risk.LoadState, saveFn: risk.SaveState,
+		sendWithIDFn: func(_ context.Context, _, _ string, d risk.Diff) error {
+			sent = append(sent, d.NewCVEs...)
+			return nil
+		},
+	}
+	w.scanFn = func(ctx context.Context) (*scanResult, error) {
+		return executeCycle(ctx, cfg, nil, w, w.prevState, true)
+	}
+	run := func() *risk.State {
+		t.Helper()
+		if err := w.runCycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		st, err := risk.LoadState(cfg.State.Path)
+		if err != nil || st == nil {
+			t.Fatalf("missing scan baseline: %v", err)
+		}
+		return st
+	}
+	writeCache(old)
+	st := run()
+	if len(st.ExactCVEs) != 1 || len(sent) != 0 {
+		t.Errorf("quiet seed: exact_cves=%v alerts=%+v", st.ExactCVEs, sent)
+	}
+	writeCache(old, added)
+	st = run()
+	if len(sent) != 1 || sent[0].CVEID != added.ID || !sent[0].KEV || sent[0].MinFixedVersion != "5.1.15" {
+		t.Fatalf("new exact advisory: got %+v", sent)
+	}
+	if err := os.Remove(stats); err != nil {
+		t.Fatal(err)
+	}
+	const key = "02:00:00:00:00:01|unifi gateway (ucg-ultra)|5.1.10|CVE-2026-55112"
+	if missed := run(); missed.ExactCVEs[key] != "high|kev" || !missed.ExactCVELastSeen[key].Equal(st.ExactCVELastSeen[key]) {
+		t.Fatalf("cache outage changed the observation: %v %v", missed.ExactCVEs, missed.ExactCVELastSeen)
+	}
+	w.stateLoaded = false
+	old.KEV = true
+	writeCache(old, added)
+	run()
+	run()
+	if len(sent) != 2 || sent[1].CVEID != old.ID || !sent[1].KEV {
+		t.Fatalf("expected just the KEV promotion after restart: %+v", sent)
+	}
+	burst := []cve.Record{old, added}
+	for i := range 151 {
+		r := added
+		r.ID = fmt.Sprintf("CVE-2026-%05d", 60000+i)
+		burst = append(burst, r)
+	}
+	writeCache(burst...)
+	var ids []string
+	w.sendWithIDFn = func(_ context.Context, id, _ string, d risk.Diff) error {
+		ids = append(ids, id)
+		if got := len(d.NewCVEs); len(ids) == 1 && got != 150 || len(ids) > 1 && got != 1 {
+			t.Fatalf("batch %d has %d CVEs", len(ids), got)
+		}
+		if len(ids) == 2 {
+			return errors.New("receiver unavailable")
+		}
+		return nil
+	}
+	if st := run(); len(st.ExactCVEs) != 2 {
+		t.Fatalf("partial delivery advanced baseline to %d CVEs", len(st.ExactCVEs))
+	}
+	if st := run(); len(st.ExactCVEs) != 153 || len(ids) != 3 || ids[0] == ids[1] || ids[1] != ids[2] {
+		t.Fatal("missing or duplicate batch delivery after retry")
+	}
+}
+
+// TestWatchControllerConnections looks up the site on every poll and closes all
+// controller connections afterwards, including after a failed site lookup.
+func TestWatchControllerConnections(t *testing.T) {
+	var open, lookups atomic.Int32
+	closed := make(chan struct{}, 1)
+	ctrl := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sites") {
+			if lookups.Add(1) == 3 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+			return
+		}
+		io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+	}))
+	ctrl.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed:
+			open.Add(-1)
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	ctrl.Start()
+	defer ctrl.Close()
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	w := &watchSession{cfg: cfg}
+	for poll := int32(1); poll <= 3; poll++ {
+		_, err := executeCycle(t.Context(), cfg, nil, w, nil, false)
+		if poll < 3 && err != nil || poll == 3 && (err == nil || !strings.Contains(err.Error(), "403")) {
+			t.Fatalf("poll %d: unexpected scan result: %v", poll, err)
+		}
+		if got := lookups.Load(); got != poll {
+			t.Fatalf("poll %d: got %d site lookups", poll, got)
+		}
+		deadline := time.After(2 * time.Second)
+		for open.Load() != 0 {
+			select {
+			case <-closed:
+			case <-deadline:
+				t.Fatalf("poll %d left %d controller connections open", poll, open.Load())
+			}
+		}
+	}
+}
+
 // TestWatchActionBaselineUpgrade runs a legacy baseline through a restart, a
 // newly observed service and a VLAN rename using the watch notification path.
 func TestWatchActionBaselineUpgrade(t *testing.T) {
@@ -952,7 +1204,7 @@ func TestWatchActionBaselineUpgrade(t *testing.T) {
 	w := &watchSession{
 		cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), minSev: checks.SeverityInfo,
 		loadFn: risk.LoadState, saveFn: risk.SaveState,
-		sendFn: func(_ context.Context, _ string, d risk.Diff) error { sent = append(sent, d); return nil },
+		sendWithIDFn: func(_ context.Context, _, _ string, d risk.Diff) error { sent = append(sent, d); return nil },
 		scanFn: func(context.Context) (*scanResult, error) {
 			snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
 			report := blast.Report{}
@@ -984,19 +1236,6 @@ func TestWatchActionBaselineUpgrade(t *testing.T) {
 	w.runCycle(t.Context())
 	if len(sent) != 1 {
 		t.Fatalf("VLAN rename triggered alerts: %+v", sent[1:])
-	}
-}
-
-func TestWatchDiffFingerprintIgnoresResolvedActions(t *testing.T) {
-	d := risk.Diff{NewActions: []risk.ActionAlert{{ID: "act:wan-pf:web", Priority: "P2"}}}
-	first := watchDiffFingerprint("lab", d)
-	d.ResolvedActionIDs = []string{"act:wan-pf:old"}
-	if watchDiffFingerprint("lab", d) != first {
-		t.Fatal("an unrelated resolution changed the retry fingerprint")
-	}
-	d.NewActions[0].Priority = "P1"
-	if watchDiffFingerprint("lab", d) == first {
-		t.Fatal("a changed outbound priority reused the retry fingerprint")
 	}
 }
 
@@ -1169,8 +1408,8 @@ func TestWatchSessionRiskOverrides(t *testing.T) {
 		loadFn: func(string) (*risk.State, error) {
 			return &risk.State{ScoringVersion: risk.CurrentScoringVersion, Findings: map[string]checks.Severity{}, PortForwards: map[string]string{}, Actions: map[string]string{}}, nil
 		},
-		saveFn: func(_ string, st *risk.State) error { saved = st; return nil },
-		sendFn: func(_ context.Context, _ string, diff risk.Diff) error { alerts = append(alerts, diff); return nil },
+		saveFn:       func(_ string, st *risk.State) error { saved = st; return nil },
+		sendWithIDFn: func(_ context.Context, _, _ string, diff risk.Diff) error { alerts = append(alerts, diff); return nil },
 		scanFn: func(context.Context) (*scanResult, error) {
 			cycleNum++
 			if cycleNum == 1 {

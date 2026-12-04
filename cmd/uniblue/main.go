@@ -14,8 +14,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -28,7 +26,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -586,6 +583,11 @@ func runWatch(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
+	if audit := cfg.Scan.SSHKeyAudit; audit.Active() {
+		if _, err := probe.LoadSSHPublicKeys(audit.PublicKeyFiles); err != nil {
+			return err
+		}
+	}
 	minSev, err := checks.ParseSeverity(cfg.Notify.MinSeverity)
 	if err != nil {
 		return err
@@ -612,7 +614,6 @@ func runWatch(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		scanFn: func(ctx context.Context) (*scanResult, error) {
 			return executeCycle(ctx, cfg, checkList, session, session.prevState, true)
 		},
-		sendFn:       notifier.Send,
 		sendWithIDFn: notifier.SendWithID,
 		loadFn:       risk.LoadState,
 		saveFn:       risk.SaveState,
@@ -655,94 +656,64 @@ type watchSession struct {
 	lastSwitchPortsOK  time.Time
 	lastClientEnrichOK time.Time
 	stateLoaded        bool
-	pendingWebhookID   string
-	pendingWebhookKey  string
-	pendingDiff        risk.Diff
+
+	// pending queues alerting scans in order. Each batch keeps its message ID across
+	// retries until the receiver acknowledges it.
+	pending []watchNotification
+
+	// unsaved holds the newest acknowledged baseline until a save succeeds.
+	unsaved *risk.State
 
 	// Injectable scan, notification, and state-persistence hooks wired to live
 	// implementations in runWatch and stubbed in unit tests.
 	scanFn       func(ctx context.Context) (*scanResult, error)
-	sendFn       func(ctx context.Context, site string, diff risk.Diff) error
 	sendWithIDFn func(ctx context.Context, id, site string, diff risk.Diff) error
 	loadFn       func(path string) (*risk.State, error)
 	saveFn       func(path string, st *risk.State) error
 }
 
-// watchDiffFingerprint derives a stable SHA-256 identity from the alert-bearing
-// entries in diff, excluding volatile client telemetry (such as LastSeen or
-// byte counters) so webhook retries reuse the original idempotent webhook-id.
-func watchDiffFingerprint(site string, diff risk.Diff) string {
-	var parts []string
-	add := func(kind string, value any) {
-		raw, _ := json.Marshal(value)
-		parts = append(parts, kind+string(raw))
-	}
-	for _, a := range diff.NewActions {
-		add("new_action", []string{a.ID, a.Priority})
-	}
-	for _, a := range diff.EscalatedActions {
-		add("escalated_action", []string{a.ID, a.Priority, a.Previous})
-	}
-	for _, f := range diff.NewFindings {
-		add("new", []string{f.Key(), f.EffectiveSeverity.String()})
-	}
-	for _, f := range diff.EscalatedFindings {
-		add("escalated", []string{f.Key(), f.EffectiveSeverity.String()})
-	}
-	for _, k := range diff.ResolvedKeys {
-		add("resolved", k)
-	}
-	for _, c := range diff.NewTrustedClients {
-		key := strings.ToLower(c.MAC)
-		if key == "" {
-			key = c.PrimaryIP()
-		}
-		add("trusted", []string{key, c.NetworkName})
-	}
-	for _, f := range diff.NewPortForwards {
-		add("forward", f)
-	}
-	for _, c := range diff.NewCVEs {
-		add("cve", c)
-	}
-	for _, e := range diff.Events {
-		add("event", e)
-	}
-	sort.Strings(parts)
-	raw, _ := json.Marshal(append([]string{site}, parts...))
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+// watchNotification holds one alerting scan's undelivered batches and the baseline
+// to save once the receiver acknowledges the last of them.
+type watchNotification struct {
+	id, site string
+	batches  []risk.Diff
+	baseline *risk.State
 }
 
-// runCycle executes one watch pass: loads the persisted baseline once, runs a
-// scan, carries forward unavailable controller telemetry, diffs findings and
-// blast actions against the in-memory baseline, sends any alerts using a
-// stable fingerprinted webhook ID across retries, and advances the in-memory
-// baseline only after notifications succeed (retaining it even if disk save
-// fails so I/O errors cannot cause repeated alert storms).
+// runCycle queues a new scan's alerts behind undelivered ones. The saved baseline never
+// passes an unacknowledged alert, so a restart reports it again. It fails only on an
+// unreadable baseline, a local setup or trust failure, or a permanent webhook rejection.
 func (w *watchSession) runCycle(ctx context.Context) error {
 	if !w.stateLoaded {
 		prev, err := w.loadFn(w.cfg.State.Path)
 		if err != nil {
-			w.logger.Error("failed to load previous state", "err", err)
-			return nil
+			return fmt.Errorf("cannot load watch baseline: %w; repair the state file or move it aside to reset the baseline", err)
 		}
 		w.prevState = prev
 		w.stateLoaded = true
 	}
 
-	cycle, err := w.scanFn(ctx)
-	if err != nil {
-		if errors.Is(err, errLoadOverrides) {
+	// Retry deliveries and saves before scanning, so a controller outage cannot hold them back
+	if len(w.pending) > 0 || w.unsaved != nil {
+		if err := w.deliverAndCheckpoint(ctx); err != nil {
 			return err
 		}
-		if ctx.Err() != nil {
-			return nil
-		}
-		w.logger.Error("scan cycle failed", "err", err)
+	}
+	if len(w.pending) == 64 {
+		w.logger.Warn("notification queue full; deferring scan until delivery resumes", "pending", len(w.pending))
 		return nil
 	}
-
+	retryBlocked := len(w.pending) > 0
+	cycle, err := w.scanFn(ctx)
+	if err != nil {
+		if _, trust := errors.AsType[*unifi.ControllerTrustError](err); trust || errors.Is(err, errLoadOverrides) || errors.Is(err, errScanSetup) {
+			return err
+		}
+		if ctx.Err() == nil {
+			w.logger.Error("scan cycle failed", "err", err)
+		}
+		return nil
+	}
 	snap, report := cycle.snap, cycle.report
 
 	if w.prevState.NeedsScoringRebaseline() {
@@ -762,45 +733,59 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 		"resolved", len(diff.ResolvedKeys),
 		"new_trusted_clients", len(diff.NewTrustedClients),
 		"new_port_forwards", len(diff.NewPortForwards),
+		"new_cves", len(diff.NewCVEs),
 	)
 
 	if diff.HasAlerts(w.minSev) {
-		var sendErr error
-		if w.sendWithIDFn != nil {
-			fp := watchDiffFingerprint(snap.Site, diff)
-			if w.pendingWebhookID == "" || fp == "" || w.pendingWebhookKey != fp {
-				w.pendingWebhookID = notify.NewWebhookID()
-				w.pendingWebhookKey = fp
-				w.pendingDiff = diff
-			}
-			sendErr = w.sendWithIDFn(ctx, w.pendingWebhookID, snap.Site, w.pendingDiff)
-		} else {
-			sendErr = w.sendFn(ctx, snap.Site, diff)
+		w.pending = append(w.pending, watchNotification{id: notify.NewWebhookID(), site: snap.Site, batches: notify.SplitCVEs(diff), baseline: nextState})
+	}
+	w.prevState = nextState
+	if retryBlocked {
+		return nil
+	}
+	return w.deliverAndCheckpoint(ctx)
+}
+
+// deliverAndCheckpoint sends queued batches in order and saves each scan's baseline
+// once its last batch is acknowledged, before sending the next scan's alerts. It stops
+// at the first failed delivery and returns an error only for a permanent rejection.
+func (w *watchSession) deliverAndCheckpoint(ctx context.Context) error {
+	for {
+		if len(w.pending) == 0 {
+			w.unsaved = w.prevState
 		}
-		if sendErr != nil {
-			w.logger.Error("failed to send notification; preserving previous baseline for retry", "err", sendErr)
+		if w.unsaved != nil {
+			if err := w.saveFn(w.cfg.State.Path, w.unsaved); err != nil {
+				w.logger.Error("failed to persist state; retaining updated baseline in memory", "path", w.cfg.State.Path, "err", err)
+			} else {
+				w.unsaved = nil
+			}
+		}
+		if len(w.pending) == 0 {
 			return nil
 		}
-		w.pendingWebhookID = ""
-		w.pendingWebhookKey = ""
-		w.pendingDiff = risk.Diff{}
-	} else {
-		w.pendingWebhookID = ""
-		w.pendingWebhookKey = ""
-		w.pendingDiff = risk.Diff{}
+		msg := &w.pending[0]
+		if err := w.sendWithIDFn(ctx, msg.id, msg.site, msg.batches[0]); err != nil {
+			var status *notify.HTTPStatusError
+			if errors.As(err, &status) && status.Permanent() {
+				return fmt.Errorf("notification permanently rejected by receiver: %w", status)
+			}
+			w.logger.Error("failed to send notification; retaining it for retry", "pending", len(w.pending), "err", err)
+			return nil
+		}
+		if len(msg.batches) > 1 {
+			msg.batches[0] = risk.Diff{}
+			msg.batches = msg.batches[1:]
+			msg.id = notify.NewWebhookID()
+			continue
+		}
+		w.unsaved = msg.baseline
+		w.pending[0] = watchNotification{}
+		w.pending = w.pending[1:]
 	}
-
-	// Always advance the in-memory baseline after notifications succeed so a
-	// runtime persistence error does not trigger duplicate alerts every cycle.
-	w.prevState = nextState
-	if err := w.saveFn(w.cfg.State.Path, nextState); err != nil {
-		w.logger.Error("failed to persist state; retaining updated baseline in memory", "path", w.cfg.State.Path, "err", err)
-	}
-	return nil
 }
 
 // adoptTelemetry applies the last clean observations before probing or scoring.
-// A failed webhook can delay the alert baseline independently of this inventory.
 func (w *watchSession) adoptTelemetry(snap *unifi.Snapshot) {
 	now := time.Now()
 	w.lastNATOK = snap.PreserveUnavailableNATForInterval(w.lastSnap, w.lastNATOK, now, w.cfg.Scan.Interval)
@@ -1239,6 +1224,7 @@ func reportUnevaluableCheckHints(stderr io.Writer, list []*checks.Check, target 
 func buildCycleState(prev *risk.State, snap *unifi.Snapshot, report risk.Report, cycle *scanResult, diff *risk.Diff) *risk.State {
 	probedKeys := probedHostKeys(cycle.profiles)
 	nextState := risk.BuildStateWithPrev(prev, snap, report, cycle.netCfg, probedKeys)
+	server.ApplyExactCVEsToDiff(diff, prev, nextState, snap, probedKeys, cycle.cveMatches, cycle.exactCVEs, cycle.cveLoaded)
 	if cycle.riskEval != nil {
 		cycle.riskEval.SuppressDiff(diff, nextState, snap)
 		nextState.RiskOverrideBaselines = cycle.riskEval.NextBaselines
@@ -1259,6 +1245,7 @@ type scanResult struct {
 	profiles      []probe.HostProfile
 	report        risk.Report
 	blast         *blast.Report
+	cveMatches    []cve.Match
 	exactCVEs     []cve.ProductSummary
 	potentialCVEs []cve.ProductSummary
 	cveLoaded     bool
@@ -1266,6 +1253,9 @@ type scanResult struct {
 
 // errLoadOverrides distinguishes invalid local policy from a transient scan failure in watch mode.
 var errLoadOverrides = errors.New("load network overrides")
+
+// errScanSetup marks controller client and SSH audit key failures that retrying cannot fix.
+var errScanSetup = errors.New("configure scan")
 
 // loadEffectiveNetworkConfig resolves both sources of owner decisions against
 // the current snapshot. Watch reads the sidecar anew on each scan.
@@ -1287,8 +1277,9 @@ func loadEffectiveNetworkConfig(cfg *config.Config, snap *unifi.Snapshot) (confi
 func fetchSnapshot(ctx context.Context, cfg config.UniFiConfig) (*unifi.Snapshot, error) {
 	ctrl, err := unifi.New(cfg)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errScanSetup, err)
 	}
+	defer ctrl.CloseIdleConnections()
 	return ctrl.FetchSnapshot(ctx)
 }
 
@@ -1332,7 +1323,7 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 
 	fp := newSiteFingerprinter(scanPorts, cfg.Scan, netCfg.ExcludedSet(), snap, merged)
 	if err := fp.SetSSHKeyAudit(cfg.Scan.SSHKeyAudit); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errScanSetup, err)
 	}
 	if prev != nil {
 		fp.SetPreviousSSHHostKeys(prev.SSHHostKeys)
@@ -1398,7 +1389,7 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	})
 	return &scanResult{
 		snap: snap, netCfg: netCfg, profiles: profiles, report: report, blast: &blastRep, merged: merged, riskEval: riskEval,
-		exactCVEs: exactCVEs, potentialCVEs: potentialCVEs, cveLoaded: cveLoaded,
+		cveMatches: rawCVEMatches, exactCVEs: exactCVEs, potentialCVEs: potentialCVEs, cveLoaded: cveLoaded,
 	}, nil
 }
 

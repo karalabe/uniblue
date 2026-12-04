@@ -67,11 +67,6 @@ const (
 	// maxClientIPv4s separates small bridges from clients cycling through leases.
 	maxClientIPv4s = 8
 
-	// maxWebhookCVEsPerBatch caps how many CVEAlert entries are packed into a
-	// single webhook delivery (~40 KB JSON, well below typical 1 MB proxy body
-	// limits while keeping large fleet CVE bursts within the pending queue cap).
-	maxWebhookCVEsPerBatch = 150
-
 	// maxCoalescedEventsPerBatch caps how many live events can be merged into
 	// a single queued live-event batch during extended webhook outages.
 	maxCoalescedEventsPerBatch = 200
@@ -2472,12 +2467,6 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	report := risk.Evaluate(snap, rawFindings, netCfg, profiles...)
 	report.SSHHostKeys = scan.sshHostKeys
 	var exactCVEs, potentialCVEs []cve.ProductSummary
-	var rawExactMatches []cve.Match
-	for _, m := range allCVEMatches {
-		if m.Confidence == cve.ConfidenceExact {
-			rawExactMatches = append(rawExactMatches, m)
-		}
-	}
 	for _, s := range cve.RollupMatches(allCVEMatches) {
 		if s.Confidence == cve.ConfidenceExact {
 			exactCVEs = append(exactCVEs, s)
@@ -2592,13 +2581,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		}
 		diff := risk.ComputeDiffWithProbed(prevRisk, snap, report, netCfg, probedHostKeys)
 		nextState = risk.BuildStateWithPrev(prevRisk, snap, report, netCfg, probedHostKeys)
-		if cveMatched {
-			var newCVEs []risk.CVEAlert
-			newCVEs, nextState.ExactCVEs, nextState.ExactCVELastSeen = diffExactCVEs(prevRisk, snap, probedHostKeys, rawExactMatches, exactCVEs)
-			if !rebaselining {
-				diff.NewCVEs = newCVEs
-			}
-		}
+		ApplyExactCVEsToDiff(&diff, prevRisk, nextState, snap, probedHostKeys, allCVEMatches, exactCVEs, cveMatched)
 		riskEval.SuppressDiff(&diff, nextState, snap)
 		nextState.RiskOverrideBaselines = riskEval.NextBaselines
 		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prevRisk, snap, blastRep, probedHostKeys, diff.NewCVEs, cveMatched)
@@ -2618,7 +2601,9 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 			pushEvents := selectPushWorthyEvents(extraEvents, snap, netCfg, e.minNotify)
 			if diff.HasAlerts(e.minNotify) {
 				diff.Events = append(diff.Events, pushEvents...)
-				webhooksToSend = splitWebhookByCVEs(snap.Site, diff, maxWebhookCVEsPerBatch)
+				for _, batch := range notify.SplitCVEs(diff) {
+					webhooksToSend = append(webhooksToSend, pendingWebhook{id: notify.NewWebhookID(), site: snap.Site, diff: batch})
+				}
 			} else if len(pushEvents) > 0 {
 				liveEventsToPush = pushEvents
 			}
@@ -2850,34 +2835,6 @@ func (e *Engine) resumePendingWebhooks(ctx context.Context) {
 		e.webhookRunning = true
 		go e.drainWebhooks(ctx)
 	}
-}
-
-// splitWebhookByCVEs partitions diff into one or more pendingWebhook batches
-// when maxCVEs is positive, bounding each batch by CVE alert count (payload
-// byte size is not measured) and keeping all non-CVE diff fields in the first
-// batch. A non-positive maxCVEs disables splitting.
-func splitWebhookByCVEs(site string, diff risk.Diff, maxCVEs int) []pendingWebhook {
-	if maxCVEs <= 0 || len(diff.NewCVEs) <= maxCVEs {
-		return []pendingWebhook{{id: notify.NewWebhookID(), site: site, diff: diff}}
-	}
-	var out []pendingWebhook
-	first := diff
-	first.NewCVEs = append([]risk.CVEAlert(nil), diff.NewCVEs[:maxCVEs]...)
-	out = append(out, pendingWebhook{id: notify.NewWebhookID(), site: site, diff: first})
-	for off := maxCVEs; off < len(diff.NewCVEs); off += maxCVEs {
-		end := off + maxCVEs
-		if end > len(diff.NewCVEs) {
-			end = len(diff.NewCVEs)
-		}
-		chunk := make([]risk.CVEAlert, end-off)
-		copy(chunk, diff.NewCVEs[off:end])
-		out = append(out, pendingWebhook{
-			id:   notify.NewWebhookID(),
-			site: site,
-			diff: risk.Diff{NewCVEs: chunk},
-		})
-	}
-	return out
 }
 
 func isLiveEventOnlyDiff(d risk.Diff) bool {
@@ -3176,6 +3133,27 @@ func appendUniqueAlertEvents(dst, src []risk.AlertEvent) []risk.AlertEvent {
 		add(ev)
 	}
 	return out
+}
+
+// ApplyExactCVEsToDiff stores the exact CVE baseline in next and reports new or
+// KEV-promoted matches in diff. Callers run it before override and blast suppression,
+// which both read diff.NewCVEs. When matching did not run, next keeps the carried
+// baseline. An unseeded baseline or a scoring rebaseline fills in without alerts.
+func ApplyExactCVEsToDiff(diff *risk.Diff, prev, next *risk.State, snap *unifi.Snapshot, probedHostKeys map[string]struct{}, matches []cve.Match, exactRollups []cve.ProductSummary, matched bool) {
+	if !matched {
+		return
+	}
+	var exact []cve.Match
+	for _, m := range matches {
+		if m.Confidence == cve.ConfidenceExact {
+			exact = append(exact, m)
+		}
+	}
+	var alerts []risk.CVEAlert
+	alerts, next.ExactCVEs, next.ExactCVELastSeen = diffExactCVEs(prev, snap, probedHostKeys, exact, exactRollups)
+	if !prev.NeedsScoringRebaseline() {
+		diff.NewCVEs = alerts
+	}
 }
 
 // diffExactCVEs compares freshly matched exact-version CVEs against the

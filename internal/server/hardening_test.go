@@ -219,9 +219,9 @@ func TestWebhookPermanent4xxDropsWithoutBlockingAndShutdownSuccessDoesNotResend(
 }
 
 func TestWebhookCVEBurstChunkingAndQueuePriorityAndEventBurstCounts(t *testing.T) {
-	// 1. Oversized NewCVEs bursts split into bounded <=50 CVE batches.
+	// 1. A CVE burst splits into bounded batches, and other changes ride in the first only
 	var bigCVEs []risk.CVEAlert
-	for i := 0; i < 120; i++ {
+	for i := 0; i < 320; i++ {
 		bigCVEs = append(bigCVEs, risk.CVEAlert{
 			CVEID:    fmt.Sprintf("CVE-2026-%05d", i),
 			HostIP:   "192.168.1.10",
@@ -229,8 +229,8 @@ func TestWebhookCVEBurstChunkingAndQueuePriorityAndEventBurstCounts(t *testing.T
 			Severity: checks.SeverityHigh,
 		})
 	}
-	chunks := splitWebhookByCVEs("default", risk.Diff{NewCVEs: bigCVEs}, 50)
-	if len(chunks) != 3 || len(chunks[0].diff.NewCVEs) != 50 || len(chunks[1].diff.NewCVEs) != 50 || len(chunks[2].diff.NewCVEs) != 20 {
+	chunks := notify.SplitCVEs(risk.Diff{NewCVEs: bigCVEs, ResolvedKeys: []string{"resolved"}})
+	if len(chunks) != 3 || len(chunks[0].NewCVEs) != 150 || len(chunks[1].NewCVEs) != 150 || len(chunks[2].NewCVEs) != 20 || len(chunks[0].ResolvedKeys) != 1 || len(chunks[1].ResolvedKeys)+len(chunks[2].ResolvedKeys) != 0 {
 		t.Fatalf("unexpected CVE chunking: len=%d", len(chunks))
 	}
 

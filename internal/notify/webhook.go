@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -57,12 +58,14 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("webhook returned HTTP %d", e.StatusCode)
 }
 
-// Permanent reports whether the HTTP status represents a malformed or oversized
-// payload rejection (400, 413, 414, 415, 422) that will never succeed on retry.
-// Auth and routing 4xx codes (401, 403, 404) are treated as short-retryable
-// client errors so transient proxy restarts, clock skew, or secret rotations do
-// not immediately drop alerts.
+// Permanent reports whether retrying cannot succeed, since the receiver redirected the
+// delivery or rejected the payload as malformed or oversized (400, 413, 414, 415, 422).
+// Auth and routing errors (401, 403, 404) stay retryable, so a proxy restart, clock
+// skew, or secret rotation does not drop alerts at once.
 func (e *HTTPStatusError) Permanent() bool {
+	if e.Redirect {
+		return true
+	}
 	switch e.StatusCode {
 	case http.StatusBadRequest,
 		http.StatusRequestEntityTooLarge,
@@ -106,8 +109,23 @@ type Notifier struct {
 	nowFn func() time.Time
 }
 
-// New creates a Notifier from NotifyConfig. If WebhookURL is empty, Send is a
-// safe no-op.
+// webhookTransport returns redirects to the sender unfollowed. Following a 301,
+// 302 or 303 turns the POST into a body-less GET that can report success without
+// the alert, and following a 307 or 308 resends the alert to a URL the operator
+// did not configure.
+type webhookTransport struct{}
+
+// RoundTrip drops Location from a redirect, so http.Client returns the response
+// instead of following it or failing to parse a malformed target.
+func (webhookTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Header.Del("Location")
+	}
+	return resp, err
+}
+
+// New creates a Notifier from NotifyConfig. If WebhookURL is empty, SendWithID is a safe no-op.
 func New(cfg config.NotifyConfig) (*Notifier, error) {
 	minSev, err := checks.ParseSeverity(cfg.MinSeverity)
 	if err != nil {
@@ -123,12 +141,8 @@ func New(cfg config.NotifyConfig) (*Notifier, error) {
 		format:      strings.ToLower(strings.TrimSpace(cfg.Format)),
 		minSeverity: minSev,
 		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-			// Do not follow 3xx redirects: following a 301/302 converts POST into a
-			// body-less GET and can silently drop alerts while returning HTTP 200.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Timeout:   10 * time.Second,
+			Transport: webhookTransport{},
 		},
 	}, nil
 }
@@ -197,10 +211,20 @@ type WebhookPayload struct {
 	Diff risk.Diff `json:"diff"`
 }
 
-// Send delivers an alert for diff if a webhook URL is configured and at least
-// one item meets the minimum severity threshold.
-func (n *Notifier) Send(ctx context.Context, site string, diff risk.Diff) error {
-	return n.SendWithID(ctx, "", site, diff)
+// SplitCVEs bounds each delivery to 150 CVE alerts, about 40 KB of JSON, which stays
+// well below common 1 MB proxy body limits. Other changes ride in the first batch.
+func SplitCVEs(diff risk.Diff) []risk.Diff {
+	const limit = 150
+	if len(diff.NewCVEs) <= limit {
+		return []risk.Diff{diff}
+	}
+	var batches []risk.Diff
+	for chunk := range slices.Chunk(diff.NewCVEs, limit) {
+		diff.NewCVEs = chunk
+		batches = append(batches, diff)
+		diff = risk.Diff{}
+	}
+	return batches
 }
 
 // SendWithID delivers an alert for diff using a caller-supplied message id
