@@ -3554,21 +3554,28 @@ function renderCheckup() {
   // 3. Open Doors to the Internet (WAN) & Missing WAN Coverage
   if (wanDoorCount || overriddenWAN.length) {
     const tone = wanTone;
+    const hasScopedWAN = wanAlerts.some(f => ["wan-cgnat", "wan-unknown", "wan-ipv6-unknown", "wan-ipv6-nonpublic", "wan-ipv6-public"].includes(f.reachable));
+    const wanWhy = hasScopedWAN
+      ? "Configured router rules or port forwards target these devices from the WAN interface. Actual external reachability depends on the uplink address, upstream routing, and source limits shown on each rule."
+      : "Your router lets traffic from the public internet reach these devices directly. Double-check that each one is intentional and kept up to date.";
     html += `<div class="story" id="checkup-wan">
       <div class="story-hd">
         <div class="story-hd-l">
           <div class="story-ico ${tone}">${ICONS.globe}</div>
           <div>
             <div class="story-title">Open Doors to the Internet (${wanDoorCount})</div>
-            <div class="story-why">Your router lets traffic from the public internet reach these devices directly. Double-check that each one is intentional and kept up to date.</div>
+            <div class="story-why">${wanWhy}</div>
           </div>
         </div>
       </div>`;
     for (const f of wanAlerts) {
       const target = f.kind === "firewall" ? f.id : (f.target_id || vm.gateway_id);
+      const srcBadge = f.source_unknown ? `<span class="tag neutral">Source unknown</span>`
+        : f.source_restricted ? `<span class="tag neutral">Restricted source</span>` : "";
       html += `<div class="story-item" data-entity-id="${esc(target)}">
         <div class="story-item-l">
           <div class="story-item-name">${esc(f.rule_name)} ${blastTag(humanStateTone(f.severity), f.severity === "critical" ? "Urgent" : "Review")}
+            ${srcBadge}
             ${riskStatusTag(f.override, "Accepted")}</div>
           <div class="story-item-sub">Points to <strong>${esc(f.target_name || f.target_ip || "Router")}</strong> · <span class="mono">${esc(f.label)}</span></div>
         </div>
@@ -4852,17 +4859,29 @@ function renderDeviceRow(vm, ent) {
         pills.push(`<span class="tag ${humanStateTone(svc.severity)}">${esc(chip)}</span>`);
       }
     }
-    if (svc.reachable === "wan" || svc.reachable === "wan-restricted" || svc.reachable === "wan-cgnat" || svc.reachable === "wan-unknown") {
+    const wanReachables = new Set(["wan", "wan-restricted", "wan-cgnat", "wan-unknown", "wan-ipv6-unknown", "wan-ipv6-nonpublic", "wan-ipv6-public"]);
+    if (wanReachables.has(svc.reachable)) {
       const colonIdx = (svc.label || "").indexOf(":");
       const labelPortPart = colonIdx >= 0 ? svc.label.slice(colonIdx + 1).trim().split(/\s+/)[0] : "";
       const portDisp = /^\d+-\d+$/.test(labelPortPart) ? labelPortPart : String(svc.port);
-      const wKey = `${svc.reachable}:${portDisp}`;
+      const srcTag = svc.source_unknown ? "source unknown" : (svc.source_restricted ? "restricted" : "");
+      const wKey = `${svc.reachable}:${srcTag}:${portDisp}`;
       if (seenWanPorts.has(wKey)) continue;
       seenWanPorts.add(wKey);
       if (svc.reachable === "wan") pills.push(`<span class="tag blue">Internet :${esc(portDisp)}</span>`);
       else if (svc.reachable === "wan-restricted") pills.push(`<span class="tag blue">Internet (restricted) :${esc(portDisp)}</span>`);
       else if (svc.reachable === "wan-unknown") pills.push(`<span class="tag neutral">Forward (source unknown) :${esc(portDisp)}</span>`);
-      else pills.push(`<span class="tag neutral">Forward (CGNAT) :${esc(portDisp)}</span>`);
+      else if (svc.reachable === "wan-cgnat") {
+        pills.push(srcTag
+          ? `<span class="tag neutral">Forward (CGNAT, ${esc(srcTag)}) :${esc(portDisp)}</span>`
+          : `<span class="tag neutral">Forward (CGNAT) :${esc(portDisp)}</span>`);
+      } else {
+        const v6Label = svc.reachable === "wan-ipv6-public" ? "public IPv6"
+          : svc.reachable === "wan-ipv6-nonpublic" ? "nonpublic IPv6"
+          : "IPv6 WAN unknown";
+        const detail = srcTag ? `${v6Label}, ${srcTag}` : v6Label;
+        pills.push(`<span class="tag neutral">Forward (${esc(detail)}) :${esc(portDisp)}</span>`);
+      }
     }
   }
   if (!pills.length) {
@@ -6180,19 +6199,26 @@ function renderDrawer() {
   b += `</div>`;
 
   if (ent.services && ent.services.length) {
-    const reachMap = {
-      wan: "Internet",
-      "wan-restricted": "Internet (Restricted Source)",
-      "wan-unknown": "Configured Forward (Source Unknown)",
-      "wan-cgnat": "Configured Forward (Behind CGNAT)",
-      lan: "Whole Home",
-      "vlan-only": "This Network Only",
-      advertised: "Advertised (mDNS/Discovery)"
+    const reachLabel = svc => {
+      const srcNote = svc.source_unknown ? "Source Unknown" : (svc.source_restricted ? "Restricted" : "");
+      switch (svc.reachable) {
+        case "wan": return "Internet";
+        case "wan-restricted": return "Internet (Restricted Source)";
+        case "wan-unknown": return "Configured Forward (Source Unknown)";
+        case "wan-cgnat": return srcNote ? `Configured Forward (Behind CGNAT, ${srcNote})` : "Configured Forward (Behind CGNAT)";
+        case "wan-ipv6-unknown": return srcNote ? `Forward (IPv6 WAN Unknown, ${srcNote})` : "Forward (IPv6 WAN Unknown)";
+        case "wan-ipv6-nonpublic": return srcNote ? `Forward (Nonpublic IPv6, ${srcNote})` : "Forward (Nonpublic IPv6)";
+        case "wan-ipv6-public": return srcNote ? `Forward (Public IPv6, ${srcNote})` : "Forward (Public IPv6)";
+        case "lan": return "Whole Home";
+        case "vlan-only": return "This Network Only";
+        case "advertised": return "Advertised (mDNS/Discovery)";
+        default: return svc.reachable;
+      }
     };
     b += `<div class="dsec-t" style="margin-top:8px">Network Services &amp; Ports (${ent.services.length})</div>
       <div class="pills" style="margin-bottom:12px">
-        ${ent.services.map(svc => `<span class="tag ${svc.exposed ? humanStateTone(svc.severity) : (svc.reachable === "wan" || svc.reachable === "wan-restricted" ? "blue" : "neutral")}">
-          <span class="mono">${esc(svc.exposed ? humanServiceChip(svc) : (svc.label || (svc.transport + ":" + svc.port)))}</span> · ${esc(reachMap[svc.reachable] || svc.reachable)}${svc.state && svc.state !== "observed-protocol" ? ` (${esc(svc.state)})` : ""}
+        ${ent.services.map(svc => `<span class="tag ${svc.exposed ? humanStateTone(svc.severity) : (svc.reachable === "wan" || svc.reachable === "wan-restricted" ? "blue" : "neutral")}" style="display:inline-block;white-space:normal;max-width:100%">
+          <span class="mono" style="white-space:nowrap">${esc(svc.exposed ? humanServiceChip(svc) : (svc.label || (svc.transport + ":" + svc.port)))}</span> · ${esc(reachLabel(svc))}${svc.state && svc.state !== "observed-protocol" ? ` (${esc(svc.state)})` : ""}
         </span>`).join("")}
       </div>`;
   }

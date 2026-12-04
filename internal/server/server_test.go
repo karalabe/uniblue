@@ -2074,3 +2074,87 @@ func TestDashboardAuthOverlayCopy(t *testing.T) {
 		t.Error("dashboard sign-in overlay must not name UNIBLUE_API_TOKEN")
 	}
 }
+
+// TestDashboardWANAddressScope checks IPv6 WAN address scopes and independent
+// source selector flags across Checkup, Devices & Wi-Fi rows, and host drawers.
+func TestDashboardWANAddressScope(t *testing.T) {
+	runDashboardScript(t, `
+const svcs = [
+  {port: 443, transport: "tcp", label: "HTTPS :443", reachable: "wan-ipv6-unknown"},
+  {port: 444, transport: "tcp", label: "TCP :444", reachable: "wan-ipv6-unknown", source_restricted: true},
+  {port: 445, transport: "tcp", label: "TCP :445", reachable: "wan-ipv6-unknown", source_unknown: true},
+  {port: 500, transport: "udp", label: "UDP :500", reachable: "wan-ipv6-nonpublic"},
+  {port: 501, transport: "udp", label: "UDP :501", reachable: "wan-ipv6-nonpublic", source_restricted: true},
+  {port: 502, transport: "udp", label: "UDP :502", reachable: "wan-ipv6-nonpublic", source_unknown: true},
+  {port: 8443, transport: "tcp", label: "HTTPS :8443", reachable: "wan-ipv6-public"},
+  {port: 8444, transport: "tcp", label: "TCP :8444", reachable: "wan-ipv6-public", source_restricted: true},
+  {port: 8445, transport: "tcp", label: "TCP :8445", reachable: "wan-ipv6-public", source_unknown: true},
+  {port: 80, transport: "tcp", label: "HTTP :80", reachable: "wan"},
+  {port: 22, transport: "tcp", label: "SSH :22", reachable: "wan-restricted", source_restricted: true},
+  {port: 8080, transport: "tcp", label: "HTTP :8080", reachable: "wan-unknown", source_unknown: true},
+  {port: 9000, transport: "tcp", label: "TCP :9000", reachable: "wan-cgnat"}
+];
+const host = {id: "host:v6", kind: "host", label: "App Server", ip: "192.0.2.9", ipv6: ["fd00::9"], state: "exposed", services: svcs};
+state = {
+  view: {
+    entities: {"host:v6": host},
+    logical: [{name: "Servers", isolated: false, pinned_host_ids: ["host:v6"]}],
+    wan_flows: [
+      {id: "f1", kind: "forward", rule_name: "IPv6 Unknown", label: "TCP 443 → fd00::9:443 (IPv6 WAN address unknown)", reachable: "wan-ipv6-unknown", source_unknown: true, severity: "high", target_id: "host:v6", target_name: "App Server"},
+      {id: "f2", kind: "forward", rule_name: "IPv6 Nonpublic", label: "UDP 500 → fd00::9:500 (nonpublic IPv6 WAN address)", reachable: "wan-ipv6-nonpublic", source_restricted: true, severity: "medium", target_id: "host:v6", target_name: "App Server"},
+      {id: "f3", kind: "forward", rule_name: "IPv6 Public", label: "TCP 8443 → fd00::9:8443 (public IPv6 WAN address)", reachable: "wan-ipv6-public", severity: "high", target_id: "host:v6", target_name: "App Server"}
+    ],
+    blast: {actions: []}
+  },
+  report: {unifi_posture: {settings: {ips_mode: "ips"}, health: {wan_status: "ok"}}}
+};
+renderCheckup();
+const checkup = document.getElementById("view-checkup").innerHTML;
+assert.match(checkup, /Actual external reachability depends on the uplink address/);
+assert.match(checkup, /IPv6 Unknown[\s\S]*?Source unknown[\s\S]*?\(IPv6 WAN address unknown\)/);
+assert.match(checkup, /IPv6 Nonpublic[\s\S]*?Restricted source[\s\S]*?\(nonpublic IPv6 WAN address\)/);
+assert.match(checkup, /IPv6 Public[\s\S]*?\(public IPv6 WAN address\)/);
+
+renderDevices();
+const devices = document.getElementById("view-devices").innerHTML;
+for (const expected of [
+  "Forward (IPv6 WAN unknown) :443",
+  "Forward (IPv6 WAN unknown, restricted) :444",
+  "Forward (IPv6 WAN unknown, source unknown) :445",
+  "Forward (nonpublic IPv6) :500",
+  "Forward (nonpublic IPv6, restricted) :501",
+  "Forward (nonpublic IPv6, source unknown) :502",
+  "Forward (public IPv6) :8443",
+  "Forward (public IPv6, restricted) :8444",
+  "Forward (public IPv6, source unknown) :8445",
+  "Internet :80",
+  "Internet (restricted) :22",
+  "Forward (source unknown) :8080",
+  "Forward (CGNAT) :9000"
+]) {
+  assert.ok(devices.includes(expected), "missing device pill: " + expected);
+}
+assert.doesNotMatch(devices, /class="tag blue">Forward \(public IPv6\)/);
+
+drawerStack = ["host:v6"];
+renderDrawer();
+const drawer = document.getElementById("drawer-body").innerHTML;
+for (const expected of [
+  "Forward (IPv6 WAN Unknown)",
+  "Forward (IPv6 WAN Unknown, Restricted)",
+  "Forward (IPv6 WAN Unknown, Source Unknown)",
+  "Forward (Nonpublic IPv6)",
+  "Forward (Nonpublic IPv6, Restricted)",
+  "Forward (Nonpublic IPv6, Source Unknown)",
+  "Forward (Public IPv6)",
+  "Forward (Public IPv6, Restricted)",
+  "Forward (Public IPv6, Source Unknown)",
+  "· Internet\n",
+  "· Internet (Restricted Source)\n",
+  "· Configured Forward (Source Unknown)\n",
+  "· Configured Forward (Behind CGNAT)\n"
+]) {
+  assert.ok(drawer.includes(expected), "missing drawer service label: " + expected);
+}
+`)
+}
