@@ -54,7 +54,7 @@ type ProductSummary struct {
 	TopCVEs []string `json:"top_cves"`
 
 	// MinFixedVersion is the highest matched exclusive upper bound when it exceeds
-	// every matched inclusive bound and no advisory in the rollup covers that release.
+	// every matched inclusive bound and no known branch affects that or a later release.
 	MinFixedVersion string `json:"min_fixed_version,omitempty"`
 
 	// MaxAffectedVersion records the highest inclusive upper bound
@@ -167,9 +167,9 @@ func RollupMatches(matches []Match) []ProductSummary {
 			st.summary.TopCVEs = append(st.summary.TopCVEs, m.Record.ID)
 		}
 		if st.maxExcl != "" && (st.maxIncl == "" || CompareVersions(st.maxExcl, st.maxIncl) > 0) {
-			// Verify the common exclusive upgrade target against every bounded
-			// branch across the rollup so we never recommend an affected release.
-			if !slices.ContainsFunc(st.matches, func(m *Match) bool { return m.affectsRelease(st.maxExcl) }) {
+			if !slices.ContainsFunc(st.matches, func(m *Match) bool {
+				return m.affectsRelease(st.maxExcl) || m.affectsReleaseAbove(st.maxExcl)
+			}) {
 				st.summary.MinFixedVersion = st.maxExcl
 			}
 		} else if st.maxIncl != "" {

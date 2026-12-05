@@ -267,6 +267,12 @@ func CompareVersions(a, b string) int {
 		if hasB {
 			vb = tb[i]
 		}
+		if (va.text == "~") != (vb.text == "~") {
+			if va.text == "~" {
+				return -1
+			}
+			return 1
+		}
 
 		// Handle pre-release tokens (alpha/beta/rc/dev/pre) sorting before
 		// release versions when one version has an extra pre-release suffix.
@@ -348,11 +354,17 @@ type versionToken struct {
 func tokenizeVersion(v string) []versionToken {
 	v = strings.TrimSpace(strings.ToLower(v))
 	v = strings.TrimPrefix(v, "v")
+	v = strings.ReplaceAll(v, `\~`, "~")
 
 	var tokens []versionToken
 	i := 0
 	for i < len(v) {
 		ch := v[i]
+		if ch == '~' {
+			tokens = append(tokens, versionToken{text: "~"})
+			i++
+			continue
+		}
 		if ch == '.' || ch == '-' || ch == '_' || ch == '+' {
 			i++
 			continue
@@ -367,7 +379,7 @@ func tokenizeVersion(v string) []versionToken {
 			continue
 		}
 		start := i
-		for i < len(v) && !((v[i] >= '0' && v[i] <= '9') || v[i] == '.' || v[i] == '-' || v[i] == '_' || v[i] == '+') {
+		for i < len(v) && !((v[i] >= '0' && v[i] <= '9') || v[i] == '.' || v[i] == '-' || v[i] == '_' || v[i] == '+' || v[i] == '~') {
 			i++
 		}
 		word := v[start:i]

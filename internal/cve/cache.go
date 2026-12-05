@@ -1666,17 +1666,23 @@ func (c *Cache) MatchProducts(products []Product, opts MatchOptions) ([]Match, e
 func (c *Cache) matchProducts(products []Product, opts MatchOptions) ([]Match, error) {
 	// Load each referenced vendor shard once and reuse it across all products.
 	loaded := make(map[string][]Record)
+	aliasBranches := make(map[string]map[string][]CPEMatch)
 	for _, p := range products {
 		for _, v := range p.Vendors {
 			key := sanitizeVendor(v)
-			if _, ok := loaded[key]; ok {
-				continue
+			if _, ok := loaded[key]; !ok {
+				recs, err := c.lookupVendor(key)
+				if err != nil {
+					return nil, err
+				}
+				loaded[key] = recs
 			}
-			recs, err := c.lookupVendor(key)
-			if err != nil {
-				return nil, err
+			if len(p.Vendors) > 1 && aliasBranches[key] == nil {
+				aliasBranches[key] = make(map[string][]CPEMatch, len(loaded[key]))
+				for _, rec := range loaded[key] {
+					aliasBranches[key][rec.ID] = rec.Matches
+				}
 			}
-			loaded[key] = recs
 		}
 	}
 
@@ -1727,6 +1733,18 @@ func (c *Cache) matchProducts(products []Product, opts MatchOptions) ([]Match, e
 				}
 				if best.Confidence == "" {
 					continue
+				}
+				// A later vulnerable branch can live in a different vendor shard for the same product
+				best.Record.Matches = slices.Clip(best.Record.Matches)
+				for _, alias := range prod.Vendors {
+					if strings.EqualFold(alias, vendor) {
+						continue
+					}
+					for _, branch := range aliasBranches[sanitizeVendor(alias)][rec.ID] {
+						if best.matchesCPEProduct(branch) {
+							best.Record.Matches = append(best.Record.Matches, branch)
+						}
+					}
 				}
 				if fix := best.MatchedCPE.EndExcl; fix != "" && !best.ClientOnly && !prod.VersionAmbiguous && !best.affectsRelease(fix) {
 					best.FixedVersion = fix
@@ -2147,7 +2165,7 @@ func ParseCPE23(criteria string) (CPEMatch, bool) {
 	}
 	vendor := strings.ToLower(strings.TrimSpace(parts[3]))
 	product := strings.ToLower(strings.TrimSpace(parts[4]))
-	version := strings.TrimSpace(parts[5])
+	version := strings.ReplaceAll(strings.TrimSpace(parts[5]), `\~`, "~")
 	if vendor == "" || vendor == "*" || product == "" || product == "*" {
 		return CPEMatch{}, false
 	}

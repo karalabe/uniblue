@@ -46,6 +46,18 @@ func TestCompareVersionsAndRange(t *testing.T) {
 	if CompareVersions("1.24.0-rc1", "1.24.0") >= 0 {
 		t.Fatal("expected pre-release 1.24.0-rc1 < 1.24.0")
 	}
+	pre, ok := ParseCPE23(`cpe:2.3:a:test:widget:2.0.0\~rc1:*:*:*:*:*:*:*`)
+	if !ok {
+		t.Fatal("expected formatted prerelease CPE")
+	}
+	if ok, conf := MatchesRange("2.0.0~rc1", CPEMatch{Version: `2.0.0\~rc1`}); !ok || conf != ConfidenceExact {
+		t.Errorf("escaped version in cached advisory: match=%t, confidence=%s", ok, conf)
+	}
+	for _, next := range []string{"2.0.0", "2.0.0rc1"} {
+		if ok, conf := MatchesRange(pre.Version, CPEMatch{EndExcl: next}); !ok || conf != ConfidenceExact {
+			t.Errorf("tilde prerelease before %s: got %t, %v", next, ok, conf)
+		}
+	}
 
 	m := CPEMatch{Vendor: "f5", Product: "nginx", StartIncl: "1.20.0", EndExcl: "1.25.3"}
 	if ok, conf := MatchesRange("1.24.0", m); !ok || conf != ConfidenceExact {
@@ -1325,6 +1337,7 @@ func TestUniFiFirmwareBuildSuffixNormalizationAndTotalOrder(t *testing.T) {
 		t.Fatal("expected CompareVersions(6.6.55.15189, 6.6.55) > 0")
 	}
 	corpus := []string{
+		"1.1.1~", "1.1.1~rc1", "1.1.1~rc2",
 		"1.1.1-alpha1", "1.1.1-rc1", "1.1.1", "1.1.1a", "1.1.2",
 		"2.4", "2.4.0", "2.4.7", "6.0", "6.0.17",
 		"6.6.55", "6.6.55.1", "6.6.55.999", "6.6.55.15189", "8.0", "8.0.3",
@@ -1877,6 +1890,11 @@ func TestVersionlessSupersedingMergesUncoveredVendorAliases(t *testing.T) {
 	if _, err := writeGzipJSONAtomic(filepath.Join(vendorsDir, "nginx.json.gz"), nginxOnlyRecs); err != nil {
 		t.Fatal(err)
 	}
+	later := nginxOnlyRecs[0]
+	later.Matches = []CPEMatch{{Vendor: "f5", Product: "nginx", StartIncl: "1.25.0", EndExcl: "1.25.4"}}
+	if _, err := writeGzipJSONAtomic(filepath.Join(vendorsDir, "f5.json.gz"), []Record{later}); err != nil {
+		t.Fatal(err)
+	}
 
 	matches, err := NewCache(cacheDir).MatchProducts(prods, MatchOptions{MinSeverity: checks.SeverityMedium})
 	if err != nil {
@@ -1884,6 +1902,9 @@ func TestVersionlessSupersedingMergesUncoveredVendorAliases(t *testing.T) {
 	}
 	if len(matches) != 1 || matches[0].Record.ID != "CVE-2021-23017" || matches[0].Confidence != ConfidenceExact {
 		t.Fatalf("expected exact match CVE-2021-23017 from merged nginx vendor shard, got %+v", matches)
+	}
+	if summary := RollupMatches(matches)[0]; summary.MinFixedVersion != "" || summary.MaxAffectedVersion != "" {
+		t.Fatalf("unconditional upgrade advice despite a later vulnerable branch: %s", summary.Headline())
 	}
 }
 
