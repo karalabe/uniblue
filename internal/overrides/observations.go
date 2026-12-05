@@ -474,4 +474,15 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 		e.add(b)
 		e.policies = append(e.policies, p)
 	}
+	// A publication belongs to a service only when every backend serves that socket
+	for member, e := range o {
+		if len(e.sockets) == 0 {
+			continue
+		}
+		for _, bundle := range e.sockets[0] {
+			if o.serves(member, bundle) {
+				o[bundle].MemberIDs = append(o[bundle].MemberIDs, member)
+			}
+		}
+	}
 }

@@ -382,12 +382,14 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 	if len(sources) > 0 {
 		reasons = append(reasons, "Published source changed: "+strings.Join(sortedUnique(sources), ", "))
 	}
-	if len(base.MemberIDs) > 0 {
+	if len(base.MemberIDs) > 0 || base.EvidenceVersion > 0 && strings.HasPrefix(id, "act:wan-service:") {
 		for _, added := range additions(base.MemberIDs, cur.MemberIDs, RiskKey) {
 			if !slices.Contains(cves, patchCVE(added)) {
 				reasons = append(reasons, "Bundle gained new item: "+added)
 			}
 		}
+	} else if strings.HasPrefix(id, "act:wan-service:") && len(cur.MemberIDs) > 0 {
+		reasons = append(reasons, "Saved without service membership evidence; review the current rules")
 	}
 	return reasons
 }

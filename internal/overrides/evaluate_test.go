@@ -613,6 +613,30 @@ func TestWANServiceScopingAndRetarget(t *testing.T) {
 	bundleID := "act:wan-service:" + web.MAC + ":tcp/8443"
 	rules := []RiskOverride{{ID: bundleID, Disposition: DispositionAccept, Source: SourceConfig}}
 
+	t.Run("legacy-unmeasured-members", func(t *testing.T) {
+		prev := &risk.State{RiskOverrideBaselines: map[string]risk.OverrideBaseline{bundleID: {Targets: []string{web.IP + ":tcp/8443"}}}}
+		for range 2 {
+			_, e, snap := run([]unifi.PortForward{pfV4}, rules, prev)
+			if e.DriftedCount != 1 || e.IsPortForwardSuppressed(snap, pfV4) {
+				t.Errorf("legacy decision with unknown membership: %s", e.Rules[0].Status)
+			}
+			prev.RiskOverrideBaselines = e.NextBaselines
+		}
+	})
+
+	t.Run("first-dedicated-forward", func(t *testing.T) {
+		mixed := pfV4
+		mixed.ID, mixed.FwdPort, mixed.DstPort = "mixed", "8443,22", "8443,22"
+		_, first, _ := run([]unifi.PortForward{mixed}, rules, nil)
+		if first.AcceptedCount != 1 || len(first.Rules[0].Effective.MemberIDs) != 0 {
+			t.Fatal("expected a service with no dedicated forward")
+		}
+		_, added, snap := run([]unifi.PortForward{pfV4}, rules, &risk.State{RiskOverrideBaselines: first.NextBaselines})
+		if added.DriftedCount != 1 || !slices.Contains(added.Rules[0].DriftReasons, "Bundle gained new item: act:wan-pf:v4") || added.IsPortForwardSuppressed(snap, pfV4) {
+			t.Fatalf("first dedicated forward inherited the decision: %+v", added.Rules[0])
+		}
+	})
+
 	rep1, ev1, _ := run([]unifi.PortForward{pfV4, pfV6}, rules, nil)
 	if ev1.AcceptedCount != 1 || len(nonVerify(rep1.Actions)) != 0 {
 		t.Fatalf("cycle 1 expected bundle accepted: actions=%+v eval=%+v", nonVerify(rep1.Actions), ev1.Rules)
