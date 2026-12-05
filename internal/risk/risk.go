@@ -1843,13 +1843,16 @@ func (s wanService) hasPublicRoute(snap *unifi.Snapshot, owners map[string]strin
 	return !hasAddress && s.firewallTargets(snap, "", s.host)
 }
 
-// firewallTargets checks for a possible inbound allow or an unidentified router
-// when network inventory is incomplete.
+// firewallTargets checks for an inbound allow or a router or UPnP mapping
+// whose rules the controller cannot verify.
 func (s wanService) firewallTargets(snap *unifi.Snapshot, ip, mac string) bool {
 	if isNonRoutableIP(ip) {
 		return false
 	}
 	network, found := lookupNetworkByIP(snap, ip)
+	if network.IsThirdPartyGateway() || len(snap.DynamicMappings) == 0 && snap.UPnPAppliesToNetwork(network) {
+		return true
+	}
 	if v := snap.Visibility; !found && v != nil && (!snap.NetworkConfigAvailable() || v.PolicyInventoryUnavailable("networks") || v.NetworkEnrichmentUnavailable()) {
 		return true
 	}

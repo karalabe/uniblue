@@ -1320,18 +1320,30 @@ func TestOfflineWANInventory(t *testing.T) {
 	seen := time.Now().UTC().Add(-time.Hour)
 	prev := &State{ScoringVersion: CurrentScoringVersion, UpdatedAt: seen, Actions: map[string]string{id: "P1"}, KnownClientIPs: map[string]string{ip: mac, alias: mac}}
 	for _, tc := range []struct {
-		name       string
-		read, mode bool
-		missing    string
-	}{{"settings unreadable", false, true, ""}, {"mode missing", true, false, ""}, {"known disabled", true, true, ""},
-		{"missing subnets", true, true, "network-details (timeout)"}, {"missing networks", true, true, "networks (timeout)"}} {
-		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, SettingsAvailable: tc.read}, SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: tc.mode}}
+		name, missing, purpose, leaseIP string
+		read, mode, upnp, keep          bool
+	}{
+		{name: "settings unreadable", mode: true, keep: true},
+		{name: "mode missing", read: true, keep: true},
+		{name: "known disabled", read: true, mode: true},
+		{name: "missing subnets", read: true, mode: true, missing: "network-details (timeout)", keep: true},
+		{name: "missing networks", read: true, mode: true, missing: "networks (timeout)", keep: true},
+		{name: "third-party network", read: true, mode: true, purpose: "vlan-only", keep: true},
+		{name: "UPnP without leases", read: true, mode: true, purpose: "corporate", upnp: true, keep: true},
+		{name: "UPnP with leases", read: true, mode: true, purpose: "corporate", upnp: true, leaseIP: "192.0.2.8"},
+	} {
+		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, SettingsAvailable: tc.read}, SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: tc.mode, UPnPEnabled: tc.upnp}}
+		if tc.purpose != "" {
+			s.Networks = []unifi.Network{{ID: "lan", Purpose: tc.purpose, ZoneName: "Internal", Subnet: "192.0.2.0/24", IPv6Subnet: "2001:db8::/64"}}
+		}
+		if tc.leaseIP != "" {
+			s.DynamicMappings = []unifi.DynamicPortMapping{{Protocol: "upnp", Transport: "tcp", ExtPort: 443, IntPort: 443, InternalIP: tc.leaseIP}}
+		}
 		if tc.missing != "" {
 			s.Visibility.MissingFeeds = []string{tc.missing}
 		}
 		next, diff := actionCycle(prev, s, nil, nil, true)
-		keep := !tc.read || !tc.mode || tc.missing != ""
-		if (next.Actions[id] != "") != keep || slices.Contains(diff.ResolvedActionIDs, id) == keep || keep && (!next.ActionLastSeen[id].Equal(seen) || !maps.Equal(next.KnownClientIPs, prev.KnownClientIPs)) {
+		if (next.Actions[id] != "") != tc.keep || slices.Contains(diff.ResolvedActionIDs, id) == tc.keep || tc.keep && (!next.ActionLastSeen[id].Equal(seen) || !maps.Equal(next.KnownClientIPs, prev.KnownClientIPs)) {
 			t.Errorf("%s: priority=%q resolved=%v owners=%v", tc.name, next.Actions[id], diff.ResolvedActionIDs, next.KnownClientIPs)
 		}
 	}
