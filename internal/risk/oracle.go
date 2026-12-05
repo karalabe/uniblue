@@ -626,8 +626,7 @@ func (o *Oracle) ListenerWAN(cl unifi.Client, ip, proto string, port int) string
 	if o.snap.Visibility == nil && o.snap.PortForwards == nil {
 		state = "unknown"
 	}
-	settingsUnknown := !o.snap.SecuritySettings.ReportsUPnP() || o.snap.Visibility != nil && !o.snap.Visibility.SettingsAvailable
-	if settingsUnknown || len(o.snap.DynamicMappings) == 0 && o.snap.UPnPAppliesToNetwork(o.network(cl.NetworkID, cl.NetworkName)) {
+	if wanUPnPUnknown(o.snap) || len(o.snap.DynamicMappings) == 0 && o.snap.UPnPAppliesToNetwork(o.network(cl.NetworkID, cl.NetworkName)) {
 		state = "unknown"
 	}
 	for _, cell := range o.Internet(cl, proto, port, fam) {
@@ -639,6 +638,11 @@ func (o *Oracle) ListenerWAN(cl unifi.Client, ip, proto string, port int) string
 		}
 	}
 	return state
+}
+
+// wanUPnPUnknown reports whether the controller omitted the UPnP mode or its settings feed.
+func wanUPnPUnknown(s *unifi.Snapshot) bool {
+	return !s.SecuritySettings.ReportsUPnP() || s.Visibility != nil && !s.Visibility.SettingsAvailable
 }
 
 // PrivateLANListener identifies private listeners with no permitted or unresolved WAN path.

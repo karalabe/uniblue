@@ -1764,7 +1764,7 @@ func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]s
 				continue
 			}
 			candidate, candidates = ip, candidates+1
-			if snap != nil && s.firewallTargets(snap, ip, mac) {
+			if snap != nil && (!onlineMACs[mac] && wanUPnPUnknown(snap) || s.firewallTargets(snap, ip, mac)) {
 				retained[ip] = mac
 			}
 		}
@@ -1801,6 +1801,9 @@ func (s wanService) matchesForward(pf unifi.PortForward, owners map[string]strin
 
 // hasPublicRoute distinguishes a hidden service from a removed publication.
 func (s wanService) hasPublicRoute(snap *unifi.Snapshot, owners map[string]string) bool {
+	if wanUPnPUnknown(snap) {
+		return true
+	}
 	for _, pf := range snap.AllWANForwards() {
 		if s.matchesForward(pf, owners) {
 			return true

@@ -1189,7 +1189,7 @@ func TestWANActionsAcrossDualStackDisconnect(t *testing.T) {
 	rule := unifi.FirewallPolicy{Name: "v6", Enabled: true, Action: "ALLOW", IPVersion: "ipv6", Protocol: "tcp",
 		Source: unifi.PolicyEndpoint{ZoneName: "External"}, Destination: unifi.PolicyEndpoint{ZoneName: "Internal", IPs: cl.IPv6, Ports: []int{443}}}
 	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{pf}, FirewallPolicies: []unifi.FirewallPolicy{rule},
-		Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true}}
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Visibility: &unifi.SiteVisibility{SettingsAvailable: true, GatewayPoliciesAvailable: true}}
 	bundle := ActionAlert{ID: "act:wan-service:" + cl.MAC + ":tcp/443", Priority: "P2"}
 	routed := ActionAlert{ID: "act:gateway-routed:v6", Priority: "P2", AffectedAssets: []string{
 		"child:" + cl.MAC + ":zigbee2mqtt:item-1", "managed:" + cl.IPv6[0], "server",
@@ -1312,6 +1312,26 @@ func TestWANBackendOwners(t *testing.T) {
 	}
 }
 
+// TestOfflineWANInventory retains an offline action and its backend addresses until
+// the controller can verify the WAN configuration again.
+func TestOfflineWANInventory(t *testing.T) {
+	const mac, ip, alias = "00:00:5e:00:53:01", "192.0.2.7", "2001:db8::7"
+	const id = "act:wan-service:" + mac + ":tcp/443"
+	seen := time.Now().UTC().Add(-time.Hour)
+	prev := &State{ScoringVersion: CurrentScoringVersion, UpdatedAt: seen, Actions: map[string]string{id: "P1"}, KnownClientIPs: map[string]string{ip: mac, alias: mac}}
+	for _, tc := range []struct {
+		name       string
+		read, mode bool
+	}{{"settings unreadable", false, true}, {"mode missing", true, false}, {"known disabled", true, true}} {
+		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, SettingsAvailable: tc.read}, SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: tc.mode}}
+		next, diff := actionCycle(prev, s, nil, nil, true)
+		keep := !tc.read || !tc.mode
+		if (next.Actions[id] != "") != keep || slices.Contains(diff.ResolvedActionIDs, id) == keep || keep && (!next.ActionLastSeen[id].Equal(seen) || !maps.Equal(next.KnownClientIPs, prev.KnownClientIPs)) {
+			t.Errorf("%s: priority=%q resolved=%v owners=%v", tc.name, next.Actions[id], diff.ResolvedActionIDs, next.KnownClientIPs)
+		}
+	}
+}
+
 func TestOfflineWANBundleRequiresPublicSocket(t *testing.T) {
 	const ip = "192.0.2.10"
 	a := ActionAlert{ID: "act:wan-service:" + ip + ":tcp/443", Priority: "P2"}
@@ -1331,6 +1351,7 @@ func TestOfflineWANBundleRequiresPublicSocket(t *testing.T) {
 		{"other transport", unifi.Snapshot{PortForwards: []unifi.PortForward{{Enabled: true, Proto: "udp", FwdIP: ip, FwdPort: "443"}}}, false},
 		{"disabled forward", unifi.Snapshot{PortForwards: []unifi.PortForward{{Proto: "tcp", FwdIP: ip, FwdPort: "443"}}}, false},
 	} {
+		tc.snap.SecuritySettings = &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}
 		st, d := actionCycle(prev, &tc.snap, nil, nil, true)
 		if (st.Actions[a.ID] != "") != tc.keep || slices.Contains(d.ResolvedActionIDs, a.ID) == tc.keep {
 			t.Errorf("%s: actions=%v resolved=%v", tc.name, st.Actions, d.ResolvedActionIDs)
@@ -1383,8 +1404,9 @@ func TestInfrastructureAndPatchActionResolution(t *testing.T) {
 
 func TestWANServiceActionIdentity(t *testing.T) {
 	cl := unifi.Client{MAC: "02:00:00:00:00:0a", IPv6: []string{"2001:DB8::A"}}
-	online := &unifi.Snapshot{Clients: []unifi.Client{cl}}
-	offline := &unifi.Snapshot{}
+	settings := &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}
+	online := &unifi.Snapshot{Clients: []unifi.Client{cl}, SecuritySettings: settings}
+	offline := &unifi.Snapshot{SecuritySettings: settings}
 	const suffix = ":tcp/443"
 	ipID := "act:wan-service:" + strings.ToLower(cl.IPv6[0]) + suffix
 	macID := "act:wan-service:" + cl.MAC + suffix
@@ -1403,7 +1425,7 @@ func TestWANServiceActionIdentity(t *testing.T) {
 			t.Fatalf("observed %s: %+v, state = %+v", step.id, d, st)
 		}
 	}
-	_, d := actionCycle(st, &unifi.Snapshot{}, nil, nil, true)
+	_, d := actionCycle(st, offline, nil, nil, true)
 	if !slices.Equal(d.ResolvedActionIDs, []string{macID}) {
 		t.Fatalf("removed forward = %+v", d)
 	}
