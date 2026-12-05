@@ -1078,7 +1078,7 @@ func TestCanceledProbeReports(t *testing.T) {
 			}
 			listener.Start()
 			defer listener.Close()
-			ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/sites"):
 					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
@@ -1190,7 +1190,7 @@ func TestWatchStartupErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var polls atomic.Int32
-			ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				polls.Add(1)
 				if strings.HasSuffix(r.URL.Path, "/sites") {
 					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
@@ -1362,7 +1362,7 @@ func TestWatchFindingProbeAddress(t *testing.T) {
 // advisory, cache loss, a restart, and KEV promotion. A burst of 151 advisories then
 // splits into two deliveries, and the baseline advances only once both arrive.
 func TestWatchExactCVEAlerts(t *testing.T) {
-	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/sites"):
 			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
@@ -1375,6 +1375,7 @@ func TestWatchExactCVEAlerts(t *testing.T) {
 	defer ctrl.Close()
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.UniFi.InsecureSkipVerify = true
 	cfg.State.Path, cfg.CVE.CacheDir = filepath.Join(t.TempDir(), "state.json"), t.TempDir()
 	shards := filepath.Join(cfg.CVE.CacheDir, "vendors")
 	if err := os.Mkdir(shards, 0700); err != nil {
@@ -1503,10 +1504,11 @@ func TestWatchControllerConnections(t *testing.T) {
 			}
 		}
 	}
-	ctrl.Start()
+	ctrl.StartTLS()
 	defer ctrl.Close()
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.UniFi.InsecureSkipVerify = true
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	w := &watchSession{cfg: cfg}
 	for poll := int32(1); poll <= 3; poll++ {
@@ -1631,7 +1633,7 @@ overrides:
 // TestCheckTestImplicitController keeps standalone checks offline even when
 // both the default config and the environment point at a controller.
 func TestCheckTestImplicitController(t *testing.T) {
-	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("standalone check contacted the controller")
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
@@ -1936,7 +1938,7 @@ func TestWatchNATOutage(t *testing.T) {
 // expired and first-poll NAT reads at the default watch interval.
 func TestExecuteCycleNATGrace(t *testing.T) {
 	var status atomic.Int32
-	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/nat"):
 			if code := status.Load(); code != http.StatusOK {
@@ -1969,6 +1971,7 @@ func TestExecuteCycleNATGrace(t *testing.T) {
 	defer ctrl.Close()
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.UniFi.InsecureSkipVerify = true
 	cfg.Scan.Interval = 15 * time.Minute
 	cfg.Scan.Ports = []int{1}
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
@@ -2063,7 +2066,7 @@ overrides:
 // through missed reads, recovery, cache expiry and confirmed deletion.
 func TestWatchNetworkAndACLGrace(t *testing.T) {
 	var outage, removed atomic.Bool
-	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		if outage.Load() && (strings.HasSuffix(path, "/rest/networkconf") || strings.HasSuffix(path, "/acl-rules")) {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -2088,6 +2091,7 @@ func TestWatchNetworkAndACLGrace(t *testing.T) {
 	defer ctrl.Close()
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+	cfg.UniFi.InsecureSkipVerify = true
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	cfg.Scan.Interval = 30 * time.Minute
 	w := &watchSession{cfg: cfg}

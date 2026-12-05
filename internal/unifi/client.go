@@ -190,9 +190,9 @@ type Controller struct {
 // before FetchSnapshot (or let FetchSnapshot call it automatically).
 func New(cfg config.UniFiConfig) (*Controller, error) {
 	baseURL := strings.TrimRight(cfg.URL, "/")
-	parsedBase, err := url.Parse(baseURL)
+	parsedBase, err := cfg.ControllerURL()
 	if err != nil {
-		return nil, errors.New("invalid controller URL")
+		return nil, err
 	}
 
 	policy := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify}
@@ -1629,8 +1629,7 @@ func applySwitchCaps(dev *Device, caps *rawSwitchCaps) {
 	}
 }
 
-// sameOrigin compares scheme, hostname, and effective port (treating default
-// http:80 and https:443 ports as equivalent to omitted ports).
+// sameOrigin compares a redirect with the controller's HTTPS origin.
 func sameOrigin(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
@@ -1638,19 +1637,7 @@ func sameOrigin(a, b *url.URL) bool {
 	if !strings.EqualFold(a.Scheme, b.Scheme) || !strings.EqualFold(a.Hostname(), b.Hostname()) {
 		return false
 	}
-	effPort := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		if strings.EqualFold(u.Scheme, "http") {
-			return "80"
-		}
-		if strings.EqualFold(u.Scheme, "https") {
-			return "443"
-		}
-		return ""
-	}
-	return effPort(a) == effPort(b)
+	return cmp.Or(a.Port(), "443") == cmp.Or(b.Port(), "443")
 }
 
 // fetchAllPages walks a paginated Integration v1 list endpoint using offset and

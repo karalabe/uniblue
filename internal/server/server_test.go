@@ -693,7 +693,7 @@ func (e *Engine) testHandler(t *testing.T) http.Handler {
 // canceled before publication must leave the policy baseline alone.
 func TestServePersistsPollingEvents(t *testing.T) {
 	var edited atomic.Bool
-	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch path := r.URL.Path; {
 		case path == "/hook":
 			t.Error("unexpected webhook delivery during shutdown")
@@ -710,7 +710,10 @@ func TestServePersistsPollingEvents(t *testing.T) {
 	defer ctrl.Close()
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
-	cfg.Notify.WebhookURL = ctrl.URL + "/hook"
+	cfg.UniFi.InsecureSkipVerify = true
+	hook := httptest.NewServer(ctrl.Config.Handler)
+	defer hook.Close()
+	cfg.Notify.WebhookURL = hook.URL + "/hook"
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	e, err := NewEngine(cfg, nil, nil, Options{ListenAddr: "127.0.0.1:0", SkipCVE: true})
 	if err != nil {

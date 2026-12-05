@@ -68,7 +68,7 @@ func TestEngineProbeOptOuts(t *testing.T) {
 		fmt.Fprintf(w, `{"data":[{"mac":%q,"ip":%q}]}`, cl.MAC, cl.IP)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"data":[]}`) })
-	ctrl := httptest.NewServer(mux)
+	ctrl := httptest.NewTLSServer(mux)
 	defer ctrl.Close()
 
 	var requests atomic.Int32
@@ -80,6 +80,7 @@ func TestEngineProbeOptOuts(t *testing.T) {
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = ctrl.URL, "fixture", "fixture"
+	cfg.UniFi.InsecureSkipVerify = true
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	cfg.Overrides.ProbeOptOuts = []config.ProbeOptOutConfig{{Host: cl.MAC, Transport: "tcp", Port: 22, Mode: "skip-ssh-auth"}}
 	if err := overrides.SaveFile(overrides.SidecarPath(cfg.State.Path), overrides.File{ProbeOptOuts: []overrides.ProbeOptOut{
@@ -1973,6 +1974,7 @@ func TestIPv6OnlyClientJoinTriggersImmediateScan(t *testing.T) {
 func TestClientIPv4Flapping(t *testing.T) {
 	const a, b, c = "192.0.2.10", "192.0.2.11", "192.0.2.12"
 	cfg := config.Default()
+	cfg.UniFi.URL = "https://unifi"
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
 	if err != nil {
@@ -2132,6 +2134,7 @@ func TestClientIPv4FlapAttachmentMove(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Default()
+			cfg.UniFi.URL = "https://unifi"
 			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 			e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
 			if err != nil {
@@ -2181,6 +2184,7 @@ func TestClientRoamKeepsScan(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Default()
+			cfg.UniFi.URL = "https://unifi"
 			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 			e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
 			if err != nil {
@@ -2364,6 +2368,7 @@ func TestFindingAfterIPv4Move(t *testing.T) {
 // publication, webhook diffing and reassignment of the observed address.
 func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
 	cfg := config.Default()
+	cfg.UniFi.URL = "https://unifi"
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	cfg.CVE.CacheDir = t.TempDir()
 	rec := cve.Record{ID: "CVE-2026-99991", Severity: checks.SeverityHigh, CVSS: 8.1, AttackVector: "N",
@@ -2486,6 +2491,8 @@ func TestClientIPv4FlapDuringProbe(t *testing.T) {
 			mux := http.NewServeMux()
 			srv := httptest.NewServer(mux)
 			defer srv.Close()
+			ctrl := httptest.NewTLSServer(mux)
+			defer ctrl.Close()
 			port := srv.Listener.Addr().(*net.TCPAddr).Port
 			check := &checks.Check{
 				ID: "bridge-service", Title: "Bridge service", Severity: checks.SeverityLow,
@@ -2496,7 +2503,8 @@ func TestClientIPv4FlapDuringProbe(t *testing.T) {
 			}
 			cfg := config.Default()
 			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
-			cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = srv.URL, "test", "test"
+			cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = ctrl.URL, "test", "test"
+			cfg.UniFi.InsecureSkipVerify = true
 			e, err := NewEngine(cfg, []*checks.Check{check}, []int{port}, Options{SkipCVE: true})
 			if err != nil {
 				t.Fatal(err)
@@ -3655,10 +3663,11 @@ func TestWirelessCollectionOutage(t *testing.T) {
 				}
 				fmt.Fprintf(w, `{"id":%q,"clientIsolationEnabled":true,"securityConfiguration":{"type":"WPA2_PERSONAL"}}`, id)
 			})
-			srv := httptest.NewServer(mux)
+			srv := httptest.NewTLSServer(mux)
 			defer srv.Close()
 			cfg := config.Default()
 			cfg.UniFi.URL, cfg.UniFi.APIKey = srv.URL, "test"
+			cfg.UniFi.InsecureSkipVerify = true
 			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 			e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
 			if err != nil {
@@ -4097,7 +4106,7 @@ func TestSettingsDriftAfterStartupOutage(t *testing.T) {
 			transient := tc.globalStatus == http.StatusServiceUnavailable || tc.legacyStatus == http.StatusServiceUnavailable
 			integrationWiFi := tc.legacyStatus == http.StatusForbidden
 			outage.Store(transient)
-			ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch path := r.URL.EscapedPath(); {
 				case path == "/hook":
 					deliveries.Add(1)
@@ -4143,8 +4152,11 @@ func TestSettingsDriftAfterStartupOutage(t *testing.T) {
 			defer ctrl.Close()
 			cfg := config.Default()
 			cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
+			cfg.UniFi.InsecureSkipVerify = true
 			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
-			cfg.Notify.WebhookURL = ctrl.URL + "/hook"
+			hook := httptest.NewServer(ctrl.Config.Handler)
+			defer hook.Close()
+			cfg.Notify.WebhookURL = hook.URL + "/hook"
 			e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
 			if err != nil {
 				t.Fatal(err)
@@ -4266,10 +4278,11 @@ func TestEngineHoneypotExclusion(t *testing.T) {
 		io.WriteString(w, `{"data":[{"version":"11.0.104"}]}`)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"data":[]}`) })
-	ctrl := httptest.NewServer(mux)
+	ctrl := httptest.NewTLSServer(mux)
 	defer ctrl.Close()
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = ctrl.URL, "fixture", "fixture"
+	cfg.UniFi.InsecureSkipVerify = true
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	e, err := NewEngine(cfg, nil, []int{trap.Listener.Addr().(*net.TCPAddr).Port}, Options{SkipCVE: true})
 	if err != nil {
@@ -4650,7 +4663,7 @@ func testEnrichmentPolls(t *testing.T, feed, endpoint string) {
 	}
 	var outage atomic.Bool
 	var deliveries atomic.Int32
-	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/hook":
 			deliveries.Add(1)
@@ -4667,7 +4680,10 @@ func testEnrichmentPolls(t *testing.T, feed, endpoint string) {
 	defer ctrl.Close()
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.APIKey = ctrl.URL, "fixture"
-	cfg.State.Path, cfg.Notify.WebhookURL = filepath.Join(t.TempDir(), "state.json"), ctrl.URL+"/hook"
+	cfg.UniFi.InsecureSkipVerify = true
+	hook := httptest.NewServer(ctrl.Config.Handler)
+	defer hook.Close()
+	cfg.State.Path, cfg.Notify.WebhookURL = filepath.Join(t.TempDir(), "state.json"), hook.URL+"/hook"
 	cfg.Network.PhysicalPorts = []config.PhysicalPortRule{{Device: sw, Port: 1, Zone: "external"}}
 	eng, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
 	if err != nil {

@@ -241,9 +241,9 @@ func TestReadContracts(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusForbidden)
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
-	c, _ := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture"})
+	c, _ := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture", InsecureSkipVerify: true})
 	ctx := context.Background()
 	for _, p := range []string{"/null", "/object"} {
 		if _, err := getJSONArray[int](ctx, c, p); err == nil {

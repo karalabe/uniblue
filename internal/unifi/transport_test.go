@@ -25,8 +25,8 @@ import (
 // prevents an unsuccessful probe from publishing a controller mode.
 func TestLoginDiscoveryContracts(t *testing.T) {
 	for _, body := range []string{"<html>login</html>", `{"meta":{"rc":"error","msg":"api.err.NoPermission"}}`} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
-		c, _ := New(config.UniFiConfig{URL: srv.URL, Username: "reader", Password: "fixture"})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
+		c, _ := New(config.UniFiConfig{URL: srv.URL, Username: "reader", Password: "fixture", InsecureSkipVerify: true})
 		if err := c.Login(context.Background()); err == nil || c.currentControllerType() != "" {
 			t.Error("invalid login accepted")
 		}
@@ -38,7 +38,7 @@ func TestLoginDiscoveryContracts(t *testing.T) {
 		probe  bool
 	}{{200, "{}", false}, {403, "", false}, {404, "", true}} {
 		var touched atomic.Bool
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, integrationV1Prefix) {
 				w.WriteHeader(tc.status)
 				fmt.Fprint(w, tc.body)
@@ -47,18 +47,19 @@ func TestLoginDiscoveryContracts(t *testing.T) {
 			touched.Store(true)
 			w.WriteHeader(http.StatusForbidden)
 		}))
-		c, _ := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture"})
+
+		c, _ := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture", InsecureSkipVerify: true})
 		if err := c.Login(context.Background()); err == nil || c.currentControllerType() != "" || touched.Load() != tc.probe {
 			t.Errorf("status %d: mode=%q probes=%v", tc.status, c.currentControllerType(), touched.Load())
 		}
 		srv.Close()
 	}
 	var leaked atomic.Bool
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked.Store(true) }))
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked.Store(true) }))
 	defer other.Close()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, other.URL, http.StatusFound) }))
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, other.URL, http.StatusFound) }))
 	defer srv.Close()
-	c, _ := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture"})
+	c, _ := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture", InsecureSkipVerify: true})
 	if err := c.Login(context.Background()); err == nil || leaked.Load() {
 		t.Fatal("followed cross-port redirect")
 	}
@@ -95,9 +96,9 @@ func TestWebSocketUpgradeAndCookieScope(t *testing.T) {
 				rw.Write([]byte{0x88, 0})
 				rw.Flush()
 			})
-			srv := httptest.NewServer(mux)
+			srv := httptest.NewTLSServer(mux)
 			defer srv.Close()
-			c, _ := New(config.UniFiConfig{URL: srv.URL, Site: "branch", Username: "reader", Password: "fixture"})
+			c, _ := New(config.UniFiConfig{URL: srv.URL, Site: "branch", Username: "reader", Password: "fixture", InsecureSkipVerify: true})
 			if err := c.Login(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -139,10 +140,10 @@ func TestFallbackInventoryAndDeniedSiteListing(t *testing.T) {
 		}
 		http.NotFound(w, r)
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
 	for _, key := range []string{"fixture", ""} {
-		c, _ := New(config.UniFiConfig{URL: srv.URL, Site: "east/branch", APIKey: key, Username: "reader", Password: "fixture"})
+		c, _ := New(config.UniFiConfig{URL: srv.URL, Site: "east/branch", APIKey: key, Username: "reader", Password: "fixture", InsecureSkipVerify: true})
 		s, err := c.FetchSnapshot(context.Background())
 		if err != nil {
 			t.Fatal(err)
@@ -158,7 +159,7 @@ func TestFallbackInventoryAndDeniedSiteListing(t *testing.T) {
 	// If v1 /networks returns 404 AND legacy rest/networkconf returns 403,
 	// core clients and devices must still be returned while recording the
 	// missing network feeds.
-	netDeniedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	netDeniedSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case integrationV1Prefix + "/sites":
 			fmt.Fprint(w, `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"s","internalReference":"default"}]}`)
@@ -172,8 +173,9 @@ func TestFallbackInventoryAndDeniedSiteListing(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
+
 	defer netDeniedSrv.Close()
-	c2, _ := New(config.UniFiConfig{URL: netDeniedSrv.URL, APIKey: "fixture"})
+	c2, _ := New(config.UniFiConfig{URL: netDeniedSrv.URL, APIKey: "fixture", InsecureSkipVerify: true})
 	snap2, err := c2.FetchSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("expected 404 v1 /networks + 403 legacy networkconf to preserve core inventory, got: %v", err)

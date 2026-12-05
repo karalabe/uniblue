@@ -63,7 +63,7 @@ func TestControllerPolicyParity(t *testing.T) {
 				"acl-rules": `[{"_id":"oid-acl","name":"Transit ACL","enabled":true,"acl_index":0,"type":"IPV4","action":"ALLOW","ip_acl_protocol":"ALL","specific_enforcers":["` + mac + `"],"traffic_source":{"type":"NETWORK","network_ids":["oid-iot"]},"traffic_destination":{"type":"NETWORK","network_ids":["oid-lan"]}}]`,
 			}
 			const v1root = "/proxy/network/integration/v1/sites"
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				path := r.URL.Path
 				switch path {
 				case "/api/auth/login":
@@ -105,9 +105,10 @@ func TestControllerPolicyParity(t *testing.T) {
 				}
 				http.NotFound(w, r)
 			}))
+
 			defer server.Close()
 			for _, mode := range []string{"key", "session"} {
-				cfg := config.UniFiConfig{URL: server.URL, Site: "Lab Site", Username: "viewer", Password: "fixture"}
+				cfg := config.UniFiConfig{URL: server.URL, Site: "Lab Site", Username: "viewer", Password: "fixture", InsecureSkipVerify: true}
 				if mode == "key" {
 					cfg.APIKey = "fixture"
 				}

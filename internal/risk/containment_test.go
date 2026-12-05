@@ -1398,9 +1398,9 @@ func TestVPNAndOfflinePeerAttachments(t *testing.T) {
 	mux.HandleFunc(sites+"/site/", func(w http.ResponseWriter, _ *http.Request) {
 		io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
 	})
-	ctrl := httptest.NewServer(mux)
+	ctrl := httptest.NewTLSServer(mux)
 	defer ctrl.Close()
-	reader, err := unifi.New(config.UniFiConfig{URL: ctrl.URL, Site: "default", APIKey: "fixture"})
+	reader, err := unifi.New(config.UniFiConfig{URL: ctrl.URL, Site: "default", APIKey: "fixture", InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -191,7 +191,7 @@ UniBlue can run with a `config.yaml` or purely from environment variables. In Do
 
 | Variable | Requirement | Purpose |
 | --- | --- | --- |
-| `UNIBLUE_UNIFI_URL` | Required | UniFi controller URL (e.g., `https://192.168.1.1`) |
+| `UNIBLUE_UNIFI_URL` | Required | HTTPS URL of the UniFi controller (e.g., `https://192.168.1.1`) |
 | `UNIBLUE_UNIFI_API_KEY` | Required (or login) | UniFi local Integration API key (recommended with 2FA) |
 | `UNIBLUE_UNIFI_USERNAME` | Fallback | Local view-only UniFi username (when not using an API key) |
 | `UNIBLUE_UNIFI_PASSWORD` | Fallback | Local view-only UniFi password (when not using an API key) |

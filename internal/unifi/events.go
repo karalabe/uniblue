@@ -64,11 +64,7 @@ func (c *Controller) SubscribeEvents(ctx context.Context, out chan<- Event) erro
 	}
 	port := parsed.Port()
 	if port == "" {
-		if parsed.Scheme == "http" {
-			port = "80"
-		} else {
-			port = "443"
-		}
+		port = "443"
 	}
 	dialAddr := net.JoinHostPort(parsed.Hostname(), port)
 	hostHeader := parsed.Host
@@ -91,13 +87,7 @@ func (c *Controller) SubscribeEvents(ctx context.Context, out chan<- Event) erro
 		}
 	}
 
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	var conn net.Conn
-	if parsed.Scheme == "http" {
-		conn, err = dialer.DialContext(ctx, "tcp", dialAddr)
-	} else {
-		conn, err = c.dialTLS(ctx, "tcp", dialAddr)
-	}
+	conn, err := c.dialTLS(ctx, "tcp", dialAddr)
 	if err != nil {
 		return fmt.Errorf("dial unifi websocket %s: %w", dialAddr, err)
 	}

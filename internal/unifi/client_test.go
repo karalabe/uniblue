@@ -44,6 +44,9 @@ import (
 // covers the first-use pin in a world-writable directory, a writable record, a pin
 // mismatch on REST and WebSocket, the opt-out, and a CA file that must keep the pin.
 func TestControllerCertificateTrust(t *testing.T) {
+	if _, err := New(config.UniFiConfig{URL: "http://console", APIKey: "fixture", InsecureSkipVerify: true}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Errorf("cleartext controller: want an HTTPS requirement, got %v", err)
+	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -620,7 +623,7 @@ func TestIntegrationByteBudget(t *testing.T) {
 // preserve visibility while spending quota only on feeds that can recover.
 func TestSnapshotCachesUnsupportedLegacyFeeds(t *testing.T) {
 	var deniedLegacy, deniedV1 atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == integrationV1Prefix+"/sites":
 			io.WriteString(w, `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"s","internalReference":"default"}]}`)
@@ -641,8 +644,9 @@ func TestSnapshotCachesUnsupportedLegacyFeeds(t *testing.T) {
 			}
 		}
 	}))
+
 	defer srv.Close()
-	c, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test-key"})
+	c, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test-key", InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2145,11 +2149,11 @@ func TestSnapshotIPv6Prefixes(t *testing.T) {
 	serve(site+"networks", `{"offset":0,"count":4,"totalCount":4,"data":[
 		{"id":"v1","name":"Static"},{"id":"v2","name":"Delegated"},{"id":"v3","name":"Shared"},{"id":"v4","name":"Shared"}
 	]}`)
-	server := httptest.NewServer(mux)
+	server := httptest.NewTLSServer(mux)
 	defer server.Close()
 	for _, mode := range []string{"session", "integration"} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := config.UniFiConfig{URL: server.URL, Site: "default", Username: "reader", Password: "fixture"}
+			cfg := config.UniFiConfig{URL: server.URL, Site: "default", Username: "reader", Password: "fixture", InsecureSkipVerify: true}
 			idPrefix := "l"
 			if mode == "integration" {
 				cfg.APIKey = "fixture"
@@ -2231,7 +2235,7 @@ func TestGlobalSwitchSnapshots(t *testing.T) {
 	serve(site+"acl-rules", `{"offset":0,"count":1,"totalCount":1,"data":[{"id":"custom","name":"Custom","index":600000000,"enabled":true,"type":"MAC","action":"ALLOW"}]}`)
 	serve("/proxy/network/v2/api/site/default/acl-rules", `[{"_id":"custom","name":"Custom","acl_index":600000000,"enabled":true,"type":"MAC","action":"ALLOW","traffic_source":{"type":"ANY"},"traffic_destination":{"type":"ANY"}}]`)
 	var malformed, badAdvisory atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if malformed.Load() && r.URL.Path == legacy+"rest/setting" {
 			io.WriteString(w, `{"data":[{"key":"global_switch","switch_exclusions":42,"dot1x_portctrl_enabled":true}]}`)
 			return
@@ -2242,10 +2246,11 @@ func TestGlobalSwitchSnapshots(t *testing.T) {
 		}
 		mux.ServeHTTP(w, r)
 	}))
+
 	defer server.Close()
 	for _, mode := range []string{"session", "integration"} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := config.UniFiConfig{URL: server.URL, Site: "default", Username: "reader", Password: "fixture"}
+			cfg := config.UniFiConfig{URL: server.URL, Site: "default", Username: "reader", Password: "fixture", InsecureSkipVerify: true}
 			one, two := "old1", "old2"
 			if mode == "integration" {
 				cfg.APIKey = "fixture"
@@ -2973,7 +2978,7 @@ func TestWirelessSnapshot(t *testing.T) {
 			page := func(w http.ResponseWriter, rows ...string) {
 				fmt.Fprintf(w, `{"offset":0,"count":%d,"totalCount":%d,"data":[%s]}`, len(rows), len(rows), strings.Join(rows, ","))
 			}
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case integrationV1Prefix + "/sites":
 					page(w, `{"id":"site","internalReference":"default"}`)
@@ -3041,8 +3046,9 @@ func TestWirelessSnapshot(t *testing.T) {
 					}
 				}
 			}))
+
 			defer srv.Close()
-			ctrl, err := New(config.UniFiConfig{URL: srv.URL, Site: "default", APIKey: "test"})
+			ctrl, err := New(config.UniFiConfig{URL: srv.URL, Site: "default", APIKey: "test", InsecureSkipVerify: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3216,11 +3222,12 @@ func TestWLANBroadcastScope(t *testing.T) {
 // caches or diagnostics while the transport can still recognize expired logins.
 func TestWLANErrorPrivacy(t *testing.T) {
 	for _, path := range []string{"/api/s/default/rest/wlanconf", "/integration/v1/sites/s/wifi/broadcasts/id"} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			io.WriteString(w, `{"message":"permission denied: discard-this-field"}`)
 		}))
-		ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test"})
+
+		ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test", InsecureSkipVerify: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3264,9 +3271,9 @@ func TestIntegrationWirelessModes(t *testing.T) {
 				}
 				fmt.Fprintf(w, `{"id":"w","name":"Shared","enabled":true,"clientIsolationEnabled":false,"securityConfiguration":{"type":%q,"encryption":%q%s}}`, tc.security, tc.encryption, extra)
 			})
-			srv := httptest.NewServer(mux)
+			srv := httptest.NewTLSServer(mux)
 			defer srv.Close()
-			ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test"})
+			ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test", InsecureSkipVerify: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3325,9 +3332,9 @@ func TestIntegrationBroadcastAssignments(t *testing.T) {
 			mux.HandleFunc("/wifi/broadcasts/w", func(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(w, `{"id":"w","clientIsolationEnabled":true,"securityConfiguration":{"type":"WPA2_PERSONAL"%s}}`, tc.detail)
 			})
-			srv := httptest.NewServer(mux)
+			srv := httptest.NewTLSServer(mux)
 			defer srv.Close()
-			ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test"})
+			ctrl, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "test", InsecureSkipVerify: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3368,7 +3375,7 @@ func TestWANCollections(t *testing.T) {
 			{"id":"skip","type":"SNAT","enabled":true}]`,
 	}
 	var failed atomic.Value
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == failed.Load() {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
@@ -3379,11 +3386,12 @@ func TestWANCollections(t *testing.T) {
 		}
 		http.NotFound(w, r)
 	}))
+
 	defer srv.Close()
 	for _, mode := range []string{"session", "integration"} {
 		t.Run(mode, func(t *testing.T) {
 			failed.Store("")
-			cfg := config.UniFiConfig{URL: srv.URL, Site: "default", Username: "reader", Password: "fixture"}
+			cfg := config.UniFiConfig{URL: srv.URL, Site: "default", Username: "reader", Password: "fixture", InsecureSkipVerify: true}
 			if mode == "integration" {
 				cfg.APIKey = "fixture"
 			}
@@ -3459,7 +3467,7 @@ func TestWANCollections(t *testing.T) {
 func TestNATAvailability(t *testing.T) {
 	for _, status := range []int{200, 404, 405, 501, 401, 403, 429, 500, 502, 503, 0} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if status == 0 {
 					<-r.Context().Done()
 					return
@@ -3469,8 +3477,9 @@ func TestNATAvailability(t *testing.T) {
 					io.WriteString(w, "[]")
 				}
 			}))
+
 			defer srv.Close()
-			c, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture"})
+			c, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture", InsecureSkipVerify: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3755,7 +3764,7 @@ func TestOptionalPolicyFeedAvailability(t *testing.T) {
 	} {
 		for _, mode := range []string{controllerIntegrationV1, "classic"} {
 			t.Run(fmt.Sprintf("%d-%s-%s", tc.status, mode, tc.body), func(t *testing.T) {
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					w.WriteHeader(tc.status)
 					if strings.HasSuffix(r.URL.Path, "/firewallrule") && strings.HasPrefix(tc.body, "[") {
 						fmt.Fprintf(w, `{"data":%s}`, tc.body)
@@ -3763,8 +3772,9 @@ func TestOptionalPolicyFeedAvailability(t *testing.T) {
 						fmt.Fprint(w, tc.body)
 					}
 				}))
+
 				defer srv.Close()
-				c, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture"})
+				c, err := New(config.UniFiConfig{URL: srv.URL, APIKey: "fixture", InsecureSkipVerify: true})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -4149,10 +4159,10 @@ func TestStationAndVPNInventory(t *testing.T) {
 	serve(site+"networks", `{"count":1,"totalCount":1,"data":[{"id":"ext","name":"Staff","vlanId":12}]}`)
 	serve(legacy+"rest/networkconf", `{"data":[{"_id":"local","external_id":"ext","name":"Staff","vlan":12,"purpose":"vlan-only"},
 		{"_id":"vpn","name":"Remote","purpose":"remote-user-vpn","vpn_type":"l2tp-server","l2tp_allow_weak_ciphers":true}]}`)
-	server := httptest.NewServer(mux)
+	server := httptest.NewTLSServer(mux)
 	defer server.Close()
 	for _, key := range []string{"", "fixture"} {
-		c, err := New(config.UniFiConfig{URL: server.URL, Site: "default", Username: "reader", Password: "fixture", APIKey: key})
+		c, err := New(config.UniFiConfig{URL: server.URL, Site: "default", Username: "reader", Password: "fixture", APIKey: key, InsecureSkipVerify: true})
 		if err != nil {
 			t.Fatal(err)
 		}

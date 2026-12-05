@@ -724,18 +724,27 @@ func defaultFallbackStatePath(baseName string) string {
 	return baseName
 }
 
+// ControllerURL requires HTTPS and omits the address from errors since it may contain credentials.
+func (c UniFiConfig) ControllerURL() (*url.URL, error) {
+	if strings.TrimSpace(c.URL) == "" {
+		return nil, errors.New("config: unifi.url is required")
+	}
+	parsed, err := url.Parse(c.URL)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return nil, errors.New("config: unifi.url must be an HTTPS URL without embedded credentials, a query, or a fragment")
+	}
+	return parsed, nil
+}
+
 // Validate checks required fields and normalizes network and override selectors
 // before any network calls are attempted.
 func (c *Config) Validate() error {
-	if strings.TrimSpace(c.UniFi.URL) == "" {
-		return errors.New("config: unifi.url is required")
-	}
-	parsed, err := url.Parse(c.UniFi.URL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
-		return errors.New("config: unifi.url must be an HTTP or HTTPS URL without embedded credentials")
+	parsed, err := c.UniFi.ControllerURL()
+	if err != nil {
+		return err
 	}
 	c.UniFi.PinPath = ""
-	if parsed.Scheme == "https" && localConsoleHost(parsed.Hostname()) && c.State.Path != "" {
+	if localConsoleHost(parsed.Hostname()) && c.State.Path != "" {
 		c.UniFi.PinPath = c.State.Path + ".tls-pin"
 	}
 	if c.UniFi.RequestDelay < 0 {

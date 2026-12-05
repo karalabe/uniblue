@@ -118,10 +118,10 @@ func TestControllerTLSDefaults(t *testing.T) {
 func TestControllerURLDiagnostics(t *testing.T) {
 	cfg := Default()
 	cfg.UniFi.APIKey = "fixture"
-	for _, address := range []string{"bad://console/?key=marker", "https://reader:marker@console", "https://console:%marker/", "https://console/?key=marker", "https://console/#marker"} {
+	for _, address := range []string{"http://console", "bad://console/?key=marker", "https://reader:marker@console", "https://console:%marker/", "https://console/?key=marker", "https://console/#marker"} {
 		cfg.UniFi.URL = address
 		err := cfg.Validate()
-		if err == nil || !strings.Contains(err.Error(), "unifi.url") || strings.Contains(err.Error(), "marker") {
+		if err == nil || !strings.Contains(err.Error(), "unifi.url") || !strings.Contains(err.Error(), "HTTPS") || strings.Contains(err.Error(), "marker") {
 			t.Error("expected an error naming only the controller URL setting and its requirements")
 		}
 	}
