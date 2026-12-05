@@ -548,18 +548,27 @@ func TestServeRecheckAfterRestart(t *testing.T) {
 // TestRestartMissingAdvertisement keeps a stored service while its unadvertised port
 // accepts connections. Closing the listener resolves the finding without a new match.
 func TestRestartMissingAdvertisement(t *testing.T) {
-	cl := unifi.Client{IP: "127.0.0.58", MAC: "02:00:00:00:00:58"}
-	listener, err := net.Listen("tcp4", cl.IP+":8090")
+	cl := unifi.Client{IP: "127.0.0.1", MAC: "02:00:00:00:00:58"}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	baseline, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := baseline.Addr().(*net.TCPAddr).Port
+	if err := baseline.Close(); err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.Default()
 	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	snap := scanInventory(cl)
 	seen := time.Now().UTC().Add(-time.Hour)
-	f := checks.Finding{CheckID: "speaker", Client: cl, Port: 8090, ConfirmedAt: seen, ObservedIPs: []string{cl.IP}, EffectiveSeverity: checks.SeverityMedium}
+	f := checks.Finding{CheckID: "speaker", Client: cl, Port: port, ConfirmedAt: seen, ObservedIPs: []string{cl.IP}, EffectiveSeverity: checks.SeverityMedium}
 	if err := risk.SaveState(cfg.State.Path, &risk.State{ScoringVersion: risk.CurrentScoringVersion, UpdatedAt: seen.Add(-8 * 24 * time.Hour), Findings: map[string]checks.Severity{f.Key(): checks.SeverityMedium}}); err != nil {
 		t.Fatal(err)
 	}
@@ -571,11 +580,13 @@ func TestRestartMissingAdvertisement(t *testing.T) {
 				t.Fatal(err)
 			}
 		case "explicit port":
-			chk.Preconditions.PortsAny = []int{8090}
+			chk.Preconditions.PortsAny = []int{port}
 		case "closed":
-			listener.Close()
+			if err := listener.Close(); err != nil {
+				t.Fatal(err)
+			}
 		}
-		e, err := NewEngine(cfg, []*checks.Check{chk}, []int{1}, Options{SkipCVE: true})
+		e, err := NewEngine(cfg, []*checks.Check{chk}, []int{closedPort}, Options{SkipCVE: true})
 		if err != nil {
 			t.Fatal(err)
 		}

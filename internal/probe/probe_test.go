@@ -13,6 +13,7 @@ import (
 	"crypto/rsa"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -20,11 +21,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -298,9 +301,17 @@ func TestFingerprintHostAndExclusions(t *testing.T) {
 // TestPreviousPortOverlap checks that history does not hide a listener independently
 // found in the current scan. An interrupted sweep does not establish a closed port.
 func TestPreviousPortOverlap(t *testing.T) {
-	cl := unifi.Client{IP: "127.0.0.59"}
+	addrInUse := syscall.EADDRINUSE
+	if runtime.GOOS == "windows" {
+		// Winsock reports WSAEADDRINUSE when a listener holds the port
+		addrInUse = syscall.Errno(10048)
+	}
+	cl := unifi.Client{IP: "127.0.0.1"}
 	for _, port := range []string{"5900", "5902"} {
 		ln, err := net.Listen("tcp4", net.JoinHostPort(cl.IP, port))
+		if errors.Is(err, addrInUse) {
+			t.Skipf("VNC display port in use: %v", err)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -146,14 +146,35 @@ func TestControllerCertificateTrust(t *testing.T) {
 	})
 }
 
-// TestLocalConsoleCertificateIdentity pins a self-signed certificate outside its validity
-// period. A trusted certificate for another name permits a pin only without a CA file.
+// TestLocalConsoleCertificateIdentity checks local console pins across certificate
+// lifetimes, issuer types, hostname mismatches, and configured trust roots.
 func TestLocalConsoleCertificateIdentity(t *testing.T) {
 	seed := httptest.NewTLSServer(http.NotFoundHandler())
 	defer seed.Close()
-	for _, tc := range []string{"expired", "future", "expired matching CA file", "expired mismatched CA file", "CA file", "system roots"} {
-		t.Run(tc, func(t *testing.T) {
-			if tc == "system roots" {
+	const lifetime = 3650 * 24 * time.Hour
+	issued := time.Now().Add(-time.Hour)
+	expired := issued.Add(-lifetime)
+	for _, tc := range []struct {
+		name       string
+		notBefore  time.Time
+		issuedByCA bool
+		trust      string
+		matchName  bool
+		wantError  string
+	}{
+		{name: "ten-year self-signed", notBefore: issued},
+		{name: "ten-year local CA", notBefore: issued, issuedByCA: true},
+		{name: "expired local CA", notBefore: expired, issuedByCA: true, wantError: "expired"},
+		{name: "expired", notBefore: expired},
+		{name: "future", notBefore: time.Now().Add(time.Hour)},
+		{name: "expired matching CA file", notBefore: expired, trust: "leaf", matchName: true},
+		{name: "expired mismatched CA file", notBefore: expired, trust: "leaf", wantError: "hostname"},
+		{name: "expired leaf with same-key CA file", notBefore: expired, trust: "issuer", matchName: true, wantError: "expired"},
+		{name: "CA file", notBefore: issued, issuedByCA: true, trust: "issuer", wantError: "hostname"},
+		{name: "system roots", notBefore: issued, issuedByCA: true, trust: "system"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.trust == "system" {
 				// SetFallbackRoots changes every TLS client in the process
 				if os.Getenv("UNIBLUE_TEST_SYSTEM_ROOTS") == "" {
 					cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
@@ -172,12 +193,8 @@ func TestLocalConsoleCertificateIdentity(t *testing.T) {
 			issuer := &cert
 			cert.IPAddresses = nil
 			cert.DNSNames = []string{"xn--bcher-kva.lan"}
-			switch tc {
-			case "expired", "expired matching CA file", "expired mismatched CA file":
-				cert.NotAfter = time.Now().Add(-time.Hour)
-			case "future":
-				cert.NotBefore = time.Now().Add(time.Hour)
-			default:
+			cert.NotBefore, cert.NotAfter = tc.notBefore, tc.notBefore.Add(lifetime)
+			if tc.issuedByCA {
 				issuer = seed.Certificate()
 				leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 				if err != nil {
@@ -196,19 +213,20 @@ func TestLocalConsoleCertificateIdentity(t *testing.T) {
 			defer srv.Close()
 			dir := t.TempDir()
 			cfg := config.UniFiConfig{URL: srv.URL, PinPath: filepath.Join(dir, "console.tls-pin")}
-			if strings.HasSuffix(tc, "CA file") {
-				ca := issuer.Raw
-				if issuer == &cert {
+			if tc.matchName {
+				cfg.URL = "https://bücher.lan"
+			}
+			switch tc.trust {
+			case "leaf", "issuer":
+				ca := seed.Certificate().Raw
+				if tc.trust == "leaf" {
 					ca = der
-				}
-				if tc == "expired matching CA file" {
-					cfg.URL = "https://bücher.lan"
 				}
 				cfg.CAFile = filepath.Join(dir, "ca.pem")
 				if err := os.WriteFile(cfg.CAFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca}), 0600); err != nil {
 					t.Fatal(err)
 				}
-			} else if tc == "system roots" {
+			case "system":
 				if _, err := srv.Certificate().Verify(x509.VerifyOptions{DNSName: "xn--bcher-kva.lan"}); err != nil {
 					t.Fatalf("fixture must chain to a system root: %v", err)
 				}
@@ -219,24 +237,29 @@ func TestLocalConsoleCertificateIdentity(t *testing.T) {
 					t.Fatal(err)
 				}
 				resp, err := c.httpClient.Get(srv.URL)
-				if tc == "CA file" || tc == "expired mismatched CA file" {
-					if resp != nil {
-						resp.Body.Close()
-					}
-					c.httpClient.CloseIdleConnections()
+				if resp != nil {
+					resp.Body.Close()
+				}
+				c.httpClient.CloseIdleConnections()
+				switch tc.wantError {
+				case "hostname":
 					if _, ok := errors.AsType[x509.HostnameError](err); !ok {
 						t.Fatalf("CA file with wrong name: want hostname error, got %v", err)
 					}
-					if _, err := os.Stat(cfg.PinPath); !errors.Is(err, os.ErrNotExist) {
-						t.Fatalf("unexpected trust record: %v", err)
+				case "expired":
+					if invalid, ok := errors.AsType[x509.CertificateInvalidError](err); !ok || invalid.Reason != x509.Expired {
+						t.Fatalf("want expired certificate error, got %v", err)
 					}
-					return
+				default:
+					if err != nil {
+						t.Fatal(err)
+					}
+					continue
 				}
-				if err != nil {
-					t.Fatal(err)
+				if _, err := os.Stat(cfg.PinPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected trust record: %v", err)
 				}
-				resp.Body.Close()
-				c.httpClient.CloseIdleConnections()
+				return
 			}
 			if b, err := os.ReadFile(cfg.PinPath); err != nil || string(b) != fmt.Sprintf("%x\n", sha256.Sum256(srv.Certificate().RawSubjectPublicKeyInfo)) {
 				t.Fatalf("missing or wrong key pin: %v", err)

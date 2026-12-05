@@ -231,7 +231,7 @@ func TestSavedScanRecheck(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/sites"):
 			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
 		case strings.HasSuffix(r.URL.Path, "/clients"):
-			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"sensor","ipAddress":"127.0.0.19","type":"WIRED"}]}`)
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"sensor","ipAddress":"127.0.0.1","type":"WIRED"}]}`)
 		case strings.HasSuffix(r.URL.Path, "/rest/setting"):
 			io.WriteString(w, `{"data":[{"key":"ips","honeypot_enabled":false}]}`)
 		default:
@@ -242,13 +242,22 @@ func TestSavedScanRecheck(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "site.yaml")
 	state := filepath.Join(dir, "state.json")
-	if err := os.WriteFile(path, []byte("unifi: {url: "+ctrl.URL+", api_key: fixture}\nstate: {path: "+state+"}\nscan: {ports: [1], timeout: 50ms}\n"), 0600); err != nil {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf("unifi: {url: %s, api_key: fixture}\nstate: {path: %s}\nscan: {ports: [%d], timeout: 50ms}\n", ctrl.URL, state, closedPort)
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
 	seen := time.Now().UTC().Add(-time.Hour)
-	const coap = "UB-0018|127.0.0.19|5683|udp"
-	const other = "removed-check|127.0.0.19|4567"
-	cl := unifi.Client{IP: "127.0.0.19"}
+	const coap = "UB-0018|127.0.0.1|5683|udp"
+	const other = "removed-check|127.0.0.1|4567"
+	cl := unifi.Client{IP: "127.0.0.1"}
 	f := checks.Finding{Client: cl, CheckID: "UB-0018", Port: 5683, Transport: "udp", ObservedIPs: []string{cl.IP}, EffectiveSeverity: checks.SeverityLow, ConfirmedAt: seen}
 	prev := risk.BuildState(&unifi.Snapshot{Clients: []unifi.Client{cl}}, risk.Report{Findings: []checks.Finding{f}}, config.NetworkConfig{})
 	prev.Findings[other] = checks.SeverityLow

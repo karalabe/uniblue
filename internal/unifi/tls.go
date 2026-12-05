@@ -11,7 +11,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,9 +29,10 @@ func (e *ControllerTrustError) Unwrap() error { return e.error }
 
 // verifyConsoleTrust checks a local console against the trust record at path and
 // creates the record on first use. A chain that verifies for host records "ca", so
-// later connections must verify the same way. A self-signed certificate may pin its
-// key outside its validity period. Only without a CA file may the name differ or the
-// issuer be unknown.
+// later connections must verify the same way. Without a CA file, a name mismatch or
+// a chain that does not verify against system roots also permits pinning after Go
+// checks the leaf certificate. With a CA file, an expired or not-yet-valid
+// self-signed certificate must appear in the file itself.
 func verifyConsoleTrust(path, host string, state tls.ConnectionState, roots *x509.CertPool) error {
 	leaf := state.PeerCertificates[0]
 	// DNS certificate names use ASCII, while a configured console name may use Unicode
@@ -54,18 +54,27 @@ func verifyConsoleTrust(path, host string, state tls.ConnectionState, roots *x50
 	if err == nil && nameErr == nil {
 		first = "ca\n"
 	} else if err != nil {
-		// The handshake proves the console holds this key, so self-signed dates add nothing
-		if bytes.Equal(leaf.RawIssuer, leaf.RawSubject) && leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) == nil {
-			options.CurrentTime = leaf.NotBefore
-			_, err = leaf.Verify(options)
-		}
-		var unknown x509.UnknownAuthorityError
-		if roots == nil && errors.As(err, &unknown) {
+		selfSigned := bytes.Equal(leaf.RawIssuer, leaf.RawSubject) &&
+			leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) == nil
+		if roots == nil {
+			// A leaf-only pool applies Go's certificate checks before pinning the key
 			options.Roots = x509.NewCertPool()
 			options.Roots.AddCert(leaf)
-			_, err = leaf.Verify(options)
+		} else {
+			if !selfSigned {
+				return err
+			}
+			// Adding the leaf to a copy preserves equality only if the CA file contains it
+			withLeaf := roots.Clone()
+			withLeaf.AddCert(leaf)
+			if !roots.Equal(withLeaf) {
+				return err
+			}
 		}
-		if err != nil {
+		if selfSigned {
+			options.CurrentTime = leaf.NotBefore
+		}
+		if _, err := leaf.Verify(options); err != nil {
 			return err
 		}
 	}
