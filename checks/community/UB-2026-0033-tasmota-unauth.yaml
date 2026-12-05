@@ -41,6 +41,7 @@ probe:
         body_contains_all:
           - '"StatusFWR":'
           - '"StatusNET":'
+        evidence_summary: "Tasmota answered a status command with firmware and network details without authentication"
         redact_body: true
 
 grants:

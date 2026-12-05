@@ -854,7 +854,7 @@ func buildDemoDataset(now time.Time) (
 			ClaimKind: checks.ClaimServiceObserved, Property: "service-identity", Transport: "tcp",
 			BaseSeverity: checks.SeverityInfo, EffectiveSeverity: checks.SeverityInfo,
 			Client: clBMC, Port: 443,
-			Evidence: "Redfish BMC service root discovered (public metadata endpoint; verify OOB VLAN isolation)",
+			Evidence: "Redfish BMC service root discovered (public metadata endpoint; verify OOB VLAN isolation and authentication) (GET returned HTTP 200)",
 			Remediation: checks.Remediation{
 				Summary: "Place BMC interfaces on an isolated Out-of-Band Management VLAN reachable only from an admin workstation or VPN.",
 			},
@@ -875,7 +875,7 @@ func buildDemoDataset(now time.Time) (
 			ClaimKind: checks.ClaimConfirmedPermission, Property: "auth-anon", Transport: "tcp",
 			BaseSeverity: checks.SeverityMedium, EffectiveSeverity: checks.SeverityMedium,
 			Client: clLab, Port: 11434,
-			Evidence: "Ollama /api/tags responded on LAN port 11434 without authentication",
+			Evidence: "Ollama returned its model list without authentication (GET returned HTTP 200)",
 			Remediation: checks.Remediation{
 				Summary:      "Bind OLLAMA_HOST to 127.0.0.1 or place it behind an authenticated reverse proxy.",
 				UniFiActions: []string{"bind_localhost"},
@@ -886,7 +886,7 @@ func buildDemoDataset(now time.Time) (
 			ClaimKind: checks.ClaimConfirmedPermission, Property: "auth-anon", Transport: "tcp",
 			BaseSeverity: checks.SeverityHigh, EffectiveSeverity: checks.SeverityHigh,
 			Client: clOcto, Port: 5000,
-			Evidence: "GET /api/settings returned full printer configuration without an API key or session cookie",
+			Evidence: "OctoPrint returned printer profile and serial settings without authentication (GET returned HTTP 200)",
 			Remediation: checks.Remediation{
 				Summary:      "Enable Access Control in OctoPrint settings and move the 3D printer onto your isolated Smart Home VLAN.",
 				UniFiActions: []string{"move_to_iot_vlan"},
@@ -897,7 +897,7 @@ func buildDemoDataset(now time.Time) (
 			ClaimKind: checks.ClaimConfirmedPermission, Property: "auth-anon", Transport: "tcp",
 			BaseSeverity: checks.SeverityMedium, EffectiveSeverity: checks.SeverityMedium,
 			Client: clRoku, Port: 8060,
-			Evidence: "GET /query/device-info returned Roku Ultra metadata over unauthenticated ECP",
+			Evidence: "Roku returned model and serial number information without authentication (GET returned HTTP 200)",
 			Remediation: checks.Remediation{
 				Summary:      "Set Control by mobile apps to Limited or Disabled in Roku Settings and move the streaming box to your Smart Home VLAN.",
 				UniFiActions: []string{"move_to_iot_vlan"},

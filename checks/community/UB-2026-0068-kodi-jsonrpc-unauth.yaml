@@ -40,6 +40,7 @@ probe:
         body_contains_all:
           - '"jsonrpc":"2.0"'
           - '"name":"Kodi"'
+        evidence_summary: "Kodi answered a JSON-RPC application query without authentication"
         redact_body: true
 
 grants:

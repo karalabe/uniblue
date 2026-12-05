@@ -40,6 +40,7 @@ probe:
         body_contains_all:
           - "Node Name"
           - "Serial No."
+        evidence_summary: "The printer maintenance file contained node name and serial number headings"
         redact_body: true
 
 grants:

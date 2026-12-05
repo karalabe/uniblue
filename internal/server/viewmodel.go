@@ -3582,7 +3582,7 @@ func compactCheckChip(f checks.Finding) string {
 	case "UB-0009":
 		return fmt.Sprintf("TLS 1.0/1.1 :%d", f.Port)
 	case "UB-0010":
-		return "Open DNS :53"
+		return "DNS resolver :53"
 	case "UB-0012":
 		return fmt.Sprintf("SNMP :%d", f.Port)
 	case "UB-0019":

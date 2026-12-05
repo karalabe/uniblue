@@ -29,7 +29,7 @@ probe:
   timeout: 3s
   match:
     status: [200]
-    evidence_summary: "The Ethereum beacon version endpoint returned 'version' without an HTTP authentication challenge"
+    evidence_summary: "The Ethereum beacon node version endpoint answered without an HTTP authentication challenge"
     body_contains_any: ["version"]
     headers_absent: ["WWW-Authenticate"]
     redact_body: false
