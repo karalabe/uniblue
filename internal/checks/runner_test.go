@@ -205,6 +205,7 @@ func TestSupersededGrants(t *testing.T) {
 			Method: "GET", Path: "/" + chk.ID, Match: MatchSpec{Status: []int{200, 404}, BodyContainsAll: []string{"fixture"}},
 		}}
 	}
+	specific.Grants = append(specific.Grants, GrantSpec{Effect: GrantControl, Basis: BasisConditional, WhenField: "status == 201", Requires: "input enabled"})
 	for _, status := range []int{200, 404} {
 		got := runBuiltinHTTP(t, 80, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/"+specific.ID {
@@ -1478,6 +1479,18 @@ func TestMissingPassiveSelector(t *testing.T) {
 	if len(a.Findings) != 0 || !slices.Equal(a.InconclusiveKeys, []string{old.Key()}) {
 		t.Fatalf("restart: fresh=%v inconclusive=%v, want only the stored open port key", a.Findings, a.InconclusiveKeys)
 	}
+	hp.MDNSServices = []probe.MDNSService{{Type: "_uscan._tcp", Port: 8888}}
+	r.httpClient.Transport = stepTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Port() != "8888" {
+			t.Fatalf("request to a port without an advertisement: %s", req.URL)
+		}
+		return &http.Response{StatusCode: 401, Body: http.NoBody}, nil
+	})
+	a = r.AssessHost(t.Context(), hp)
+	if len(a.Findings) != 0 || !slices.Equal(a.InconclusiveKeys, []string{old.Key()}) || len(a.WithPrevious([]Finding{old}, nil, hp)) != 1 {
+		t.Fatalf("only one advertisement still present: fresh %v, unresolved %v", a.Findings, a.InconclusiveKeys)
+	}
+	hp.MDNSServices = nil
 	chk.Preconditions.PortsAny = []int{old.Port}
 	chk.Preconditions.HTTPStatusAny = []int{200}
 	hp.HTTP = map[int]probe.HTTPBanner{old.Port: {StatusCode: 401}}
@@ -1511,12 +1524,22 @@ func TestRetainedSupersedes(t *testing.T) {
 	if len(a.WithPrevious(nil, nil, hp)) != 2 {
 		t.Error("inconclusive specific check suppressed a generic match without previous evidence")
 	}
+	specific.Claim = ClaimConfirmedPermission
+	specific.Probe.Method = "GET"
+	specific.Probe.Match = MatchSpec{Status: []int{200, 404}, BodyContainsAll: []string{"fixture"}}
 	specific.Grants = []GrantSpec{{Effect: GrantRead, Basis: BasisProven}}
+	generic.Grants = specific.Grants
+	r = NewRunner([]*Check{generic, specific}, 1)
+	r.httpClient.Transport = stepTransport(func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF })
 	a = r.AssessHost(t.Context(), hp)
 	old := Finding{Client: hp.Client, CheckID: specific.ID, Port: 80, Observation: Observation{Level: ObsService}}
 	got = a.WithPrevious([]Finding{old}, map[string]bool{old.Key(): true}, hp)
 	if len(got) != 3 {
 		t.Errorf("retained service-only response suppressed generic evidence: %+v", got)
+	}
+	got = a.WithPrevious(nil, map[string]bool{old.Key(): true}, hp)
+	if len(got) != 2 {
+		t.Errorf("severity-only key suppressed a generic grant without proof: %+v", got)
 	}
 }
 

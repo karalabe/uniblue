@@ -219,6 +219,52 @@ func TestRunScanWithoutSaveStateSkipsWritableStateCheck(t *testing.T) {
 	}
 }
 
+// TestSavedScanRecheck keeps a recent CoAP finding when its advertisement is absent,
+// without refreshing its timestamp or keeping unrelated findings for the same host.
+func TestSavedScanRecheck(t *testing.T) {
+	t.Setenv("UNIBLUE_UNIFI_INSECURE_SKIP_VERIFY", "true")
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sites"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/clients"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"sensor","ipAddress":"127.0.0.19","type":"WIRED"}]}`)
+		default:
+			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+		}
+	}))
+	defer ctrl.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "site.yaml")
+	state := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("unifi: {url: "+ctrl.URL+", api_key: fixture}\nstate: {path: "+state+"}\nscan: {ports: [1], timeout: 50ms}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	seen := time.Now().UTC().Add(-time.Hour)
+	const coap = "UB-0018|127.0.0.19|5683|udp"
+	const other = "removed-check|127.0.0.19|4567"
+	cl := unifi.Client{IP: "127.0.0.19"}
+	f := checks.Finding{Client: cl, CheckID: "UB-0018", Port: 5683, Transport: "udp", ObservedIPs: []string{cl.IP}, EffectiveSeverity: checks.SeverityLow, ConfirmedAt: seen}
+	prev := risk.BuildState(&unifi.Snapshot{Clients: []unifi.Client{cl}}, risk.Report{Findings: []checks.Finding{f}}, config.NetworkConfig{})
+	prev.Findings[other] = checks.SeverityLow
+	if err := risk.SaveState(state, prev); err != nil {
+		t.Fatal(err)
+	}
+	if err := runScan(t.Context(), []string{"-config", path, "-save-state", "-no-cve"}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	st, err := risk.LoadState(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.CarriedFindings[coap] || !st.FindingLastSeen[coap].Equal(seen) || !st.FindingEndpoints[coap][cl.IP].Seen.Equal(seen) {
+		t.Fatalf("inconclusive key: retained=%v, last seen=%v, endpoint=%v", st.CarriedFindings[coap], st.FindingLastSeen[coap], st.FindingEndpoints[coap])
+	}
+	if _, ok := st.Findings[other]; ok {
+		t.Fatal("retained a removed check for a probed host")
+	}
+}
+
 // TestWatchCheckExpiry expires a stale match even when another port on the same
 // host has a more recent confirmation.
 func TestWatchCheckExpiry(t *testing.T) {
@@ -697,6 +743,13 @@ func TestRunCheckTestOUIResolutionIPGuardAndHints(t *testing.T) {
 	reportUnevaluableCheckHints(&hintUnresolvedOUI, []*checks.Check{testChecks[1]}, unifi.Client{IP: "127.0.0.1", MAC: "aa:bb:cc:dd:ee:ff"}, true)
 	if !strings.Contains(hintUnresolvedOUI.String(), "uniblue oui sync") {
 		t.Fatalf("expected single-check unresolved OUI hint, got:\n%s", hintUnresolvedOUI.String())
+	}
+	var out, errBuf bytes.Buffer
+	if err := runCheckTest(t.Context(), []string{"-target", "127.0.0.19", "-check", "UB-0047"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "not evaluated") || strings.Contains(out.String(), "No findings matched.") {
+		t.Fatalf("standalone discovery-only check: %s", out.String())
 	}
 }
 

@@ -192,6 +192,8 @@ func (f Finding) IsInventoryOnly() bool {
 type Runner struct {
 	// checks is the validated set of checks to evaluate.
 	checks []*Check
+	// needsProof identifies checks whose replacement must verify a permission.
+	needsProof map[string]bool
 
 	// previous indexes persisted finding ports by host for missed passive selectors.
 	previous map[string]map[string]checkPort
@@ -234,8 +236,15 @@ func NewRunner(list []*Check, concurrency int) *Runner {
 	if concurrency <= 0 {
 		concurrency = 8
 	}
+	needsProof := make(map[string]bool)
+	for _, chk := range list {
+		if slices.ContainsFunc(chk.Grants, func(g GrantSpec) bool { return g.Basis == BasisProven }) {
+			needsProof[chk.ID] = true
+		}
+	}
 	return &Runner{
 		checks:      list,
+		needsProof:  needsProof,
 		concurrency: concurrency,
 		httpClient: &http.Client{
 			Transport: &http.Transport{
@@ -425,6 +434,8 @@ type missingSelector struct {
 
 // HostAssessment records current matches and the outcome of each assessed check and port.
 type HostAssessment struct {
+	// Attempted reports whether at least one check ran past its selectors and probe guards.
+	Attempted bool
 	// Findings contains only positive matches from this scan.
 	Findings []Finding
 	// InconclusiveKeys contains stable finding keys for checks without a current verdict.
@@ -434,6 +445,8 @@ type HostAssessment struct {
 	verdicts checkVerdicts
 	// missing records active checks skipped because their passive selector did not match.
 	missing map[string]missingSelector
+	// needsProof shares the runner's grant requirements for superseded checks.
+	needsProof map[string]bool
 }
 
 // missingCheck returns the skipped active check if the previous endpoint is still eligible.
@@ -462,11 +475,14 @@ func (a HostAssessment) WithPrevious(previous []Finding, stored map[string]bool,
 	superseded := make(map[checkPort]bool)
 	if len(stored) != 0 {
 		for k, v := range a.verdicts {
-			if stored[v.unresolved] && !slices.ContainsFunc(previous, func(f Finding) bool { return f.Key() == v.unresolved }) {
-				for _, id := range v.check.Supersedes {
-					superseded[checkPort{id, k.port}] = true
-				}
+			if v.check == nil || len(v.check.Supersedes) == 0 || !stored[v.unresolved] || slices.ContainsFunc(previous, func(f Finding) bool { return f.Key() == v.unresolved }) {
+				continue
 			}
+			// A stored HTTP match proves a read only if a required payload check accepts only 2xx
+			proven := v.check.Claim == ClaimConfirmedPermission && v.check.Probe.Type == "http" && slices.ContainsFunc(v.check.Probe.httpSteps(), func(s HTTPStepSpec) bool {
+				return s.verifiesRead() && len(s.Match.Status) != 0 && !slices.ContainsFunc(s.Match.Status, func(code int) bool { return code < 200 || code >= 300 })
+			})
+			a.suppress(superseded, v.check, k.port, proven)
 		}
 	}
 	for _, f := range previous {
@@ -483,10 +499,8 @@ func (a HostAssessment) WithPrevious(previous []Finding, stored map[string]bool,
 				continue
 			}
 		}
-		if chk != nil && chk.coversSuperseded(f.Observation) {
-			for _, id := range chk.Supersedes {
-				superseded[checkPort{id, f.Port}] = true
-			}
+		if chk != nil {
+			a.suppress(superseded, chk, f.Port, f.Observation.Level == ObsPrivilegeVerified)
 		}
 		f.Client = hp.Client
 		f.RecheckInconclusive = true
@@ -495,9 +509,14 @@ func (a HostAssessment) WithPrevious(previous []Finding, stored map[string]bool,
 	return slices.DeleteFunc(findings, func(f Finding) bool { return superseded[checkPort{f.CheckID, f.Port}] })
 }
 
-// coversSuperseded reports whether the observation supports all replacement grants.
-func (chk *Check) coversSuperseded(obs Observation) bool {
-	return len(chk.Supersedes) > 0 && len(EffectiveGrants(chk, obs)) == len(chk.Grants)
+// suppress applies the unconditional replacements validated by Merge. A replacement
+// for a proven grant also needs a response that verifies a permission.
+func (a HostAssessment) suppress(matches map[checkPort]bool, chk *Check, port int, proven bool) {
+	for _, id := range chk.Supersedes {
+		if proven || !a.needsProof[id] {
+			matches[checkPort{id, port}] = true
+		}
+	}
 }
 
 // RunHost returns only current positive matches for a stateless scan.
@@ -508,7 +527,7 @@ func (r *Runner) RunHost(ctx context.Context, hp probe.HostProfile) []Finding {
 // AssessHost evaluates eligible checks sequentially and records their per-port outcomes.
 func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAssessment {
 	defer r.httpClient.CloseIdleConnections()
-	result := HostAssessment{verdicts: make(checkVerdicts)}
+	result := HostAssessment{verdicts: make(checkVerdicts), needsProof: r.needsProof}
 	// Track (checkID|port) pairs superseded by more specific device checks on
 	// the same host so operators aren't shown redundant generic warnings.
 	superseded := make(map[checkPort]bool)
@@ -525,7 +544,8 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 			break
 		}
 		ports, gate := matchPreconditions(chk, hp, result.verdicts)
-		eligible, missed := ports, gate == inconclusive
+		discovered := gate == match && chk.Probe.Type != "observe" && chk.Probe.Port == 0 && len(chk.Preconditions.PortsAny)+len(chk.Preconditions.PortsAll) == 0
+		eligible, missed := ports, gate == inconclusive || discovered
 		if len(hp.UnverifiedTCPPorts) > 0 && !isNonTCPProbe(chk.Probe.Type) && len(chk.Preconditions.PortsAny)+len(chk.Preconditions.PortsAll) > 0 {
 			// Unverified ports may keep a stored result but cannot authorize a request
 			var possibleGate probeVerdict
@@ -536,7 +556,12 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 			if result.missing == nil {
 				result.missing = make(map[string]missingSelector)
 			}
-			result.missing[chk.ID] = missingSelector{chk, eligible}
+			s := missingSelector{chk, eligible}
+			if discovered {
+				// The other ports this check used before may lack their advertisements
+				s.ports = nil
+			}
+			result.missing[chk.ID] = s
 		}
 		if gate != match {
 			continue
@@ -572,6 +597,7 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 				}
 				evidence, verdict = r.executeProbeProfile(ctx, chk, hp, targetIP, effPort, &obs)
 			}
+			result.Attempted = true
 			result.verdicts.record(chk, hp.Client, port, verdict)
 			if verdict == match {
 				confirmed := time.Now().UTC()
@@ -579,11 +605,7 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 					confirmed = hp.ScannedAt
 				}
 				// Static coverage holds only when the response supports the replacement grants
-				if chk.coversSuperseded(obs) {
-					for _, supID := range chk.Supersedes {
-						superseded[checkPort{supID, port}] = true
-					}
-				}
+				result.suppress(superseded, chk, port, obs.Level == ObsPrivilegeVerified)
 				claim := chk.Claim
 				if chk.Probe.Type == "coap" && claim == ClaimConfirmedPermission && obs.Level == ObsService {
 					claim = ClaimServiceObserved

@@ -1191,17 +1191,21 @@ func runCheckTest(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 
 	runner := checks.NewRunner(list, 1)
-	findings := runner.RunHost(ctx, profile)
+	assessment := runner.AssessHost(ctx, profile)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	singleCheck := *checkID != "" && len(list) == 1
-	if len(findings) == 0 {
-		fmt.Fprintln(stdout, "No findings matched.")
+	if len(assessment.Findings) == 0 {
+		if singleCheck && list[0].Preconditions.DiscoveryOnly && !assessment.Attempted {
+			fmt.Fprintln(stdout, "Discovery-only check not evaluated on this target.")
+		} else {
+			fmt.Fprintln(stdout, "No findings matched.")
+		}
 		reportUnevaluableCheckHints(stderr, list, targetCl, singleCheck)
 		return nil
 	}
-	for _, f := range findings {
+	for _, f := range assessment.Findings {
 		fmt.Fprintf(stdout, "[%s] %s (%s) on port %d: %s\n",
 			strings.ToUpper(f.EffectiveSeverity.String()), f.CheckID, f.Title, f.Port, f.Evidence)
 	}
@@ -1470,11 +1474,18 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	var rawFindings []checks.Finding
 	var unresolved risk.InconclusiveEndpoints
 	if watch == nil {
+		if prev != nil {
+			runner.SetPreviousFindings(prev.Findings)
+		}
 		unresolved = make(risk.InconclusiveEndpoints)
+		now := time.Now()
 		for i, assessment := range runner.AssessAll(ctx, profiles) {
-			rawFindings = append(rawFindings, assessment.Findings...)
+			hp := profiles[i]
+			ip := hp.EffectiveProbeIP()
+			stored := prev.RecentFindingKeys(assessment.InconclusiveKeys, ip, now)
+			rawFindings = append(rawFindings, assessment.WithPrevious(nil, stored, hp)...)
 			for _, k := range assessment.InconclusiveKeys {
-				unresolved.Add(k, profiles[i].EffectiveProbeIP())
+				unresolved.Add(k, ip)
 			}
 		}
 	} else {
