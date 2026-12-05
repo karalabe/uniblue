@@ -2184,3 +2184,28 @@ for (const expected of [
 }
 `)
 }
+
+// TestDashboardDeviceSSHAccess checks every Device SSH Access tile state across
+// known-off, omitted/unknown, legacy enabled, key-only, and password-enabled settings.
+func TestDashboardDeviceSSHAccess(t *testing.T) {
+	runDashboardScript(t, `
+const checkTile = (settings, wantTone, wantVal) => {
+  state = {
+    view: {entities: {}, blast: {actions: []}},
+    report: {unifi_posture: {settings, health: {wan_status: "ok"}}}
+  };
+  renderCheckup();
+  const html = document.getElementById("view-checkup").innerHTML;
+  const re = new RegExp('Device SSH Access[\\s\\S]*?chk-val ' + wantTone + '">' + wantVal + '<');
+  assert.match(html, re, JSON.stringify(settings) + " -> want " + wantTone + "/" + wantVal);
+};
+checkTile({ssh_enabled: false}, "neutral", "Unknown");
+checkTile({ssh_enabled: false, ssh_enabled_known: true}, "ok", "Turned off");
+checkTile({ssh_enabled: true, ssh_enabled_known: true}, "neutral", "Unknown");
+checkTile({ssh_enabled: true}, "neutral", "Unknown");
+checkTile({ssh_enabled: true, ssh_enabled_known: true, ssh_password_auth: true, ssh_password_auth_known: true}, "warn", "Password on");
+checkTile({ssh_enabled: true, ssh_enabled_known: true, ssh_password_auth: false, ssh_password_auth_known: true}, "ok", "Key-only");
+checkTile({ssh_enabled: true, ssh_password_auth: true, ssh_password_auth_known: true}, "warn", "Password on");
+checkTile({ssh_enabled: true, ssh_password_auth: false, ssh_password_auth_known: true}, "ok", "Key-only");
+`)
+}

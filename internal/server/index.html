@@ -3721,6 +3721,7 @@ function renderCheckup() {
   const settingsUnknownTone = settingsFeedMissing ? "warn" : "neutral";
   const settingsUnknownVal = settingsFeedMissing ? "Unknown (feed unavailable)" : "Unknown";
   const s = hasSettings ? rawSettings : {};
+  const sshEnabledUnknown = !s.ssh_enabled && !s.ssh_enabled_known;
   const sshModeUnknown = s.ssh_enabled && !s.ssh_password_auth_known;
   const rawHealth = state.report?.unifi_posture?.health;
   const hasHealth = rawHealth != null && typeof rawHealth === "object";
@@ -3777,8 +3778,8 @@ function renderCheckup() {
     {
       name: "Device SSH Access",
       hint: "SSH into switches & APs",
-      tone: !hasSettings ? settingsUnknownTone : sshModeUnknown ? "neutral" : (s.ssh_enabled && s.ssh_password_auth ? "warn" : "ok"),
-      val: !hasSettings ? settingsUnknownVal : sshModeUnknown ? "Unknown" : !s.ssh_enabled ? "Turned off" : s.ssh_password_auth ? "Password on" : "Key-only"
+      tone: !hasSettings ? settingsUnknownTone : sshEnabledUnknown ? "neutral" : sshModeUnknown ? "neutral" : (s.ssh_enabled && s.ssh_password_auth ? "warn" : "ok"),
+      val: !hasSettings ? settingsUnknownVal : sshEnabledUnknown ? "Unknown" : sshModeUnknown ? "Unknown" : !s.ssh_enabled ? "Turned off" : s.ssh_password_auth ? "Password on" : "Key-only"
     },
     {
       name: "Encrypted DNS",

@@ -651,6 +651,7 @@ func buildDemoDataset(now time.Time) (
 		},
 		SecuritySettings: &unifi.SiteSecuritySettings{
 			SSHEnabled:           true,
+			SSHEnabledKnown:      true,
 			SSHPasswordAuth:      true,
 			SSHPasswordAuthKnown: true,
 			UPnPEnabled:          false,
