@@ -33,6 +33,9 @@ const (
 	// large pages never consume excessive memory.
 	maxProbeBodyBytes = 64 * 1024
 
+	// maxProbeHeaderBytes caps HTTP response headers, which Go otherwise accepts up to 10 MiB.
+	maxProbeHeaderBytes = 64 * 1024
+
 	// maxBannerReadBytes caps the initial bytes read from a raw TCP service banner.
 	maxBannerReadBytes = 2048
 )
@@ -213,8 +216,9 @@ func NewRunner(list []*Check, concurrency int) *Runner {
 		concurrency: concurrency,
 		httpClient: &http.Client{
 			Transport: &http.Transport{
-				DisableKeepAlives: true,
-				IdleConnTimeout:   5 * time.Second,
+				DisableKeepAlives:      true,
+				MaxResponseHeaderBytes: maxProbeHeaderBytes,
+				IdleConnTimeout:        5 * time.Second,
 				TLSClientConfig: &tls.Config{
 					InsecureSkipVerify: true, //nolint:gosec // local LAN appliances routinely use self-signed certificates
 					// Allow TLS 1.0+ and legacy cipher suites so HTTP checks can still

@@ -1336,6 +1336,31 @@ func TestSingleStepBodyCompleteness(t *testing.T) {
 	}
 }
 
+// TestHTTPResponseHeaderLimit leaves a check inconclusive when the response headers
+// exceed maxProbeHeaderBytes.
+func TestHTTPResponseHeaderLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size := 1024
+		if r.URL.Path == "/large" {
+			size = 64 * 1024
+		}
+		w.Header().Set("X-Pad", strings.Repeat("x", size))
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{port}}
+	chk := &Check{ID: "status", Preconditions: Preconditions{PortsAny: []int{port}}, Probe: ProbeSpec{Type: "http", Timeout: time.Second,
+		HTTPStepSpec: HTTPStepSpec{Method: "GET", Path: "/", Match: MatchSpec{Status: []int{200}}}}}
+	r := NewRunner([]*Check{chk}, 1)
+	for _, path := range []string{"/small", "/large"} {
+		chk.Probe.Path = path
+		a := r.AssessHost(t.Context(), hp)
+		if (len(a.Findings) != 0) != (path == "/small") || (len(a.InconclusiveKeys) != 0) != (path == "/large") {
+			t.Errorf("%s response headers: findings = %d, inconclusive keys = %d", path, len(a.Findings), len(a.InconclusiveKeys))
+		}
+	}
+}
+
 // runBuiltinHTTP redirects connections for port to an ephemeral httptest.Server.
 func runBuiltinHTTP(t *testing.T, port int, handler http.HandlerFunc, checks ...*Check) []Finding {
 	t.Helper()
