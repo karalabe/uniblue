@@ -511,7 +511,7 @@ type Engine struct {
 	missingClients     map[string]missingClient
 	lastPorts          map[string]portLiveState
 	anomalies          *anomalyTracker
-	lastClasses        map[string]classify.Result
+	lastClasses        classify.Results
 	policyBaseline     signatureBaseline
 	zoneBaseline       signatureBaseline
 	aclBaseline        signatureBaseline
@@ -615,7 +615,6 @@ func NewEngine(cfg *config.Config, checkList []*checks.Check, scanPorts []int, o
 		missingClients:        make(map[string]missingClient),
 		lastPorts:             make(map[string]portLiveState),
 		anomalies:             newAnomalyTracker(),
-		lastClasses:           make(map[string]classify.Result),
 		prevRiskState:         prevState,
 		auditedSSHHosts:       new(probe.SSHKeyAuditCache),
 		webhookCoalesceWindow: defaultWebhookCoalesceWindow,
@@ -2572,11 +2571,10 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		}
 	}
 
-	var classes map[string]classify.Result
+	classes := make([]classify.Result, len(snap.Clients))
+	var index classify.Results
 	if e.classifier != nil {
-		classes = e.classifier.ClassifyAll(snap, profiles)
-	} else {
-		classes = make(map[string]classify.Result)
+		classes, index = e.classifier.ClassifyAll(snap, profiles)
 	}
 	topoModel := topology.Build(snap, classes, netCfg)
 
@@ -2596,11 +2594,11 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	honeypots := snap.ActiveHoneypotIPs()
 	sitePrefixes := snapshotSubnets(snap)
 	clientViews := make([]ClientView, 0, len(snap.Clients))
-	for _, cl := range snap.Clients {
+	for i, cl := range snap.Clients {
 		k := clientKey(cl)
 		cv := ClientView{
 			Client:      cl,
-			Class:       lookupClientClass(classes, cl),
+			Class:       classes[i],
 			MaxSeverity: "clean",
 		}
 		hp, cached := profileByKey[k]
@@ -2742,7 +2740,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	if nextState != nil {
 		e.prevRiskState = nextState
 	}
-	e.lastClasses = classes
+	e.lastClasses = index
 	// Publish the unsuppressed inputs together with the view they produced.
 	e.lastScan, e.lastMerged, e.lastRiskEval = scan, merged, riskEval
 	e.lastRawBlast, e.lastReport = evalIn.Blast, evalIn.Report
@@ -3781,38 +3779,6 @@ func preserveUnavailablePortProfiles(prevSnap, nextSnap *unifi.Snapshot) {
 			}
 		}
 	}
-}
-
-// lookupClientClass resolves a client's classification result from classes,
-// trying its primary IPv4, preferred primary IP, all secondary IPs, and MAC.
-func lookupClientClass(classes map[string]classify.Result, cl unifi.Client) classify.Result {
-	if len(classes) == 0 {
-		return classify.Result{}
-	}
-	if cl.IP != "" {
-		if r, ok := classes[cl.IP]; ok && r.Category != "" {
-			return r
-		}
-	}
-	if pip := cl.PrimaryIP(); pip != "" {
-		if r, ok := classes[pip]; ok && r.Category != "" {
-			return r
-		}
-	}
-	for _, ip := range cl.AllIPs() {
-		if r, ok := classes[ip]; ok && r.Category != "" {
-			return r
-		}
-	}
-	if cl.MAC != "" {
-		if r, ok := classes[cl.MAC]; ok && r.Category != "" {
-			return r
-		}
-		if r, ok := classes[strings.ToLower(cl.MAC)]; ok && r.Category != "" {
-			return r
-		}
-	}
-	return classify.Result{}
 }
 
 // emit records ev in the recent history buffer and fans it out to all SSE clients.

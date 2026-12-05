@@ -173,7 +173,7 @@ type ClientNode struct {
 
 // Build constructs a deterministic topology Model from a UniFi Snapshot,
 // per-client deterministic classifications, and optional explicit VLAN overrides.
-func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg config.NetworkConfig) *Model {
+func Build(snap *unifi.Snapshot, classes []classify.Result, netCfg config.NetworkConfig) *Model {
 	m := &Model{
 		Site:           snap.Site,
 		ControllerType: snap.ControllerType,
@@ -294,7 +294,7 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 
 	// 5. Place every active client into its VLAN group and evaluate structural placement.
 	wanProxyInInternal := false
-	for _, cl := range snap.Clients {
+	for i, cl := range snap.Clients {
 		idx := -1
 		if cl.NetworkID != "" {
 			if i, ok := vlanIdxByKey[cl.NetworkID]; ok {
@@ -320,11 +320,10 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 			}
 		}
 
-		key := cl.PrimaryIP()
-		if key == "" {
-			key = cl.MAC
+		var cls classify.Result
+		if len(classes) != 0 {
+			cls = classes[i]
 		}
-		cls := classes[key]
 		if cls.Category == "" {
 			cls.Category = classify.CategoryUnknown
 		}

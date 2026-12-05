@@ -269,7 +269,7 @@ func (a *anomalyTracker) EvaluateClientJoinAnomalies(cl unifi.Client, now time.T
 
 // EvaluateIoTUploadSpikes detects sudden high-volume outbound traffic from
 // embedded/IoT appliances (cameras, HVAC, printers, smart-home, media devices).
-func (a *anomalyTracker) EvaluateIoTUploadSpikes(clients []unifi.Client, classes map[string]classify.Result, now time.Time) []LiveEvent {
+func (a *anomalyTracker) EvaluateIoTUploadSpikes(clients []unifi.Client, classes classify.Results, now time.Time) []LiveEvent {
 	var events []LiveEvent
 	for _, cl := range clients {
 		if cl.TxBytes <= 0 {
@@ -285,7 +285,7 @@ func (a *anomalyTracker) EvaluateIoTUploadSpikes(clients []unifi.Client, classes
 
 		// Only evaluate upload spikes on embedded / IoT appliance categories
 		// (skip servers, NAS, workstations, phones that legitimately upload bulk data).
-		cat := strings.ToLower(string(lookupClientClass(classes, cl).Category))
+		cat := strings.ToLower(string(classes.ForClient(cl).Category))
 		if !isApplianceCategory(cat) {
 			if now.Sub(sample.At) >= iotUploadSpikeWindow {
 				sample.Bytes = cl.TxBytes

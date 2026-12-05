@@ -270,8 +270,7 @@ func TestUnassignedNetworkHostsAppearInLogicalLanes(t *testing.T) {
 			{MAC: "33:33:33:33:33:02", IP: "10.99.0.5", Name: "mystery-host", NetworkName: ""},
 		},
 	}
-	classes := map[string]classify.Result{}
-	topo := topology.Build(snap, classes, config.NetworkConfig{})
+	topo := topology.Build(snap, nil, config.NetworkConfig{})
 	clientViews := []ClientView{
 		{Client: snap.Clients[0], LastScannedAt: &now},
 		{Client: snap.Clients[1], LastScannedAt: &now},

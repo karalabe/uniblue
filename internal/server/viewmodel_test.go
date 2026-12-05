@@ -136,18 +136,18 @@ func TestBuildPresentationModelInvariants(t *testing.T) {
 		},
 	}
 
-	classes := map[string]classify.Result{
-		"192.0.2.10": {Category: classify.CategoryServer, Role: "Server"},
-		"192.0.2.11": {Category: classify.CategoryPersonal, Role: "Laptop"},
-		"192.0.2.5":  {Category: classify.CategoryBMC, Role: "Out-of-Band BMC / IPMI"},
-		"192.0.2.12": {Category: classify.CategoryServer, Role: "Server"},
+	classes := []classify.Result{
+		{Category: classify.CategoryServer, Role: "Server"},
+		{Category: classify.CategoryPersonal, Role: "Laptop"},
+		{Category: classify.CategoryBMC, Role: "Out-of-Band BMC / IPMI"},
+		{Category: classify.CategoryServer, Role: "Server"},
 	}
 
 	clientViews := []ClientView{
-		{Client: snap.Clients[0], Class: classes["192.0.2.10"], MaxSeverity: "clean", LastScannedAt: &now},
-		{Client: snap.Clients[1], Class: classes["192.0.2.11"], MaxSeverity: "clean", LastScannedAt: nil},
-		{Client: snap.Clients[2], Class: classes["192.0.2.5"], MaxSeverity: "clean", LastScannedAt: &now},
-		{Client: snap.Clients[3], Class: classes["192.0.2.12"], MaxSeverity: "clean", LastScannedAt: &now},
+		{Client: snap.Clients[0], Class: classes[0], MaxSeverity: "clean", LastScannedAt: &now},
+		{Client: snap.Clients[1], Class: classes[1], MaxSeverity: "clean", LastScannedAt: nil},
+		{Client: snap.Clients[2], Class: classes[2], MaxSeverity: "clean", LastScannedAt: &now},
+		{Client: snap.Clients[3], Class: classes[3], MaxSeverity: "clean", LastScannedAt: &now},
 	}
 
 	exactCVEs := []cve.ProductSummary{

@@ -30,6 +30,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	classifydata "github.com/karalabe/uniblue/classify"
 	"github.com/karalabe/uniblue/internal/blast"
 	"github.com/karalabe/uniblue/internal/checks"
 	"github.com/karalabe/uniblue/internal/classify"
@@ -1422,11 +1423,55 @@ func TestClientSkipReasonAndIPv6ClassLookup(t *testing.T) {
 
 	// IPv6-only client keyed by MAC in classify.ClassifyAll must resolve its class.
 	v6BMC := unifi.Client{MAC: "02:bb:cc:00:00:01", IPv6: []string{"fd00:10::5"}}
-	classes := map[string]classify.Result{
+	classes := classify.Results{
 		"02:bb:cc:00:00:01": {Category: classify.CategoryBMC, Role: "Server BMC"},
 	}
-	if got := lookupClientClass(classes, v6BMC); got.Category != classify.CategoryBMC {
+	if got := classes.ForClient(v6BMC); got.Category != classify.CategoryBMC {
 		t.Fatalf("expected IPv6-only BMC classification via MAC fallback, got %+v", got)
+	}
+}
+
+// TestSharedAddressClassification counts a probed management controller only when
+// its profile identifies one host. The other host keeps its inventory role.
+func TestSharedAddressClassification(t *testing.T) {
+	classifier, err := classify.Load(classifydata.BuiltinFS, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{cfg: &config.Config{}, classifier: classifier}
+	const shared, unique = "192.0.2.8", "2001:db8::8"
+	a := unifi.Client{ID: "duplicate", MAC: "00:00:5e:00:53:0a", IP: shared, IPv6: []string{unique}, Name: "Office laptop"}
+	b := unifi.Client{ID: "duplicate", MAC: "00:00:5e:00:53:0b", IP: shared, Hostname: "prusa-mk4"}
+	for _, tc := range []struct {
+		name    string
+		profile unifi.Client
+		probeIP string
+		count   int
+	}{
+		{"shared address", unifi.Client{IP: shared}, shared, 0},
+		{"shared probe with a unique inventory alias", unifi.Client{IP: shared, IPv6: []string{unique}}, shared, 0},
+		{"matching MAC", a, shared, 1},
+		{"unique secondary", unifi.Client{IP: shared, IPv6: []string{unique}}, unique, 1},
+		{"ambiguous ID", unifi.Client{ID: a.ID, IP: shared}, shared, 0},
+		{"ambiguous ID with unique address", unifi.Client{ID: a.ID}, unique, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profiles := []probe.HostProfile{{Client: tc.profile, ProbeIP: tc.probeIP, HTTP: map[int]probe.HTTPBanner{443: {Title: "iDRAC"}}}}
+			for _, order := range [][]unifi.Client{{a, b}, {b, a}} {
+				e.publishAssessment(t.Context(), &scanEvidence{snapshot: &unifi.Snapshot{Clients: order}, profiles: profiles}, false, nil)
+				pm := e.Snapshot().View
+				x, y := pm.Entities["host:"+a.MAC], pm.Entities["host:"+b.MAC]
+				if pm.Census.BMCCount != tc.count || x.IsBMC != (tc.count == 1) || y.Role != "printer" || tc.count == 0 && x.Role != "personal" {
+					t.Errorf("first %s: BMC count %d, roles %s/%s", order[0].DisplayName(), pm.Census.BMCCount, x.Role, y.Role)
+				}
+				for _, host := range []*Entity{x, y} {
+					warned := slices.ContainsFunc(host.Reasons, func(r Reason) bool { return r.Kind == "placement" && strings.Contains(r.Evidence, "BMC") })
+					if warned != host.IsBMC {
+						t.Errorf("%s: BMC placement warning %t, BMC role %t", host.Label, warned, host.IsBMC)
+					}
+				}
+			}
+		})
 	}
 }
 

@@ -212,7 +212,7 @@ func TestClassifyPreservesHardwareIdentityOverServicesAndWAN(t *testing.T) {
 
 	// 7. IPv6-only Hue Bridge classifies cleanly via batch ClassifyAll under its PrimaryIP key.
 	v6Hue := unifi.Client{MAC: "00:17:88:00:00:28", IPv6: []string{"fd00:10::28"}, IsWired: true}
-	batch := c.ClassifyAll(
+	_, batch := c.ClassifyAll(
 		&unifi.Snapshot{Clients: []unifi.Client{v6Hue}},
 		[]probe.HostProfile{{
 			Client:       v6Hue,
@@ -222,6 +222,38 @@ func TestClassifyPreservesHardwareIdentityOverServicesAndWAN(t *testing.T) {
 	gotHue, ok := batch["fd00:10::28"]
 	if !ok || gotHue.Category != CategoryIoT || gotHue.Role != "Philips Hue Bridge" {
 		t.Fatalf("IPv6-only Hue batch ClassifyAll got %+v (map=%+v), want Philips Hue Bridge under fd00:10::28", gotHue, batch)
+	}
+}
+
+// TestSharedAddressResults distinguishes two hosts that share an address from two
+// attachments of the same host, including rows without a hardware address.
+func TestSharedAddressResults(t *testing.T) {
+	c, err := Load(classifydata.BuiltinFS, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := unifi.Client{MAC: "00:00:5e:00:53:01", IP: "192.0.2.1", IPv6: []string{"::ffff:192.0.2.1", "::ffff:192.0.2.2"}, Name: "Laptop"}
+	b := unifi.Client{ID: "printer", IP: "192.0.2.2", Hostname: "prusa-mk4"}
+	_, classes := c.ClassifyAll(&unifi.Snapshot{Clients: []unifi.Client{a, b}}, nil)
+	if len(classes) != 2 || classes[a.IP].Category != CategoryPersonal || classes[b.ID].Category != CategoryPrinter {
+		t.Errorf("inventory classifications = %+v", classes)
+	}
+	b.ID = ""
+	rows, _ := c.ClassifyAll(&unifi.Snapshot{Clients: []unifi.Client{a, b}}, nil)
+	if rows[1].Category != CategoryPrinter {
+		t.Errorf("anonymous printer lost its inventory classification: %+v", rows[1])
+	}
+	b.MAC = a.MAC
+	a.IPv6 = nil
+	_, classes = c.ClassifyAll(&unifi.Snapshot{Clients: []unifi.Client{a, b}}, []probe.HostProfile{{Client: a, OpenPorts: []int{623}}})
+	if classes[a.IP].Category != CategoryBMC || classes[b.IP].Category != CategoryBMC {
+		t.Errorf("attachments of one MAC have different probe classifications: %+v", classes)
+	}
+	a.ID, b.ID = "first", "second"
+	other := unifi.Client{ID: b.ID, MAC: "00:00:5e:00:53:02", IP: a.IP, Name: "Laptop"}
+	rows, _ = c.ClassifyAll(&unifi.Snapshot{Clients: []unifi.Client{a, b, other}}, []probe.HostProfile{{Client: unifi.Client{ID: b.ID}, ProbeIP: b.IP, OpenPorts: []int{623}}})
+	if rows[0].Category != CategoryBMC || rows[1].Category != CategoryBMC || rows[2].Category != CategoryPersonal {
+		t.Errorf("profile at a unique attachment with a shared controller ID: %+v", rows)
 	}
 }
 

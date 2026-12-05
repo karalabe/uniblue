@@ -44,10 +44,10 @@ func TestBuildTopologyPlacement(t *testing.T) {
 		},
 	}
 
-	classes := map[string]classify.Result{
-		"192.168.1.10": {Category: classify.CategoryPersonal, Role: "Mobile / Workstation"},
-		"192.168.1.20": {Category: classify.CategoryIoT, Role: "IoT / Building Control"},
-		"192.168.1.30": {Category: classify.CategoryNetService, Role: "WAN Web Entrypoint"},
+	classes := []classify.Result{
+		{Category: classify.CategoryPersonal, Role: "Mobile / Workstation"},
+		{Category: classify.CategoryIoT, Role: "IoT / Building Control"},
+		{Category: classify.CategoryNetService, Role: "WAN Web Entrypoint"},
 	}
 
 	model := Build(snap, classes, config.NetworkConfig{})
@@ -285,7 +285,7 @@ func TestManagementPlacement(t *testing.T) {
 			Clients:  []unifi.Client{{Name: "r740-idrac", IP: "192.0.2.5", NetworkID: "lan"}},
 		}
 		cfg := config.NetworkConfig{IsolationPolicy: config.IsolationIntent{ManagementVLANs: []string{"Foobar Lab"}}}
-		m := Build(s, map[string]classify.Result{"192.0.2.5": {Category: classify.CategoryBMC}}, cfg)
+		m := Build(s, []classify.Result{{Category: classify.CategoryBMC}}, cfg)
 		if got := m.VLANs[0].Clients[0].Placement; got != tc.want {
 			t.Errorf("%s in %s: got %s, want %s", tc.name, tc.zone, got, tc.want)
 		}

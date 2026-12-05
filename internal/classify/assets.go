@@ -219,9 +219,10 @@ func ClientRoles(snap *unifi.Snapshot, profiles []probe.HostProfile) map[string]
 	if snap == nil {
 		return roles
 	}
-	assetClassifier().classifyClients(snap, profiles, func(cl unifi.Client, info Result) {
-		roles[cmp.Or(config.CanonicalMAC(cl.MAC), cl.ID, cl.PrimaryIP())] = info
-	})
+	classes, _ := assetClassifier().ClassifyAll(snap, profiles)
+	for i, cl := range snap.Clients {
+		roles[cmp.Or(config.CanonicalMAC(cl.MAC), cl.ID, cl.PrimaryIP())] = classes[i]
+	}
 	return roles
 }
 
@@ -273,9 +274,10 @@ func ResolveAssets(snap *unifi.Snapshot, profiles []probe.HostProfile, overrides
 		applied:  make(map[string]string),
 	}
 	if snap != nil {
-		assetClassifier().classifyClients(snap, profiles, func(cl unifi.Client, info Result) {
-			index.add(cl.MAC, cl.ID, InferClientAsset(cl, info))
-		})
+		classes, _ := assetClassifier().ClassifyAll(snap, profiles)
+		for i, cl := range snap.Clients {
+			index.add(cl.MAC, cl.ID, InferClientAsset(cl, classes[i]))
+		}
 		// If a managed device also appears on the client list, its infrastructure
 		// role provides stronger evidence of impact than its LAN services.
 		for _, dev := range snap.Devices {

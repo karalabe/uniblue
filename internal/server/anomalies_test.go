@@ -445,8 +445,8 @@ func TestEvaluateIoTUploadSpikesIPv6OnlyClient(t *testing.T) {
 		Site:    "default",
 		Clients: []unifi.Client{v6IoT},
 	}
-	classes := classifier.ClassifyAll(snap, nil)
-	if got := lookupClientClass(classes, v6IoT); got.Category != classify.CategoryIoT {
+	_, classes := classifier.ClassifyAll(snap, nil)
+	if got := classes.ForClient(v6IoT); got.Category != classify.CategoryIoT {
 		t.Fatalf("expected ClassifyAll to classify IPv6-only client as iot, got %+v (map=%+v)", got, classes)
 	}
 

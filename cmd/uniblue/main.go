@@ -1000,7 +1000,7 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	classes := classifier.ClassifyAll(snap, profiles)
+	classes, index := classifier.ClassifyAll(snap, profiles)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1010,7 +1010,7 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			"snapshot":         snap,
 			"profiles":         profiles,
 			"service_coverage": probe.ComputeServiceCoverage(profiles),
-			"classifications":  classes,
+			"classifications":  index,
 		})
 	}
 	printInventory(stdout, snap, classes)
@@ -1950,7 +1950,7 @@ func countCleanProbedHosts(profiles []probe.HostProfile, findings []checks.Findi
 }
 
 // printInventory renders the UniFi snapshot tables cleanly for `uniblue inventory`.
-func printInventory(w io.Writer, snap *unifi.Snapshot, classes map[string]classify.Result) {
+func printInventory(w io.Writer, snap *unifi.Snapshot, classes []classify.Result) {
 	count := "incomplete"
 	if snap.Visibility.WANForwardInventoryComplete() {
 		count = fmt.Sprint(len(snap.AllWANForwards()))
@@ -2011,12 +2011,8 @@ func printInventory(w io.Writer, snap *unifi.Snapshot, classes map[string]classi
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "CLIENT\tIP\tVLAN\tCATEGORY\tROLE\tVENDOR\tLINK")
-	for _, cl := range snap.Clients {
-		key := cl.PrimaryIP()
-		if key == "" {
-			key = cl.MAC
-		}
-		res := classes[key]
+	for i, cl := range snap.Clients {
+		res := classes[i]
 		vendor := res.Vendor
 		if vendor == "" {
 			vendor = "-"
@@ -2651,7 +2647,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	classes := classifier.ClassifyAll(snap, profiles)
+	classes, _ := classifier.ClassifyAll(snap, profiles)
 	model := topology.Build(snap, classes, netCfg)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -2693,18 +2689,14 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		}
 		excluded, honeypots := netCfg.ExcludedSet(), snap.ActiveHoneypotIPs()
 		clientViews := make([]server.ClientView, 0, len(snap.Clients))
-		for _, cl := range snap.Clients {
+		for i, cl := range snap.Clients {
 			k := strings.ToLower(cl.MAC)
 			if k == "" {
 				k = cl.PrimaryIP()
 			}
-			clsKey := cl.PrimaryIP()
-			if clsKey == "" {
-				clsKey = cl.MAC
-			}
 			cv := server.ClientView{
 				Client:      cl,
-				Class:       classes[clsKey],
+				Class:       classes[i],
 				MaxSeverity: "clean",
 			}
 			if reason := probe.ClientExclusionReason(cl, excluded, honeypots); reason != "" {

@@ -1122,18 +1122,13 @@ func BuildPresentationModel(
 		}
 	}
 
-	// Index placement verdicts computed by topology.Build.
-	placementByIP := make(map[string]topology.ClientNode)
-	placementByMAC := make(map[string]topology.ClientNode)
+	// Join placement to the inventory row that topology.Build classified
+	type placementKey struct{ mac, ip, name string }
+	placements := make(map[placementKey]topology.ClientNode)
 	if topo != nil {
 		for _, vg := range topo.VLANs {
 			for _, cn := range vg.Clients {
-				if cn.IP != "" {
-					placementByIP[cn.IP] = cn
-				}
-				if cn.MAC != "" {
-					placementByMAC[strings.ToLower(cn.MAC)] = cn
-				}
+				placements[placementKey{config.CanonicalMAC(cn.MAC), cn.IP, cn.Name}] = cn
 			}
 		}
 	}
@@ -1466,11 +1461,7 @@ func BuildPresentationModel(
 			IsBMC:                    isBMC,
 		}
 
-		// Attach placement verdict computed by topology.Build (with MAC fallback for IPv6-only hosts).
-		pl, hasPlacement := placementByIP[cl.IP]
-		if !hasPlacement && mac != "" {
-			pl, hasPlacement = placementByMAC[mac]
-		}
+		pl, hasPlacement := placements[placementKey{config.CanonicalMAC(cl.MAC), cl.IP, cl.DisplayName()}]
 		if hasPlacement {
 			if pl.Placement == topology.PlacementIsolate || pl.Placement == topology.PlacementReview {
 				ent.Reasons = append(ent.Reasons, Reason{

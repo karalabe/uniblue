@@ -11,14 +11,17 @@
 package classify
 
 import (
+	"cmp"
 	"fmt"
 	"io/fs"
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/oui"
 	"github.com/karalabe/uniblue/internal/probe"
 	"github.com/karalabe/uniblue/internal/unifi"
@@ -181,42 +184,58 @@ func canonicalClassifyIP(raw string) string {
 	return strings.ToLower(s)
 }
 
-// ClassifyAll classifies every client in snap (keyed by PrimaryIP, falling back
-// to MAC), incorporating optional host probe profiles across both IPv4 and IPv6.
-func (c *Classifier) ClassifyAll(snap *unifi.Snapshot, profiles []probe.HostProfile) map[string]Result {
-	if snap == nil {
-		return nil
-	}
-	out := make(map[string]Result, len(snap.Clients))
-	c.classifyClients(snap, profiles, func(cl unifi.Client, info Result) {
-		key := cl.PrimaryIP()
-		if key == "" {
-			key = cl.MAC
+// Results indexes client classifications by a unique IP, MAC or controller ID.
+// Rows without a usable key appear under their zero-based row number prefixed with "row:".
+type Results map[string]Result
+
+// ForClient returns the classification for an inventory row. Shared addresses have no entry.
+func (r Results) ForClient(cl unifi.Client) Result {
+	for _, key := range []string{cl.MAC, cl.ID, cl.PrimaryIP()} {
+		if info, ok := r[key]; ok {
+			return info
 		}
-		out[key] = info
-	})
-	return out
+	}
+	for _, ip := range cl.AllIPs() {
+		if info, ok := r[ip]; ok {
+			return info
+		}
+	}
+	return Result{}
 }
 
-// classifyClients keeps each result paired with its client so asset lookups
-// can distinguish clients that share an IP address or have only a controller ID.
-func (c *Classifier) classifyClients(snap *unifi.Snapshot, profiles []probe.HostProfile, visit func(unifi.Client, Result)) {
-	profileByMAC := make(map[string]*probe.HostProfile, len(profiles))
-	profileByID := make(map[string]*probe.HostProfile, len(profiles))
-	profileByIP := make(map[string]*probe.HostProfile, len(profiles)*2)
-	for i := range profiles {
-		if id := profiles[i].Client.ID; id != "" {
-			profileByID[id] = &profiles[i]
+// ClassifyAll returns one classification per inventory row and a keyed index for inventory exports.
+func (c *Classifier) ClassifyAll(snap *unifi.Snapshot, profiles []probe.HostProfile) ([]Result, Results) {
+	if snap == nil {
+		return nil, nil
+	}
+	byMAC := make(map[string]*unifi.Client)
+	byID := make(map[string][]*unifi.Client)
+	byIP := make(map[string]*unifi.Client)
+	owners := make([]*unifi.Client, len(snap.Clients))
+	claim := func(index map[string]*unifi.Client, key string, owner *unifi.Client) {
+		if prev, ok := index[key]; ok && prev != owner {
+			owner = nil
 		}
-		if m := strings.ToLower(strings.TrimSpace(profiles[i].Client.MAC)); m != "" {
-			profileByMAC[m] = &profiles[i]
+		index[key] = owner
+	}
+	for i := range snap.Clients {
+		cl := &snap.Clients[i]
+		owner := cl
+		if mac := config.CanonicalMAC(cl.MAC); mac != "" {
+			owner = cmp.Or(byMAC[mac], cl)
+			byMAC[mac] = owner
+		} else if prior := byID[cl.ID]; len(prior) == 1 && prior[0].MAC == "" {
+			owner = prior[0]
 		}
-		for _, ip := range profiles[i].Client.AllIPs() {
-			if k := canonicalClassifyIP(ip); k != "" {
-				profileByIP[k] = &profiles[i]
-			}
+		owners[i] = owner
+		if cl.ID != "" && !slices.Contains(byID[cl.ID], owner) {
+			byID[cl.ID] = append(byID[cl.ID], owner)
+		}
+		for _, ip := range cl.AllIPs() {
+			claim(byIP, canonicalClassifyIP(ip), owner)
 		}
 	}
+	matched := matchProfiles(byMAC, byID, byIP, profiles)
 
 	// Track internal IPs that receive active WAN TCP HTTP/HTTPS forwards (80/443).
 	wanWebIPs := make(map[string]bool)
@@ -231,31 +250,70 @@ func (c *Classifier) classifyClients(snap *unifi.Snapshot, profiles []probe.Host
 		}
 	}
 
-	for _, cl := range snap.Clients {
-		var hp *probe.HostProfile
-		if m := strings.ToLower(strings.TrimSpace(cl.MAC)); m != "" {
-			hp = profileByMAC[m]
-		}
-		if hp == nil {
-			hp = profileByID[cl.ID]
-		}
-		if hp == nil {
-			for _, ip := range cl.AllIPs() {
-				if p := profileByIP[canonicalClassifyIP(ip)]; p != nil {
-					hp = p
-					break
-				}
-			}
+	rows, out := make([]Result, len(snap.Clients)), make(Results, len(snap.Clients))
+	for i := range snap.Clients {
+		cl := &snap.Clients[i]
+		key := cl.PrimaryIP()
+		if byIP[canonicalClassifyIP(key)] != owners[i] {
+			key = cmp.Or(cl.MAC, cl.ID)
 		}
 		isWANWeb := false
 		for _, ip := range cl.AllIPs() {
-			if wanWebIPs[canonicalClassifyIP(ip)] {
-				isWANWeb = true
-				break
+			addr := canonicalClassifyIP(ip)
+			if key == "" && byIP[addr] == owners[i] {
+				key = ip
+			}
+			isWANWeb = isWANWeb || wanWebIPs[addr]
+		}
+		if key == "" {
+			key = fmt.Sprintf("row:%d", i)
+		}
+		rows[i] = c.ClassifyClient(*cl, matched[owners[i]], isWANWeb)
+		out[key] = rows[i]
+	}
+	return rows, out
+}
+
+// matchProfiles assigns a profile to one client, preferring MAC and controller ID
+// matches over an address. A selected probe address takes precedence over inventory aliases.
+func matchProfiles(byMAC map[string]*unifi.Client, byID map[string][]*unifi.Client, byIP map[string]*unifi.Client, profiles []probe.HostProfile) map[*unifi.Client]*probe.HostProfile {
+	matched := make(map[*unifi.Client]*probe.HostProfile)
+	strength := make(map[*unifi.Client]int)
+	for i := range profiles {
+		hp := &profiles[i]
+		mac := config.CanonicalMAC(hp.Client.MAC)
+		owner, rank := byMAC[mac], 3
+		idOwners := byID[hp.Client.ID]
+		if owner == nil && len(idOwners) == 1 {
+			owner, rank = idOwners[0], 2
+		}
+		if owner == nil {
+			rank = 1
+			ips := hp.Client.AllIPs()
+			if hp.ProbeIP != "" {
+				ips = []string{hp.ProbeIP}
+			}
+			for _, ip := range ips {
+				if cl := byIP[canonicalClassifyIP(ip)]; cl != nil {
+					if owner != nil && owner != cl {
+						owner = nil
+						break
+					}
+					owner = cl
+				}
 			}
 		}
-		visit(cl, c.ClassifyClient(cl, hp, isWANWeb))
+		if owner == nil || mac != "" && owner.MAC != "" && mac != config.CanonicalMAC(owner.MAC) {
+			continue
+		}
+		if rank == 1 && hp.Client.ID != "" && owner.ID != "" && !slices.Contains(idOwners, owner) {
+			continue
+		}
+		if rank >= strength[owner] {
+			matched[owner], strength[owner] = hp, rank
+		}
 	}
+	return matched
 }
 
 // isDedicatedApplianceCategory reports whether a vendor-OUI category represents

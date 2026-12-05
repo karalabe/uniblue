@@ -53,7 +53,7 @@ func runFullPipelineForTest(t *testing.T, snap *unifi.Snapshot, profiles []probe
 	if err != nil {
 		t.Fatalf("classify.Load: %v", err)
 	}
-	classes := cls.ClassifyAll(snap, profiles)
+	classes, _ := cls.ClassifyAll(snap, profiles)
 	topo := topology.Build(snap, classes, netCfg)
 
 	profByIP := make(map[string]probe.HostProfile, len(profiles))
@@ -62,10 +62,10 @@ func runFullPipelineForTest(t *testing.T, snap *unifi.Snapshot, profiles []probe
 	}
 	now := time.Now().UTC()
 	var clientViews []ClientView
-	for _, cl := range snap.Clients {
+	for i, cl := range snap.Clients {
 		cv := ClientView{
 			Client:      cl,
-			Class:       classes[cl.IP],
+			Class:       classes[i],
 			MaxSeverity: "clean",
 		}
 		if hp, ok := profByIP[cl.IP]; ok {
