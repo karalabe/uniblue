@@ -1685,8 +1685,10 @@ assert.match(html("view-devices"), /Containment unverified/);
 
 // Inventory-only children and LAN listeners have distinct reachability labels
 const child = {id: "child:bridge/z1", kind: "child", label: "Hall Sensor", state: "unknown", state_label: "Child inventory", direct_lan_reachability: "non-ip-radio", identity_source: "zigbee2mqtt"};
-const host = {id: "host:guest", kind: "host", label: "Guest Printer", state: "ok", services: [
-  {transport: "tcp", port: 631, label: "IPP", reachable: "unknown"}
+const host = {id: "host:guest", kind: "host", label: "Guest Printer", state: "ok", scanned_at: "2026-01-01T00:00:00Z", services: [
+  {transport: "tcp", port: 631, label: "IPP", reachable: "unknown"},
+  {transport: "tcp", port: 80, label: "HTTP", reachable: "vlan-only"},
+  {transport: "tcp", port: 443, label: "HTTPS", reachable: "lan"}
 ]};
 state.view.entities = {[child.id]: child, [host.id]: host};
 assert.equal(humanStateLabel(child), "Child inventory");
@@ -1697,7 +1699,127 @@ assert.match(html("drawer-body"), /inventory-only radio device/);
 drawerStack = [host.id];
 renderDrawer();
 assert.match(html("drawer-body"), /Reachability Unverified/);
-assert.doesNotMatch(html("drawer-body"), /This Network Only/);
+assert.match(html("drawer-body"), /Isolated VLAN \(Reachability Unverified\)/);
+assert.match(html("drawer-body"), /Local Network \(Observed\)/);
+assert.doesNotMatch(html("drawer-body"), /This Network Only|Whole Home/);
+
+// Routed or unknown child devices prevent an all-clear Devices pillar while non-ip-radio does not
+state.view.census = {coverage_incomplete: false, cable_coverage_incomplete: false};
+state.view.visibility = {wlans_available: true, missing_feeds: []};
+state.report.unifi_posture = {evil_twin_count: 0, evil_twin_known: true, neighbor_aps: 2};
+renderCheckup();
+assert.match(html("view-checkup"), /Devices &amp; Updates[\s\S]*?All 1 look good/);
+state.view.entities["child:bridge/r1"] = {id: "child:bridge/r1", kind: "child", label: "PoE Cam", state: "unknown", direct_lan_reachability: "routed"};
+renderCheckup();
+checkup = html("view-checkup");
+assert.match(checkup, /Network checkup incomplete/);
+assert.match(checkup, /Devices &amp; Updates[\s\S]*?1 OK \(1 child device unassessed\)/);
+assert.doesNotMatch(checkup, /All 1 look good/);
+
+// Retained House sockets withhold all-locked/Sockets OK during switch-ports outage while preserving alerts
+const sw = {id: "dev:sw1", kind: "device", role: "switch", label: "Core Switch", side: "inside", state: "ok"};
+const okPort = {id: "port:sw1/1", kind: "port", device_id: "dev:sw1", port_idx: 1, port_state: "active", port_security: true, native_vlan: "Cameras", state: "ok"};
+const customPort = {id: "port:sw1/3", kind: "port", device_id: "dev:sw1", port_idx: 3, port_state: "active", port_security: true, tagged_policy: "custom", native_vlan: "Cameras", state: "ok"};
+const badPort = {id: "port:sw1/2", kind: "port", device_id: "dev:sw1", port_idx: 2, port_state: "active", tagged_policy: "all", state: "exposed", max_severity: "critical"};
+state.view.entities = {"dev:sw1": sw, "port:sw1/1": okPort, "port:sw1/3": customPort};
+state.view.physical = [{device_id: "dev:sw1", name: "Core Switch", side: "inside", model: "USW", port_ids: ["port:sw1/1", "port:sw1/3"]}];
+state.view.wall_gates = [
+  {port_id: "port:sw1/1", switch_name: "Core Switch", port_idx: 1, target_name: "Porch AP", state: "ok"},
+  {port_id: "port:sw1/3", switch_name: "Core Switch", port_idx: 3, target_name: "Barn Switch", state: "ok"}
+];
+state.view.census = {coverage_incomplete: false, cable_coverage_incomplete: false, total_wall_gates: 2};
+state.view.visibility = {missing_feeds: []};
+renderHouse();
+let house = html("view-house");
+assert.match(house, /Porch AP<\/div>\s*<div class="small">Locked to Cameras</);
+assert.match(house, /Barn Switch<\/div>\s*<div class="small">Device lock on · Cameras \+ custom VLANs</);
+assert.doesNotMatch(house, /Barn Switch<\/div>\s*<div class="small">Locked to Cameras/);
+
+state.view.census = {coverage_incomplete: true, cable_coverage_incomplete: true, total_wall_gates: 2};
+state.view.visibility = {missing_feeds: ["switch-ports (timeout)"]};
+renderHouse();
+house = html("view-house");
+assert.match(house, /switch-port feed unavailable/);
+assert.match(house, /Last known: Locked to Cameras/);
+assert.match(house, /Last known: Device lock on · Cameras \+ custom VLANs/);
+assert.match(house, /Last known \(feed unavailable\)/);
+assert.doesNotMatch(house, /all locked|Sockets OK|var\(--ok\)/);
+
+// Global cable_coverage_incomplete without switch-ports outage withholds aggregate OK without marking fresh sockets stale
+state.view.visibility = {missing_feeds: ["security-settings (HTTP 500)"]};
+renderHouse();
+house = html("view-house");
+assert.match(house, /coverage incomplete/);
+assert.match(house, /Coverage incomplete/);
+assert.doesNotMatch(house, /Last known:|Last known \(feed unavailable\)|all locked|Sockets OK/);
+
+// Known alerts stay visible during a switch-ports outage
+state.view.entities["port:sw1/2"] = badPort;
+state.view.physical[0].port_ids.push("port:sw1/2");
+state.view.wall_gates.push({port_id: "port:sw1/2", switch_name: "Core Switch", port_idx: 2, target_name: "Yard AP", state: "exposed"});
+state.view.visibility = {missing_feeds: ["switch-ports (timeout)"]};
+renderHouse();
+house = html("view-house");
+assert.match(house, /1 needs attention/);
+assert.match(house, /1 socket to check/);
+
+// Unknown lane valve stays unverified even when network entity and containment are present, unless peerIssue wins
+state.view.entities = {
+  "net:iot": {id: "net:iot", kind: "network", label: "IoT", state: "ok", reasons: []},
+  "net:guest": {id: "net:guest", kind: "network", label: "Guest", state: "exposed", reasons: [{id: "peer-coverage:net:guest"}]}
+};
+state.view.logical = [
+  {name: "IoT", network_id: "net:iot", isolated: true, valve_state: "unknown", containment: {peers: {state: "unknown"}}},
+  {name: "Guest", network_id: "net:guest", isolated: true, valve_state: "unknown", containment: {peers: {state: "unknown", detail: "AP peer state unknown."}}}
+];
+state.view.visibility = {wlans_available: false, missing_feeds: ["wlan-config (HTTP 403)"]};
+state.report.unifi_posture = {
+  evil_twin_known: false,
+  neighbor_aps: 4,
+  wlans: [{name: "Home", enabled: true, security: "wpapsk", wpa3_support: true, network_name: "Main"}]
+};
+renderDevices();
+let devs = html("view-devices");
+assert.match(devs, /IoT[\s\S]*?Containment unverified[\s\S]*?Network containment evidence unavailable\./);
+assert.match(devs, /Guest[\s\S]*?Peer isolation unverified[\s\S]*?AP peer state unknown\./);
+assert.match(devs, /4 neighboring Wi-Fi routers nearby \(copycat check unverified\)/);
+assert.doesNotMatch(devs, /Neighboring Wi-Fi scan unavailable/);
+
+// Rogue-AP outage still reports the radio scan unavailable
+state.view.visibility = {missing_feeds: ["rogue-aps (HTTP 500)"]};
+renderDevices();
+assert.match(html("view-devices"), /Neighboring Wi-Fi scan unavailable/);
+
+// WAN lists prefer flow entity, then target host, omit Inspect when neither exists, and keep unresolved forwards out of Open to internet
+const wanRule = {id: "wan:pf:1", kind: "rule", role: "forward", label: "HTTPS", state: "exposed"};
+const wanHost = {id: "host:web", kind: "host", label: "Web", ip: "192.0.2.5", state: "exposed"};
+const unkHost = {id: "host:unk", kind: "host", label: "Ambiguous", ip: "192.0.2.11", state: "ok"};
+const wanFlow = {id: "wan:pf:1", kind: "forward", rule_name: "HTTPS", label: "TCP 443 -> 192.0.2.5:443", target_id: "host:web", target_name: "Web", target_ip: "192.0.2.5", severity: "high", state: "exposed"};
+const unkFlow = {id: "wanfwd:1", kind: "dnat", rule_name: "Unresolved DNAT", label: "DNAT destination unresolved", target_ip: "192.0.2.11", severity: "medium", state: "unknown"};
+state.view = {
+  entities: {"wan:pf:1": wanRule, "host:web": wanHost, "host:unk": unkHost, "dev:gw": {id: "dev:gw", kind: "device", role: "gateway", label: "Gateway"}},
+  gateway_id: "dev:gw",
+  wan_flows: [wanFlow, unkFlow],
+  logical: [{name: "LAN", pinned_host_ids: ["host:web", "host:unk"]}],
+  blast: {actions: []}
+};
+renderCheckup(); renderDevices();
+assert.match(html("view-checkup"), /data-entity-id="wan:pf:1"[\s\S]*?Inspect →/);
+devs = html("view-devices");
+assert.match(devs, /Open to internet \(1\)/);
+assert.match(devs, /data-entity-id="wan:pf:1"[\s\S]*?Inspect →/);
+assert.match(devs, /Unresolved DNAT <span class="tag unk">Unknown<\/span>[\s\S]*?Target unverified \(<strong>192\.0\.2\.11<\/strong>\)/);
+delete state.view.entities["wan:pf:1"];
+renderCheckup(); renderDevices();
+assert.match(html("view-checkup"), /data-entity-id="host:web"[\s\S]*?Inspect →/);
+assert.match(html("view-devices"), /data-entity-id="host:web"[\s\S]*?Inspect →/);
+delete state.view.entities["host:web"];
+state.view.wan_flows = [wanFlow];
+renderCheckup(); renderDevices();
+const wanSection = html("view-checkup").slice(html("view-checkup").indexOf('id="checkup-wan"'), html("view-checkup").indexOf("Router Protection"));
+const devWanSection = html("view-devices").slice(html("view-devices").indexOf("Open Doors to the Internet"));
+assert.doesNotMatch(wanSection, /data-entity-id=|Inspect →/);
+assert.doesNotMatch(devWanSection, /data-entity-id=|Inspect →/);
 
 // A forward and its secondary host reason represent one action
 const pfAct = "act:wan-forward:pf1";
@@ -1791,10 +1913,22 @@ logs.shift();
 assert.match(body(), /Show 1 earlier router alert<\/summary>/);
 logs.shift();
 delete host.exact_cves;
-host.reasons = []; host.state = "ok";
+host.reasons = [{kind: "check", ref: "UB-0002", state: "exposed", override_status: "active"}];
+host.state = "ok";
+logs.push({kind: "ids_threat", src_ip: host.ip, dst_ip: "198.51.100.7", message: "Outbound beacon", timestamp: "2026-01-06T12:00:00Z"});
 page = body();
-assert.match(page, /class="summary-box [^]*?<div class="dsec"><div class="dsec-t">Recent Router Security Alerts \(3\)/);
-assert.doesNotMatch(page, /Show .*earlier router alert|Software Updates Needed|Findings \(/);`)
+const head = document.getElementById("drawer-hd-content").innerHTML;
+assert.match(head, /Router alert \(4\)<\/span><span class="tag neutral">Findings overridden</);
+assert.doesNotMatch(head, /Services clean/);
+assert.match(page, /only overridden findings, and your UniFi router logged <strong>4 security alerts involving this device<\/strong>/);
+assert.doesNotMatch(page, /originating from this device|no open-port vulnerabilities/);
+assert.match(page, /class="summary-box [^]*?<div class="dsec"><div class="dsec-t">Recent Router Security Alerts \(4\)/);
+assert.match(page, /Detected outbound threat/);
+assert.match(page, /Detected inbound threat/);
+host.reasons = [];
+page = body();
+assert.match(document.getElementById("drawer-hd-content").innerHTML, /No active findings/);
+assert.match(page, /no active service findings, and your UniFi router logged <strong>4 security alerts involving this device<\/strong>/);`)
 }
 
 // TestDashboardPortAndEntityDrawers distinguishes the cable route from the switch location.
@@ -1824,9 +1958,18 @@ assert.match(renderHWCard(vm, row), /#2 \(disabled\)/);
 sw.side = "inside"; port.port_zone = "internal"; port.port_state = "inactive_enabled";
 assert.equal(plainSummaryForEntity(vm, port), "This is an indoor switch socket. Nothing is plugged in right now.");
 assert.match(renderHWCard(vm, row), /#2 \(empty\)/);
-port.peer_ids = ["camera"]; vm.entities.camera = {label: "Camera <A>"};
+port.peer_ids = ["camera"]; vm.entities.camera = {id: "camera", label: "Camera <A>", state: "ok"};
+assert.match(plainSummaryForEntity(vm, port), /Nothing is plugged in right now\. Inventory still lists <strong>Camera &lt;A&gt;<\/strong> on this socket, with no active link\./);
+assert.doesNotMatch(plainSummaryForEntity(vm, port), /Connected to/);
+assert.match(renderHWCard(vm, row), /#2 \(empty\)/);
+state = {view: vm}; drawerStack = [port.id]; renderDrawer();
+assert.match(document.getElementById("drawer-body").innerHTML, /Last-known peer \(link down\)/);
+assert.doesNotMatch(document.getElementById("drawer-body").innerHTML, /Connected device/);
+port.port_state = "active";
 assert.match(plainSummaryForEntity(vm, port), /Connected to <strong>Camera &lt;A&gt;<\/strong>/);
 assert.match(renderHWCard(vm, row), /#2 \(Camera &lt;A&gt;\)/);
+renderDrawer();
+assert.match(document.getElementById("drawer-body").innerHTML, /Connected device/);
 assert.equal(drawerSubtitle(sw), sw.subtitle);
 assert.equal(drawerSubtitle({kind: "network", network_name: "Guest", subtitle: "VLAN 2"}), "VLAN 2");
 assert.equal(drawerSubtitle({...sw, subtitle: "Switch", network_name: "Lab"}), 'Switch · Lab network · <span class="mono">192.0.2.2</span>');
@@ -1859,14 +2002,14 @@ const cell = {dest_function: "gateway-admin", decisive_rule_name: "Gateway rule"
 renderIsolationPanelDrawer({isolation: {cells: [cell, {...cell, dest_function: "trusted-lan-transit", source_network: "Guest", dest_network: "Management", decisive_rule_name: "Cross-AP rule", decisive_reason: "AP A → AP <B>"}]}}, "all");
 const panel = document.getElementById("drawer-body").innerHTML;
 assert.match(panel, />Gateway Admin</);
-assert.match(panel, />Protected Network</);
+assert.match(panel, />Inter-VLAN Transit</);
 assert.doesNotMatch(panel, /Trusted Home Network/);
 assert.equal(panel.split("Gateway rule").length - 1, 1);
 assert.match(panel, /Cross-AP rule<\/div>\s*<div[^>]*>AP A → AP &lt;B&gt;<\/div>/);
 const transit = humanReason({ref: "UB-UNIFI-ISO-TRUSTED-TRANSIT"}, {});
-assert.equal(transit.title, "Isolated network can initiate connections into a protected network");
-assert.match(transit.why, /trusted or management network/);
-assert.match(transit.fix, /protected networks/);
+assert.equal(transit.title, "Isolated network can initiate connections into another network");
+assert.match(transit.why, /trusted, management, or other isolated network/);
+assert.match(transit.fix, /other networks/);
 state = {
   view: {
     entities: {},
@@ -2093,7 +2236,17 @@ renderCheckup();
 html = document.getElementById("view-checkup").innerHTML;
 assert.match(html, /Intrusion Shield[\s\S]*?Logs threats; scanner IP not allowlisted[\s\S]*?chk-val ok">Alerting only/);
 
+state.report.unifi_posture.settings.ips_mode = "ipsinline";
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Intrusion Shield[\s\S]*?Blocks attacks; scanner IP not allowlisted[\s\S]*?chk-val ok">Blocking threats/);
+
 state.report.unifi_posture.scanner_ips_allowlist_missing = false;
+renderCheckup();
+html = document.getElementById("view-checkup").innerHTML;
+assert.match(html, /Intrusion Shield[\s\S]*?Blocks attacks automatically[\s\S]*?chk-val ok">Blocking threats/);
+
+state.report.unifi_posture.settings.ips_mode = "ids";
 renderCheckup();
 html = document.getElementById("view-checkup").innerHTML;
 assert.match(html, /Intrusion Shield[\s\S]*?Logs threats without blocking[\s\S]*?chk-val ok">Alerting only/);

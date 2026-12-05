@@ -664,8 +664,10 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 				continue
 			}
 			severity := checks.SeverityHigh
+			dstKind, dstTitle := "protected network", "Protected Network"
 			if i >= len(trustedNets)+len(managementNets) {
 				severity = checks.SeverityMedium
+				dstKind, dstTitle = "isolated network", "Isolated Network"
 			}
 			dstZone := strings.TrimSpace(dstNet.ZoneName)
 			for _, fam := range []string{"ipv4", "ipv6"} {
@@ -677,12 +679,12 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 				)
 				if cell.Verdict == IsolationViolation {
 					cell.RecommendedFix = fmt.Sprintf(
-						"Block or narrow %s rule %q on %s so %s cannot initiate new connections into protected network %s (preserve established return traffic).",
-						strings.ToUpper(fam), cell.DecisiveRuleName, cell.Enforcer, srcNet.Name, dstNet.Name,
+						"Block or narrow %s rule %q on %s so %s cannot initiate new connections into %s %s (preserve established return traffic).",
+						strings.ToUpper(fam), cell.DecisiveRuleName, cell.Enforcer, srcNet.Name, dstKind, dstNet.Name,
 					)
 					findings = append(findings, checks.Finding{
 						CheckID:           "UB-UNIFI-ISO-TRUSTED-TRANSIT",
-						Title:             fmt.Sprintf("Isolated Network Permitted %s Transit to Protected Network (%s -> %s)", strings.ToUpper(fam), srcNet.Name, dstNet.Name),
+						Title:             fmt.Sprintf("Isolated Network Permitted %s Transit to %s (%s -> %s)", strings.ToUpper(fam), dstTitle, srcNet.Name, dstNet.Name),
 						Category:          "isolation-policy",
 						ClaimKind:         checks.ClaimConfiguredAccess,
 						Property:          fmt.Sprintf("isolation-transit-%s-%s-%s", strings.ToLower(srcNet.Name), strings.ToLower(dstNet.Name), fam),

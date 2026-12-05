@@ -2461,9 +2461,9 @@ function humanReason(r, ent) {
       fix: r.remediation || "Block TCP 443 and SSH (22) from this zone to the Gateway while keeping DNS (53) and DHCP (67) allowed."
     },
     "UB-UNIFI-ISO-TRUSTED-TRANSIT": {
-      title: "Isolated network can initiate connections into a protected network",
-      why: "A firewall or L3 switch rule lets devices on an isolated network reach your trusted or management network directly.",
-      fix: r.remediation || "Block new connections from this isolated network into your protected networks (keep return traffic allowed)."
+      title: "Isolated network can initiate connections into another network",
+      why: "A firewall or L3 switch rule lets devices on an isolated network reach a trusted, management, or other isolated network directly.",
+      fix: r.remediation || "Block new connections from this isolated network into other networks (keep return traffic allowed)."
     },
     "UB-UNIFI-ISO-SAME-VLAN": {
       title: "Devices on this isolated network can talk directly to each other",
@@ -3021,6 +3021,20 @@ function wanPublication(f) {
   return f.kind === "forward" || f.kind === "dnat" || f.kind === "firewall";
 }
 
+function wanFlowTarget(vm, f) {
+  const ents = vm?.entities || {};
+  if (f?.id && ents[f.id]) return f.id;
+  if (f?.target_id && ents[f.target_id]) return f.target_id;
+  return "";
+}
+
+function hasMissingFeed(vm, name) {
+  const vis = vm?.visibility || state?.report?.visibility || null;
+  const feeds = Array.isArray(vis?.missing_feeds) ? vis.missing_feeds : [];
+  const want = String(name || "").toLowerCase();
+  return feeds.some(f => String(f || "").toLowerCase().split(/[\s(]/)[0] === want);
+}
+
 // Blast and check findings use socket and port spellings for the same remedy.
 function actionKey(id) {
   const key = (id || "").toLowerCase();
@@ -3328,9 +3342,10 @@ function renderCheckup() {
   const exposedHosts = hosts.filter(e => !e.is_bmc && hasPrimaryExposedReason(e));
   const {priorities: allPriorities, openCount: effectiveIssues, critical: hasCrit,
     wanAlerts, wanFixes, extraWANFixes, overriddenWAN} = checkupItems(vm);
+  const unassessedChildren = ents.filter(e => e.kind === "child" && e.direct_lan_reachability !== "non-ip-radio");
   const wanCoverageUnknown = (vm.wan_flows || []).filter(f => f.kind === "coverage" || f.state === "unknown");
   const cableIncomplete = Boolean(c.cable_coverage_incomplete);
-  const coverageIncomplete = Boolean(c.coverage_incomplete || cableIncomplete || (vm.isolation?.unknown_count || 0) > 0);
+  const coverageIncomplete = Boolean(c.coverage_incomplete || cableIncomplete || unassessedChildren.length > 0 || (vm.isolation?.unknown_count || 0) > 0);
   const perimItems = checkupPerimeterItems(vm);
   const outdoorPerimItems = [], indoorPortItems = [];
   for (const item of perimItems) {
@@ -3405,7 +3420,11 @@ function renderCheckup() {
     cablePillarVal = `${reviewSockets.length} socket${reviewSockets.length === 1 ? "" : "s"} to review`;
   }
   const reviewHosts = hosts.filter(e => e.state === "review");
-  const devTone = needsAttention.some(e => e.max_severity === "critical") ? "crit" : needsAttention.length ? "warn" : checking || unassessed || reviewHosts.length ? "blue" : "ok";
+  const devTone = needsAttention.some(e => e.max_severity === "critical") ? "crit"
+    : needsAttention.length ? "warn"
+    : checking || unassessed || reviewHosts.length ? "blue"
+    : unassessedChildren.length ? "warn"
+    : "ok";
   const wanDoorCount = wanAlerts.length + extraWANFixes.length;
   const wanTone = wanAlerts.some(f => f.severity === "critical") || wanFixes.some(a => a.highest_tier_reduced === "P1")
     ? "crit" : wanDoorCount || wanCoverageUnknown.length ? "warn" : "ok";
@@ -3419,6 +3438,11 @@ function renderCheckup() {
     devPillarVal = `${unassessed} unassessed`;
   } else if (reviewHosts.length) {
     devPillarVal = `${reviewHosts.length} worth checking`;
+  } else if (unassessedChildren.length > 0) {
+    const childNote = `${unassessedChildren.length} child device${unassessedChildren.length === 1 ? "" : "s"} unassessed`;
+    devPillarVal = skippedCount > 0
+      ? `${assessedCount} OK (${skippedCount} skipped, ${childNote})`
+      : `${assessedCount} OK (${childNote})`;
   } else if (skippedCount > 0) {
     devPillarVal = `${assessedCount} OK (${skippedCount} skipped)`;
   }
@@ -3554,7 +3578,7 @@ function renderCheckup() {
       </div>`;
     for (const item of items) {
       const ent = vm.entities[item.subject_id];
-      const peer = ent?.kind === "port" && peerNamesForPort(vm, ent)[0];
+      const peer = ent?.kind === "port" && ent.port_state === "active" && peerNamesForPort(vm, ent)[0];
       const headline = peer ? `${ent.label} → ${peer}` : ent?.label;
       const reason = ent?.kind === "port" && matchQueueReason(ent, item);
       html += `<div class="story-item" data-entity-id="${esc(item.subject_id)}">
@@ -3586,17 +3610,17 @@ function renderCheckup() {
         </div>
       </div>`;
     for (const f of wanAlerts) {
-      const target = f.kind === "firewall" ? f.id : (f.target_id || (vm.entities?.[f.id] ? f.id : vm.gateway_id) || "");
+      const target = wanFlowTarget(vm, f);
       const srcBadge = f.source_unknown ? `<span class="tag neutral">Source unknown</span>`
         : f.source_restricted ? `<span class="tag neutral">Restricted source</span>` : "";
-      html += `<div class="story-item" data-entity-id="${esc(target)}">
+      html += `<div class="story-item"${target ? ` data-entity-id="${esc(target)}"` : ""}>
         <div class="story-item-l">
           <div class="story-item-name">${esc(f.rule_name)} ${blastTag(humanStateTone(f.severity), f.severity === "critical" ? "Urgent" : "Review")}
             ${srcBadge}
             ${riskStatusTag(f.override, "Accepted")}</div>
           <div class="story-item-sub">Points to <strong>${esc(f.target_name || f.target_ip || "Router")}</strong> · <span class="mono">${esc(f.label)}</span></div>
         </div>
-        <div class="story-item-r"><span class="go-arrow">Inspect →</span></div>
+        ${target ? `<div class="story-item-r"><span class="go-arrow">Inspect →</span></div>` : ""}
       </div>`;
     }
     for (const action of extraWANFixes) {
@@ -3781,12 +3805,13 @@ function renderCheckup() {
         ? (hpPartial ? (hpCovered === 0 ? `None (0/${hpEligible} VLANs)` : `Partial (${hpCovered}/${hpEligible} VLANs)`) : `Active (${hpCovered}/${hpEligible} VLANs)`)
         : `Active (${(s.honeypot_ips || []).length})`;
 
+  const ipsBlocking = s.ips_mode === "ips" || s.ips_mode === "ipsinline";
   const checks = [
     {
       name: "Intrusion Shield",
       hint: ipsHint,
-      tone: !hasSettings ? settingsUnknownTone : ((s.ips_mode === "ips" || s.ips_mode === "ids") ? "ok" : "warn"),
-      val: !hasSettings ? settingsUnknownVal : (s.ips_mode === "ips" ? "Blocking threats" : (s.ips_mode === "ids" ? "Alerting only" : "Turned off"))
+      tone: !hasSettings ? settingsUnknownTone : ((ipsBlocking || s.ips_mode === "ids") ? "ok" : "warn"),
+      val: !hasSettings ? settingsUnknownVal : (ipsBlocking ? "Blocking threats" : (s.ips_mode === "ids" ? "Alerting only" : "Turned off"))
     },
     {
       name: "Auto Port Opening",
@@ -4081,7 +4106,7 @@ function blastReach(graph, root) {
   const possible = queue.slice();
   const queued = new Uint8Array(nodes.length);
   for (const i of queue) queued[i] = 1;
-  for (let head = 0; head < possible.length && possible.length <= nodes.length; head++) {
+  for (let head = 0; head < possible.length; head++) {
     const from = possible[head];
     const hypothetical = head >= queue.length;
     for (const to of graph.unknown[from]) {
@@ -4504,10 +4529,17 @@ function renderHouse() {
   if (gates.length) {
     const openN = gates.filter(g => g.state === "exposed" || g.state === "review").length;
     const unknownN = gates.filter(g => g.state === "unknown").length;
+    const switchPortsMissing = hasMissingFeed(vm, "switch-ports");
+    const cableIncomplete = Boolean(vm.census?.cable_coverage_incomplete);
+    const wallStatus = openN ? ` · ${openN} need${openN === 1 ? "s" : ""} attention`
+      : unknownN ? ` · ${unknownN} unverified`
+      : switchPortsMissing ? " · switch-port feed unavailable"
+      : cableIncomplete ? " · coverage incomplete"
+      : " · all locked";
     html += `<div class="wall-band">
       <div class="wall-title">
-        ${openN ? ICONS.unlock : unknownN ? ICONS.plug : ICONS.lock}
-        Cables Passing Through Your Outside Wall (${gates.length} cable${gates.length === 1 ? "" : "s"}${openN ? ` · ${openN} need${openN === 1 ? "s" : ""} attention` : unknownN ? ` · ${unknownN} unverified` : " · all locked"})
+        ${openN ? ICONS.unlock : (unknownN || switchPortsMissing || cableIncomplete) ? ICONS.plug : ICONS.lock}
+        Cables Passing Through Your Outside Wall (${gates.length} cable${gates.length === 1 ? "" : "s"}${wallStatus})
       </div>
       <div class="small">These cables leave the inside of your house. Click any cable to see how to lock it down.</div>
       <div class="wall-cables">
@@ -4515,16 +4547,26 @@ function renderHouse() {
           const pe = vm.entities[g.port_id];
           const isRisk = g.state === "exposed" || g.state === "review";
           const isUnknown = g.state === "unknown";
+          const isRetained = !isRisk && !isUnknown && switchPortsMissing;
           const tone = g.state === "exposed" ? humanStateTone(pe) : (g.state === "review" || isUnknown ? "warn" : "");
           const lockMismatch = pe?.port_state === "active" && pe.trusted_port_mac && pe.trusted_port_status && pe.trusted_port_status !== "trusted";
-          const plainFact = lockMismatch ? "Device lock reports " + pe.trusted_port_status
+          const baseFact = lockMismatch ? "Device lock reports " + pe.trusted_port_status
             : pe?.tagged_policy === "all"
             ? "Carries all home networks"
             : pe?.tagged_policy === "unknown" ? "Tagged VLANs unknown"
             : pe?.port_security_unknown ? "Device lock setting unknown"
-            : (pe?.port_security ? `Locked to ${pe.native_vlan || "1 network"}` : `${pe?.native_vlan || "Network"} · no device lock`);
+            : pe?.port_security
+              ? (pe.tagged_policy === "custom"
+                ? `Device lock on · ${pe.native_vlan || "Native VLAN"} + custom VLANs`
+                : `Locked to ${pe.native_vlan || "1 network"}`)
+              : (pe?.tagged_policy === "custom"
+                ? `${pe.native_vlan || "Native VLAN"} + custom VLANs · no device lock`
+                : `${pe?.native_vlan || "Network"} · no device lock`);
+          const plainFact = isRetained ? `Last known: ${baseFact}` : baseFact;
+          const iconColor = isRisk || isUnknown ? "var(--" + (tone === "crit" ? "crit" : "warn") + ")"
+            : isRetained ? "var(--muted)" : "var(--ok)";
           return `<div class="cable-pill ${tone} ${g.inferred ? "inferred" : ""}" data-entity-id="${esc(g.port_id)}">
-            <span style="color:${isRisk || isUnknown ? "var(--" + (tone === "crit" ? "crit" : "warn") + ")" : "var(--ok)"}">${isRisk ? ICONS.unlock : isUnknown ? ICONS.plug : ICONS.lock}</span>
+            <span style="color:${iconColor}">${isRisk ? ICONS.unlock : (isUnknown || isRetained) ? ICONS.plug : ICONS.lock}</span>
             <div>
               <div style="font-weight:700;font-size:13.5px">${esc(g.switch_name)} #${g.port_idx} → ${esc(g.target_name)}</div>
               <div class="small">${esc(plainFact)}</div>
@@ -4584,7 +4626,7 @@ function renderHWCard(vm, row) {
       ? (pe.poe_enabled && pe.poe_power ? "⚡" + pe.poe_power + "W" : fmtSpeed(pe.speed))
       : (pe.port_state === "disabled" ? "off" : "-");
     const peers = peerNamesForPort(vm, pe);
-    const who = peers.length ? peers.join(", ") : socketStateLabel(pe);
+    const who = pe.port_state === "active" && peers.length ? peers.join(", ") : socketStateLabel(pe);
     const tip = `Socket #${pe.port_idx} · ${who}${pe.native_vlan ? " · Network: " + pe.native_vlan : ""}${pe.state !== "ok" ? " · Needs attention" : ""}`
       + (pe.location_override_source ? " · Location override: " + (pe.side === "outside" ? "Outdoor" : "Indoor") : "");
     return `<div class="sock ${linkCls}${trunkCls}${vCls}${sel}${dim}" title="${esc(tip)}" data-stop-entity-id="${esc(pe.id)}">
@@ -4616,7 +4658,13 @@ function renderHWCard(vm, row) {
         ${row.upgradable ? `<span class="tag warn">Update available</span>` : ""}
         ${riskPorts.length
           ? `<span class="tag ${riskPorts.some(p => p.max_severity === "critical") ? "crit" : "warn"}">${riskPorts.length} socket${riskPorts.length === 1 ? "" : "s"} to check</span>`
-          : (ports.length && device?.state !== "exposed" ? `<span class="tag neutral">Sockets OK</span>` : "")}
+          : (ports.length && device?.state !== "exposed"
+            ? (hasMissingFeed(vm, "switch-ports")
+              ? `<span class="tag warn">Last known (feed unavailable)</span>`
+              : vm.census?.cable_coverage_incomplete
+              ? `<span class="tag warn">Coverage incomplete</span>`
+              : `<span class="tag neutral">Sockets OK</span>`)
+            : "")}
         ${device?.state === "exposed" && !ports.some(p => p.state === "exposed") ? `<span class="tag ${humanStateTone(device)}">Device issue</span>` : ""}
         ${device?.child_ids?.length ? `<span class="tag blue">+${device.child_ids.length} managed</span>` : ""}
       </div>
@@ -4631,7 +4679,7 @@ function renderHWCard(vm, row) {
       <span class="small" style="font-weight:700">Check these sockets:</span>
       ${riskPorts.slice(0, 6).map(p => {
         const peers = peerNamesForPort(vm, p);
-        const lbl = `#${p.port_idx} (${peers[0] || socketStateLabel(p)})`;
+        const lbl = `#${p.port_idx} (${(p.port_state === "active" && peers[0]) || socketStateLabel(p)})`;
         return `<span class="tag click ${p.state === "exposed" ? humanStateTone(p) : "warn"}" data-entity-id="${esc(p.id)}">${esc(lbl)}</span>`;
       }).join("")}
       ${riskPorts.length > 6 ? `<span class="small">+${riskPorts.length - 6} more</span>` : ""}
@@ -4669,8 +4717,9 @@ function renderDevices() {
   const vm = state.view;
   if (!vm) return;
   const wanFlows = (vm.wan_flows || []).filter(wanPublication);
-  const wanIPSet = new Set(wanFlows.map(f => canonicalLogIP(f.target_ip)).filter(Boolean));
-  const wanTargetIDSet = new Set(wanFlows.map(f => f.target_id).filter(Boolean));
+  const confirmedWANFlows = wanFlows.filter(f => f.state !== "unknown");
+  const wanTargetIDSet = new Set(confirmedWANFlows.map(f => f.target_id).filter(Boolean));
+  const wanIPSet = new Set(confirmedWANFlows.filter(f => !f.target_id).map(f => canonicalLogIP(f.target_ip)).filter(Boolean));
   const allHosts = Object.values(vm.entities || {}).filter(e => e.kind === "host");
   const filters = [
     ["all", "All", () => true],
@@ -4727,7 +4776,7 @@ function renderDevices() {
     const netEnt = lane.network_id ? vm.entities?.[lane.network_id] : null;
     const peerIssue = ["open", "partial"].includes(peerState) ||
       (peerState === "unknown" && netEnt?.reasons?.some(r => r.id === "peer-coverage:" + netEnt.id));
-    const valveUnknown = lane.valve_state === "unknown" && !cont && !netEnt;
+    const valveUnknown = lane.valve_state === "unknown";
     const zoneExplain = peerIssue ? cont.peers.detail
       : valveUnknown ? "Network containment evidence unavailable."
       : (lane.isolated ? "Inter-network isolation configured." : "Shared network.");
@@ -4804,10 +4853,19 @@ function renderDevices() {
   const wlans = state.report?.unifi_posture?.wlans || [];
   if (wlans.length && deviceFilter === "all" && !deviceSearch) {
     const disabled = wlans.filter(w => w.enabled === false).length;
+    const posture = state.report?.unifi_posture || {};
+    const rogueFeedMissing = hasMissingFeed(vm, "rogue-aps");
+    const neighborSummary = posture.evil_twin_known
+      ? `${posture.neighbor_aps || 0} neighboring Wi-Fi routers nearby`
+      : rogueFeedMissing
+        ? "Neighboring Wi-Fi scan unavailable"
+        : (posture.neighbor_aps > 0
+          ? `${posture.neighbor_aps} neighboring Wi-Fi router${posture.neighbor_aps === 1 ? "" : "s"} nearby (copycat check unverified)`
+          : "Copycat Wi-Fi comparison unverified");
     html += `<div class="card">
       <div class="card-hd">
         <div class="card-title">${ICONS.wifi} Your Wi-Fi Networks (${wlans.length - disabled} active${disabled ? `, ${disabled} disabled` : ""})</div>
-        <span class="small">${state.report?.unifi_posture?.evil_twin_known ? `${state.report?.unifi_posture?.neighbor_aps || 0} neighboring Wi-Fi routers nearby` : "Neighboring Wi-Fi scan unavailable"}</span>
+        <span class="small">${esc(neighborSummary)}</span>
       </div>
       <div class="wifi-grid">
         ${wlans.map(w => {
@@ -4841,14 +4899,20 @@ function renderDevices() {
         <span class="small">Port forwards, custom NAT and inbound firewall rules</span>
       </div>`;
     for (const f of wanFlows) {
-      const target = f.kind === "firewall" ? f.id : f.target_id || vm.gateway_id || "";
+      const target = wanFlowTarget(vm, f);
       const expectedLabel = {"vpn-entrypoint": "VPN", "expected-p2p": "Normal P2P"}[f.class] || "Expected";
-      html += `<div class="story-item" ${target ? `data-entity-id="${esc(target)}"` : ""}>
+      const statusBadge = f.override?.status === "active" ? ""
+        : f.state === "unknown" ? `<span class="tag unk">Unknown</span>`
+        : blastTag(f.expected ? "neutral" : humanStateTone(f.severity), f.expected ? expectedLabel : "Review");
+      const targetDesc = f.state === "unknown"
+        ? `Target unverified${f.target_name || f.target_ip ? ` (<strong>${esc(f.target_name || f.target_ip)}</strong>)` : ""}`
+        : `Sends internet traffic to <strong>${esc(f.target_name || f.target_ip || "Router")}</strong>`;
+      html += `<div class="story-item"${target ? ` data-entity-id="${esc(target)}"` : ""}>
         <div class="story-item-l">
-          <div class="story-item-name">${esc(f.rule_name)} ${f.override?.status === "active" ? "" : blastTag(f.expected ? "neutral" : humanStateTone(f.severity), f.expected ? expectedLabel : "Review")} ${riskStatusTag(f.override)}</div>
-          <div class="story-item-sub">Sends internet traffic to <strong>${esc(f.target_name || f.target_ip)}</strong> · <span class="mono">${esc(f.label)}</span></div>
+          <div class="story-item-name">${esc(f.rule_name)} ${statusBadge} ${riskStatusTag(f.override)}</div>
+          <div class="story-item-sub">${targetDesc} · <span class="mono">${esc(f.label)}</span></div>
         </div>
-        <div class="story-item-r"><span class="go-arrow">Inspect →</span></div>
+        ${target ? `<div class="story-item-r"><span class="go-arrow">Inspect →</span></div>` : ""}
       </div>`;
     }
     html += `</div>`;
@@ -5682,9 +5746,12 @@ function plainSummaryForEntity(vm, ent, ports = portsForRow(vm, vm.physical?.fin
     const where = parent?.side === "outside" ? "This socket is on an outdoor switch."
       : outdoorSocket(ent) ? "This socket is on an indoor switch and feeds a cable running outside your house."
       : "This is an indoor switch socket.";
-    if (peers.length) return where + ` Connected to <strong>${esc(peers.join(", "))}</strong>.`;
-    if (ent.port_state === "active") return where + ` An unidentified device is linked${ent.speed ? " (" + esc(fmtSpeed(ent.speed)) + ")" : ""}.`;
-    return where + (ent.port_state === "disabled" ? " Currently turned off." : " Nothing is plugged in right now.");
+    if (ent.port_state === "active") {
+      if (peers.length) return where + ` Connected to <strong>${esc(peers.join(", "))}</strong>.`;
+      return where + ` An unidentified device is linked${ent.speed ? " (" + esc(fmtSpeed(ent.speed)) + ")" : ""}.`;
+    }
+    const base = where + (ent.port_state === "disabled" ? " Currently turned off." : " Nothing is plugged in right now.");
+    return peers.length ? base + ` Inventory still lists <strong>${esc(peers.join(", "))}</strong> on this socket, with no active link.` : base;
   }
   const activeReasons = (ent.reasons || []).filter(r => r.override_status !== "active");
   const warnings = activeReasons.filter(r => r.kind !== "cve").length;
@@ -6030,20 +6097,20 @@ function renderDrawer() {
   const hostAlerts = routerLogs.filter(al => al.type !== "scanner_ips_blocked");
   const hasOutboundAlert = hostAlerts.some(a => a.direction === "outbound" || a.type === "honeypot_hit");
   const alertOnlyHost = ent.kind === "host" && ent.state === "ok" && hostAlerts.length > 0;
+  const hasOverriddenFindings = (ent.reasons || []).some(r => r.override_status === "active")
+    || (ent.exact_cves || []).some((s, i) => cveOverrideRef(ent, s, i)?.status === "active");
   const ports = ent.kind === "device" ? portsForRow(vm, vm.physical?.find(row => row.device_id === ent.id)) : [];
   const checkPorts = ports.some(portNeedsAttention);
   const summaryTone = alertOnlyHost ? (hasOutboundAlert ? "crit" : "warn") : (tone === "ok" && checkPorts ? "warn" : tone === "unk" ? "blue" : tone);
   const summaryText = alertOnlyHost
-    ? (hasOutboundAlert
-      ? `<strong>${esc(ent.label)}</strong> has no open-port vulnerabilities, but your UniFi router flagged <strong>${hostAlerts.length} security alert${hostAlerts.length === 1 ? "" : "s"} originating from this device</strong> in the last 24h. Review the alert${hostAlerts.length === 1 ? "" : "s"} below.`
-      : `<strong>${esc(ent.label)}</strong> has no open-port vulnerabilities, and your UniFi router flagged <strong>${hostAlerts.length} inbound intrusion attempt${hostAlerts.length === 1 ? "" : "s"} targeting this device</strong> in the last 24h.`)
+    ? `<strong>${esc(ent.label)}</strong> has ${hasOverriddenFindings ? "only overridden findings" : "no active service findings"}, and your UniFi router logged <strong>${hostAlerts.length} security alert${hostAlerts.length === 1 ? "" : "s"} involving this device</strong> in the last 24h. Review the alert${hostAlerts.length === 1 ? "" : "s"} below.`
     : plainSummaryForEntity(vm, ent, ports);
 
   const hdHTML = `
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
       ${drawerStack.length > 1 ? `<button class="btn sm" data-action="pop-drawer">← Back</button>` : ""}
       ${alertOnlyHost
-        ? `<span class="tag ${hasOutboundAlert ? "crit" : "warn"}">Router alert (${hostAlerts.length})</span><span class="tag neutral">Services clean</span>`
+        ? `<span class="tag ${hasOutboundAlert ? "crit" : "warn"}">Router alert (${hostAlerts.length})</span><span class="tag neutral">${hasOverriddenFindings ? "Findings overridden" : "No active findings"}</span>`
         : (tone === "ok" && checkPorts ? blastTag("warn", "Check ports") : blastTag(tone, humanStateLabel(ent)))}
       ${!alertOnlyHost && hostAlerts.length ? `<span class="tag ${hasOutboundAlert ? "crit" : "warn"}">${hostAlerts.length} router alert${hostAlerts.length === 1 ? "" : "s"}</span>` : ""}
       ${ent.is_bmc ? `<span class="tag warn">Hardware Control</span>` : ""}
@@ -6155,7 +6222,7 @@ function renderDrawer() {
     }
     for (const pid of (ent.peer_ids || [])) {
       const peer = vm.entities[pid];
-      if (peer) links.push({ id: peer.id, icon: roleIcon(peer.role, peer.is_bmc), title: peer.label, sub: `Connected device · ${humanStateLabel(peer)}` });
+      if (peer) links.push({ id: peer.id, icon: roleIcon(peer.role, peer.is_bmc), title: peer.label, sub: `${ent.port_state === "active" ? "Connected device" : "Last-known peer (link down)"} · ${humanStateLabel(peer)}` });
     }
   } else if (ent.kind === "child" && ent.parent_id && vm.entities[ent.parent_id]) {
     const par = vm.entities[ent.parent_id];
@@ -6245,7 +6312,7 @@ function renderDrawer() {
         case "wan-ipv6-unknown": return srcNote ? `Forward (IPv6 WAN Unknown, ${srcNote})` : "Forward (IPv6 WAN Unknown)";
         case "wan-ipv6-nonpublic": return srcNote ? `Forward (Nonpublic IPv6, ${srcNote})` : "Forward (Nonpublic IPv6)";
         case "wan-ipv6-public": return srcNote ? `Forward (Public IPv6, ${srcNote})` : "Forward (Public IPv6)";
-        case "lan": return "Whole Home";
+        case "lan": return "Local Network (Observed)";
         case "vlan-only": return "Isolated VLAN (Reachability Unverified)";
         case "unknown": return "Reachability Unverified";
         case "advertised": return "Advertised (mDNS/Discovery)";
@@ -6325,7 +6392,7 @@ function renderIsolationPanelDrawer(vm, filter) {
     "printer-admin-shared-ipp": "CUPS Admin (Shared Port)",
     "bmc-redfish-admin": "Server Hardware Control (Redfish)",
     "bmc-ipmi": "Server Hardware Control (IPMI)",
-    "trusted-lan-transit": "Protected Network",
+    "trusted-lan-transit": "Inter-VLAN Transit",
     "gateway-admin": "Gateway Admin",
     "gateway-dns": "Router DNS",
     "gateway-dhcp": "Router DHCP",
