@@ -430,6 +430,97 @@ func TestGreedyComplementaryCuts(t *testing.T) {
 	}
 }
 
+// TestRankAgainstFullSolves checks that bounded ranking picks the same action with the
+// same credit in every round as scoring each remaining cut against all roots. The sites
+// vary how host remedies overlap the shared boundary cuts.
+func TestRankAgainstFullSolves(t *testing.T) {
+	for seed := range 5 {
+		g := graph{ids: map[fact]int{}, assets: map[string]asset{}, actionIDs: map[string]int{}, actions: []candidate{{}}}
+		for r, s := range starts {
+			g.roots[r] = g.node(root(s.entry))
+		}
+		for i := range 9 {
+			host := fmt.Sprintf("host%d", i)
+			g.assets[host] = asset{profile: classify.AssetProfile{Tier: []classify.AssetTier{classify.TierLow, classify.TierCrown, classify.TierHigh}[(i+seed)%3]}}
+			service := g.action(host, host, "", LaneFixNow, i%2)
+			boundary := g.action(fmt.Sprintf("boundary%d", (i+seed)%3), "", "", LaneReduceExposure, 2)
+			target := fact{consequence, host, "control"}
+			g.link(root(WiFi), target, low, service, boundary)
+			if (i+seed)%3 != 0 {
+				g.link(root(Internet), target, trivial, service, 0)
+			} else {
+				g.link(root(TrustedLAN), target, unknown, 0, 0)
+			}
+		}
+		// Either cut removes the high-profile signal without cutting the ordinary WAN path
+		target := fact{consequence, "web", "control"}
+		source := fact{endpoint, "web", "https"}
+		g.link(root(Internet), target, moderate, 0, 0)
+		g.link(root(Internet), source, moderate, g.action("route", "", "", LaneReduceExposure, seed%2), 0)
+		g.link(source, target, trivial, g.action("listener", "", "", LaneReduceExposure, 1-seed%2), 0)
+		g.highProfileSources = make(map[int][]highProfileEdge)
+		g.markHighProfile(source, source)
+		// The high-profile Wi-Fi fix wins a tie despite its later ID
+		g.highProfileHost = map[string]bool{"tagged": true}
+		for _, host := range []string{"plain", "tagged"} {
+			a := g.action(host, "", "", LaneReduceExposure, 0)
+			g.link(root(WiFi), fact{consequence, host, "control"}, trivial, 0, 0).tagCut = a
+		}
+		// Two WAN fixes remove the confirmed and unknown Wi-Fi routes in order. Only
+		// the physical route remains, even when Wi-Fi reuses the unknown distance.
+		shared := fact{consequence, "shared", "control"}
+		for i, level := range []uint8{trivial, unknown} {
+			id := fmt.Sprintf("wan%d", i)
+			a := g.action(id, "", "", LaneFixNow, i)
+			g.actions[a].priorityCap = P4
+			g.link(root(Internet), fact{consequence, id, "control"}, trivial, a, 0)
+			g.link(root(WiFi), shared, level, a, 0)
+		}
+		port := g.action("secure-port", "", "", LaneReduceExposure, 0)
+		g.link(root(Physical), shared, trivial, port, 0)
+		g.link(root(WiFi), fact{endpoint, "shared", "other"}, trivial, port, 0)
+		initial := g.solve(nil)
+		got := g.rank(initial)
+		cuts := make([]bool, len(g.actions))
+		pairs := g.pairIndexes()
+		for round := 0; ; round++ {
+			before, _, untrustedHP := g.prioritiesByFact(initial, g.solve(cuts), cuts, pairs, nil)
+			best := -1
+			var want candidate
+			for id := 1; id < len(cuts); id++ {
+				if cuts[id] {
+					continue
+				}
+				cuts[id] = true
+				after, _, _ := g.prioritiesByFact(initial, g.solve(cuts), cuts, pairs, nil)
+				cuts[id] = false
+				c := g.actions[id]
+				c.HighestTierReduced, c.PairsByTier = impact(before, after, c.priorityCap)
+				c.tieBreakHP = false
+				for n, p := range before {
+					if untrustedHP[n] && (after[n] == "" || after[n] > p) {
+						c.tieBreakHP = true
+						break
+					}
+				}
+				if c.HighestTierReduced != "" && (best < 0 || compareCandidates(&c, &want) < 0) {
+					best, want = id, c
+				}
+			}
+			if best < 0 {
+				if round == 0 || slices.ContainsFunc(got[round:], func(a Action) bool { return a.HighestTierReduced != "" }) {
+					t.Fatalf("site %d: credit disagrees after %d rounds", seed, round)
+				}
+				break
+			}
+			if round >= len(got) || got[round].ID != want.ID || got[round].PairsByTier != want.PairsByTier || got[round].HighestTierReduced != want.HighestTierReduced {
+				t.Fatalf("site %d round %d: want %s with %v; got %+v", seed, round, want.ID, want.PairsByTier, got)
+			}
+			cuts[best] = true
+		}
+	}
+}
+
 // BenchmarkEvaluateRemediations ranks many listener fixes against a shared VLAN control
 // and checks that every listener fix still earns credit.
 func BenchmarkEvaluateRemediations(b *testing.B) {

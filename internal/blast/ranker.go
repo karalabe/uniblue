@@ -9,7 +9,6 @@ package blast
 import (
 	"cmp"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -128,22 +127,26 @@ func laneOrder(l Lane) int {
 	}
 }
 
-// precedes reports whether candidate a ranks ahead of b:
+// compareCandidates returns a negative number when candidate a ranks ahead of b and a
+// positive one when it ranks behind, comparing in order:
 //  1. More improved pairs in PairsByTier (P1 down to P5, lexicographically)
 //  2. Untrusted-LAN / physical / assume-breach high-profile tie-breaker (tieBreakHP)
 //  3. Lane precedence (LaneFixNow < LaneReduceExposure < LaneVerify)
 //  4. Lower effort
 //  5. Lexicographically smaller action ID
-func precedes(a, b *candidate) bool {
+func compareCandidates(a, b *candidate) int {
 	for i, n := range a.PairsByTier {
 		if n != b.PairsByTier[i] {
-			return n > b.PairsByTier[i]
+			return cmp.Compare(b.PairsByTier[i], n)
 		}
 	}
 	if a.tieBreakHP != b.tieBreakHP {
-		return a.tieBreakHP
+		if a.tieBreakHP {
+			return -1
+		}
+		return 1
 	}
-	return cmp.Or(cmp.Compare(laneOrder(a.Lane), laneOrder(b.Lane)), cmp.Compare(a.effort, b.effort), cmp.Compare(a.ID, b.ID)) < 0
+	return cmp.Or(cmp.Compare(laneOrder(a.Lane), laneOrder(b.Lane)), cmp.Compare(a.effort, b.effort), cmp.Compare(a.ID, b.ID))
 }
 
 // boundImpact credits each action with every pair whose witness path or high-profile
@@ -359,12 +362,12 @@ func (g *graph) rank(states [][]uint8) []Action {
 	for len(remaining) > 0 {
 		// Score candidates in bound order until no remaining bound beats the best exact score
 		g.boundImpact(bounds, currentStates, cuts, before, beforeUntrustedHP, witnesses)
-		sort.Slice(remaining, func(i, j int) bool { return precedes(&bounds[remaining[i]], &bounds[remaining[j]]) })
+		slices.SortFunc(remaining, func(i, j int) int { return compareCandidates(&bounds[i], &bounds[j]) })
 		best := -1
 		var winning []Priority
 		for j, id := range remaining {
 			c := &g.actions[id]
-			if bounds[id].PairsByTier == [5]int{} || best >= 0 && !precedes(&bounds[id], &g.actions[remaining[best]]) {
+			if bounds[id].PairsByTier == [5]int{} || best >= 0 && compareCandidates(&bounds[id], &g.actions[remaining[best]]) >= 0 {
 				break
 			}
 			c.HighestTierReduced, c.PairsByTier = "", [5]int{}
@@ -406,7 +409,7 @@ func (g *graph) rank(states [][]uint8) []Action {
 					}
 				}
 			}
-			if c.HighestTierReduced != "" && (best < 0 || precedes(c, &g.actions[remaining[best]])) {
+			if c.HighestTierReduced != "" && (best < 0 || compareCandidates(c, &g.actions[remaining[best]]) < 0) {
 				best = j
 				winning = after
 			}
