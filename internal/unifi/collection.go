@@ -95,7 +95,7 @@ func (c *Controller) finishSessionLogin(ctx context.Context, prefix, kind string
 		Description string `json:"desc"`
 	}]
 	ref := wanted
-	err := c.queryJSONOnce(ctx, http.MethodGet, prefix+"/api/self/sites", nil, &env)
+	err := c.queryJSONOnce(ctx, http.MethodGet, prefix+"/api/self/sites", nil, &env, nil)
 	if err == nil && len(env.Data) > 0 {
 		var sites []integrationSite
 		for _, r := range env.Data {
@@ -116,7 +116,8 @@ func (c *Controller) finishSessionLogin(ctx context.Context, prefix, kind string
 	} else if err != nil {
 		var status *httpStatusError
 		var envelope *apiEnvelopeError
-		denied := errors.As(err, &status) && (status.status == http.StatusForbidden || status.status == http.StatusUnauthorized || status.status == http.StatusNotFound || status.status == http.StatusMethodNotAllowed)
+		denied := errors.As(err, &status) && !isLoginRequired(status.apiMsg) &&
+			(status.status == http.StatusForbidden || status.status == http.StatusUnauthorized && isPermissionDeniedMsg(status.apiMsg) || status.status == http.StatusNotFound || status.status == http.StatusMethodNotAllowed)
 		if !denied && !(errors.As(err, &envelope) && isPermissionDeniedMsg(envelope.msg)) {
 			return fmt.Errorf("resolve session site: %w", err)
 		}
@@ -124,7 +125,7 @@ func (c *Controller) finishSessionLogin(ctx context.Context, prefix, kind string
 	// Restricted accounts and older controllers may only expose site-scoped reads.
 	c.authMu.Lock()
 	c.apiPrefix, c.controllerType, c.site = prefix, kind, ref
-	c.authEpoch++
+	c.authEpoch = c.csrfEpoch
 	c.authMu.Unlock()
 	return nil
 }

@@ -85,8 +85,8 @@ func (c *Controller) SubscribeEvents(ctx context.Context, out chan<- Event) erro
 
 	// Collect active session cookies from the controller's cookie jar.
 	var cookiePairs []string
-	if c.httpClient.Jar != nil {
-		for _, ck := range c.httpClient.Jar.Cookies(upgradeURL) {
+	if jar, _, _ := c.cookieSession(); jar != nil {
+		for _, ck := range jar.Cookies(upgradeURL) {
 			cookiePairs = append(cookiePairs, ck.Name+"="+ck.Value)
 		}
 	}

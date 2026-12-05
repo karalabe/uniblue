@@ -9,7 +9,6 @@ package unifi
 import (
 	"cmp"
 	"context"
-	"errors"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -66,18 +65,22 @@ func (c *Controller) startSiteConfig(ctx context.Context, prefix, site string) f
 	}
 }
 
-// optionalSiteError ignores endpoints that the controller or role does not expose.
+// optionalSiteError ignores only direct denials from the optional endpoint.
+// A failed relogin wraps both the login failure and the original feed error.
 func optionalSiteError(err error) error {
-	var status *httpStatusError
-	if errors.As(err, &status) {
-		switch status.status {
+	switch e := err.(type) {
+	case *httpStatusError:
+		if isLoginRequired(e.apiMsg) {
+			return err
+		}
+		switch e.status {
 		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented, http.StatusUnauthorized, http.StatusForbidden:
 			return nil
 		}
-	}
-	var api *apiEnvelopeError
-	if errors.As(err, &api) && isPermissionDeniedMsg(api.msg) {
-		return nil
+	case *apiEnvelopeError:
+		if isPermissionDeniedMsg(e.msg) {
+			return nil
+		}
 	}
 	return err
 }

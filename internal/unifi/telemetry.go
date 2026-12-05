@@ -382,15 +382,14 @@ func readGlobalSwitch(rows []map[string]any) (*rawGlobalSwitch, error) {
 }
 
 // isOptionalEndpointUnsupported recognizes endpoints unavailable for this controller or role.
+// A failed relogin wraps both the login failure and the original feed error.
 func isOptionalEndpointUnsupported(err error) bool {
-	var httpErr *httpStatusError
-	if errors.As(err, &httpErr) {
-		return httpErr.status == http.StatusBadRequest || httpErr.status == http.StatusForbidden ||
-			httpErr.status == http.StatusNotFound || (httpErr.status == http.StatusUnauthorized && isPermissionDeniedMsg(httpErr.apiMsg))
-	}
-	var apiErr *apiEnvelopeError
-	if errors.As(err, &apiErr) {
-		msg := strings.ToLower(apiErr.msg)
+	switch e := err.(type) {
+	case *httpStatusError:
+		return e.status == http.StatusBadRequest || e.status == http.StatusForbidden ||
+			e.status == http.StatusNotFound || (e.status == http.StatusUnauthorized && isPermissionDeniedMsg(e.apiMsg))
+	case *apiEnvelopeError:
+		msg := strings.ToLower(e.msg)
 		return isPermissionDeniedMsg(msg) || strings.Contains(msg, "notfound") || strings.Contains(msg, "not found")
 	}
 	return false
@@ -659,7 +658,7 @@ func (c *Controller) postJSON(ctx context.Context, fullPath string, payload any,
 	if err != nil {
 		return err
 	}
-	return c.queryJSON(ctx, http.MethodPost, fullPath, raw, dst)
+	return c.queryJSON(ctx, http.MethodPost, fullPath, raw, dst, nil)
 }
 
 // FetchActiveHoneypotIPs reads only site settings for a standalone host check.

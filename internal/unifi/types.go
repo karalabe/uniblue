@@ -2548,12 +2548,13 @@ type rawPortForward struct {
 
 // integrationPage matches the standard pagination envelope returned by all
 // list endpoints in the official UniFi Network Integration API v1.
-type integrationPage[T any] struct {
+type integrationPage struct {
 	Offset     int  `json:"offset"`
 	Limit      int  `json:"limit"`
 	Count      int  `json:"count"`
 	TotalCount *int `json:"totalCount"`
-	Data       []T  `json:"data"`
+	// Data keeps one extra row to detect overflow without allocating for every row.
+	Data *[integrationPageLimit + 1]json.RawMessage `json:"data"`
 }
 
 // integrationSite maps a site entry returned by GET /integration/v1/sites.

@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -56,6 +57,9 @@ const (
 	// maxIntegrationPages caps pagination so a malfunctioning or hostile
 	// controller reporting a huge totalCount cannot cause an endless loop.
 	maxIntegrationPages = 250
+
+	// maxIntegrationBytes bounds response bodies for one collection, including restarts.
+	maxIntegrationBytes = 64 << 20
 
 	// maxControllerBodyBytes caps JSON payloads read from the controller so a
 	// misconfigured URL cannot exhaust memory.
@@ -130,7 +134,7 @@ type Controller struct {
 	inFlight chan struct{}
 
 	// authMu guards apiPrefix, controllerType, site, displaySite, siteID, csrfToken,
-	// authEpoch, wsReloginSuppressedUntil, unauthPaths, and unsupportedPaths.
+	// csrfEpoch, authEpoch, wsReloginSuppressedUntil, unauthPaths, and unsupportedPaths.
 	authMu sync.RWMutex
 
 	// loginMu serializes Login/relogin calls so concurrent 401s re-authenticate once
@@ -147,8 +151,8 @@ type Controller struct {
 	authFailCooldownUntil time.Time
 	lastLoginErr          error
 
-	// authEpoch increments on every completed Login so single-flight relogin callers
-	// know whether another goroutine already refreshed the session.
+	// authEpoch identifies the last session with resolved site routing so a failed
+	// site lookup cannot release callers waiting for a successful relogin.
 	authEpoch uint64
 
 	// wsReloginSuppressedUntil bounds how long WebSocket upgrade rejections skip
@@ -175,16 +179,16 @@ type Controller struct {
 
 	// csrfToken stores the X-CSRF-Token returned by UniFi OS during login.
 	csrfToken string
+	// cookies belongs to the same login as csrfToken.
+	cookies http.CookieJar
+	// csrfEpoch identifies the session that owns csrfToken, including while a new
+	// cookie session is resolving its site. Older requests cannot refresh the token.
+	csrfEpoch uint64
 }
 
 // New constructs a Controller from the user's UniFi configuration. Call Login
 // before FetchSnapshot (or let FetchSnapshot call it automatically).
 func New(cfg config.UniFiConfig) (*Controller, error) {
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, fmt.Errorf("init cookie jar: %w", err)
-	}
-
 	baseURL := strings.TrimRight(cfg.URL, "/")
 	parsedBase, err := url.Parse(baseURL)
 	if err != nil {
@@ -225,7 +229,9 @@ func New(cfg config.UniFiConfig) (*Controller, error) {
 		DialTLSContext:      dialTLS,
 	}
 
+	jar, _ := cookiejar.New(nil)
 	return &Controller{
+		cookies:       jar,
 		baseURL:       baseURL,
 		site:          cfg.Site,
 		displaySite:   strings.TrimSpace(cfg.Site),
@@ -240,7 +246,6 @@ func New(cfg config.UniFiConfig) (*Controller, error) {
 		dialTLS:       dialTLS,
 		httpClient: &http.Client{
 			Timeout:   cfg.Timeout,
-			Jar:       jar,
 			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
@@ -287,30 +292,11 @@ func (c *Controller) currentSiteID() string {
 	return c.siteID
 }
 
-func (c *Controller) currentCSRFToken() string {
+// cookieSession snapshots the credentials used by one request.
+func (c *Controller) cookieSession() (http.CookieJar, string, uint64) {
 	c.authMu.RLock()
 	defer c.authMu.RUnlock()
-	return c.csrfToken
-}
-
-func (c *Controller) currentCSRFTokenAndEpoch() (string, uint64) {
-	c.authMu.RLock()
-	defer c.authMu.RUnlock()
-	return c.csrfToken, c.authEpoch
-}
-
-func (c *Controller) setCSRFToken(tok string) {
-	c.authMu.Lock()
-	c.csrfToken = tok
-	c.authMu.Unlock()
-}
-
-func (c *Controller) setCSRFTokenIfEpoch(epoch uint64, tok string) {
-	c.authMu.Lock()
-	if c.authEpoch == epoch {
-		c.csrfToken = tok
-	}
-	c.authMu.Unlock()
+	return c.cookies, c.csrfToken, c.csrfEpoch
 }
 
 func (c *Controller) currentAuthEpoch() uint64 {
@@ -572,7 +558,8 @@ func (c *Controller) loginWithAPIKey(ctx context.Context) error {
 		c.controllerType = controllerIntegrationV1
 		c.apiPrefix = "/proxy/network"
 		c.unsupportedPaths = make(map[string]cachedDenial)
-		c.authEpoch++
+		c.csrfEpoch++
+		c.authEpoch = c.csrfEpoch
 		c.authMu.Unlock()
 		return nil
 	}
@@ -603,7 +590,8 @@ func (c *Controller) loginWithAPIKey(ctx context.Context) error {
 		if probeErr := c.getJSON(ctx, p.prefix+fmt.Sprintf("/api/s/%s/rest/networkconf", url.PathEscape(currentSite)), &out); probeErr == nil {
 			c.authMu.Lock()
 			c.apiPrefix, c.controllerType = p.prefix, p.kind
-			c.authEpoch++
+			c.csrfEpoch++
+			c.authEpoch = c.csrfEpoch
 			c.authMu.Unlock()
 			return nil
 		} else {
@@ -670,7 +658,8 @@ func (c *Controller) postLogin(ctx context.Context, path string) (int, error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, body, err := c.readResponse(req, path, false)
+	jar, _ := cookiejar.New(nil)
+	resp, body, err := c.readResponse(req, path, jar, nil)
 	if resp == nil {
 		return 0, err
 	}
@@ -685,9 +674,10 @@ func (c *Controller) postLogin(ctx context.Context, path string) (int, error) {
 			return resp.StatusCode, err
 		}
 	}
-	if token := resp.Header.Get("X-CSRF-Token"); token != "" {
-		c.setCSRFToken(token)
-	}
+	c.authMu.Lock()
+	c.cookies, c.csrfToken = jar, resp.Header.Get("X-CSRF-Token")
+	c.csrfEpoch++
+	c.authMu.Unlock()
 	return resp.StatusCode, nil
 }
 
@@ -1668,46 +1658,60 @@ func sameOrigin(a, b *url.URL) bool {
 // retrying briefly if the live collection shifts mid-traversal.
 func fetchAllPages[T any](ctx context.Context, c *Controller, path string) ([]T, error) {
 	const maxDriftRetries = 2
-	var lastErr error
-	for attempt := 0; attempt <= maxDriftRetries; attempt++ {
-		items, drifted, err := fetchAllPagesOnce[T](ctx, c, path)
-		if err == nil {
-			return items, nil
-		}
-		lastErr = err
+	bytesLeft := int64(maxIntegrationBytes)
+	itemsLeft := maxIntegrationPages * integrationPageLimit
+	for attempt := 0; ; attempt++ {
+		items, drifted, err := fetchAllPagesOnce[T](ctx, c, path, &bytesLeft, &itemsLeft)
 		if !drifted || attempt == maxDriftRetries {
-			return nil, err
+			return items, err
 		}
 	}
-	return nil, lastErr
 }
+
+// errIntegrationByteLimit stops transport retries when the collection exhausts its budget.
+var errIntegrationByteLimit = errors.New("integration byte limit exceeded")
 
 // fetchAllPagesOnce performs one full paginated pass over path, validating
 // offset/count/totalCount invariants and duplicate item IDs. It returns
 // drifted=true when totalCount shifts or a duplicate row appears mid-walk so
 // fetchAllPages can retry the snapshot cleanly.
-func fetchAllPagesOnce[T any](ctx context.Context, c *Controller, path string) ([]T, bool, error) {
+func fetchAllPagesOnce[T any](ctx context.Context, c *Controller, path string, bytesLeft *int64, itemsLeft *int) ([]T, bool, error) {
 	var all []T
 	seen := make(map[string]bool)
 	total := -1
 	offset := 0
 	for pageNum := 0; pageNum < maxIntegrationPages; pageNum++ {
 		pagePath := fmt.Sprintf("%s?offset=%d&limit=%d", path, offset, integrationPageLimit)
-		var page integrationPage[json.RawMessage]
-		if err := c.getJSON(ctx, pagePath, &page); err != nil {
+		var page integrationPage
+		if err := c.queryJSON(ctx, http.MethodGet, pagePath, nil, &page, bytesLeft); err != nil {
+			if errors.Is(err, errIntegrationByteLimit) {
+				return nil, false, fmt.Errorf("%w for %s", err, path)
+			}
 			return nil, false, err
 		}
-		if page.Data == nil || page.TotalCount == nil || page.Offset != offset || page.Count != len(page.Data) || *page.TotalCount < 0 {
+		var rows []json.RawMessage
+		if page.Data != nil {
+			n := 0
+			for n < len(page.Data) && page.Data[n] != nil {
+				n++
+			}
+			rows = page.Data[:n]
+		}
+		if rows == nil || len(rows) > integrationPageLimit || page.TotalCount == nil || page.Offset != offset || page.Count != len(rows) || *page.TotalCount < 0 {
 			return nil, false, fmt.Errorf("invalid integration pagination for %s at offset %d", path, offset)
 		}
+		if len(rows) > *itemsLeft {
+			return nil, false, fmt.Errorf("integration item limit exceeded for %s", path)
+		}
+		*itemsLeft -= len(rows)
 		if total >= 0 && total != *page.TotalCount {
 			return nil, true, fmt.Errorf("integration collection changed while paging %s", path)
 		}
-		if *page.TotalCount < offset+len(page.Data) {
+		if *page.TotalCount < offset+len(rows) {
 			return nil, false, fmt.Errorf("invalid integration pagination for %s at offset %d", path, offset)
 		}
 		total = *page.TotalCount
-		for _, raw := range page.Data {
+		for _, raw := range rows {
 			var identity struct {
 				ID string `json:"id"`
 			}
@@ -1726,11 +1730,11 @@ func fetchAllPagesOnce[T any](ctx context.Context, c *Controller, path string) (
 			}
 			all = append(all, item)
 		}
-		offset += len(page.Data)
+		offset += len(rows)
 		if offset == *page.TotalCount {
 			return all, false, nil
 		}
-		if len(page.Data) == 0 {
+		if len(rows) == 0 {
 			return nil, false, fmt.Errorf("incomplete integration page for %s", path)
 		}
 	}
@@ -3480,6 +3484,11 @@ func extractAPIErrorMsg(body []byte) string {
 	return ""
 }
 
+// isLoginRequired recognizes a controller request for a fresh session.
+func isLoginRequired(msg string) bool {
+	return strings.Contains(strings.ToLower(msg), "loginrequired")
+}
+
 func isPermissionDeniedMsg(msg string) bool {
 	low := strings.ToLower(strings.TrimSpace(msg))
 	if low == "" {
@@ -3501,7 +3510,7 @@ func controllerErrorMessage(path, msg string) string {
 	if isPermissionDeniedMsg(msg) {
 		return "permission denied"
 	}
-	if strings.Contains(strings.ToLower(msg), "loginrequired") {
+	if isLoginRequired(msg) {
 		return "loginrequired"
 	}
 	if strings.HasSuffix(path, "/rest/setting") {
@@ -3534,7 +3543,7 @@ func isSessionExpiredError(err error) bool {
 		return true
 	}
 	var apiErr *apiEnvelopeError
-	if errors.As(err, &apiErr) && strings.Contains(strings.ToLower(apiErr.msg), "loginrequired") {
+	if errors.As(err, &apiErr) && isLoginRequired(apiErr.msg) {
 		return true
 	}
 	return false
@@ -3615,9 +3624,13 @@ func parseRetryAfter(header string, now time.Time) time.Duration {
 
 // readResponse applies the controller concurrency limit and quota to HTTP
 // requests, including login. A 429 delays other callers as soon as its headers
-// arrive. When attachCSRF is true, the current CSRF token is read after pacing
-// so an intervening relogin cannot pair an old token with a refreshed cookie.
-func (c *Controller) readResponse(req *http.Request, path string, attachCSRF bool) (*http.Response, []byte, error) {
+// arrive. Login collects cookies in an unpublished jar. Other requests take a
+// snapshot of the current session after pacing, including its CSRF token.
+// A non-nil bytesLeft limits the body read and charges every response, including errors.
+func (c *Controller) readResponse(req *http.Request, path string, loginJar http.CookieJar, bytesLeft *int64) (*http.Response, []byte, error) {
+	if bytesLeft != nil && *bytesLeft <= 0 {
+		return nil, nil, errIntegrationByteLimit
+	}
 	select {
 	case c.inFlight <- struct{}{}:
 		defer func() { <-c.inFlight }()
@@ -3627,25 +3640,31 @@ func (c *Controller) readResponse(req *http.Request, path string, attachCSRF boo
 	if err := c.waitTurn(req.Context()); err != nil {
 		return nil, nil, err
 	}
+	client := *c.httpClient
+	client.Jar = loginJar
 	var epoch uint64
-	if attachCSRF {
+	if loginJar == nil {
 		var tok string
-		tok, epoch = c.currentCSRFTokenAndEpoch()
+		client.Jar, tok, epoch = c.cookieSession()
 		if tok != "" {
 			req.Header.Set("X-CSRF-Token", tok)
 		} else {
 			req.Header.Del("X-CSRF-Token")
 		}
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s %s: %w", req.Method, path, err)
 	}
 	defer resp.Body.Close()
 
-	if attachCSRF {
+	if loginJar == nil {
 		if tok := resp.Header.Get("X-CSRF-Token"); tok != "" {
-			c.setCSRFTokenIfEpoch(epoch, tok)
+			c.authMu.Lock()
+			if c.csrfEpoch == epoch {
+				c.csrfToken = tok
+			}
+			c.authMu.Unlock()
 		}
 	}
 
@@ -3663,7 +3682,18 @@ func (c *Controller) readResponse(req *http.Request, path string, attachCSRF boo
 		c.paceMu.Unlock()
 	}
 
-	body, err := readControllerBody(resp.Body)
+	var body []byte
+	if bytesLeft == nil {
+		body, err = readControllerBody(resp.Body)
+	} else {
+		// Read one sentinel byte to distinguish an exact fit from overflow
+		r := &io.LimitedReader{R: resp.Body, N: *bytesLeft + 1}
+		body, err = readControllerBody(r)
+		*bytesLeft = r.N - 1
+		if *bytesLeft < 0 {
+			return resp, nil, errIntegrationByteLimit
+		}
+	}
 	if err != nil && resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -3678,12 +3708,12 @@ func (c *Controller) readResponse(req *http.Request, path string, attachCSRF boo
 
 // getJSON reads a controller feed using the retry policy shared with telemetry queries.
 func (c *Controller) getJSON(ctx context.Context, fullPath string, dst any) error {
-	return c.queryJSON(ctx, http.MethodGet, fullPath, nil, dst)
+	return c.queryJSON(ctx, http.MethodGet, fullPath, nil, dst, nil)
 }
 
 // queryJSON retries read-only queries after throttling, a transient failure, or
 // cookie expiry. An explicit login starts a new session and clears cached denials.
-func (c *Controller) queryJSON(ctx context.Context, method, fullPath string, raw []byte, dst any) error {
+func (c *Controller) queryJSON(ctx context.Context, method, fullPath string, raw []byte, dst any, bytesLeft *int64) error {
 	var cacheKey string
 	var unsupported map[string]cachedDenial
 	path := strings.TrimPrefix(fullPath, "/proxy/network")
@@ -3703,14 +3733,14 @@ func (c *Controller) queryJSON(ctx context.Context, method, fullPath string, raw
 	relogged, retriedTransient := false, false
 	for attempt := 0; ; attempt++ {
 		epoch := c.currentAuthEpoch()
-		err := c.queryJSONOnce(ctx, method, fullPath, raw, dst)
+		err := c.queryJSONOnce(ctx, method, fullPath, raw, dst, bytesLeft)
 		if err != nil && !relogged && c.canRelogin() && isSessionExpiredError(err) && !c.isPathUnauthorized(fullPath) {
 			relogged = true
 			if loginErr := c.relogin(ctx, epoch); loginErr != nil {
 				return fmt.Errorf("re-authentication failed: %w (after %w)", loginErr, err)
 			}
 			// Replaying with the new cookie does not consume a transient retry.
-			err = c.queryJSONOnce(ctx, method, fullPath, raw, dst)
+			err = c.queryJSONOnce(ctx, method, fullPath, raw, dst, bytesLeft)
 			if isSessionExpiredError(err) {
 				c.markPathUnauthorized(fullPath)
 			}
@@ -3720,7 +3750,7 @@ func (c *Controller) queryJSON(ctx context.Context, method, fullPath string, raw
 			return nil
 		}
 		var apiErr *apiEnvelopeError
-		if errors.As(err, &apiErr) {
+		if errors.Is(err, errIntegrationByteLimit) || errors.As(err, &apiErr) {
 			return err
 		}
 		var httpErr *httpStatusError
@@ -3763,7 +3793,7 @@ func (c *Controller) queryJSON(ctx context.Context, method, fullPath string, raw
 
 // queryJSONOnce sends one read-only query. Rebuilding the request on each
 // attempt replays the POST payload and picks up any refreshed session token.
-func (c *Controller) queryJSONOnce(ctx context.Context, method, fullPath string, raw []byte, dst any) error {
+func (c *Controller) queryJSONOnce(ctx context.Context, method, fullPath string, raw []byte, dst any, bytesLeft *int64) error {
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+fullPath, bytes.NewReader(raw))
 	if err != nil {
 		return err
@@ -3776,7 +3806,7 @@ func (c *Controller) queryJSONOnce(ctx context.Context, method, fullPath string,
 		req.Header.Set("X-API-Key", c.apiKey)
 	}
 
-	_, body, err := c.readResponse(req, fullPath, true)
+	_, body, err := c.readResponse(req, fullPath, nil, bytesLeft)
 	if err != nil {
 		return err
 	}

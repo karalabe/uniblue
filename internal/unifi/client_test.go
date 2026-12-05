@@ -415,11 +415,15 @@ func TestFetchSnapshotIntegrationV1(t *testing.T) {
 		if !checkKey(w, r) {
 			return
 		}
+		http.SetCookie(w, &http.Cookie{Name: "route", Value: "one", Path: "/"})
 		_, _ = w.Write([]byte(`{"offset":0,"limit":200,"count":1,"totalCount":1,"data":[{"id":"site-uuid-1","name":"Default","internalReference":"default"}]}`))
 	})
 	mux.HandleFunc("/proxy/network/integration/v1/sites/site-uuid-1/clients", func(w http.ResponseWriter, r *http.Request) {
 		if !checkKey(w, r) {
 			return
+		}
+		if route, err := r.Cookie("route"); err != nil || route.Value != "one" {
+			t.Error("site lookup did not preserve the routing cookie")
 		}
 		// Simulate two paginated pages to verify offset pagination.
 		if r.URL.Query().Get("offset") == "0" {
@@ -517,6 +521,99 @@ func TestFetchSnapshotIntegrationV1(t *testing.T) {
 			t.Errorf("device %s firmware = (%q, known %t, upgradable %t), want %+v", dev.ID, dev.Version, dev.FirmwareStatusKnown, dev.Upgradable, want)
 		}
 	}
+}
+
+// TestIntegrationPageRowLimit accepts a full page and rejects an extra row even
+// when the controller understates the number of rows in its metadata.
+func TestIntegrationPageRowLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rows  int
+		count int
+	}{
+		{"full", 200, 200},
+		{"extra", 201, 201},
+		{"understated", 201, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(config.UniFiConfig{URL: "https://unifi", APIKey: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.URL.RawQuery != "offset=0&limit=200" {
+					t.Fatalf("unexpected query %q", r.URL.RawQuery)
+				}
+				fmt.Fprintf(w, `{"offset":0,"count":%d,"totalCount":%d,"data":[%s]}`,
+					tc.count, tc.rows, strings.TrimSuffix(strings.Repeat("{},", tc.rows), ","))
+			})
+			rows, err := fetchAllPages[struct{}](t.Context(), c, "/sites")
+			if tc.rows == 200 {
+				if err != nil || len(rows) != 200 {
+					t.Fatalf("got %d rows, %v; want 200 rows", len(rows), err)
+				}
+			} else if rows != nil || err == nil || err.Error() != "invalid integration pagination for /sites at offset 0" {
+				t.Fatalf("got %d rows, %v; want invalid pagination", len(rows), err)
+			}
+			if calls != 1 {
+				t.Fatalf("requests = %d, want 1", calls)
+			}
+		})
+	}
+}
+
+// TestIntegrationPageBudgetAcrossDrift checks that a restarted site listing
+// cannot consume a second collection's worth of rows.
+func TestIntegrationPageBudgetAcrossDrift(t *testing.T) {
+	c, err := New(config.UniFiConfig{URL: "https://unifi", APIKey: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.TrimSuffix(strings.Repeat("{},", 200), ",")
+	c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
+		offset := r.URL.Query().Get("offset")
+		total := 50_000
+		if offset == "49800" {
+			total++
+		}
+		fmt.Fprintf(w, `{"offset":%s,"count":200,"totalCount":%d,"data":[%s]}`, offset, total, rows)
+	})
+	if err := c.Login(t.Context()); err == nil || !strings.Contains(err.Error(), "integration item limit exceeded") {
+		t.Fatalf("want item limit across restarted walks; got %v", err)
+	}
+}
+
+// TestIntegrationByteBudget counts retry bodies and pages from a restarted site listing.
+func TestIntegrationByteBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(config.UniFiConfig{URL: "https://unifi", APIKey: "fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		padding := strings.Repeat(" ", 16<<20)
+		requests := 0
+		c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			total := 2
+			if requests == 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				io.WriteString(w, padding)
+				return
+			}
+			if requests == 3 {
+				total++ // the site listing changed mid-walk
+			}
+			n, _ := fmt.Fprintf(w, `{"offset":%s,"count":1,"totalCount":%d,"data":[{}]}`, r.URL.Query().Get("offset"), total)
+			if requests <= 4 {
+				io.WriteString(w, padding[n:])
+			}
+		})
+		if err := c.Login(t.Context()); err == nil || !strings.Contains(err.Error(), "integration byte limit exceeded") || requests != 4 {
+			t.Fatalf("site listing used %d requests, want byte limit after one restart: %v", requests, err)
+		}
+	})
 }
 
 // TestSnapshotCachesUnsupportedLegacyFeeds checks that repeated snapshots
@@ -699,19 +796,19 @@ func TestControllerBoundedPollAndInFlightCooldown(t *testing.T) {
 }
 
 // TestControllerPacedCSRFFreshness verifies that a request waiting in pacing
-// reads the latest CSRF token after an intervening relogin and cannot overwrite
-// the newer epoch's token with an older response header.
+// reads the latest CSRF token after an intervening relogin.
 func TestControllerPacedCSRFFreshness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, err := New(config.UniFiConfig{URL: "https://unifi", RequestDelay: 100 * time.Millisecond})
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.setCSRFToken("old-token")
 		var gotToken string
 		c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/second" {
 				gotToken = r.Header.Get("X-CSRF-Token")
+			} else {
+				w.Header().Set("X-CSRF-Token", "old-token")
 			}
 			io.WriteString(w, "{}")
 		})
@@ -721,9 +818,7 @@ func TestControllerPacedCSRFFreshness(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- c.postJSON(t.Context(), "/second", struct{}{}, &struct{}{}) }()
 		synctest.Wait()
-		// Simulate a concurrent relogin updating the token and authEpoch while /second waits.
 		c.authMu.Lock()
-		c.authEpoch++
 		c.csrfToken = "fresh-token"
 		c.authMu.Unlock()
 		if err := <-done; err != nil {
@@ -733,6 +828,76 @@ func TestControllerPacedCSRFFreshness(t *testing.T) {
 			t.Errorf("paced POST sent CSRF %q, want %q", gotToken, "fresh-token")
 		}
 	})
+}
+
+// TestSessionCSRFRefreshDuringLogin checks that a response from the old session cannot
+// refresh the new token while the controller resolves the site for the new cookie.
+func TestSessionCSRFRefreshDuringLogin(t *testing.T) {
+	for _, tc := range []struct{ name, token string }{{"token", "second"}, {"no token", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, err := New(config.UniFiConfig{URL: "https://unifi", Site: "default", Username: "reader", Password: "test"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				oldStarted, releaseOld := make(chan struct{}), make(chan struct{})
+				sitesStarted, releaseSites := make(chan struct{}), make(chan struct{})
+				var logins int
+				c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
+					cookie, _ := r.Cookie("TOKEN")
+					switch r.URL.Path {
+					case "/api/auth/login":
+						logins++
+						http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: fmt.Sprint(logins), Path: "/"})
+						if logins == 1 {
+							w.Header().Set("X-CSRF-Token", "first")
+						} else if tc.token != "" {
+							w.Header().Set("X-CSRF-Token", tc.token)
+						}
+					case "/proxy/network/api/self/sites":
+						if cookie != nil && cookie.Value == "2" {
+							if got := r.Header.Get("X-CSRF-Token"); got != tc.token {
+								t.Errorf("site lookup token = %q, want %q", got, tc.token)
+							}
+							close(sitesStarted)
+							<-releaseSites
+						}
+					case "/slow":
+						close(oldStarted)
+						<-releaseOld
+						http.SetCookie(w, &http.Cookie{Name: "TOKEN", Value: "stale", Path: "/"})
+						w.Header().Set("X-CSRF-Token", "late-first")
+					case "/next":
+						if got := r.Header.Get("X-CSRF-Token"); cookie == nil || cookie.Value != "2" || got != tc.token {
+							t.Errorf("next request cookie=%v token=%q, want cookie 2 and token %q", cookie, got, tc.token)
+						}
+						w.Header().Set("X-CSRF-Token", "second-refreshed")
+					}
+					io.WriteString(w, `{"meta":{"rc":"ok"},"data":[]}`)
+				})
+				if err := c.Login(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				oldDone, loginDone := make(chan error, 1), make(chan error, 1)
+				go func() { oldDone <- c.getJSON(t.Context(), "/slow", &struct{}{}) }()
+				<-oldStarted
+				go func() { loginDone <- c.Login(t.Context()) }()
+				<-sitesStarted
+				close(releaseOld)
+				err = <-oldDone
+				close(releaseSites)
+				if err := errors.Join(err, <-loginDone); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.getJSON(t.Context(), "/next", &struct{}{}); err != nil {
+					t.Fatal(err)
+				}
+				if _, got, _ := c.cookieSession(); got != "second-refreshed" {
+					t.Errorf("current session refresh = %q, want second-refreshed", got)
+				}
+			})
+		})
+	}
 }
 
 // controllerTransport runs the HTTP exchange on the test clock so pacing and
@@ -3815,6 +3980,87 @@ func TestSyncSiteNetworkSettings(t *testing.T) {
 	}
 	if err := optionalSiteError(&apiEnvelopeError{msg: "api.err.NoPermission"}); err != nil {
 		t.Errorf("unexpected optional site error for restricted role: %v", err)
+	}
+}
+
+// TestSiteConfigReloginFailure distinguishes a rejected login from an optional
+// telemetry feed that the controller does not expose to the current account.
+func TestSiteConfigReloginFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		feedStatus, loginStatus int
+		feedMsg                 string
+	}{
+		{"login unauthorized", 401, 401, "api.err.LoginRequired"},
+		{"login not found", 401, 404, "api.err.LoginRequired"},
+		{"login unavailable", 401, 502, "api.err.LoginRequired"},
+		{"replay still requires login", 401, 200, "api.err.LoginRequired"},
+		{"feed unauthorized", 401, 0, "api.err.NoPermission"},
+		{"feed not found", 404, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(config.UniFiConfig{URL: "https://unifi", Site: "default", Username: "reader", Password: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logins atomic.Int32
+			c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/auth/login":
+					if logins.Add(1) == 1 {
+						io.WriteString(w, `{}`)
+					} else if tc.loginStatus != 0 {
+						w.WriteHeader(tc.loginStatus)
+					} else {
+						t.Error("unexpected relogin for optional feed")
+					}
+				case "/proxy/network/api/self/sites":
+					io.WriteString(w, `{"meta":{"rc":"ok"},"data":[{"_id":"s","name":"default"}]}`)
+				case "/proxy/network/v2/api/site/default/vpn/connections":
+					io.WriteString(w, `{"connections":[]}`)
+				case "/proxy/network/api/s/default/stat/sysinfo", "/proxy/network/v2/api/site/default/global/config/network", "/proxy/network/api/s/default/stat/remoteuservpn":
+					w.WriteHeader(tc.feedStatus)
+					fmt.Fprintf(w, `{"meta":{"rc":"error","msg":%q},"data":[]}`, tc.feedMsg)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			if err := c.Login(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s := &Snapshot{Visibility: new(SiteVisibility)}
+			c.startSiteConfig(t.Context(), "/proxy/network", "default")(s, nil)
+			var want []string
+			if tc.loginStatus != 0 {
+				status := tc.loginStatus
+				if status == http.StatusOK {
+					status = tc.feedStatus
+				}
+				want = []string{fmt.Sprintf("sysinfo (HTTP %d)", status), fmt.Sprintf("global-network (HTTP %d)", status)}
+			}
+			if !slices.Equal(s.Visibility.MissingFeeds, want) || s.Visibility.SiteSettingsIncomplete != (tc.loginStatus != 0) || s.globalNetworkUnavailable != (tc.loginStatus != 0) {
+				t.Errorf("missing=%v incomplete=%t unavailable=%t, want missing=%v and flags %t", s.Visibility.MissingFeeds,
+					s.Visibility.SiteSettingsIncomplete, s.globalNetworkUnavailable, want, tc.loginStatus != 0)
+			}
+			if got := c.fetchSiteTelemetry(t.Context()).vpnOK; got != (tc.loginStatus == 0) {
+				t.Errorf("VPN availability = %t after feed HTTP %d, login HTTP %d", got, tc.feedStatus, tc.loginStatus)
+			}
+		})
+	}
+	for _, body := range []string{"", `{"meta":{"rc":"error","msg":"api.err.LoginRequired"}}`} {
+		c, err := New(config.UniFiConfig{URL: "https://unifi", Site: "default", Username: "reader", Password: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.httpClient.Transport = controllerTransport(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/proxy/network/api/self/sites" {
+				w.WriteHeader(http.StatusUnauthorized)
+				io.WriteString(w, body)
+			}
+		})
+		if err := c.Login(t.Context()); !isSessionExpiredError(err) || c.currentAuthEpoch() != 0 {
+			t.Errorf("site lookup rejected the new session: body=%q epoch=%d err=%v", body, c.currentAuthEpoch(), err)
+		}
 	}
 }
 
