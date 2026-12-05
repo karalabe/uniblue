@@ -1934,8 +1934,13 @@ func (e *Engine) hasSibling(k string, attachment clientAttachment, ip, sibling s
 	})
 }
 
-// forgetHostScan drops all check and probe results for a host. The caller must hold e.mu.
+// forgetHostScan drops the host's profile and findings. Only sibling scans newer
+// than the forgotten profile can still recheck its findings. The caller must hold e.mu.
 func (e *Engine) forgetHostScan(k string) {
+	if h := e.ipv4ByMAC[k]; h != nil {
+		at := e.profilesByMAC[k].ScannedAt
+		maps.DeleteFunc(h.scans, func(_ netip.Addr, s siblingScan) bool { return !s.at.After(at) })
+	}
 	delete(e.profilesByMAC, k)
 	delete(e.findingsByMAC, k)
 	delete(e.inconclusiveByMAC, k)

@@ -767,36 +767,32 @@ func TestInconclusiveFindingKeys(t *testing.T) {
 	}
 }
 
-// TestFindingAfterLeaseChange follows a service through a move, a clean scan,
-// and the service's return at the new address with increasing severity.
+// TestFindingAfterLeaseChange checks escalation at the new address whether the first
+// scan there finds the service or the service returns after a clean scan.
 func TestFindingAfterLeaseChange(t *testing.T) {
 	host := unifi.Client{MAC: "02:00:00:00:00:50", IP: "192.0.2.10"}
 	f := checks.Finding{CheckID: "NERVA-SMB-V1-ENABLED", Property: "smb-v1", Port: 445, Client: host,
 		ConfirmedAt: time.Now().UTC().Add(-time.Hour), ObservedIPs: []string{host.IP}, EffectiveSeverity: checks.SeverityCritical}
 	snap := &unifi.Snapshot{Clients: []unifi.Client{host}}
-	prev := BuildState(snap, Report{Findings: []checks.Finding{f}}, config.NetworkConfig{})
+	initial := BuildState(snap, Report{Findings: []checks.Finding{f}}, config.NetworkConfig{})
 	snap.Clients[0].IP = "192.0.2.11"
-	for _, tc := range []struct {
-		stage string
-		level checks.Severity
-	}{
-		{"inconclusive", checks.SeverityCritical}, {"clean", checks.SeverityInfo},
-		{"new", checks.SeverityMedium}, {"escalated", checks.SeverityCritical},
-	} {
+	prev := initial
+	check := func(stage string, level checks.Severity) {
+		t.Helper()
 		hp := probe.HostProfile{Client: snap.Clients[0], ProbeIP: snap.Clients[0].IP, ScannedAt: time.Now(), SweepComplete: true}
 		report := Report{}
-		switch tc.stage {
+		switch stage {
 		case "inconclusive":
 			report.InconclusiveKeys = InconclusiveEndpoints{f.Key(): {hp.ProbeIP}}
 			report.Findings = []checks.Finding{f}
 		case "clean":
 			report.Findings = []checks.Finding{f} // stale cached profile
 		default:
-			f.Client, f.ObservedIPs, f.ConfirmedAt, f.EffectiveSeverity = hp.Client, []string{hp.ProbeIP}, hp.ScannedAt, tc.level
+			f.Client, f.ObservedIPs, f.ConfirmedAt, f.EffectiveSeverity = hp.Client, []string{hp.ProbeIP}, hp.ScannedAt, level
 			report.Findings = []checks.Finding{f}
 		}
 		coverage := ProbedHosts(snap.Clients, []probe.HostProfile{hp})
-		if tc.stage == "inconclusive" {
+		if stage == "inconclusive" {
 			fresh := ComputeDiffWithProbed(nil, snap, report, config.NetworkConfig{}, coverage)
 			if len(fresh.NewFindings) != 1 || fresh.NewFindings[0].Key() != f.Key() {
 				t.Fatalf("inconclusive scan hid the current finding: %+v", fresh.NewFindings)
@@ -805,10 +801,37 @@ func TestFindingAfterLeaseChange(t *testing.T) {
 		d := ComputeDiffWithProbed(prev, snap, report, config.NetworkConfig{}, coverage)
 		prev = BuildStateWithPrev(prev, snap, report, config.NetworkConfig{}, coverage)
 		severity, kept := prev.Findings[f.Key()]
-		if kept != (tc.stage != "clean") || kept && severity != tc.level || slices.Contains(d.ResolvedKeys, f.Key()) != (tc.stage == "clean") ||
-			(len(d.NewFindings) == 1) != (tc.stage == "new") || (len(d.EscalatedFindings) == 1) != (tc.stage == "escalated") {
-			t.Errorf("%s: retained=%t severity=%s, new=%d escalated=%d resolved=%v", tc.stage, kept, severity, len(d.NewFindings), len(d.EscalatedFindings), d.ResolvedKeys)
+		if kept != (stage != "clean") || kept && severity != level || slices.Contains(d.ResolvedKeys, f.Key()) != (stage == "clean") ||
+			(len(d.NewFindings) == 1) != (stage == "new") || (len(d.EscalatedFindings) == 1) != (stage == "escalated") {
+			t.Errorf("%s: retained=%t severity=%s, new=%d escalated=%d resolved=%v", stage, kept, severity, len(d.NewFindings), len(d.EscalatedFindings), d.ResolvedKeys)
 		}
+	}
+	check("inconclusive", checks.SeverityCritical)
+	check("clean", checks.SeverityInfo)
+	check("new", checks.SeverityMedium)
+	check("escalated", checks.SeverityCritical)
+	prev = initial
+	check("moved", checks.SeverityMedium)
+	check("escalated", checks.SeverityCritical)
+}
+
+// TestExpiredAdvertisementAfterRotation checks that a scan carrying an expired
+// advertisement does not resolve a fresher observation at the advertised address.
+func TestExpiredAdvertisementAfterRotation(t *testing.T) {
+	now := time.Now().UTC()
+	cl := unifi.Client{MAC: "02:00:00:00:00:50", IP: "192.0.2.10", IPv6: []string{"2001:db8::10"}}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	f := checks.Finding{CheckID: "advertised", Port: 443, Client: cl, ObservedIPs: cl.IPv6,
+		ConfirmedAt: now.Add(-time.Hour), EffectiveSeverity: checks.SeverityHigh}
+	prev := BuildState(snap, Report{Findings: []checks.Finding{f}}, config.NetworkConfig{})
+	cl.IPv6 = []string{"2001:db8::20"}
+	snap.Clients[0] = cl
+	f.Client, f.ConfirmedAt = cl, now
+	f.EndpointTimes = map[string]time.Time{f.ObservedIPs[0]: now.Add(-8 * 24 * time.Hour)}
+	coverage := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, ScannedAt: now}})
+	d := ComputeDiffWithProbed(prev, snap, Report{Findings: []checks.Finding{f}}, config.NetworkConfig{}, coverage)
+	if len(d.ResolvedKeys) != 0 {
+		t.Fatalf("expired advertisement resolved a newer observation: %v", d.ResolvedKeys)
 	}
 }
 

@@ -873,9 +873,10 @@ func BuildState(snap *unifi.Snapshot, report Report, netCfg config.NetworkConfig
 // temporarily offline or not yet rescanned, preventing false "[NEW TRUSTED
 // DEVICE]" and "[NEW ...]" alert storms across brief reconnects or restarts.
 //
-// Endpoint findings expire after offlineFindingTTL. A scan newer than the finding's
-// latest report can resolve a tested address if its check is conclusive. It can also
-// resolve a departed address of the same online host once any flap window ends.
+// Endpoint findings expire after offlineFindingTTL. A conclusive scan can resolve
+// an endpoint only if it is newer than the latest report of the finding at that address.
+// A scan elsewhere on the same online host can resolve it once the address departs
+// and any flap window ends.
 func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg config.NetworkConfig, coverage *ProbeCoverage) *State {
 	trustedSet, _ := resolveVLANTiers(snap, netCfg)
 	now := time.Now().UTC()
@@ -1072,7 +1073,8 @@ type findingEndpoint struct {
 	Seen time.Time `json:"seen"`
 	// Severity is the effective severity at this address.
 	Severity checks.Severity `json:"severity"`
-	// RecheckedElsewhere dates the latest conclusive scan at another address after the report.
+	// RecheckedElsewhere dates the latest conclusive scan at another address since
+	// the last report of the finding at this endpoint.
 	RecheckedElsewhere time.Time `json:"-"`
 }
 
@@ -1502,13 +1504,23 @@ func (s *State) CheckPortHints(list []*checks.Check, now time.Time) map[string][
 	return hints
 }
 
-// findingConfirmations indexes the latest scan reporting each finding key.
-func (r Report) findingConfirmations() map[string]time.Time {
-	confirmed := make(map[string]time.Time, len(r.Findings))
+// findingConfirmations indexes the latest scan reporting each finding at each address.
+func (r Report) findingConfirmations() map[string]map[string]time.Time {
+	confirmed := make(map[string]map[string]time.Time, len(r.Findings))
 	for _, f := range r.Findings {
 		key := StateFindingKey(f)
-		if f.ConfirmedAt.After(confirmed[key]) {
-			confirmed[key] = f.ConfirmedAt
+		for _, raw := range f.ObservedIPs {
+			ip, err := netip.ParseAddr(raw)
+			if err != nil {
+				continue
+			}
+			addr := ip.Unmap().String()
+			if f.ConfirmedAt.After(confirmed[key][addr]) {
+				if confirmed[key] == nil {
+					confirmed[key] = make(map[string]time.Time)
+				}
+				confirmed[key][addr] = f.ConfirmedAt
+			}
 		}
 	}
 	return confirmed
@@ -1517,7 +1529,7 @@ func (r Report) findingConfirmations() map[string]time.Time {
 // retainedFinding returns the host and last observation of a client finding that
 // stays in state, or a zero time once it is resolved or expired. An inconclusive
 // check keeps the finding even when its host was probed.
-func (r Report) retainedFinding(prev *State, oldKey string, activeHosts map[string]struct{}, coverage *ProbeCoverage, since, now time.Time, next *State) (string, time.Time) {
+func (r Report) retainedFinding(prev *State, oldKey string, activeHosts map[string]struct{}, coverage *ProbeCoverage, since map[string]time.Time, now time.Time, next *State) (string, time.Time) {
 	checkID, hostID := splitFindingKey(oldKey)
 	if !isClientScopedFinding(checkID, hostID) || prev.pendingResolutions[oldKey] {
 		return "", time.Time{}
@@ -1526,7 +1538,7 @@ func (r Report) retainedFinding(prev *State, oldKey string, activeHosts map[stri
 	if endpoints := prev.FindingEndpoints[oldKey]; len(endpoints) > 0 {
 		var latest time.Time
 		for ip, ep := range endpoints {
-			if coverage.carryEndpoint(host, ip, &ep, since, now, r.InconclusiveKeys[oldKey]) {
+			if coverage.carryEndpoint(host, ip, &ep, since[ip], now, r.InconclusiveKeys[oldKey]) {
 				if next != nil {
 					next.recordFindingEndpoint(oldKey, ip, ep)
 				}

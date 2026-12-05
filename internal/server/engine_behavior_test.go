@@ -2844,10 +2844,10 @@ func TestClientRoamKeepsScan(t *testing.T) {
 	}
 }
 
-// TestFindingAfterIPv6Rotation keeps an advertised service when the inventory drops
-// its old IPv6 address before the next IPv4 scan reports it at the new address.
+// TestFindingAfterIPv6Rotation keeps an advertised service across an IPv6 rotation
+// unless a newer scan checks the host without reporting the service.
 func TestFindingAfterIPv6Rotation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	run := func(t *testing.T, steps []string) {
 		cfg := config.Default()
 		cfg.UniFi.URL = "https://unifi"
 		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
@@ -2860,9 +2860,20 @@ func TestFindingAfterIPv6Rotation(t *testing.T) {
 		time.Sleep(time.Hour)
 		cl := unifi.Client{MAC: "02:00:00:00:ab:01", IP: "192.0.2.10", IPv6: []string{"2001:db8::10"}}
 		e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+		poll := func() []hostScanTask {
+			return e.applySnapshotDelta(t.Context(), &unifi.Snapshot{Clients: []unifi.Client{cl}}, time.Now())
+		}
+		sibling := cl
+		sibling.IP = "192.0.2.11"
+		if slices.Contains(steps, "sibling") {
+			cl.IP = sibling.IP
+			poll()
+			cl.IP = "192.0.2.10"
+			poll()
+		}
 		runner := checks.NewRunner(e.checkList, 1)
 		key := "advertised|" + cl.MAC + "|443"
-		for _, step := range []string{"scan", "publish", "rotate", "rescan"} {
+		for _, step := range steps {
 			time.Sleep(time.Minute)
 			switch step {
 			case "scan", "rescan":
@@ -2872,18 +2883,37 @@ func TestFindingAfterIPv6Rotation(t *testing.T) {
 				if !e.storeHostScan(cl.MAC, cl, hp, runner.AssessHost(t.Context(), hp), time.Now()) {
 					t.Fatalf("%s: rejected scan", step)
 				}
-			case "rotate":
+			case "sibling":
+				hp := probe.HostProfile{Client: sibling, ProbeIP: sibling.IP, ScannedAt: time.Now(), SweepComplete: true}
+				if !e.storeHostScan(cl.MAC, cl, hp, checks.HostAssessment{}, time.Now()) {
+					t.Fatal("rejected sibling scan")
+				}
+				continue // publish at the next step
+			case "move":
+				cl.IP = "192.0.2.12"
+				if tasks := poll(); len(tasks) != 1 {
+					t.Fatalf("move queued %+v", tasks)
+				}
+			case "rotate", "resolve":
 				cl.IPv6 = []string{"2001:db8::20"}
-				if tasks := e.applySnapshotDelta(t.Context(), &unifi.Snapshot{Clients: []unifi.Client{cl}}, time.Now()); len(tasks) != 0 {
+				if tasks := poll(); len(tasks) != 0 {
 					t.Fatalf("IPv6 rotation queued %+v", tasks)
 				}
 			}
 			e.recomputeAndPublish(t.Context(), step == "scan", nil)
-			if _, ok := e.prevRiskState.Findings[key]; !ok || len(e.Snapshot().Events) != 0 {
+			if _, kept := e.prevRiskState.Findings[key]; kept != (step != "resolve") || slices.ContainsFunc(e.Snapshot().Events, func(ev LiveEvent) bool { return ev.Type == "finding_new" }) {
 				t.Fatalf("%s: findings %v, events %+v", step, e.prevRiskState.Findings, e.Snapshot().Events)
 			}
 		}
-	})
+	}
+	for name, steps := range map[string][]string{
+		"cached":        {"scan", "publish", "rotate", "rescan"},
+		"forgotten":     {"scan", "publish", "move", "rotate", "rescan"},
+		"older sibling": {"scan", "sibling", "publish", "rescan", "move", "rotate", "rescan"},
+		"newer sibling": {"scan", "sibling", "move", "resolve"},
+	} {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, func(t *testing.T) { run(t, steps) }) })
+	}
 }
 
 // TestFindingAfterIPv4Move keeps a bridge's finding through a brief flap, and
@@ -2897,7 +2927,7 @@ func TestFindingAfterIPv4Move(t *testing.T) {
 	}
 	for name, steps := range map[string][]step{
 		"returns":          {{60, b, "clean", true}, {8, a, "positive", true}},
-		"restart":          {{60, b, "clean", true}, {1, b, "restart", true}, {7, a, "positive", true}},
+		"restart":          {{60, b, "clean", true}, {1, b, "restart", true}, {1, b, "", true}, {6, a, "positive", true}},
 		"restart expires":  {{60, b, "clean", true}, {1, b, "restart", true}, {16, b, "", false}},
 		"early scan":       {{60, b, "clean", true}, {16, b, "", false}},
 		"late scan":        {{60, b, "", true}, {16, b, "inconclusive", true}, {1, b, "clean", false}},
