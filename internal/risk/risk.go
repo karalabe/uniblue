@@ -1843,13 +1843,16 @@ func (s wanService) hasPublicRoute(snap *unifi.Snapshot, owners map[string]strin
 	return !hasAddress && s.firewallTargets(snap, "", s.host)
 }
 
-// firewallTargets checks whether an inbound rule can open a new connection to
-// this socket. Without a known address, only host-wide selectors can match.
+// firewallTargets checks for a possible inbound allow or an unidentified router
+// when network inventory is incomplete.
 func (s wanService) firewallTargets(snap *unifi.Snapshot, ip, mac string) bool {
-	if len(snap.FirewallPolicies) == 0 || isNonRoutableIP(ip) {
+	if isNonRoutableIP(ip) {
 		return false
 	}
-	network, _ := lookupNetworkByIP(snap, ip)
+	network, found := lookupNetworkByIP(snap, ip)
+	if v := snap.Visibility; !found && v != nil && (!snap.NetworkConfigAvailable() || v.PolicyInventoryUnavailable("networks") || v.NetworkEnrichmentUnavailable()) {
+		return true
+	}
 	fam := "ipv4"
 	if strings.Contains(ip, ":") {
 		fam = "ipv6"

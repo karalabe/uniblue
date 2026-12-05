@@ -1322,10 +1322,15 @@ func TestOfflineWANInventory(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		read, mode bool
-	}{{"settings unreadable", false, true}, {"mode missing", true, false}, {"known disabled", true, true}} {
+		missing    string
+	}{{"settings unreadable", false, true, ""}, {"mode missing", true, false, ""}, {"known disabled", true, true, ""},
+		{"missing subnets", true, true, "network-details (timeout)"}, {"missing networks", true, true, "networks (timeout)"}} {
 		s := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true, SettingsAvailable: tc.read}, SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: tc.mode}}
+		if tc.missing != "" {
+			s.Visibility.MissingFeeds = []string{tc.missing}
+		}
 		next, diff := actionCycle(prev, s, nil, nil, true)
-		keep := !tc.read || !tc.mode
+		keep := !tc.read || !tc.mode || tc.missing != ""
 		if (next.Actions[id] != "") != keep || slices.Contains(diff.ResolvedActionIDs, id) == keep || keep && (!next.ActionLastSeen[id].Equal(seen) || !maps.Equal(next.KnownClientIPs, prev.KnownClientIPs)) {
 			t.Errorf("%s: priority=%q resolved=%v owners=%v", tc.name, next.Actions[id], diff.ResolvedActionIDs, next.KnownClientIPs)
 		}
