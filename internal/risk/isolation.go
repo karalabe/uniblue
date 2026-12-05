@@ -1448,36 +1448,15 @@ func policyMayMatchProtocol(pol unifi.FirewallPolicy, proto string) bool {
 }
 
 func matchesPolicyProtocol(ruleProto string, negated bool, queryProto string) bool {
-	rp := strings.ToLower(strings.TrimSpace(ruleProto))
-	if rp == "" || rp == "all" || rp == "any" {
-		return !negated
-	}
-	base := matchesProtocol(rp, queryProto)
-	if negated {
-		return !base
-	}
-	return base
+	return matchesProtocol(ruleProto, queryProto) != negated
 }
 
 func matchesProtocol(ruleProto, queryProto string) bool {
-	rp := strings.ToLower(strings.TrimSpace(ruleProto))
-	qp := strings.ToLower(strings.TrimSpace(queryProto))
-	if rp == "" || rp == "all" || rp == "any" {
+	rp, qp := unifi.NormalizeProtocol(ruleProto), unifi.NormalizeProtocol(queryProto)
+	if rp == "all" {
 		return true
 	}
-	if qp == "" || qp == "all" {
-		return false
-	}
-	if (rp == "tcp_udp" || rp == "tcp/udp") && (qp == "tcp" || qp == "udp") {
-		return true
-	}
-	if rp == "ipv6-icmp" {
-		rp = "icmpv6"
-	}
-	if qp == "ipv6-icmp" {
-		qp = "icmpv6"
-	}
-	return rp == qp
+	return rp == qp || rp == "tcp_udp" && (qp == "tcp" || qp == "udp")
 }
 
 // siteHasIPv6Context checks both VLANs, the target client, and IPv6 policies.

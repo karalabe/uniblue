@@ -433,19 +433,21 @@ func (a aliases) add(id string, keys ...string) {
 	}
 }
 
-// resolveIDs requires every list member to match inventory in the same namespace.
+// resolveIDs returns the known members and whether every ID resolves in this namespace.
 func (a aliases) resolveIDs(ids []string) ([]string, bool) {
 	var result []string
+	complete := true
 	for _, id := range ids {
 		resolved := a[id]
 		if resolved == "" {
-			return nil, false
+			complete = false
+			continue
 		}
 		if !slices.Contains(result, resolved) {
 			result = append(result, resolved)
 		}
 	}
-	return result, true
+	return result, complete
 }
 
 // groupIndex supports both namespaces while retaining the controller's group type.
@@ -611,8 +613,9 @@ func (e v2Endpoint) policyEndpoint(zones map[string]FirewallZone, nets aliases, 
 		if e.Subtype != "" && e.Subtype != "SPECIFIC" {
 			out.UnsupportedSelector = "matching_target_type"
 		}
-		out.NetworkIDs, _ = nets.resolveIDs(netIDs)
-		if len(out.NetworkIDs) == 0 {
+		if ids, ok := nets.resolveIDs(netIDs); ok && len(ids) > 0 {
+			out.NetworkIDs = ids
+		} else {
 			out.UnsupportedSelector = "network_ids"
 			if len(netIDs) > 0 {
 				out.UnsupportedSelector = "unresolved networkIds"
@@ -809,17 +812,19 @@ func (w v2Policy) policy(zones map[string]FirewallZone, nets aliases, groups gro
 }
 
 // aclEndpoint accepts only documented combinations of class, selector, and ports.
-func (w *v2ACLEndpoint) aclEndpoint(class, path string, nets aliases) PolicyEndpoint {
+func (w *v2ACLEndpoint) aclEndpoint(class, path string, nets aliases, gaps *aclEndpointGaps) PolicyEndpoint {
 	p := PolicyEndpoint{AnyTarget: true, AnyPort: true}
 	if w == nil {
+		gaps.target, gaps.ports, gaps.absent = true, true, true
 		p.UnsupportedSelector = path
 		return p
 	}
 	switch w.Type {
 	case "ANY", "ALL":
 	case "NETWORK":
-		p.NetworkIDs, _ = nets.resolveIDs(w.Networks)
-		if len(p.NetworkIDs) == 0 {
+		var ok bool
+		p.NetworkIDs, ok = nets.resolveIDs(w.Networks)
+		if !ok || len(p.NetworkIDs) == 0 {
 			p.UnsupportedSelector = path + ".network_ids"
 		}
 	case "CLIENT_MAC":
@@ -852,9 +857,11 @@ func (w *v2ACLEndpoint) aclEndpoint(class, path string, nets aliases) PolicyEndp
 	if (len(w.MACs) > 0 && (w.Type != "CLIENT_MAC" || class != "MAC")) || (len(w.IPs) > 0 && (w.Type != "IP_OR_SUBNET" || class == "MAC")) || (len(w.Networks) > 0 && w.Type != "NETWORK") {
 		p.UnsupportedSelector = path + ": conflicting selectors"
 	}
+	gaps.target = p.UnsupportedSelector != ""
 	p.AnyTarget = len(p.IPs)+len(p.NetworkIDs)+len(p.MACs) == 0
 	for _, n := range w.Ports {
 		if class == "MAC" || n < 1 || n > 65535 {
+			gaps.ports = true
 			p.UnsupportedSelector = path + ".ports"
 		}
 		p.Ports = append(p.Ports, n)
@@ -869,17 +876,19 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 	if err := decodeWireRow(raw, "acl", &w); err != nil {
 		return SwitchACL{Source: PolicyEndpoint{UnsupportedSelector: err.Error()}}
 	}
-	a := SwitchACL{ID: w.ID, Name: w.Name, Action: w.Action, RuleType: w.Type, Protocol: "all", IPVersion: "both", Source: w.Source.aclEndpoint(w.Type, "acl.traffic_source", nets), Destination: w.Destination.aclEndpoint(w.Type, "acl.traffic_destination", nets)}
+	a := SwitchACL{ID: w.ID, Name: w.Name, Action: w.Action, RuleType: w.Type, Protocol: "all", IPVersion: "both"}
+	a.Source = w.Source.aclEndpoint(w.Type, "acl.traffic_source", nets, &a.gaps.source)
+	a.Destination = w.Destination.aclEndpoint(w.Type, "acl.traffic_destination", nets, &a.gaps.destination)
 	if w.Enabled != nil {
 		a.Enabled = *w.Enabled
 	} else {
-		a.unreadableHeader = true
+		a.unmergeable = true
 		a.Source.UnsupportedSelector = "acl.enabled"
 	}
 	if w.Index != nil && *w.Index >= 0 {
 		a.Index = *w.Index
 	} else {
-		a.unreadableHeader = true
+		a.unmergeable = true
 		a.Source.UnsupportedSelector = "acl.acl_index"
 	}
 	if w.ID == "" {
@@ -893,7 +902,7 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 		a.IPVersion = strings.ToLower(w.Type)
 	case "MAC":
 	default:
-		a.unreadableHeader = true
+		a.unmergeable = true
 		a.Source.UnsupportedSelector = "acl.type"
 	}
 	protocol := strings.ToUpper(w.Protocol)
@@ -903,15 +912,15 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 	switch protocol {
 	case "":
 		if w.Type == "IPV4" {
-			a.Source.UnsupportedSelector = "acl.ip_acl_protocol"
+			a.Source.UnsupportedSelector, a.gaps.protocol = "acl.ip_acl_protocol", true
 		}
 	case "ALL", "TCP", "UDP", "TCP_AND_UDP", "ICMP", "ICMPV6":
 		a.Protocol = strings.ToLower(strings.ReplaceAll(protocol, "_AND_", "_"))
 		if w.Type == "MAC" && protocol != "ALL" || w.Type == "IPV4" && protocol == "ICMPV6" {
-			a.Source.UnsupportedSelector = "acl.ip_acl_protocol"
+			a.Source.UnsupportedSelector, a.gaps.protocol = "acl.ip_acl_protocol", true
 		}
 	default:
-		a.Source.UnsupportedSelector = "acl.ip_acl_protocol"
+		a.Source.UnsupportedSelector, a.gaps.protocol = "acl.ip_acl_protocol", true
 	}
 	if w.IPv6Protocol != "" && !strings.EqualFold(w.IPv6Protocol, "ALL") && w.Type != "IPV6" {
 		a.Source.UnsupportedSelector = "acl.ipv6_acl_protocol"
@@ -921,24 +930,26 @@ func decodeV2ACL(raw json.RawMessage, nets, devices aliases) SwitchACL {
 			// The editor can retain specific enforcers after switching to all devices.
 			w.Enforcers = nil
 		} else if len(w.Enforcers) == 0 {
-			a.Source.UnsupportedSelector = "acl.specific_enforcers"
+			a.Source.UnsupportedSelector, a.gaps.devices = "acl.specific_enforcers", true
 		}
 	}
 	for _, id := range w.Enforcers {
 		m := firstNonEmpty(devices[id], devices[canonicalMAC(id)])
 		if m == "" {
-			a.Source.UnsupportedSelector = "acl.specific_enforcers"
-			break
+			a.Source.UnsupportedSelector, a.gaps.devices = "acl.specific_enforcers", true
+			continue
 		}
 		a.DeviceMACs = append(a.DeviceMACs, m)
 	}
-	if ids, agree := referenceIDs(w.NetworkID, w.NetworkIDs); !agree {
-		a.Source.UnsupportedSelector = "conflicting mac_acl_network_id"
-	} else if len(ids) > 0 {
-		var ok bool
-		a.NetworkIDs, ok = nets.resolveIDs(ids)
+	if ids, agree := referenceIDs(w.NetworkID, w.NetworkIDs); len(ids) > 0 {
+		networks, ok := nets.resolveIDs(ids)
+		if !agree && !slices.Contains(networks, nets[w.NetworkID]) {
+			a.Source.UnsupportedSelector, a.unmergeable = "conflicting mac_acl_network_id", true
+			return a
+		}
+		a.NetworkIDs = networks
 		if !ok || w.Type != "MAC" {
-			a.Source.UnsupportedSelector = "acl.mac_acl_network_id"
+			a.Source.UnsupportedSelector, a.gaps.networks = "acl.mac_acl_network_id", true
 		}
 	}
 	return a

@@ -172,6 +172,10 @@ func TestPolicySelectorsAndGuestOverrides(t *testing.T) {
 	if e.policyEndpoint(zones, nets, g).UnsupportedSelector == "" {
 		t.Fatal("lost mixed negation")
 	}
+	e = v2Endpoint{Zone: "a", Target: "NETWORK", NetworkIDs: []string{"oid", "missing"}, PortType: "ANY"}
+	if ep := e.policyEndpoint(zones, nets, g); ep.UnsupportedSelector != "unresolved networkIds" || len(ep.NetworkIDs) != 0 {
+		t.Errorf("partially resolved gateway policy target: %+v", ep)
+	}
 	var raw integrationFirewallPolicy
 	err := json.Unmarshal([]byte(`{"index":0,"enabled":true,"action":{"type":"BLOCK","allowReturnTraffic":true},"ipsecFilter":"MATCH_ENCRYPTED","ipProtocolScope":{"ipVersion":"IPV4","protocolFilter":{"type":"NAMED_PROTOCOL","protocol":{"name":"icmp","typenameFilter":"ECHO_REQUEST"}}},"source":{"trafficFilter":{"type":"IP_ADDRESS","ipAddressFilter":{"items":[{"type":"IP_ADDRESS","value":"192.0.2.1"},{"type":"IP_ADDRESS_RANGE","start":"192.0.2.2","stop":"192.0.2.9"}]},"portFilter":{"items":[{"type":"PORT_NUMBER_RANGE","start":1000,"stop":1100}]}}}}`), &raw)
 	if err != nil {

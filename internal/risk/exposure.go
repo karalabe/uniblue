@@ -759,22 +759,15 @@ func formatPolicyTarget(ep unifi.PolicyEndpoint) string {
 // protocolCovers reports whether an earlier policy's protocol selector is a
 // superset of (fully shadows) a later policy's protocol selector.
 func protocolCovers(earlierProto string, earlierNeg bool, targetProto string, targetNeg bool) bool {
-	ep := strings.ToLower(strings.TrimSpace(earlierProto))
-	tp := strings.ToLower(strings.TrimSpace(targetProto))
-	if ep == "tcp/udp" {
-		ep = "tcp_udp"
-	}
-	if tp == "tcp/udp" {
-		tp = "tcp_udp"
-	}
-	if ep == "" || ep == "all" || ep == "any" {
+	ep, tp := unifi.NormalizeProtocol(earlierProto), unifi.NormalizeProtocol(targetProto)
+	if ep == "all" {
 		return !earlierNeg
 	}
 	if earlierNeg {
 		// A negated protocol (e.g., NOT tcp) never covers composite selectors
 		// (all, any, tcp_udp) or another negated selector; it only covers a
 		// concrete single protocol that differs from the excluded protocol.
-		if targetNeg || tp == "" || tp == "all" || tp == "any" || tp == "tcp_udp" {
+		if targetNeg || tp == "all" || tp == "tcp_udp" {
 			return false
 		}
 		return !matchesProtocol(ep, tp)
@@ -782,7 +775,7 @@ func protocolCovers(earlierProto string, earlierNeg bool, targetProto string, ta
 	// A specific positive protocol covers a wildcard target only if the target
 	// is negated (negating all protocols matches nothing); an unnegated wildcard
 	// is strictly broader than a single protocol.
-	if tp == "" || tp == "all" || tp == "any" {
+	if tp == "all" {
 		return targetNeg
 	}
 	if targetNeg {

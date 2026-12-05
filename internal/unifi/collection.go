@@ -641,16 +641,20 @@ func (feeds sessionPolicyFeeds) apply(s *Snapshot, raw []rawNetwork, devices ali
 	return groups, gr.err
 }
 
-// normalizeNetworkRefs prevents unresolved ID filters from becoming definitive mismatches.
-func normalizeNetworkRefs(ep *PolicyEndpoint, nets aliases) {
+// normalizeNetworkRefs marks unresolved filters and retains known ACL members for supplementation.
+func normalizeNetworkRefs(ep *PolicyEndpoint, nets aliases, gaps *aclEndpointGaps) {
 	if len(ep.NetworkIDs) == 0 {
 		return
 	}
-	if ids, ok := nets.resolveIDs(ep.NetworkIDs); ok {
-		ep.NetworkIDs = ids
-	} else {
-		ep.NetworkIDs = nil
+	ids, ok := nets.resolveIDs(ep.NetworkIDs)
+	ep.NetworkIDs = ids
+	if !ok {
 		ep.UnsupportedSelector = "unresolved networkIds"
+		if gaps == nil {
+			ep.NetworkIDs = nil
+		} else {
+			gaps.target = true
+		}
 	}
 }
 
@@ -677,7 +681,7 @@ func normalizedScope(ids []string, nets aliases) ([]string, string) {
 	}
 	res, ok := nets.resolveIDs(ids)
 	if !ok {
-		return nil, "unresolved ACL network scope"
+		return res, "unresolved ACL network scope"
 	}
 	return res, ""
 }

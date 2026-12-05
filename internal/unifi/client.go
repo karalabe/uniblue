@@ -1033,8 +1033,8 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	// MACs (e.g. Docker macvlan containers) or static BMCs retain UniFi aliases.
 	userNameByFixedIP := fixedAliases(telem.knownUsers)
 	for i := range policies {
-		normalizeNetworkRefs(&policies[i].Source, netIDs)
-		normalizeNetworkRefs(&policies[i].Destination, netIDs)
+		normalizeNetworkRefs(&policies[i].Source, netIDs, nil)
+		normalizeNetworkRefs(&policies[i].Destination, netIDs, nil)
 	}
 
 	seenMAC := make(map[string]struct{}, len(cr.items))
@@ -1240,12 +1240,13 @@ func (c *Controller) fetchIntegrationSnapshot(ctx context.Context) (*Snapshot, e
 	switchACLs := convertIntegrationACLs(ar.items, devMACByID)
 	for i := range switchACLs {
 		a := &switchACLs[i]
-		normalizeNetworkRefs(&a.Source, netIDs)
-		normalizeNetworkRefs(&a.Destination, netIDs)
+		normalizeNetworkRefs(&a.Source, netIDs, &a.gaps.source)
+		normalizeNetworkRefs(&a.Destination, netIDs, &a.gaps.destination)
 		ids, reason := normalizedScope(a.NetworkIDs, netIDs)
 		a.NetworkIDs = ids
 		if reason != "" {
 			a.Source.UnsupportedSelector = reason
+			a.gaps.networks = true
 		}
 	}
 	switchACLCov := aclCoverage(switchACLs, ar.err)
@@ -2656,15 +2657,16 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 		if rr.Index != nil {
 			idx = *rr.Index
 		}
-		source := convertACLEndpoint(rr.SourceFilter, rr.Type)
-		destination := convertACLEndpoint(rr.DestinationFilter, rr.Type)
+		var gaps aclSelectorGaps
+		source := convertACLEndpoint(rr.SourceFilter, rr.Type, &gaps.source)
+		destination := convertACLEndpoint(rr.DestinationFilter, rr.Type, &gaps.destination)
 		ipVer := strings.ToLower(rr.Type)
 		if rr.Type == "MAC" {
 			ipVer = "both"
 		}
-		proto, ok := integrationACLProtocol(rr.ProtocolFilter, rr.Type)
-		if !ok {
-			source.UnsupportedSelector = "acl.protocolFilter"
+		proto, protocolOK := integrationACLProtocol(rr.ProtocolFilter, rr.Type)
+		if !protocolOK {
+			source.UnsupportedSelector, gaps.protocol = "acl.protocolFilter", true
 		}
 		var devMACs []string
 		if rr.EnforcingDeviceFilter != nil {
@@ -2672,13 +2674,13 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 			// rule when a referenced device ID cannot be resolved to a MAC.
 			filter := rr.EnforcingDeviceFilter
 			if len(filter.DeviceIDs) == 0 || (filter.Type != "DEVICES" && filter.Type != "DEVICE_IDS") {
-				source.UnsupportedSelector = "unresolved enforcing device filter"
+				source.UnsupportedSelector, gaps.devices = "unresolved enforcing device filter", true
 			}
 			for _, did := range filter.DeviceIDs {
 				if m, ok := devMACByID[did]; ok && m != "" {
 					devMACs = append(devMACs, m)
 				} else {
-					source.UnsupportedSelector = "unresolved enforcing device"
+					source.UnsupportedSelector, gaps.devices = "unresolved enforcing device", true
 				}
 			}
 		}
@@ -2690,13 +2692,13 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 			if id = strings.TrimSpace(id); id != "" {
 				netIDs = append(netIDs, id)
 			} else {
-				source.UnsupportedSelector = "acl.networkIds"
+				source.UnsupportedSelector, gaps.networks = "acl.networkIds", true
 			}
 		}
 		// Record schema and required-field errors on the rule even when
 		// disabled so aclCoverage marks switch ACL coverage partial instead of
 		// treating malformed rules as complete.
-		unreadableHeader := true
+		unmergeable := true
 		switch {
 		case rr.wireError != "":
 			source.UnsupportedSelector = rr.wireError
@@ -2709,25 +2711,27 @@ func convertIntegrationACLs(raw []integrationACLRule, devMACByID map[string]stri
 		case rr.Type != "IPV4" && rr.Type != "IPV6" && rr.Type != "MAC":
 			source.UnsupportedSelector = "acl.type"
 		default:
-			unreadableHeader = false
+			// A scalar export cannot establish which members of an unmodeled union apply
+			unmergeable = !protocolOK && len(rr.ProtocolFilter) > 1
 			if !supportedPolicyAction(rr.Action) {
 				source.UnsupportedSelector = "acl.action"
 			}
 		}
 		out = append(out, SwitchACL{
-			unreadableHeader: unreadableHeader,
-			RuleType:         rr.Type,
-			ID:               rr.ID,
-			Name:             rr.Name,
-			Enabled:          rr.Enabled != nil && *rr.Enabled,
-			Index:            idx,
-			Action:           strings.ToUpper(strings.TrimSpace(rr.Action)),
-			IPVersion:        ipVer,
-			Protocol:         proto,
-			Source:           source,
-			Destination:      destination,
-			DeviceMACs:       devMACs,
-			NetworkIDs:       netIDs,
+			gaps:        gaps,
+			unmergeable: unmergeable,
+			RuleType:    rr.Type,
+			ID:          rr.ID,
+			Name:        rr.Name,
+			Enabled:     rr.Enabled != nil && *rr.Enabled,
+			Index:       idx,
+			Action:      strings.ToUpper(strings.TrimSpace(rr.Action)),
+			IPVersion:   ipVer,
+			Protocol:    proto,
+			Source:      source,
+			Destination: destination,
+			DeviceMACs:  devMACs,
+			NetworkIDs:  netIDs,
 		})
 	}
 	return out
@@ -2785,7 +2789,7 @@ func integrationACLProtocol(filters []string, class string) (string, bool) {
 // into a PolicyEndpoint, marking UnsupportedSelector whenever the controller
 // uses an unrecognized filter type, empty port filter, non-exact MAC prefix
 // mask, negated compound target+port selector, or malformed address/MAC.
-func convertACLEndpoint(ep *integrationACLEndpoint, class string) PolicyEndpoint {
+func convertACLEndpoint(ep *integrationACLEndpoint, class string, gaps *aclEndpointGaps) PolicyEndpoint {
 	out := PolicyEndpoint{
 		AnyTarget: true,
 		AnyPort:   true,
@@ -2816,11 +2820,12 @@ func convertACLEndpoint(ep *integrationACLEndpoint, class string) PolicyEndpoint
 			out.UnsupportedSelector = "empty ACL MAC"
 		}
 	}
+	var portReason string
 	for _, p := range append(append([]int(nil), ep.Ports...), ep.PortFilter...) {
 		if p > 0 && p <= 65535 {
 			out.Ports = append(out.Ports, p)
 		} else {
-			out.UnsupportedSelector = "invalid switch ACL port"
+			portReason = "invalid switch ACL port"
 		}
 	}
 	epType := strings.ToUpper(strings.TrimSpace(ep.Type))
@@ -2837,7 +2842,7 @@ func convertACLEndpoint(ep *integrationACLEndpoint, class string) PolicyEndpoint
 			if len(item.Stop) > 0 {
 				var stop int
 				if json.Unmarshal(item.Stop, &stop) != nil || (stop != 0 && end != 0 && end != stop) {
-					out.UnsupportedSelector = "invalid ACL port range"
+					portReason = "invalid ACL port range"
 					continue
 				}
 				if stop != 0 {
@@ -2845,7 +2850,7 @@ func convertACLEndpoint(ep *integrationACLEndpoint, class string) PolicyEndpoint
 				}
 			}
 			if json.Unmarshal(item.Start, &start) != nil || start < 1 || end < start || end > 65535 {
-				out.UnsupportedSelector = "invalid ACL port range"
+				portReason = "invalid ACL port range"
 			} else {
 				out.PortRanges = append(out.PortRanges, PortRange{start, end})
 			}
@@ -2859,7 +2864,7 @@ func convertACLEndpoint(ep *integrationACLEndpoint, class string) PolicyEndpoint
 		case "PORT", "PORTS", "PORT_NUMBER":
 			p, err := strconv.Atoi(val)
 			if err != nil || p < 1 || p > 65535 {
-				out.UnsupportedSelector = "invalid ACL port item"
+				portReason = "invalid ACL port item"
 			} else {
 				out.Ports = append(out.Ports, p)
 			}
@@ -2898,7 +2903,10 @@ func convertACLEndpoint(ep *integrationACLEndpoint, class string) PolicyEndpoint
 	emptyPorts := epType == "PORTS" && out.AnyPort
 	emptyPortFilter := ep.PortFilter != nil && len(ep.PortFilter) == 0
 	nonExactMACPrefix := ep.PrefixLength != nil && *ep.PrefixLength != 48
-	if emptyPorts || emptyPortFilter || nonExactMACPrefix {
+	if emptyPorts || emptyPortFilter {
+		portReason = "unsupported or empty switch ACL filter"
+	}
+	if nonExactMACPrefix {
 		out.UnsupportedSelector = "unsupported or empty switch ACL filter"
 	}
 	switch epType {
@@ -2946,6 +2954,8 @@ func convertACLEndpoint(ep *integrationACLEndpoint, class string) PolicyEndpoint
 			out.UnsupportedSelector = "invalid switch ACL MAC"
 		}
 	}
+	gaps.target, gaps.ports = out.UnsupportedSelector != "", portReason != ""
+	out.UnsupportedSelector = firstNonEmpty(out.UnsupportedSelector, portReason)
 	return out
 }
 

@@ -13,7 +13,9 @@
 package unifi
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -113,9 +115,11 @@ type Snapshot struct {
 
 // SwitchACL describes one L2/L3 switch access control rule enforced on a UniFi switch.
 type SwitchACL struct {
-	// unreadableHeader prevents a supplement from certifying a row whose live
-	// priority, class, or enabled state is unknown.
-	unreadableHeader bool
+	// unmergeable marks a malformed header or live selectors an export cannot reconcile.
+	unmergeable bool
+
+	// gaps identifies unreadable selectors independently of the reported coverage reason.
+	gaps aclSelectorGaps
 
 	// RuleType preserves the hardware ACL class ("MAC", "IPV4", or "IPV6") for MAC-before-IP evaluation.
 	RuleType string `json:"rule_type,omitempty" yaml:"rule_type,omitempty"`
@@ -152,6 +156,42 @@ type SwitchACL struct {
 
 	// NetworkIDs scopes a MAC ACL to specific UniFi network IDs; empty applies across networks.
 	NetworkIDs []string `json:"network_ids,omitempty" yaml:"network_ids,omitempty"`
+}
+
+// aclSelectorGaps records which live filters a matching export can supply.
+type aclSelectorGaps struct {
+	source, destination         aclEndpointGaps
+	protocol, devices, networks bool
+}
+
+// aclEndpointGaps distinguishes an unreadable target from an unreadable port filter.
+type aclEndpointGaps struct{ target, ports, absent bool }
+
+// SortedSelectors returns a rule with canonical MAC addresses and ordered selector lists.
+func (a SwitchACL) SortedSelectors() SwitchACL {
+	sorted := func(v []string) []string { return slices.Sorted(slices.Values(v)) }
+	macs := func(v []string) []string {
+		v = slices.Clone(v)
+		for i := range v {
+			v[i] = config.CanonicalMAC(v[i])
+		}
+		slices.Sort(v)
+		return v
+	}
+	for _, ep := range []*PolicyEndpoint{&a.Source, &a.Destination} {
+		ep.IPs, ep.NetworkIDs, ep.MACs = sorted(ep.IPs), sorted(ep.NetworkIDs), macs(ep.MACs)
+		ep.GroupNames = sorted(ep.GroupNames)
+		ep.GroupMembers = maps.Clone(ep.GroupMembers)
+		for group, members := range ep.GroupMembers {
+			ep.GroupMembers[group] = sorted(members)
+		}
+		ep.Ports = slices.Sorted(slices.Values(ep.Ports))
+		ep.PortRanges = slices.SortedFunc(slices.Values(ep.PortRanges), func(a, b PortRange) int {
+			return cmp.Or(cmp.Compare(a.Start, b.Start), cmp.Compare(a.End, b.End))
+		})
+	}
+	a.DeviceMACs, a.NetworkIDs = macs(a.DeviceMACs), sorted(a.NetworkIDs)
+	return a
 }
 
 // SwitchACLCoverage records whether switch ACL evidence was collected for a site.
@@ -1751,6 +1791,19 @@ type FirewallPolicy struct {
 // IsAutoPortForward identifies the companion firewall rule managed by a port forward.
 func (p FirewallPolicy) IsAutoPortForward() bool {
 	return strings.EqualFold(p.Origin, "SYSTEM_DEFINED") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.Name)), "allow port forward")
+}
+
+// NormalizeProtocol returns the common spelling of a policy or ACL protocol for comparison.
+func NormalizeProtocol(proto string) string {
+	switch proto = strings.ToLower(strings.TrimSpace(proto)); proto {
+	case "", "any":
+		return "all"
+	case "tcp/udp":
+		return "tcp_udp"
+	case "ipv6-icmp":
+		return "icmpv6"
+	}
+	return proto
 }
 
 // PortRange represents an inclusive TCP/UDP port range [Start, End] in 1..65535.

@@ -712,7 +712,7 @@ func TestSupplementedPeerACLs(t *testing.T) {
 	any := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
 	s.SwitchACLs = []unifi.SwitchACL{
 		{ID: "permit", Name: "Live allow", Enabled: true, RuleType: "IPV4", Index: 5, Action: "ALLOW", Source: any, Destination: any},
-		{ID: "block", Enabled: true, RuleType: "IPV4", Index: 7, Action: "BLOCK", Source: unifi.PolicyEndpoint{UnsupportedSelector: "acl.protocolFilter"}, Destination: any},
+		{ID: "block", Enabled: true, RuleType: "IPV4", Index: 7, Action: "BLOCK", Source: unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true, UnsupportedSelector: "acl.protocolFilter"}, Destination: any},
 	}
 	s.SwitchACLCoverage = &unifi.SwitchACLCoverage{Status: "partial", Reason: "acl.protocolFilter"}
 	path := filepath.Join(t.TempDir(), "supplement.json")
@@ -727,6 +727,28 @@ func TestSupplementedPeerACLs(t *testing.T) {
 	c := o.Service(PositionForClient(s.Clients[0]), s.Clients[1], "tcp", 443, "ipv4")
 	if c.Verdict != IsolationViolation || c.DecisiveRuleName != "Live allow" {
 		t.Fatalf("peer verdict %s via %q, want violation via Live allow", c.Verdict, c.DecisiveRuleName)
+	}
+	cam := wiredPeerSite(2)
+	cam.SwitchACLs = []unifi.SwitchACL{{ID: "block", Name: "Cam allow", Enabled: true, RuleType: "IPV4", Index: 5, Action: "ALLOW",
+		Source: unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true, UnsupportedSelector: "acl.protocolFilter"}, Destination: any}}
+	cam.SwitchACLCoverage = &unifi.SwitchACLCoverage{Status: "partial", Reason: "acl.protocolFilter"}
+	if err := unifi.ApplySiteSupplement(cam, path); err != nil {
+		t.Fatal(err)
+	}
+	c = NewOracle(cam, config.NetworkConfig{}).Service(PositionForClient(cam.Clients[0]), cam.Clients[1], "tcp", 443, "ipv4")
+	if cam.SwitchACLCoverage.Status != "partial" || c.Verdict != IsolationUnknown {
+		t.Errorf("export conflicts with live allow: %s coverage, %s via %q", cam.SwitchACLCoverage.Status, c.Verdict, c.DecisiveRuleName)
+	}
+	scoped := wiredPeerSite(2)
+	scoped.SwitchACLs = []unifi.SwitchACL{{ID: "block", Name: "Block lab", Enabled: true, RuleType: "IPV4", Action: "BLOCK",
+		Source: unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true, UnsupportedSelector: "acl.protocolFilter"}, Destination: any, NetworkIDs: []string{"lab"}}}
+	scoped.SwitchACLCoverage = &unifi.SwitchACLCoverage{Status: "partial", Reason: "acl.protocolFilter"}
+	if err := unifi.ApplySiteSupplement(scoped, path); err != nil {
+		t.Fatal(err)
+	}
+	c = NewOracle(scoped, config.NetworkConfig{}).Service(PositionForClient(scoped.Clients[0]), scoped.Clients[1], "tcp", 443, "ipv4")
+	if scoped.SwitchACLCoverage.Status != "partial" || c.Verdict != IsolationUnknown {
+		t.Errorf("export widened lab scope: %s coverage, %s via %q", scoped.SwitchACLCoverage.Status, c.Verdict, c.DecisiveRuleName)
 	}
 	const deleted = `{"id":"deleted","name":"Deleted MAC block","rule_type":"MAC","enabled":true,"action":"BLOCK","source":{"any_target":true,"any_port":true},"destination":{"any_target":true,"any_port":true}}`
 	if err := os.WriteFile(path, []byte(`{"switch_acls":[`+block+`,`+deleted+`]}`), 0600); err != nil {

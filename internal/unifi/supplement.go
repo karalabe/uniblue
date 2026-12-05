@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -42,12 +43,12 @@ type SiteSupplement struct {
 	BackupStatus *BackupStatus `json:"backup_status,omitempty" yaml:"backup_status,omitempty"`
 }
 
-// ApplySiteSupplement reads an optional owner-provided YAML/JSON supplement
-// file and merges its telemetry into snap. Missing or unreadable files return
-// an error AND record the failure in snap.Visibility.MissingFeeds so operators
-// never receive silent empty results. Supplemental switch ACLs fill only an
-// incomplete live table. Supported live rows win over exported rows with the
-// same ID, and live rows missing from the export stay.
+// ApplySiteSupplement merges an optional YAML or JSON file into snap and records
+// read or parse errors in MissingFeeds. Supplemental ACLs fill only an incomplete
+// custom table. A matching export can fill unreadable selectors and an unsupported
+// live action. Its action must be supported and its readable selectors must agree
+// with the controller. Unmatched live rows stay as read. An extra exported rule
+// or an unreadable live row leaves coverage partial.
 func ApplySiteSupplement(snap *Snapshot, path string) error {
 	if snap == nil || strings.TrimSpace(path) == "" {
 		return nil
@@ -77,7 +78,7 @@ func ApplySiteSupplement(snap *Snapshot, path string) error {
 		}
 		snap.SwitchACLCoverage = sup.SwitchACLCoverage
 		if sup.SwitchACLs != nil {
-			snap.SwitchACLs = slices.Clone(sup.SwitchACLs)
+			snap.SwitchACLs = slices.DeleteFunc(sup.SwitchACLs, IsGlobalSwitchACL)
 		} else if snap.partialLiveACLs != nil {
 			snap.SwitchACLs = slices.Clone(snap.partialLiveACLs)
 		}
@@ -88,27 +89,19 @@ func ApplySiteSupplement(snap *Snapshot, path string) error {
 			}
 			for _, row := range snap.partialLiveACLs {
 				if i, ok := byID[row.ID]; ok && row.ID != "" {
-					exported := snap.SwitchACLs[i]
-					compatible := !row.unreadableHeader && (exported.RuleType == "" || strings.EqualFold(exported.RuleType, row.RuleType)) &&
-						(exported.IPVersion == "" || strings.EqualFold(exported.IPVersion, row.IPVersion))
-					if compatible && (row.Source.UnsupportedSelector != "" || row.Destination.UnsupportedSelector != "") {
-						row.Source, row.Destination = exported.Source, exported.Destination
-						row.Protocol, row.Action = exported.Protocol, exported.Action
-						row.DeviceMACs, row.NetworkIDs = exported.DeviceMACs, exported.NetworkIDs
-					}
-					snap.SwitchACLs[i] = row
+					snap.SwitchACLs[i] = supplementACL(row, snap.SwitchACLs[i])
 					delete(byID, row.ID)
 				} else {
 					snap.SwitchACLs = append(snap.SwitchACLs, row)
 				}
 			}
 			if len(byID) != 0 {
-				// A partial controller table still lists the rules installed on the switch
+				// Discard exported rules the controller no longer lists and leave coverage partial
 				snap.SwitchACLs = slices.DeleteFunc(snap.SwitchACLs, func(row SwitchACL) bool {
 					_, extra := byID[row.ID]
 					return extra && row.ID != ""
 				})
-				snap.SwitchACLCoverage = &SwitchACLCoverage{Status: "partial", Reason: "Supplement contains an ACL not in the live table"}
+				snap.SwitchACLCoverage = &SwitchACLCoverage{Status: "partial", Reason: "site supplement lists a switch ACL the controller does not report"}
 			}
 		}
 		if snap.SwitchACLCoverage == nil || strings.EqualFold(snap.SwitchACLCoverage.Status, "complete") || snap.SwitchACLCoverage.CustomTableComplete {
@@ -141,6 +134,97 @@ func ApplySiteSupplement(snap *Snapshot, path string) error {
 		snap.BackupStatus = &cp
 	}
 	return nil
+}
+
+// supplementACL fills unreadable fields only when the export agrees with the live rule.
+func supplementACL(live, export SwitchACL) SwitchACL {
+	if live.unmergeable || live.Source.UnsupportedSelector == "" && live.Destination.UnsupportedSelector == "" {
+		return live
+	}
+	action := strings.ToUpper(export.Action)
+	if !supportedPolicyAction(action) || supportedPolicyAction(strings.ToUpper(live.Action)) && !strings.EqualFold(action, live.Action) ||
+		export.RuleType != "" && !strings.EqualFold(export.RuleType, live.RuleType) ||
+		export.IPVersion != "" && !strings.EqualFold(export.IPVersion, live.IPVersion) {
+		return live
+	}
+	merged := live
+	merged.Action = action
+	a, b := live.SortedSelectors(), export.SortedSelectors()
+	var ok bool
+	if merged.Source, ok = supplementEndpoint(a.Source, b.Source, live.gaps.source, live.RuleType); !ok {
+		return live
+	}
+	if merged.Destination, ok = supplementEndpoint(a.Destination, b.Destination, live.gaps.destination, live.RuleType); !ok {
+		return live
+	}
+	if live.gaps.protocol {
+		merged.Protocol = export.Protocol
+	}
+	scopeAgrees := func(known, supplied []string, partial bool) bool {
+		if !partial {
+			return slices.Equal(known, supplied)
+		}
+		// A partially resolved scope still restricts the rule to specific enforcers or networks
+		return len(supplied) > 0 && coversMembers(known, inSortedList(supplied), nil)
+	}
+	if NormalizeProtocol(merged.Protocol) != NormalizeProtocol(b.Protocol) || !scopeAgrees(a.DeviceMACs, b.DeviceMACs, live.gaps.devices) ||
+		!scopeAgrees(a.NetworkIDs, b.NetworkIDs, live.gaps.networks) {
+		return live
+	}
+	if live.gaps.devices {
+		merged.DeviceMACs = b.DeviceMACs
+	}
+	if live.gaps.networks {
+		merged.NetworkIDs = b.NetworkIDs
+	}
+	return merged
+}
+
+// supplementEndpoint compares sorted filters and fills gaps without erasing a known restriction.
+func supplementEndpoint(ep, export PolicyEndpoint, gaps aclEndpointGaps, class string) (PolicyEndpoint, bool) {
+	if gaps.absent {
+		return export, export.UnsupportedSelector == ""
+	}
+	if reflect.DeepEqual(export, PolicyEndpoint{}) && ep.AnyTarget && ep.AnyPort {
+		export.AnyTarget, export.AnyPort = true, true
+	}
+	if gaps.target {
+		if export.AnyTarget || len(export.IPs)+len(export.NetworkIDs)+len(export.MACs) == 0 || ep.NegateTarget && !ep.AnyPort ||
+			!coversMembers(ep.NetworkIDs, inSortedList(export.NetworkIDs), nil) ||
+			!coversMembers(ep.IPs, inSortedList(export.IPs), func(ip string) bool { return validACLIPSelector(ip, class) }) ||
+			!coversMembers(ep.MACs, inSortedList(export.MACs), func(mac string) bool { return canonicalMAC(mac) != "" }) {
+			return ep, false
+		}
+		ep.AnyTarget, ep.IPs, ep.MACs, ep.NetworkIDs = export.AnyTarget, export.IPs, export.MACs, export.NetworkIDs
+	}
+	if gaps.ports {
+		if export.AnyPort || len(export.Ports)+len(export.PortRanges) == 0 ||
+			!coversMembers(ep.Ports, export.MatchesPort, func(p int) bool { return p > 0 && p <= 65535 }) ||
+			!coversMembers(ep.PortRanges, func(r PortRange) bool { return slices.Contains(export.PortRanges, r) }, nil) {
+			return ep, false
+		}
+		ep.AnyPort, ep.Ports, ep.PortRanges = export.AnyPort, export.Ports, export.PortRanges
+	}
+	ep.UnsupportedSelector = ""
+	return ep, reflect.DeepEqual(ep, export)
+}
+
+// coversMembers checks that the export covers each readable member of a live selector.
+func coversMembers[T any](live []T, contains, valid func(T) bool) bool {
+	for _, v := range live {
+		if (valid == nil || valid(v)) && !contains(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// inSortedList tests membership in a canonical ACL selector list.
+func inSortedList(v []string) func(string) bool {
+	return func(member string) bool {
+		_, found := slices.BinarySearch(v, member)
+		return found
+	}
 }
 
 // RecordMissingFeed appends a human-readable unavailable telemetry note to

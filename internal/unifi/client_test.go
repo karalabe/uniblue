@@ -455,6 +455,11 @@ func TestFetchSnapshotIntegrationV1(t *testing.T) {
 	mux.HandleFunc("/proxy/network/integration/v1/sites/site-uuid-1/devices/", func(_ http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected device detail request: %s", r.URL.Path)
 	})
+	mux.HandleFunc("/proxy/network/integration/v1/sites/site-uuid-1/acl-rules", func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"count":2,"totalCount":2,"data":[
+			{"id":"unresolved","index":0,"type":"MAC","enabled":true,"action":"BLOCK","networkIds":["missing"]},
+			{"id":"mixed","index":1,"type":"MAC","enabled":true,"action":"BLOCK","networkIds":["missing","n2"]}]}`)
+	})
 	mux.HandleFunc("/proxy/network/integration/v1/sites/site-uuid-1/networks", func(w http.ResponseWriter, r *http.Request) {
 		if !checkKey(w, r) {
 			return
@@ -499,6 +504,17 @@ func TestFetchSnapshotIntegrationV1(t *testing.T) {
 	}
 	if snap.ControllerType != controllerIntegrationV1 {
 		t.Fatalf("controller type = %q, want %q", snap.ControllerType, controllerIntegrationV1)
+	}
+	path := filepath.Join(t.TempDir(), "export.json")
+	if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"unresolved","action":"BLOCK"},{"id":"mixed","action":"BLOCK","network_ids":["n1"]}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplySiteSupplement(snap, path); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.SwitchACLs) != 2 || !slices.Equal(snap.SwitchACLs[1].NetworkIDs, []string{"n2"}) ||
+		snap.SwitchACLs[0].Source.UnsupportedSelector != "unresolved ACL network scope" || snap.SwitchACLs[1].Source.UnsupportedSelector != "unresolved ACL network scope" {
+		t.Fatalf("export replaced unresolved live network scopes: %+v", snap.SwitchACLs)
 	}
 	if len(snap.Clients) != 3 {
 		t.Fatalf("clients = %d, want two paginated clients and one legacy client", len(snap.Clients))
@@ -2427,7 +2443,7 @@ func TestGlobalSwitchExclusionOutage(t *testing.T) {
 // table is complete, and merges them by rule ID into an unavailable or partial table.
 func TestSupplementKeepsCompleteLiveACLs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "supplement.json")
-	if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"exported-block","enabled":true,"action":"BLOCK"}],"backup_status":{"backup_healthy":true}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"exported-block","action":"BLOCK"},{"id":"global-switch:device-isolation:iot","enabled":true,"action":"BLOCK"}],"backup_status":{"backup_healthy":true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	apply := func(s *Snapshot) {
@@ -2491,6 +2507,127 @@ func TestSupplementKeepsCompleteLiveACLs(t *testing.T) {
 		if s.SwitchACLCoverage.Status != "partial" || s.SwitchACLCoverage.Reason != "acl.protocolFilter" {
 			t.Errorf("conflicting export %s certified: %+v", conflict, s.SwitchACLCoverage)
 		}
+	}
+	row := decodeV2ACL(json.RawMessage(`{"_id":"rule","acl_index":3,"enabled":true,"type":"IPV4","action":"LOG","ip_acl_protocol":"ALL","traffic_source":{"type":"ANY"},"traffic_destination":{"type":"ANY"}}`), nil, nil)
+	if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"rule","action":"BLOCK"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s = &Snapshot{SwitchACLs: []SwitchACL{row}, SwitchACLCoverage: &SwitchACLCoverage{Status: "partial"}}
+	apply(s)
+	if s.SwitchACLCoverage.Status != "complete" || s.SwitchACLs[0].Action != "BLOCK" {
+		t.Errorf("supported export did not fill the unreadable action: %+v", s.SwitchACLCoverage)
+	}
+	if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"rule"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	row.Action = ""
+	s = &Snapshot{SwitchACLs: []SwitchACL{row}, SwitchACLCoverage: &SwitchACLCoverage{Status: "partial"}}
+	apply(s)
+	if s.SwitchACLCoverage.Status != "partial" || s.SwitchACLCoverage.Reason != "acl.action" {
+		t.Errorf("export missing action certified: %+v", s.SwitchACLCoverage)
+	}
+	row = decodeV2ACL(json.RawMessage(`{"_id":"rule","acl_index":3,"enabled":true,"type":"IPV4","action":"BLOCK","ip_acl_protocol":"TCP","traffic_source":{"type":"IP_OR_SUBNET","ips_or_subnets":["192.0.2.1"],"ports":[-1]},"traffic_destination":{"type":"ANY"}}`), nil, nil)
+	for _, tc := range []struct{ source, want string }{
+		{`"ips":["192.0.2.1"],"ports":[443]`, "complete"}, {`"any_target":true,"ports":[443]`, "partial"},
+	} {
+		if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"rule","action":"BLOCK","protocol":"tcp","source":{`+tc.source+`}}]}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s = &Snapshot{SwitchACLs: []SwitchACL{row}, SwitchACLCoverage: aclCoverage([]SwitchACL{row}, nil)}
+		apply(s)
+		if s.SwitchACLCoverage.Status != tc.want || !slices.Equal(s.SwitchACLs[0].Source.IPs, []string{"192.0.2.1"}) ||
+			tc.want == "complete" && !slices.Equal(s.SwitchACLs[0].Source.Ports, []int{443}) {
+			t.Errorf("port replacement %s: %+v, coverage %+v", tc.source, s.SwitchACLs[0], s.SwitchACLCoverage)
+		}
+	}
+}
+
+// TestSupplementACLScopes checks scope conflicts and compatible repairs in partial live rows.
+func TestSupplementACLScopes(t *testing.T) {
+	const mac = "02:00:00:00:aa:01"
+	devs := aliases{"switch": mac}
+	v2 := func(proto, fields, dst string) SwitchACL {
+		return decodeV2ACL([]byte(`{"_id":"rule","acl_index":1,"type":"IPV4","enabled":true,"action":"BLOCK","ip_acl_protocol":"`+proto+`",`+fields+`"traffic_source":{"type":"ANY"},"traffic_destination":`+dst+`}`), aliases{"oid": "office"}, devs)
+	}
+	const any = `{"type":"ANY"}`
+	const enforcers = `"enforce_on_all_switches":false,"specific_enforcers":["missing","switch"],`
+	v1 := integrationACLRule{ID: "rule", Type: "IPV4", Enabled: new(true), Index: new(1), Action: "BLOCK", EnforcingDeviceFilter: &integrationDeviceRef{Type: "DEVICES", DeviceIDs: []string{"missing", "switch"}}}
+	path := filepath.Join(t.TempDir(), "export.json")
+	check := func(live SwitchACL, fields, want string) SwitchACL {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(`{"switch_acls":[{"id":"rule","action":"`+live.Action+`",`+fields+`}]}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s := &Snapshot{SwitchACLs: []SwitchACL{live}, SwitchACLCoverage: aclCoverage([]SwitchACL{live}, nil)}
+		if err := ApplySiteSupplement(s, path); err != nil {
+			t.Fatal(err)
+		}
+		if s.SwitchACLCoverage.Status != want || want == "partial" && !reflect.DeepEqual(s.SwitchACLs[0], live) {
+			t.Errorf("%s: got %+v, coverage %+v, want %s", fields, s.SwitchACLs[0], s.SwitchACLCoverage, want)
+		}
+		return s.SwitchACLs[0]
+	}
+	for _, row := range []SwitchACL{convertIntegrationACLs([]integrationACLRule{v1}, devs)[0], v2("ALL", enforcers, any)} {
+		check(row, `"protocol":"all"`, "partial")
+		check(row, `"device_macs":["02:00:00:00:aa:02"]`, "partial")
+		fixed := check(row, `"protocol":"any","device_macs":["02:00:00:00:AA:01","02:00:00:00:aa:02"]`, "complete")
+		if len(fixed.DeviceMACs) != 2 || fixed.Protocol != "all" {
+			t.Error(fixed)
+		}
+	}
+	v1.EnforcingDeviceFilter.DeviceIDs, v1.ProtocolFilter = []string{"switch"}, []string{"UNKNOWN"}
+	fixed := check(convertIntegrationACLs([]integrationACLRule{v1}, devs)[0], `"protocol":"tcp","device_macs":["02:00:00:00:AA:01"]`, "complete")
+	if fixed.Protocol != "tcp" || !slices.Equal(fixed.DeviceMACs, []string{mac}) {
+		t.Error(fixed)
+	}
+	row := v2("TCP", `"ipv6_acl_protocol":"UDP",`, any)
+	check(row, `"protocol":"all"`, "partial")
+	check(row, `"protocol":"tcp"`, "complete")
+	row = v2("TCP", "", `{"type":"NETWORK","network_ids":["missing","oid"],"ports":[443]}`)
+	check(row, `"protocol":"tcp","destination":{"network_ids":["other"],"ports":[443]}`, "partial")
+	check(row, `"protocol":"tcp","destination":{"any_target":true,"ports":[443]}`, "partial")
+	check(row, `"protocol":"tcp","destination":{"network_ids":["office"],"any_port":true}`, "partial")
+	check(row, `"protocol":"tcp","destination":{"network_ids":["other","office"],"ports":[443]}`, "complete")
+	v1.ProtocolFilter, v1.EnforcingDeviceFilter.DeviceIDs = nil, nil
+	check(convertIntegrationACLs([]integrationACLRule{v1}, nil)[0], `"protocol":"all"`, "partial")
+	check(v2("ALL", `"enforce_on_all_switches":false,"specific_enforcers":[],`, any), `"protocol":"all"`, "partial")
+	v1.EnforcingDeviceFilter, v1.NetworkIDs = nil, []string{""}
+	check(convertIntegrationACLs([]integrationACLRule{v1}, nil)[0], `"protocol":"all"`, "partial")
+	for _, fields := range []string{`"mac_acl_network_ids":["missing"],`, `"mac_acl_network_id":"oid","mac_acl_network_ids":["other"],`} {
+		check(v2("ALL", fields, any), `"protocol":"all"`, "partial")
+	}
+	for _, tc := range []struct{ dst, exported string }{
+		{`{"type":"NETWORK","network_ids":[]}`, `{"any_target":true,"network_ids":["office"],"any_port":true}`},
+		{`{"type":"ANY","ports":[-1]}`, `{"any_target":true,"any_port":true,"ports":[53]}`},
+		{`{"type":"IP_OR_SUBNET","ips_or_subnets":["192.0.2.1","invalid"]}`, `{"ips":["192.0.2.2"],"any_port":true}`},
+		{`{"type":"ANY","ports":[443,-1]}`, `{"any_target":true,"ports":[53]}`},
+	} {
+		check(v2("ALL", "", tc.dst), `"destination":`+tc.exported, "partial")
+	}
+	v1.NetworkIDs = nil
+	for _, tc := range []struct{ class, dst, exported string }{
+		{"MAC", `{"type":"MAC_ADDRESSES","macAddresses":["02:00:00:00:aa:01",""]}`, `{"macs":["02:00:00:00:aa:02"],"any_port":true}`},
+		{"IPV4", `{"type":"PORTS","ports":[-1],"items":[{"type":"PORT_NUMBER_RANGE","start":8000,"stop":8010}]}`, `{"any_target":true,"ports":[8000]}`},
+		{"IPV4", `{"type":"IP_ADDRESSES","ips":["192.0.2.1"],"ports":[443],"matchOpposite":true}`, `{"ips":["192.0.2.1"],"ports":[443],"negate_target":true}`},
+	} {
+		v1.Type, v1.DestinationFilter = tc.class, new(integrationACLEndpoint)
+		if err := json.Unmarshal([]byte(tc.dst), v1.DestinationFilter); err != nil {
+			t.Fatal(err)
+		}
+		check(convertIntegrationACLs([]integrationACLRule{v1}, nil)[0], `"destination":`+tc.exported, "partial")
+	}
+	row = decodeV2ACL([]byte(`{"_id":"rule","acl_index":1,"type":"MAC","enabled":true,"action":"BLOCK","mac_acl_network_ids":["missing","oid"],"traffic_source":{"type":"ANY"},"traffic_destination":{"type":"ANY"}}`), aliases{"oid": "office"}, nil)
+	fixed = check(row, `"network_ids":["office","other"]`, "complete")
+	if !slices.Equal(fixed.NetworkIDs, []string{"office", "other"}) {
+		t.Errorf("unresolved network not filled: %v", fixed.NetworkIDs)
+	}
+	v1 = integrationACLRule{ID: "rule", Type: "IPV4", Enabled: new(true), Index: new(1), Action: "ALLOW", ProtocolFilter: []string{"TCP", "ICMP"}}
+	check(convertIntegrationACLs([]integrationACLRule{v1}, nil)[0], `"protocol":"udp"`, "partial")
+	scope := []byte(`{"_id":"rule","acl_index":1,"type":"MAC","enabled":true,"action":"BLOCK","mac_acl_network_id":"oid-office","mac_acl_network_ids":["uuid"],"traffic_source":{"type":"ANY"},"traffic_destination":{"type":"ANY"}}`)
+	check(decodeV2ACL(scope, aliases{"oid-office": "office", "uuid": "lab"}, nil), `"network_ids":["guest"]`, "partial")
+	fixed = check(decodeV2ACL(scope, aliases{"oid-office": "office", "uuid": "office"}, nil), `"network_ids":["office"]`, "complete")
+	if !slices.Equal(fixed.NetworkIDs, []string{"office"}) {
+		t.Errorf("two aliases for one network changed scope: %v", fixed.NetworkIDs)
 	}
 }
 
