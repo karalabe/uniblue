@@ -189,6 +189,12 @@ func TestHTTPHandlers(t *testing.T) {
 	// POST /api/v1/scans and POST /api/v1/hosts/{id}/scan queue full or single-host
 	// scans and reject unknown hosts with JSON 404.
 	t.Run("scans", func(t *testing.T) {
+		tooLarge := httptest.NewRecorder()
+		h.ServeHTTP(tooLarge, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/scans", strings.NewReader(strings.Repeat(" ", 8193))))
+		if tooLarge.Code != http.StatusRequestEntityTooLarge || !strings.Contains(tooLarge.Body.String(), `"payload_too_large"`) || len(eng.fullRescanCh) != 0 {
+			t.Fatalf("oversized request: %d %s", tooLarge.Code, tooLarge.Body.String())
+		}
+
 		// Full rescan
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/v1/scans", nil))

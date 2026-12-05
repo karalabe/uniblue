@@ -251,7 +251,7 @@ func TestCustomStateFileCanStartAlongsideLegacyBaseline(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := config.Load(cfgPath)
+	cfg, err := config.Load(cfgPath, true)
 	if err != nil {
 		t.Fatal(err)
 	}

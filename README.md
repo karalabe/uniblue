@@ -218,6 +218,8 @@ Common `uniblue serve` flags:
   -cve-refresh 1h   # set 0 to disable auto-sync; pass -no-cve to skip CVE matching
 ```
 
+An explicit `-config` path must exist, so omit the flag when using only environment variables.
+
 ### Overrides
 
 In Checkup, mark an individual action `accept` or `false-positive` to remove it from Top Priorities and silence its webhook alerts. Blast Radius draws accepted paths as dashed lines and keeps them reachable. A false positive requires a reason. Blast Radius excludes those edges from traversal and counts them in the review banner.

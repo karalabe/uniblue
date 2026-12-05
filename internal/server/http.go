@@ -1945,7 +1945,12 @@ func (e *Engine) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 func (e *Engine) handleScans(w http.ResponseWriter, r *http.Request) {
 	var host string
 	if r.Body != nil {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
+			return
+		}
 		if err != nil {
 			writeAPIError(w, http.StatusBadRequest, "invalid_request", "failed to read request body")
 			return

@@ -147,6 +147,28 @@ func TestCLIHelpNegativeLimitCacheDirStateCheckAndReportCounts(t *testing.T) {
 	}
 }
 
+// TestMissingConfigFlag distinguishes a requested file from env-only startup
+// for each controller command. An invalid notification format prevents network access.
+func TestMissingConfigFlag(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("UNIBLUE_UNIFI_URL", "https://controller.example")
+	t.Setenv("UNIBLUE_UNIFI_API_KEY", "test")
+	t.Setenv("UNIBLUE_WEBHOOK_FORMAT", "unsupported")
+	for _, command := range []string{"scan", "blast", "watch", "inventory", "cve explore", "topology", "serve", "ports"} {
+		t.Run(command, func(t *testing.T) {
+			args := strings.Fields(command)
+			err := run(append(args, "-config=config.yaml"), io.Discard, io.Discard)
+			if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "config.yaml") {
+				t.Errorf("explicit default filename: got %v, want missing config.yaml", err)
+			}
+			err = run(args, io.Discard, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), `unsupported notify.format "unsupported"`) {
+				t.Errorf("implicit default filename: got %v, want env validation error", err)
+			}
+		})
+	}
+}
+
 // TestRunScanWithoutSaveStateSkipsWritableStateCheck verifies that a read-only
 // one-shot `uniblue scan` neither requires a writable state directory nor
 // creates missing state directories unless -save-state is explicitly enabled.
@@ -1021,6 +1043,66 @@ func TestStaticHTMLStdout(t *testing.T) {
 	if _, err := os.Stat("-"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected file for stdout destination: %v", err)
 	}
+	export := filepath.Join(dir, "topology.html")
+	if err := run([]string{"topology", "-config", path, "-no-probe", "-no-cve", "-out", export}, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(export)
+	if err != nil || info.Mode().Perm()&0077 != 0 {
+		t.Fatalf("topology export is not private: %v, %v", info, err)
+	}
+}
+
+// TestCanceledProbeReports cancels each command after inventory collection and
+// before its first probe finishes. Neither report should claim success.
+func TestCanceledProbeReports(t *testing.T) {
+	for _, args := range [][]string{{"inventory", "-probe", "-json"}, {"cve", "explore"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			listener := httptest.NewUnstartedServer(http.NotFoundHandler())
+			listener.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+				if s == http.StateNew {
+					cancel()
+				}
+			}
+			listener.Start()
+			defer listener.Close()
+			ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/sites"):
+					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+				case strings.HasSuffix(r.URL.Path, "/clients"):
+					io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"local","ipAddress":"127.0.0.1","type":"WIRED"}]}`)
+				default:
+					io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+				}
+			}))
+			defer ctrl.Close()
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "vendors"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "stats.json"), []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "config.yaml")
+			raw := fmt.Sprintf("unifi:\n  url: %s\n  api_key: local\nscan:\n  ports: [%d]\ncve:\n  cache_dir: %s\n", ctrl.URL, listener.Listener.Addr().(*net.TCPAddr).Port, dir)
+			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			var err error
+			if args[0] == "inventory" {
+				err = runInventory(ctx, append(args[1:], "-config", path), &out, io.Discard)
+			} else {
+				err = runCVEExplore(ctx, []string{"-config", path}, &out, io.Discard)
+			}
+			if !errors.Is(err, context.Canceled) || out.Len() != 0 {
+				t.Fatalf("canceled probe wrote %d bytes and returned %v", out.Len(), err)
+			}
+		})
+	}
 }
 
 // TestBlastShadowCommand exercises both output modes against a controller that
@@ -1398,7 +1480,8 @@ func TestSSHProbeSummary(t *testing.T) {
 	}
 }
 
-// TestCheckTestScanSettings loads the SSH opt-out without controller credentials.
+// TestCheckTestScanSettings loads standalone safety settings without controller
+// credentials and rejects unknown keys before creating a fingerprinter.
 func TestCheckTestScanSettings(t *testing.T) {
 	t.Setenv("UNIBLUE_UNIFI_URL", "")
 	dir := t.TempDir()
@@ -1408,12 +1491,33 @@ func TestCheckTestScanSettings(t *testing.T) {
 		t.Fatal("default scan settings", err)
 	}
 	path := filepath.Join(dir, "scan-settings.yaml")
-	if err := os.WriteFile(path, []byte("scan:\n  disable_ssh_auth_probe: true\n"), 0600); err != nil {
+	if _, err := checkTestFingerprinter(t.Context(), path, true, nil, time.Second, unifi.Client{}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing explicit scan settings: got %v, want file not found", err)
+	}
+	const settings = `scan:
+  disable_ssh_auth_probe: true
+overrides:
+  probe_opt_outs:
+    - {host: 127.0.0.1, transport: tcp, port: 22, mode: skip-active-probe}
+`
+	if err := os.WriteFile(path, []byte(settings), 0600); err != nil {
 		t.Fatal(err)
 	}
 	fp, err = checkTestFingerprinter(t.Context(), path, true, nil, time.Second, unifi.Client{})
 	if err != nil || !fp.DisableSSHAuthProbe {
 		t.Fatal("SSH opt-out", err)
+	}
+	for _, tc := range []struct{ key, typo string }{
+		{"disable_ssh_auth_probe", "disable_ssh_auth_probes"},
+		{"probe_opt_outs", "probe_opt_out"},
+	} {
+		if err := os.WriteFile(path, []byte(strings.Replace(settings, tc.key, tc.typo, 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := checkTestFingerprinter(t.Context(), path, true, nil, time.Second, unifi.Client{})
+		if err == nil || !strings.Contains(err.Error(), "field "+tc.typo+" not found") {
+			t.Errorf("misspelled %s: got %v, want unknown field %s", tc.key, err, tc.typo)
+		}
 	}
 }
 

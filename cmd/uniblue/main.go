@@ -138,7 +138,7 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(*cfgPath, flagPassed(fs, "config"))
 	if err != nil {
 		return err
 	}
@@ -205,7 +205,7 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected blast argument %q", fs.Arg(0))
 	}
-	cfg, err := config.Load(*path)
+	cfg, err := config.Load(*path, flagPassed(fs, "config"))
 	if err != nil {
 		return err
 	}
@@ -568,7 +568,7 @@ func runWatch(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return err
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(*cfgPath, flagPassed(fs, "config"))
 	if err != nil {
 		return err
 	}
@@ -961,7 +961,7 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return err
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(*cfgPath, flagPassed(fs, "config"))
 	if err != nil {
 		return err
 	}
@@ -996,6 +996,9 @@ func runInventory(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return err
 	}
 	classes := classifier.ClassifyAll(snap, profiles)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if *jsonOut {
 		return writeJSON(stdout, map[string]any{
@@ -1152,7 +1155,7 @@ func checkTestFingerprinter(ctx context.Context, cfgPath string, configExplicit 
 	cfg := config.Default()
 	raw, err := os.ReadFile(cfgPath)
 	if err == nil {
-		if err := yaml.Unmarshal(raw, cfg); err != nil {
+		if err := cfg.DecodeYAML(raw); err != nil {
 			return nil, fmt.Errorf("parse scan settings: %w", err)
 		}
 		if err := cfg.Overrides.Validate(cfg.Network); err != nil {
@@ -1169,7 +1172,7 @@ func checkTestFingerprinter(ctx context.Context, cfgPath string, configExplicit 
 	}
 	var honeypots []string
 	if configExplicit && cfg.UniFi.URL != "" {
-		cfg, err = config.Load(cfgPath)
+		cfg, err = config.Load(cfgPath, true)
 		if err != nil {
 			return nil, err
 		}
@@ -2177,7 +2180,7 @@ func runCVEExplore(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return fmt.Errorf("cve explore: -limit must be >= 0 (got %d)", *limit)
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(*cfgPath, flagPassed(fs, "config"))
 	if err != nil {
 		return err
 	}
@@ -2212,6 +2215,9 @@ func runCVEExplore(ctx context.Context, args []string, stdout, stderr io.Writer)
 	matches, err := cache.MatchProducts(products, cve.MatchOptions{
 		MinSeverity: minSev,
 	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err != nil {
 		return err
 	}
@@ -2585,7 +2591,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return err
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(*cfgPath, flagPassed(fs, "config"))
 	if err != nil {
 		return err
 	}
@@ -2647,6 +2653,9 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 	classes := classifier.ClassifyAll(snap, profiles)
 	model := topology.Build(snap, classes, netCfg)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if *jsonOut {
 		return writeJSON(stdout, model)
@@ -2740,14 +2749,18 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			Clients:        clientViews,
 			View:           viewModel,
 		}
-		if *outPath == "-" {
-			return server.RenderStaticHTML(stdout, stateSnap)
-		}
 		var buf strings.Builder
 		if err := server.RenderStaticHTML(&buf, stateSnap); err != nil {
 			return err
 		}
-		if err := os.WriteFile(*outPath, []byte(buf.String()), 0o644); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if *outPath == "-" {
+			_, err := io.WriteString(stdout, buf.String())
+			return err
+		}
+		if err := os.WriteFile(*outPath, []byte(buf.String()), 0o600); err != nil {
 			return fmt.Errorf("write topology html %q: %w", *outPath, err)
 		}
 		fmt.Fprintf(stdout, "Wrote interactive offline topology report to %s (%d VLANs, %d clients, %d UniFi devices)\n",
@@ -2804,7 +2817,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return runDemo(ctx, []string{"-listen", *listen}, stdout, stderr)
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(*cfgPath, flagPassed(fs, "config"))
 	if err != nil {
 		return err
 	}
@@ -2895,7 +2908,7 @@ func runPorts(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return err
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(*cfgPath, flagPassed(fs, "config"))
 	if err != nil {
 		return err
 	}

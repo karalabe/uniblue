@@ -40,4 +40,4 @@ EXPOSE 8080
 USER 10001:10001
 
 ENTRYPOINT ["/usr/local/bin/uniblue"]
-CMD ["serve", "-config", "/data/config.yaml", "-listen", "0.0.0.0:8080"]
+CMD ["serve", "-listen", "0.0.0.0:8080"]

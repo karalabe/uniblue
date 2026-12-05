@@ -467,18 +467,33 @@ func Default() *Config {
 	}
 }
 
-// Load reads a YAML configuration file from path, applies defaults for omitted
-// fields, merges environment variable overrides, and validates the result.
-//
-// If path does not exist and UNIBLUE_UNIFI_URL is set in the environment, Load
-// constructs a zero-file configuration directly from environment variables.
-func Load(path string) (*Config, error) {
+// DecodeYAML overlays YAML settings on c and rejects unknown fields. An empty
+// file leaves the existing settings unchanged. It does not require a controller.
+func (c *Config) DecodeYAML(raw []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	err := dec.Decode(c)
+	if err == nil {
+		err = dec.Decode(new(yaml.Node))
+		if err == nil {
+			return errors.New("expected one YAML document")
+		}
+	}
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+// Load reads configuration from a file and the environment. Unless required is true,
+// a missing file is allowed when the environment supplies the controller URL.
+func Load(path string, required bool) (*Config, error) {
 	cfg := Default()
 
 	loadedFromFile := false
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		if !(errors.Is(err, os.ErrNotExist) && os.Getenv("UNIBLUE_UNIFI_URL") != "") {
+		if required || !errors.Is(err, os.ErrNotExist) || os.Getenv("UNIBLUE_UNIFI_URL") == "" {
 			return nil, fmt.Errorf("read config %q: %w", path, err)
 		}
 	} else {
@@ -488,9 +503,7 @@ func Load(path string) (*Config, error) {
 		// (setting State.ExplicitPath) vs. leaving them omitted.
 		cfg.Scan.Ports = nil
 		cfg.State.Path = ""
-		dec := yaml.NewDecoder(bytes.NewReader(raw))
-		dec.KnownFields(true)
-		if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+		if err := cfg.DecodeYAML(raw); err != nil {
 			return nil, fmt.Errorf("parse config %q: %w", path, err)
 		}
 		if cfg.UniFi.CAFile != "" && !filepath.IsAbs(cfg.UniFi.CAFile) {

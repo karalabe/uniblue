@@ -59,7 +59,7 @@ func TestControllerCertificateTrust(t *testing.T) {
 		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 			t.Fatal(err)
 		}
-		cfg, err := config.Load(path)
+		cfg, err := config.Load(path, true)
 		if err != nil {
 			t.Fatal(err)
 		}
