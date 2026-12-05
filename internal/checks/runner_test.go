@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1136,7 +1137,7 @@ func TestIoTBuiltinHTTPChecksAuthVsUnauth(t *testing.T) {
 		identityPath, identity   string
 		servicePath, serviceBody string
 	}{
-		{"rompager", "UB-2026-0004", 80, probe.HTTPBanner{Server: "RomPager"}, "", "", "/rom-0", "spt.dat"},
+		{"rompager", "UB-2026-0004", 80, probe.HTTPBanner{StatusCode: 200, Server: "RomPager"}, "", "", "/rom-0", "spt.dat"},
 		{"brother_cve_2024_51977", "UB-2026-0053", 80, probe.HTTPBanner{}, "/general/status.html", "MFC-L2750DW", "/etc/mnt_info.csv", "Node Name,Model Name,Serial No."},
 		{"zoneminder", "UB-2026-0016", 80, probe.HTTPBanner{}, "/zm/", "ZoneMinder", "/zm/api/host/getVersion.json", `{"version":"fixture","apiversion":"fixture"}`},
 		{"tasmota", "UB-2026-0033", 80, probe.HTTPBanner{}, "/", "<title>Kitchen Plug Main Menu</title><a href='https://github.com/arendst/Tasmota'>Tasmota 15.1.0 by Theo Arends</a>", "/cm", `{"StatusFWR":{},"StatusNET":{}}`},
@@ -1144,7 +1145,7 @@ func TestIoTBuiltinHTTPChecksAuthVsUnauth(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, identified := range []bool{false, true} {
-				banner := probe.HTTPBanner{Title: "Smart plug", Server: "GoAhead-Webs"}
+				banner := probe.HTTPBanner{StatusCode: 200, Title: "Smart plug", Server: "GoAhead-Webs"}
 				wantFindings := 0
 				if identified {
 					banner = tc.banner
@@ -1491,10 +1492,14 @@ func TestMissingHTTPFingerprint(t *testing.T) {
 		carry  bool
 	}{
 		{"missing banner", nil, true},
-		{"missing title", map[int]probe.HTTPBanner{80: {StatusCode: 200}}, true},
+		{"missing status", map[int]probe.HTTPBanner{80: {Title: "ESPHome"}}, true},
+		{"clean response without title", map[int]probe.HTTPBanner{80: {StatusCode: 200}}, false},
+		{"incomplete body without title", map[int]probe.HTTPBanner{80: {StatusCode: 200, BodyIncomplete: true}}, true},
+		{"incomplete body with other title", map[int]probe.HTTPBanner{80: {StatusCode: 200, Title: "Other service", BodyIncomplete: true}}, false},
 		{"other title", map[int]probe.HTTPBanner{80: {StatusCode: 200, Title: "Other service"}}, false},
 		{"gateway unavailable", map[int]probe.HTTPBanner{80: {StatusCode: 503, Title: "Service Unavailable"}}, true},
 		{"contradicting status", map[int]probe.HTTPBanner{80: {StatusCode: 401}}, false},
+		{"contradicting status with incomplete body", map[int]probe.HTTPBanner{80: {StatusCode: 401, BodyIncomplete: true}}, false},
 	} {
 		hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 8080}, HTTP: tc.banner, ScannedAt: time.Now(), SweepComplete: true}
 		if hp.HTTP == nil {
@@ -1502,10 +1507,141 @@ func TestMissingHTTPFingerprint(t *testing.T) {
 		}
 		hp.HTTP[8080] = probe.HTTPBanner{StatusCode: 401}
 		old := []Finding{{CheckID: chk.ID, Port: 80}, {CheckID: chk.ID, Port: 8080}, {CheckID: chk.ID, Port: 443}}
-		got := r.AssessHost(t.Context(), hp).WithPrevious(old, nil, hp)
+		a := r.AssessHost(t.Context(), hp)
+		var wantKeys []string
+		if tc.carry {
+			wantKeys = []string{"UB-0040|127.0.0.1|80"}
+		}
+		if !slices.Equal(a.InconclusiveKeys, wantKeys) {
+			t.Errorf("%s: inconclusive keys = %v, want %v", tc.name, a.InconclusiveKeys, wantKeys)
+		}
+		got := a.WithPrevious(old, nil, hp)
 		if tc.carry && (len(got) != 1 || got[0].Port != 80 || !got[0].RecheckInconclusive) || !tc.carry && len(got) != 0 {
 			t.Errorf("%s: findings = %+v, want carry on port 80: %t", tc.name, got, tc.carry)
 		}
+	}
+}
+
+// TestHTTPBannerEmptyFields checks Server mismatches and regexes that accept empty fields.
+func TestHTTPBannerEmptyFields(t *testing.T) {
+	banner := probe.HTTPBanner{StatusCode: 200, BodyIncomplete: true}
+	for _, tc := range []struct {
+		title, server string
+		want          probeVerdict
+	}{
+		{"Panel", "PanelOS", noMatch},
+		{"^$", "^$", match},
+	} {
+		var chk Check
+		chk.compiled.httpTitle = regexp.MustCompile(tc.title)
+		chk.compiled.httpServer = regexp.MustCompile(tc.server)
+		if got := matchHTTPBanner(&chk, banner); got != tc.want {
+			t.Errorf("title pattern %q, Server pattern %q: verdict = %v, want %v", tc.title, tc.server, got, tc.want)
+		}
+	}
+}
+
+// TestHTTPPreconditionHistory checks which findings survive a clean response or an
+// unverified listener shared by several checks.
+func TestHTTPPreconditionHistory(t *testing.T) {
+	checks := loadBuiltinMap(t)
+	r := NewRunner([]*Check{checks["UB-2026-0004"], checks["UB-0040"], checks["UB-2026-0035"]}, 1)
+	hp := probe.HostProfile{
+		Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 8080}, SweepComplete: true,
+		HTTP: map[int]probe.HTTPBanner{80: {StatusCode: 200}, 8080: {StatusCode: 200}},
+	}
+	old := Finding{Client: hp.Client, CheckID: "UB-2026-0004", Port: 80}
+	r.SetPreviousFindings(map[string]Severity{old.Key(): SeverityCritical})
+	var requests int
+	r.httpClient.Transport = stepTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("<html></html>"))}, nil
+	})
+	a := r.AssessHost(t.Context(), hp)
+	if len(a.InconclusiveKeys) != 0 || len(a.WithPrevious([]Finding{old}, nil, hp)) != 0 || requests != 1 {
+		t.Fatalf("clean response: unresolved %v, findings %v, requests %d", a.InconclusiveKeys, a.Findings, requests)
+	}
+
+	hp.OpenPorts = []int{8080}
+	hp.UnverifiedTCPPorts = map[int]bool{80: true}
+	delete(hp.HTTP, 80)
+	a = r.AssessHost(t.Context(), hp)
+	if !slices.Equal(a.InconclusiveKeys, []string{old.Key()}) || a.Attempted {
+		t.Fatalf("unverified port with history: unresolved %v, attempted %t", a.InconclusiveKeys, a.Attempted)
+	}
+	if got := a.WithPrevious([]Finding{old}, nil, hp); len(got) != 1 || got[0].Key() != old.Key() || !got[0].RecheckInconclusive {
+		t.Fatalf("unverified port: retained findings %v, want %s", got, old.Key())
+	}
+	r.SetPreviousFindings(nil)
+	a = r.AssessHost(t.Context(), hp)
+	if len(a.InconclusiveKeys) != 0 || a.Attempted || requests != 1 {
+		t.Fatalf("unverified port without history: unresolved %v, attempted %t, requests %d", a.InconclusiveKeys, a.Attempted, requests)
+	}
+}
+
+// TestUnverifiedPortsAll checks that a partially verified port set produces no
+// inconclusive keys on a host without previous findings.
+func TestUnverifiedPortsAll(t *testing.T) {
+	chk := loadBuiltinMap(t)["UB-0040"]
+	chk.Preconditions.PortsAll = []int{80, 8080}
+	chk.Preconditions.PortsAny = nil
+	hp := probe.HostProfile{
+		Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80}, SweepComplete: true,
+		UnverifiedTCPPorts: map[int]bool{8080: true},
+	}
+	a := NewRunner([]*Check{chk}, 1).AssessHost(t.Context(), hp)
+	if len(a.InconclusiveKeys) != 0 || a.Attempted {
+		t.Fatalf("unverified required port without history: unresolved %v, attempted %t", a.InconclusiveKeys, a.Attempted)
+	}
+}
+
+// TestPinnedHTTPPrecondition checks that each alternative HTTP selector gates the
+// same finding on the configured probe port.
+func TestPinnedHTTPPrecondition(t *testing.T) {
+	chk := loadBuiltinMap(t)["UB-2026-0004"]
+	chk.Probe.Port = 8443
+	r := NewRunner([]*Check{chk}, 1)
+	r.httpClient.Transport = stepTransport(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected request to %s", req.URL)
+		return nil, nil
+	})
+	hp := probe.HostProfile{
+		Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 8080, 8443}, SweepComplete: true,
+		HTTP: map[int]probe.HTTPBanner{8080: {StatusCode: 200}},
+	}
+	old := Finding{Client: hp.Client, CheckID: chk.ID, Port: 8443}
+	for _, status := range []int{0, 503, 200} {
+		if status == 503 {
+			hp.HTTP[80] = probe.HTTPBanner{StatusCode: status, Server: "RomPager"}
+		} else if status == 200 {
+			hp.HTTP[80] = probe.HTTPBanner{StatusCode: status}
+		}
+		a := r.AssessHost(t.Context(), hp)
+		got := a.WithPrevious([]Finding{old}, nil, hp)
+		if status == 200 {
+			if len(a.InconclusiveKeys) != 0 || len(got) != 0 {
+				t.Errorf("definitive responses: unresolved %v, retained %v", a.InconclusiveKeys, got)
+			}
+		} else if !slices.Equal(a.InconclusiveKeys, []string{old.Key()}) || len(got) != 1 || got[0].Key() != old.Key() || !got[0].RecheckInconclusive {
+			t.Errorf("selector status %d: unresolved %v, retained %v, want %s", status, a.InconclusiveKeys, got, old.Key())
+		}
+		if a.Attempted {
+			t.Errorf("selector status %d authorized the pinned probe", status)
+		}
+	}
+	hp.OpenPorts = []int{8080, 8443}
+	hp.UnverifiedTCPPorts = map[int]bool{80: true}
+	delete(hp.HTTP, 80)
+	r.SetPreviousFindings(map[string]Severity{old.Key(): SeverityCritical})
+	if a := r.AssessHost(t.Context(), hp); !slices.Equal(a.InconclusiveKeys, []string{old.Key()}) || a.Attempted {
+		t.Errorf("unverified alternative: unresolved %v, attempted %t", a.InconclusiveKeys, a.Attempted)
+	}
+	hp.OpenPorts = []int{80, 8080}
+	hp.UnverifiedTCPPorts = nil
+	hp.HTTP[80] = probe.HTTPBanner{StatusCode: 503}
+	a := r.AssessHost(t.Context(), hp)
+	if got := a.WithPrevious([]Finding{old}, nil, hp); len(got) != 0 || len(a.InconclusiveKeys) != 0 || a.Attempted {
+		t.Errorf("closed pinned port: retained %v, unresolved %v, attempted %t", got, a.InconclusiveKeys, a.Attempted)
 	}
 }
 

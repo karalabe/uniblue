@@ -345,13 +345,119 @@ func TestCachedMDNSReuse(t *testing.T) {
 				if view != original || len(view.MDNS[ip]) != 2 {
 					t.Error("a fresh sweep should be reused unchanged")
 				}
-			} else if len(view.MDNS) != 0 || !slices.Equal(view.PortsByIP[ip], []int{8080}) {
-				t.Errorf("after the cutoff only the WSD port hint should remain: mDNS=%+v ports=%v", view.MDNS, view.PortsByIP[ip])
+			} else {
+				var wantTypes []string
+				if tc.srv > 60 && tc.addr > 60 {
+					wantTypes = []string{"_pdl-datastream._tcp"}
+				}
+				var types []string
+				for _, svc := range view.MDNS[ip] {
+					types = append(types, svc.Type)
+				}
+				if !slices.Equal(types, wantTypes) || !slices.Equal(view.PortsByIP[ip], []int{8080}) {
+					t.Errorf("cached types %v, hints %v, want %v and [8080]", types, view.PortsByIP[ip], wantTypes)
+				}
 			}
 			if !isRawPrintSinkPort(9101, view, ip) || len(view.WSDiscovery[ip]) != 1 || len(view.UPnP[ip]) != 1 || len(original.MDNS[ip]) != 2 || !slices.Equal(original.PortsByIP[ip], []int{631, 8080}) {
 				t.Error("reuse must preserve guards, other observations, and the original sweep")
 			}
 		})
+	}
+}
+
+// TestMDNSServiceExpiryIsolation checks successive cache cutoffs across hosts and
+// keeps a port hint while its service is live.
+func TestMDNSServiceExpiryIsolation(t *testing.T) {
+	const printer, panel = "192.0.2.20", "192.0.2.21"
+	start := time.Unix(0, 0).UTC()
+	cache := NewDiscoveryCache()
+	cache.IngestMDNSPacket(buildMDNSTestPacket("_ipp._tcp", "Printer", "printer.local", 631, 4500, []byte{192, 0, 2, 20}, nil, nil), printer, "", "", start)
+	cache.IngestMDNSPacket(buildMDNSTestPacket("_http._tcp", "Panel", "panel.local", 8080, 1, []byte{192, 0, 2, 21}, nil, nil), panel, "", "", start)
+	full := cache.Snapshot(start)
+	view := full.at(start.Add(time.Second))
+	if _, ok := view.MDNS[panel]; ok || len(view.PortsByIP[panel]) != 0 {
+		t.Errorf("expired panel: services %v, hints %v", view.MDNS[panel], view.PortsByIP[panel])
+	}
+	if svcs := view.MDNS[printer]; len(svcs) != 1 || svcs[0].Type != "_ipp._tcp" || !slices.Equal(view.PortsByIP[printer], []int{631}) {
+		t.Errorf("live printer: services %v, hints %v", svcs, view.PortsByIP[printer])
+	}
+	if last := view.at(start.Add(4500 * time.Second)); len(last.MDNS) != 0 || len(last.PortsByIP) != 0 {
+		t.Errorf("expired printer: services %v, hints %v", last.MDNS, last.PortsByIP)
+	}
+	if len(full.MDNS[panel]) != 1 || !slices.Equal(full.PortsByIP[panel], []int{8080}) {
+		t.Error("pruning changed the original panel service or its port hint")
+	}
+}
+
+// TestMDNSSnapshotDependencies checks that exclusions and discarded address records
+// cannot shorten the lifetime of an admitted advertisement.
+func TestMDNSSnapshotDependencies(t *testing.T) {
+	const ip, secondary = "192.0.2.20", "2001:db8::21"
+	start := time.Unix(0, 0).UTC()
+	host := dnsmessage.MustNewName("printer.local.")
+	inst := dnsmessage.MustNewName("Printer._ipp._tcp.local.")
+	for _, tc := range []struct {
+		name     string
+		srvTTL   uint32
+		excluded map[string]struct{}
+		wantPort int
+		dual     bool
+	}{
+		{"browse-only instance", 1, nil, 0, false},
+		{"excluded target", 4500, map[string]struct{}{secondary: {}}, 631, false},
+		{"short-lived second address", 4500, nil, 631, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := NewDiscoveryCache()
+			ingestMDNSRecord(t, cache, ip, host, 4500, &dnsmessage.AResource{A: [4]byte{192, 0, 2, 20}}, start)
+			ingestMDNSRecord(t, cache, ip, inst, tc.srvTTL, &dnsmessage.SRVResource{Target: host, Port: 631}, start)
+			ingestMDNSRecord(t, cache, ip, dnsmessage.MustNewName("_ipp._tcp.local."), 4500, &dnsmessage.PTRResource{PTR: inst}, start)
+			now := start.Add(time.Second)
+			ingestMDNSRecord(t, cache, ip, host, 1, &dnsmessage.AAAAResource{AAAA: netip.MustParseAddr(secondary).As16()}, now)
+			ghost := dnsmessage.MustNewName("Panel._http._tcp.local.")
+			ingestMDNSRecord(t, cache, ip, ghost, 1, &dnsmessage.SRVResource{Target: host, Port: 8080}, start)
+			ingestMDNSRecord(t, cache, ip, ghost, 4500, &dnsmessage.TXTResource{TXT: []string{"ty=Panel"}}, now)
+
+			var snap LANDiscovery
+			cache.snapshotMDNS(&snap, now, tc.excluded)
+			snap.collectPortHints()
+			if (len(snap.MDNS[secondary]) != 0) != tc.dual {
+				t.Fatalf("unexpected secondary address admission: %+v", snap.MDNS)
+			}
+			view := snap.at(now.Add(time.Second))
+			svcs := view.MDNS[ip]
+			if len(view.MDNS) != 1 || len(svcs) != 1 || svcs[0].Port != tc.wantPort || svcs[0].AddressFamily != "ipv4" || !slices.Equal(svcs[0].TargetIPs, []string{ip}) {
+				t.Fatalf("admitted services after 1s: %+v", view.MDNS)
+			}
+			if !tc.dual && view != &snap {
+				t.Error("an unused record triggered cache expiry")
+			}
+		})
+	}
+}
+
+// TestMDNSExcludedReflector checks that target addresses and browse-only responders
+// are filtered independently when the same gateway announces both services.
+func TestMDNSExcludedReflector(t *testing.T) {
+	const gateway, printer = "192.0.2.1", "192.0.2.20"
+	now := time.Unix(0, 0).UTC()
+	cache := NewDiscoveryCache()
+	cache.SetTrustedReflectors([]string{gateway})
+	packet := buildMDNSTestPacket("_ipp._tcp", "Printer", "printer.local", 631, 120, []byte{192, 0, 2, 20}, nil, nil)
+	cache.IngestMDNSPacket(packet, gateway, "", "", now)
+	ingestMDNSRecord(t, cache, gateway, dnsmessage.MustNewName("_http._tcp.local."), 120,
+		&dnsmessage.PTRResource{PTR: dnsmessage.MustNewName("Gateway._http._tcp.local.")}, now)
+
+	if browse := cache.Snapshot(now).MDNS[gateway]; len(browse) != 1 || browse[0].Type != "_http._tcp" || browse[0].Port != 0 {
+		t.Fatalf("expected a browse-only service on the gateway, got %+v", browse)
+	}
+	var snap LANDiscovery
+	cache.snapshotMDNS(&snap, now, map[string]struct{}{gateway: {}})
+	if svcs := snap.MDNS[printer]; len(svcs) != 1 || svcs[0].Type != "_ipp._tcp" || svcs[0].Port != 631 || !svcs[0].TrustedReflector {
+		t.Errorf("expected a reflected printer service, got %+v", svcs)
+	}
+	if svcs := snap.MDNS[gateway]; len(svcs) != 0 {
+		t.Errorf("excluded gateway has browse-only services %+v", svcs)
 	}
 }
 

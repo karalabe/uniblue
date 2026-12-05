@@ -122,6 +122,9 @@ type HTTPBanner struct {
 	// Title is the trimmed HTML <title> text extracted from the landing page.
 	Title string `json:"title,omitempty"`
 
+	// BodyIncomplete records a transport error while reading the HTTP response body.
+	BodyIncomplete bool `json:"-"`
+
 	// WWWAuthenticate records the WWW-Authenticate header when the device asks
 	// for HTTP authentication.
 	WWWAuthenticate string `json:"www_authenticate,omitempty"`
@@ -1486,7 +1489,7 @@ func (f *Fingerprinter) fetchHTTPBanner(ctx context.Context, scheme, ip string, 
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPFingerprintBytes))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPFingerprintBytes))
 	banner := HTTPBanner{
 		Scheme:          scheme,
 		StatusCode:      resp.StatusCode,
@@ -1494,6 +1497,7 @@ func (f *Fingerprinter) fetchHTTPBanner(ctx context.Context, scheme, ip string, 
 		Server:          strings.TrimSpace(resp.Header.Get("Server")),
 		PoweredBy:       strings.TrimSpace(resp.Header.Get("X-Powered-By")),
 		Title:           extractTitle(string(body)),
+		BodyIncomplete:  readErr != nil,
 		WWWAuthenticate: strings.TrimSpace(resp.Header.Get("WWW-Authenticate")),
 	}
 	if resp.TLS != nil {

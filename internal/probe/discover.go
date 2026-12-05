@@ -231,6 +231,12 @@ type MDNSService struct {
 
 	// TXT holds allowlisted key=value metadata pairs (e.g., "sf=1", "api_encryption=Noise_NNpsk0").
 	TXT []string `json:"txt,omitempty"`
+
+	// validUntil bounds reuse of the service's PTR, SRV, and displayed TXT evidence.
+	validUntil time.Time
+
+	// targetExpiries holds address claims that expire before the service evidence.
+	targetExpiries map[string]time.Time
 }
 
 // UPnPDevice records SSDP advertisements. Saved profiles may also contain
@@ -333,13 +339,6 @@ type LANDiscovery struct {
 	nextExpiry time.Time
 }
 
-// noteExpiry records the first deadline that may invalidate a displayed field.
-func (d *LANDiscovery) noteExpiry(at time.Time) {
-	if d.nextExpiry.IsZero() || at.Before(d.nextExpiry) {
-		d.nextExpiry = at
-	}
-}
-
 // at returns the still-supported observations without mutating the shared sweep.
 // Its safety guards remain in force even when the corresponding positive evidence expires.
 func (d *LANDiscovery) at(now time.Time) *LANDiscovery {
@@ -347,15 +346,38 @@ func (d *LANDiscovery) at(now time.Time) *LANDiscovery {
 		return d
 	}
 	view := *d
-	view.MDNS = nil
-	view.nextExpiry = time.Time{}
+	view.MDNS = make(map[string][]MDNSService, len(d.MDNS))
+	for ip, services := range d.MDNS {
+		for _, svc := range services {
+			if !svc.validUntil.IsZero() && !now.Before(svc.validUntil) {
+				continue
+			}
+			if len(svc.targetExpiries) > 0 {
+				expired := func(target string) bool {
+					until, ok := svc.targetExpiries[target]
+					return ok && !now.Before(until)
+				}
+				if expired(ip) {
+					continue
+				}
+				svc.TargetIPs = slices.DeleteFunc(slices.Clone(svc.TargetIPs), expired)
+				svc.AddressFamily = IPFamily(svc.TargetIPs)
+			}
+			view.MDNS[ip] = append(view.MDNS[ip], svc)
+		}
+	}
 	view.collectPortHints()
 	return &view
 }
 
-// collectPortHints merges the admitted records. A port supported by multiple
-// sources remains a hint while any eligible source advertises it.
+// collectPortHints collects TCP hints and the earliest expiry among the admitted services.
 func (d *LANDiscovery) collectPortHints() {
+	d.nextExpiry = time.Time{}
+	noteExpiry := func(until time.Time) {
+		if !until.IsZero() && (d.nextExpiry.IsZero() || until.Before(d.nextExpiry)) {
+			d.nextExpiry = until
+		}
+	}
 	ports := make(map[string][]int)
 	add := func(ip string, port int) {
 		if ip != "" && port > 0 && port <= 65535 && !isRawPrintSinkPort(port, d, ip) {
@@ -364,6 +386,12 @@ func (d *LANDiscovery) collectPortHints() {
 	}
 	for ip, list := range d.MDNS {
 		for _, svc := range list {
+			noteExpiry(svc.validUntil)
+			if len(svc.targetExpiries) > 0 {
+				for _, target := range svc.TargetIPs {
+					noteExpiry(svc.targetExpiries[target])
+				}
+			}
 			if svc.Transport == "tcp" && !svc.Reflected && !isMDNSZeroByteSink(svc.Type) {
 				add(ip, svc.Port)
 			}
@@ -1444,20 +1472,21 @@ func (c *DiscoveryCache) PruneExpired(now time.Time) {
 // Snapshot builds a point-in-time LANDiscovery view from all non-expired,
 // non-withdrawn records in the cache.
 func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
+	res := &LANDiscovery{UPnP: make(map[string][]UPnPDevice), WSDiscovery: make(map[string][]WSDiscoveryRecord)}
+	c.snapshotMDNS(res, now, nil)
+	res.collectPortHints()
+	return res
+}
+
+// snapshotMDNS filters advertisements and sink guards by target address, including
+// reflected targets. Browse-only advertisements use the responder address for exclusion.
+func (c *DiscoveryCache) snapshotMDNS(res *LANDiscovery, now time.Time, excluded map[string]struct{}) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	res := &LANDiscovery{
-		MDNS:        make(map[string][]MDNSService),
-		UPnP:        make(map[string][]UPnPDevice),
-		WSDiscovery: make(map[string][]WSDiscoveryRecord),
-		PortsByIP:   make(map[string][]int),
-		RawPrintIPs: make(map[string]map[int]struct{}),
-		Unavailable: make(map[string]string, len(c.unavail)),
-	}
-	for k, v := range c.unavail {
-		res.Unavailable[k] = v
-	}
+	res.MDNS = make(map[string][]MDNSService)
+	res.RawPrintIPs = make(map[string]map[int]struct{})
+	res.Unavailable = maps.Clone(c.unavail)
 
 	byIP := make(map[string][]MDNSService)
 	seenIdx := make(map[string]int)
@@ -1469,12 +1498,12 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 			continue
 		}
 		var ips []string
-		for ip, sources := range c.hostIPs[svc.TargetHost] {
+		addresses := c.hostIPs[svc.TargetHost]
+		for ip, sources := range addresses {
 			until := sources.supportedUntil(ip, inst.createdBy)
-			if !now.Before(until) {
+			if !now.Before(until) || isExcludedIP(ip, excluded) {
 				continue
 			}
-			res.noteExpiry(until)
 			ips = append(ips, ip)
 			// A timed-out sink SRV can still suppress writes while the instance and
 			// address have supporting records. Only a live SRV advertises a port.
@@ -1493,23 +1522,36 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 		life := inst.srv
 		if !srvLive {
 			// A browse PTR identifies an instance, not its port or a reflector's host
-			if !ptrLive || (svc.TargetHost != "" && !containsString(ips, inst.createdBy)) {
+			if !ptrLive || isExcludedIP(inst.createdBy, excluded) || (svc.TargetHost != "" && !containsString(ips, inst.createdBy)) {
 				continue
 			}
 			life = inst.ptr
 			svc.Port, svc.TargetHost = 0, ""
 			ips = []string{inst.createdBy}
 		}
-		if !txtLive {
-			svc.TXT = nil
-		} else if len(svc.TXT) > 0 {
-			res.noteExpiry(inst.txt.expires())
-		}
-		if ptrLive {
-			res.noteExpiry(inst.ptr.expires())
+		if len(ips) == 0 {
+			continue
 		}
 		expiry := life.expires()
-		res.noteExpiry(expiry)
+		svc.validUntil = expiry
+		if !txtLive {
+			svc.TXT = nil
+		} else if until := inst.txt.expires(); len(svc.TXT) > 0 && until.Before(svc.validUntil) {
+			svc.validUntil = until
+		}
+		if until := inst.ptr.expires(); ptrLive && until.Before(svc.validUntil) {
+			svc.validUntil = until
+		}
+		for _, ip := range ips {
+			until := addresses[ip].supportedUntil(ip, inst.createdBy)
+			if until.IsZero() || !until.Before(svc.validUntil) {
+				continue
+			}
+			if svc.targetExpiries == nil {
+				svc.targetExpiries = make(map[string]time.Time)
+			}
+			svc.targetExpiries[ip] = until
+		}
 		svc.ObservedAt, svc.TTLSeconds, svc.ExpiresAt = &life.observed, life.ttl, &expiry
 		sort.Strings(ips)
 		svc.TargetIPs = ips
@@ -1565,8 +1607,6 @@ func (c *DiscoveryCache) Snapshot(now time.Time) *LANDiscovery {
 			return res.MDNS[ip][i].Instance < res.MDNS[ip][j].Instance
 		})
 	}
-	res.collectPortHints()
-	return res
 }
 
 // preferMDNSService reports whether a should replace b when deduplicating the
@@ -1645,25 +1685,19 @@ func isExcludedIP(ip string, excluded map[string]struct{}) bool {
 // discoverLAN runs bounded concurrent mDNS, SSDP, and WS-Discovery multicast
 // sweeps. SSDP advertisements provide observations, not active probe targets.
 func discoverLAN(ctx context.Context, excluded map[string]struct{}, allowedSubnets []netip.Prefix, trustedReflectors []string) *LANDiscovery {
-	res := &LANDiscovery{
-		MDNS:        make(map[string][]MDNSService),
-		WSDiscovery: make(map[string][]WSDiscoveryRecord),
-		PortsByIP:   make(map[string][]int),
-		RawPrintIPs: make(map[string]map[int]struct{}),
-		Unavailable: make(map[string]string),
-	}
-
 	listenCtx, cancelListen := context.WithTimeout(ctx, discoveryWindow+200*time.Millisecond)
 	defer cancelListen()
 
+	cache := NewDiscoveryCache()
+	cache.SetTrustedReflectors(trustedReflectors)
+	res := new(LANDiscovery)
 	var wg sync.WaitGroup
-	var mdnsSnap *LANDiscovery
-	var wsdRes map[string][]WSDiscoveryRecord
 
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		mdnsSnap = discoverMDNSSnapshotWithReflectors(listenCtx, trustedReflectors)
+		collectMDNSIntoCache(listenCtx, cache)
+		cache.snapshotMDNS(res, time.Now(), excluded)
 	}()
 	go func() {
 		defer wg.Done()
@@ -1671,57 +1705,15 @@ func discoverLAN(ctx context.Context, excluded map[string]struct{}, allowedSubne
 	}()
 	go func() {
 		defer wg.Done()
-		wsdRes = discoverWSD(listenCtx, allowedSubnets, excluded)
+		res.WSDiscovery = discoverWSD(listenCtx, allowedSubnets, excluded)
+		if res.WSDiscovery == nil {
+			res.WSDiscovery = make(map[string][]WSDiscoveryRecord)
+		}
 	}()
 	wg.Wait()
 
-	if mdnsSnap != nil {
-		res.nextExpiry = mdnsSnap.nextExpiry
-		for k, v := range mdnsSnap.Unavailable {
-			res.Unavailable[k] = v
-		}
-		for ip, svcs := range mdnsSnap.MDNS {
-			if isExcludedIP(ip, excluded) {
-				continue
-			}
-			res.MDNS[ip] = svcs
-		}
-		for ip, rps := range mdnsSnap.RawPrintIPs {
-			if isExcludedIP(ip, excluded) {
-				continue
-			}
-			res.RawPrintIPs[ip] = rps
-		}
-	}
-
-	for ip, recs := range wsdRes {
-		if isExcludedIP(ip, excluded) {
-			continue
-		}
-		res.WSDiscovery[ip] = recs
-	}
-
 	res.collectPortHints()
 	return res.at(time.Now())
-}
-
-// discoverMDNS sends bounded RFC 6762 DNS-SD PTR queries over IPv4 (224.0.0.251:5353)
-// and IPv6 ([ff02::fb]:5353), assembling PTR, SRV, TXT, A, and AAAA records.
-func discoverMDNS(ctx context.Context) map[string][]MDNSService {
-	return discoverMDNSSnapshot(ctx).MDNS
-}
-
-func discoverMDNSSnapshot(ctx context.Context) *LANDiscovery {
-	return discoverMDNSSnapshotWithReflectors(ctx, nil)
-}
-
-func discoverMDNSSnapshotWithReflectors(ctx context.Context, trustedReflectors []string) *LANDiscovery {
-	cache := NewDiscoveryCache()
-	if len(trustedReflectors) > 0 {
-		cache.SetTrustedReflectors(trustedReflectors)
-	}
-	collectMDNSIntoCache(ctx, cache)
-	return cache.Snapshot(time.Now().UTC())
 }
 
 // collectMDNSIntoCache runs concurrent IPv4 and IPv6 multicast DNS-SD browse

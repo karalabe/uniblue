@@ -560,8 +560,22 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 		if len(hp.UnverifiedTCPPorts) > 0 && !isNonTCPProbe(chk.Probe.Type) && len(chk.Preconditions.PortsAny)+len(chk.Preconditions.PortsAll) > 0 {
 			// Unverified ports may keep a stored result but cannot authorize a request
 			var possibleGate probeVerdict
-			eligible, possibleGate = matchPreconditions(chk, possible, result.verdicts)
+			possibleVerdicts := make(checkVerdicts)
+			eligible, possibleGate = matchPreconditions(chk, possible, possibleVerdicts)
 			missed = possibleGate != noMatch
+			for k, outcome := range possibleVerdicts {
+				if outcome.probeVerdict == inconclusive {
+					eligible = append(eligible, k.port)
+					missed = true
+				}
+			}
+			// Another selector port can still satisfy the gate for the same pinned probe
+			if pin := chk.Probe.Port; pin != 0 && slices.Contains(eligible, pin) {
+				k := checkPort{chk.ID, pin}
+				if result.verdicts[k].probeVerdict == noMatch {
+					delete(result.verdicts, k)
+				}
+			}
 		}
 		if missed {
 			if result.missing == nil {
@@ -777,32 +791,30 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 		return nil, noMatch
 	}
 
-	// A missing fingerprint or a temporary error page does not contradict an earlier match
+	// A definitive response with a mismatched status, title, or Server header contradicts
+	// an earlier match. A missing or temporary response leaves it inconclusive, as does a
+	// body read error when the title is still needed.
 	if chk.compiled.httpTitle != nil || chk.compiled.httpServer != nil || len(chk.Preconditions.HTTPStatusAny) > 0 {
 		var webPorts []int
+		pinnedVerdict := noMatch
 		for _, p := range matchedPorts {
-			banner, observed := hp.HTTP[p]
-			badTitle := chk.compiled.httpTitle != nil && !chk.compiled.httpTitle.MatchString(banner.Title)
-			badServer := chk.compiled.httpServer != nil && !chk.compiled.httpServer.MatchString(banner.Server)
-			badStatus := len(chk.Preconditions.HTTPStatusAny) > 0 && !intInSlice(banner.StatusCode, chk.Preconditions.HTTPStatusAny)
-			if observed && !badTitle && !badServer && !badStatus {
+			v := matchHTTPBanner(chk, hp.HTTP[p])
+			if v == match || v == inconclusive && missing && hp.HasPort(p) {
 				webPorts = append(webPorts, p)
 				continue
 			}
-			if hp.HasPort(p) && (chk.Probe.Port == 0 || chk.Probe.Port == p) {
-				v := inconclusive
-				contradicted := badTitle && banner.Title != "" || badServer && banner.Server != "" || badStatus && banner.StatusCode != 0
-				if contradicted && !temporaryHTTPStatus(banner.StatusCode, chk.Preconditions.HTTPStatusAny) {
-					v = noMatch
+			if hp.HasPort(p) {
+				if chk.Probe.Port == 0 {
+					verdicts.record(chk, hp.Client, p, v)
+				} else if v == inconclusive {
+					pinnedVerdict = inconclusive
 				}
-				if missing && v == inconclusive {
-					webPorts = append(webPorts, p)
-					continue
-				}
-				verdicts.record(chk, hp.Client, p, v)
 			}
 		}
 		if len(webPorts) == 0 {
+			if pin := chk.Probe.Port; pin != 0 && (isNonTCPProbe(chk.Probe.Type) || hp.HasPort(pin)) {
+				verdicts.record(chk, hp.Client, pin, pinnedVerdict)
+			}
 			return nil, noMatch
 		}
 		matchedPorts = webPorts
@@ -877,6 +889,25 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 		return nil, noMatch
 	}
 	return matchedPorts, match
+}
+
+// matchHTTPBanner evaluates the observed response against the check's HTTP selectors.
+func matchHTTPBanner(chk *Check, banner probe.HTTPBanner) probeVerdict {
+	status := chk.Preconditions.HTTPStatusAny
+	if banner.StatusCode <= 0 || temporaryHTTPStatus(banner.StatusCode, status) {
+		return inconclusive
+	}
+	if len(status) > 0 && !intInSlice(banner.StatusCode, status) ||
+		chk.compiled.httpServer != nil && !chk.compiled.httpServer.MatchString(banner.Server) {
+		return noMatch
+	}
+	if chk.compiled.httpTitle != nil && !chk.compiled.httpTitle.MatchString(banner.Title) {
+		if banner.BodyIncomplete && banner.Title == "" {
+			return inconclusive
+		}
+		return noMatch
+	}
+	return match
 }
 
 // matchesMDNSService reports whether a single passive mDNS service record

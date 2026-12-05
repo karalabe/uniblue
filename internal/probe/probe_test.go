@@ -298,6 +298,34 @@ func TestFingerprintHostAndExclusions(t *testing.T) {
 	}
 }
 
+// TestHTTPBannerBodyIncomplete distinguishes a truncated response from a bounded read.
+func TestHTTPBannerBodyIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		body       string
+		length     int
+		incomplete bool
+	}{
+		{"truncated response", "<title>Panel", 100, true},
+		{"fingerprint limit", strings.Repeat("x", maxHTTPFingerprintBytes+1), maxHTTPFingerprintBytes + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(tc.length))
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			fp := NewFingerprinter(nil, 1, 2*time.Second, nil)
+			addr := srv.Listener.Addr().(*net.TCPAddr)
+			banner, ok := fp.fetchHTTPBanner(t.Context(), "http", addr.IP.String(), addr.Port)
+			if !ok || banner.StatusCode != 200 || banner.Title != "" || banner.BodyIncomplete != tc.incomplete {
+				t.Fatalf("got banner %+v, ok %t, want HTTP 200 with empty title and BodyIncomplete %t", banner, ok, tc.incomplete)
+			}
+		})
+	}
+}
+
 // TestPreviousPortOverlap checks that history does not hide a listener independently
 // found in the current scan. An interrupted sweep does not establish a closed port.
 func TestPreviousPortOverlap(t *testing.T) {
