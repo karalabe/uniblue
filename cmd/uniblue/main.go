@@ -638,11 +638,8 @@ func runWatch(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	}
 }
 
-// watchSession holds in-memory baseline state across `uniblue watch` cycles so
-// a runtime SaveState failure (such as a read-only remount or full disk) never
-// reloads stale on-disk state and re-sends identical alerts on every interval,
-// and transient controller telemetry outages preserve last-known settings,
-// WLANs, and switch port profiles without dropping posture findings.
+// watchSession keeps the baseline, pending deliveries and last available telemetry
+// across watch cycles. A runtime write failure leaves delivery running from memory.
 type watchSession struct {
 	cfg                *config.Config
 	minSev             checks.Severity
@@ -679,14 +676,56 @@ type watchSession struct {
 // watchNotification holds one alerting scan's undelivered batches and the baseline
 // to save once the receiver acknowledges the last of them.
 type watchNotification struct {
-	id, site string
-	batches  []risk.Diff
-	baseline *risk.State
+	// ID identifies the first unsent batch across retries.
+	ID string `json:"id"`
+	// Site names the controller site that produced the alert.
+	Site string `json:"site"`
+	// Batches holds the payloads in delivery order.
+	Batches []risk.Diff `json:"batches"`
+	// Baseline includes the alerting scan and any quiet scans before the next alert.
+	Baseline *risk.State `json:"baseline"`
 }
 
-// runCycle queues a new scan's alerts behind undelivered ones. The saved baseline never
-// passes an unacknowledged alert, so a restart reports it again. It fails only on an
-// unreadable baseline, a local setup or trust failure, or a permanent webhook rejection.
+// maxWatchQueueBytes bounds the on-disk notification queue before decoding it.
+const maxWatchQueueBytes = 64 << 20
+
+// maxWatchQueue bounds the number of alerting scans awaiting delivery.
+const maxWatchQueue = 64
+
+// queuePath locates pending notifications beside the watch baseline.
+func (w *watchSession) queuePath() string { return w.cfg.State.Path + ".watch-queue.json" }
+
+// savePending records the remaining deliveries and their baselines before sending a batch
+// or accepting another scan during an outage.
+func (w *watchSession) savePending() error {
+	path := w.queuePath()
+	raw, err := json.Marshal(w.pending)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxWatchQueueBytes {
+		return errors.New("watch notification queue exceeds 64 MiB")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".watch-queue-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	return err
+}
+
+// runCycle queues a new scan's alerts behind undelivered ones. A restart resumes the
+// queue with the latest scan baseline before scanning again.
 func (w *watchSession) runCycle(ctx context.Context) error {
 	if !w.stateLoaded {
 		prev, err := w.loadFn(w.cfg.State.Path)
@@ -694,6 +733,28 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 			return fmt.Errorf("cannot load watch baseline: %w; repair the state file or move it aside to reset the baseline", err)
 		}
 		w.prevState = prev
+		path := w.queuePath()
+		if f, err := os.Open(path); err == nil {
+			raw, err := io.ReadAll(io.LimitReader(f, maxWatchQueueBytes+1))
+			f.Close()
+			if err != nil {
+				return fmt.Errorf("read watch notification queue %q: %w", path, err)
+			}
+			if len(raw) > maxWatchQueueBytes || json.Unmarshal(raw, &w.pending) != nil || len(w.pending) == 0 || len(w.pending) > maxWatchQueue {
+				return fmt.Errorf("invalid watch notification queue %q", path)
+			}
+			for i, msg := range w.pending {
+				if msg.ID == "" || len(msg.Batches) == 0 || msg.Baseline == nil {
+					return fmt.Errorf("invalid watch notification queue %q", path)
+				}
+				if prev != nil && prev.UpdatedAt.After(msg.Baseline.UpdatedAt) {
+					w.pending[i].Baseline = prev
+				}
+			}
+			w.prevState = w.pending[len(w.pending)-1].Baseline
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("open watch notification queue %q: %w", path, err)
+		}
 		w.stateLoaded = true
 	}
 
@@ -703,7 +764,7 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 			return err
 		}
 	}
-	if len(w.pending) == 64 {
+	if len(w.pending) == maxWatchQueue {
 		w.logger.Warn("notification queue full; deferring scan until delivery resumes", "pending", len(w.pending))
 		return nil
 	}
@@ -741,18 +802,23 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 	)
 
 	if diff.HasAlerts(w.minSev) {
-		w.pending = append(w.pending, watchNotification{id: notify.NewWebhookID(), site: snap.Site, batches: notify.SplitCVEs(diff), baseline: nextState})
+		w.pending = append(w.pending, watchNotification{ID: notify.NewWebhookID(), Site: snap.Site, Batches: notify.SplitCVEs(diff), Baseline: nextState})
+	} else if retryBlocked {
+		// A quiet scan can still resolve a finding while the receiver is unavailable
+		w.pending[len(w.pending)-1].Baseline = nextState
 	}
 	w.prevState = nextState
 	if retryBlocked {
+		if err := w.savePending(); err != nil {
+			w.logger.Error("failed to save notification queue; retaining it in memory", "err", err)
+		}
 		return nil
 	}
 	return w.deliverAndCheckpoint(ctx)
 }
 
-// deliverAndCheckpoint sends queued batches in order and saves each scan's baseline
-// once its last batch is acknowledged, before sending the next scan's alerts. It stops
-// at the first failed delivery and returns an error only for a permanent rejection.
+// deliverAndCheckpoint sends queued batches in order and checkpoints acknowledged scans.
+// A transient delivery failure waits for the next cycle. A permanent rejection stops watch.
 func (w *watchSession) deliverAndCheckpoint(ctx context.Context) error {
 	for {
 		if len(w.pending) == 0 {
@@ -763,13 +829,21 @@ func (w *watchSession) deliverAndCheckpoint(ctx context.Context) error {
 				w.logger.Error("failed to persist state; retaining updated baseline in memory", "path", w.cfg.State.Path, "err", err)
 			} else {
 				w.unsaved = nil
+				if len(w.pending) == 0 {
+					if err := os.Remove(w.queuePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+						w.logger.Error("failed to remove acknowledged notification queue", "err", err)
+					}
+				}
 			}
 		}
 		if len(w.pending) == 0 {
 			return nil
 		}
+		if err := w.savePending(); err != nil {
+			w.logger.Error("failed to save notification queue; retaining it in memory", "err", err)
+		}
 		msg := &w.pending[0]
-		if err := w.sendWithIDFn(ctx, msg.id, msg.site, msg.batches[0]); err != nil {
+		if err := w.sendWithIDFn(ctx, msg.ID, msg.Site, msg.Batches[0]); err != nil {
 			var status *notify.HTTPStatusError
 			if errors.As(err, &status) && status.Permanent() {
 				return fmt.Errorf("notification permanently rejected by receiver: %w", status)
@@ -777,13 +851,13 @@ func (w *watchSession) deliverAndCheckpoint(ctx context.Context) error {
 			w.logger.Error("failed to send notification; retaining it for retry", "pending", len(w.pending), "err", err)
 			return nil
 		}
-		if len(msg.batches) > 1 {
-			msg.batches[0] = risk.Diff{}
-			msg.batches = msg.batches[1:]
-			msg.id = notify.NewWebhookID()
+		if len(msg.Batches) > 1 {
+			msg.Batches[0] = risk.Diff{}
+			msg.Batches = msg.Batches[1:]
+			msg.ID = notify.NewWebhookID()
 			continue
 		}
-		w.unsaved = msg.baseline
+		w.unsaved = msg.Baseline
 		w.pending[0] = watchNotification{}
 		w.pending = w.pending[1:]
 	}
@@ -809,8 +883,8 @@ type watchEndpoint struct {
 }
 
 // assessChecks adds earlier evidence from the same endpoint when a recheck cannot
-// resolve it. It returns the inconclusive keys separately, so after a restart the
-// state keeps those findings without reporting evidence it no longer holds.
+// resolve it. A recent stored key for an inconclusive check suppresses checks it
+// supersedes without adding evidence to the report.
 func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profiles []probe.HostProfile) ([]checks.Finding, risk.InconclusiveEndpoints) {
 	if w.prevState != nil {
 		r.SetPreviousFindings(w.prevState.Findings)

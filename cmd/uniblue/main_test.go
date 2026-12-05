@@ -254,8 +254,8 @@ func TestWatchCheckExpiry(t *testing.T) {
 	})
 }
 
-// TestWatchCheckRetryAndRestart follows a failed first delivery and a restart while
-// the service times out. Only the running process has evidence to report.
+// TestWatchCheckRetryAndRestart covers failed deliveries before and after a definitive
+// negative. Restarting during a timeout keeps the queued alert, not the disproved key.
 func TestWatchCheckRetryAndRestart(t *testing.T) {
 	var status atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -282,6 +282,7 @@ func TestWatchCheckRetryAndRestart(t *testing.T) {
 	cfg := config.Default()
 	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
 	var sends int
+	var failedID string
 	var report risk.Report
 	start := func() *watchSession {
 		w := &watchSession{cfg: cfg, logger: slog.New(slog.DiscardHandler), loadFn: risk.LoadState, saveFn: risk.SaveState}
@@ -290,8 +291,14 @@ func TestWatchCheckRetryAndRestart(t *testing.T) {
 			report.Findings, report.InconclusiveKeys = w.assessChecks(ctx, r, profiles)
 			return &scanResult{snap: &unifi.Snapshot{Clients: []unifi.Client{cl}}, profiles: profiles, report: report}, nil
 		}
-		w.sendWithIDFn = func(context.Context, string, string, risk.Diff) error {
+		w.sendWithIDFn = func(_ context.Context, id, _ string, d risk.Diff) error {
 			sends++
+			if sends == 3 {
+				failedID = id
+			}
+			if sends == 4 && (id == "" || id != failedID || len(d.NewFindings) != 1 || d.NewFindings[0].CheckID != panel.ID) {
+				t.Errorf("retry changed the generic alert: id %q, findings %v", id, d.NewFindings)
+			}
 			if sends == 1 || sends == 3 {
 				return errors.New("webhook unavailable")
 			}
@@ -337,10 +344,96 @@ func TestWatchCheckRetryAndRestart(t *testing.T) {
 	if len(report.Findings) != 1 || report.Findings[0].CheckID != panel.ID || sends != 3 {
 		t.Fatalf("definitive negative: findings %v, sends %d", report.Findings, sends)
 	}
+	w = start()
 	run(0)
 	_, stale := w.prevState.Findings[key]
 	if len(report.Findings) != 1 || report.Findings[0].CheckID != panel.ID || stale || len(w.prevState.Findings) != 1 || sends != 4 {
 		t.Fatalf("retry after definitive negative: findings %v, state keys %v, sends %d", report.Findings, w.prevState.Findings, sends)
+	}
+}
+
+// TestWatchQueueRecovery follows an undelivered finding through a queue write failure,
+// a quiet resolution and a restart. The receiver gets the original alert ID.
+func TestWatchQueueRecovery(t *testing.T) {
+	cfg := config.Default()
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	cl := unifi.Client{IP: "127.0.0.19"}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	f := checks.Finding{CheckID: "status", Client: cl, Port: 80, EffectiveSeverity: checks.SeverityHigh, ObservedIPs: []string{cl.IP}}
+	var findings []checks.Finding
+	var ids []string
+	down := true
+	start := func() *watchSession {
+		return &watchSession{cfg: cfg, logger: slog.New(slog.DiscardHandler), loadFn: risk.LoadState, saveFn: risk.SaveState,
+			scanFn: func(context.Context) (*scanResult, error) {
+				at := time.Now()
+				for i := range findings {
+					findings[i].ConfirmedAt = at
+				}
+				return &scanResult{snap: snap, profiles: []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, ScannedAt: at}}, report: risk.Report{Findings: findings}}, nil
+			}, sendWithIDFn: func(_ context.Context, id, _ string, d risk.Diff) error {
+				ids = append(ids, id)
+				if len(d.NewFindings) != 1 || d.NewFindings[0].Key() != f.Key() {
+					t.Fatalf("unexpected delivery: %+v", d)
+				}
+				if down {
+					return errors.New("receiver offline")
+				}
+				return nil
+			}}
+	}
+	w := start()
+	run := func() {
+		t.Helper()
+		if err := w.runCycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	queue := cfg.State.Path + ".watch-queue.json"
+	if err := os.Mkdir(queue, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	findings = []checks.Finding{f}
+	run()
+	staleQueue, err := json.Marshal(w.pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings = nil
+	run()
+	if len(ids) != 2 || ids[0] == "" || ids[0] != ids[1] {
+		t.Fatalf("queue write failure interrupted delivery: %v", ids)
+	}
+	if err := os.Remove(queue); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	w = start()
+	w.scanFn = func(context.Context) (*scanResult, error) { return nil, errors.New("controller offline") }
+	down = false
+	run()
+	st, err := risk.LoadState(cfg.State.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 4 || ids[3] != ids[0] || st == nil || len(st.Findings) != 0 {
+		t.Fatalf("restart after quiet resolution: deliveries %v, state %+v", ids, st)
+	}
+	// A crash after the checkpoint can leave an older copy of the delivery queue
+	if err := os.WriteFile(queue, staleQueue, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	offline := w.scanFn
+	w = start()
+	w.scanFn = offline
+	run()
+	st, err = risk.LoadState(cfg.State.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Findings) != 0 {
+		t.Fatalf("stale delivery rolled back the durable resolution: %v", st.Findings)
 	}
 }
 
