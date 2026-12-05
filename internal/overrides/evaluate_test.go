@@ -575,6 +575,40 @@ func TestSavedDecisionMigration(t *testing.T) {
 	}
 }
 
+// TestWANServiceGatewayScope checks drift on a dedicated gateway rule and excludes mixed rules.
+func TestWANServiceGatewayScope(t *testing.T) {
+	const ip, mac = "192.0.2.2", "00:00:5e:00:53:02"
+	const id, gateway = "act:wan-service:" + mac + ":tcp/443", "act:gateway-routed:web"
+	snap := &unifi.Snapshot{
+		Clients:      []unifi.Client{{IP: ip, MAC: mac}},
+		PortForwards: []unifi.PortForward{{ID: "web", Enabled: true, Proto: "tcp", FwdIP: ip, DstPort: "80,443"}},
+		FirewallPolicies: []unifi.FirewallPolicy{{ID: "web", Enabled: true, Protocol: "tcp", IPVersion: "ipv6", Action: "ALLOW",
+			Source: unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true}, Destination: unifi.PolicyEndpoint{ZoneName: "lan", AnyTarget: true, Ports: []int{80, 443}}}},
+	}
+	in := EvaluateInput{Snapshot: snap, Merged: Merged{Risks: []RiskOverride{{ID: id, Disposition: DispositionAccept, Source: SourceConfig}}}}
+	in.Blast.Actions = []blast.Action{{ID: id, BundledActions: []string{gateway, "act:wan-pf:web"}}}
+	in.PrevBaselines = EvaluateRisks(in).NextBaselines
+	snap.PortForwards[0].DstPort = "8080,443"
+	snap.FirewallPolicies[0].Destination.Ports = []int{8080, 443}
+	r := EvaluateRisks(in).Rules[0]
+	if r.Status != RiskStatusActive || !slices.Equal(r.MatchedIDs, []string{id}) || len(r.Observed.GatewayPublications) != 0 {
+		t.Fatalf("unchanged service inherited a whole publication: %s %v %v", r.Status, r.MatchedIDs, r.DriftReasons)
+	}
+	const v6 = "2001:db8::2"
+	snap.Clients[0].IPv6 = []string{v6}
+	snap.PortForwards[0].DstPort = "443"
+	p := &snap.FirewallPolicies[0]
+	p.Destination = unifi.PolicyEndpoint{ZoneName: "lan", IPs: []string{v6}, Ports: []int{443}}
+	p.Source = unifi.PolicyEndpoint{ZoneName: "External", IPs: []string{"2001:db8:1::1"}, AnyPort: true}
+	in.PrevBaselines = nil
+	in.PrevBaselines = EvaluateRisks(in).NextBaselines
+	p.Source.IPs = []string{"2001:db8:1::/64"}
+	r = EvaluateRisks(in).Rules[0]
+	if r.Status != RiskStatusDrifted || !slices.ContainsFunc(r.DriftReasons, func(s string) bool { return strings.HasPrefix(s, "Published source changed:") }) {
+		t.Fatalf("wider gateway source for dedicated listener: %s %v", r.Status, r.DriftReasons)
+	}
+}
+
 // TestWANServiceScopingAndRetarget verifies through real blast.Evaluate that
 // wan-service bundles survive shrinking (2 -> 1), never absorb retargeted,
 // widened, or dual-protocol forwards, and that direct WAN edits drift.

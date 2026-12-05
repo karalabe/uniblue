@@ -160,6 +160,12 @@ func (o observations) serves(member, bundle string) bool {
 		return true
 	}
 	e := o[member]
+	if e != nil && len(e.policies) > 0 && len(e.Targets) == 1 {
+		host, socket := splitTarget(strings.TrimPrefix(bundle, "act:wan-service:"))
+		target, service := splitTarget(e.Targets[0])
+		owner, single := e.BackendOwners[target]
+		return single && socket == service && (host == target || host == owner)
+	}
 	if e == nil || len(e.sockets) == 0 {
 		return false
 	}
@@ -275,6 +281,9 @@ func collectObservations(in EvaluateInput, t targets) observations {
 		for _, id := range a.BundledActions {
 			m := o.observe(id)
 			m.actionScope = wider(m.actionScope, a.ExposureScope)
+			if !o.serves(RiskKey(id), RiskKey(a.ID)) {
+				continue
+			}
 			e.MemberIDs = append(e.MemberIDs, RiskKey(id))
 		}
 		for asset, scope := range scopes {
