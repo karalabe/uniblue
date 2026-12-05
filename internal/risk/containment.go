@@ -183,14 +183,14 @@ func classifyIsolatedArchetype(
 	if camCnt >= 2 && camCnt > personalCnt && camCnt >= iotCnt {
 		return "camera", fmt.Sprintf("device census (%d camera(s))", camCnt), nil
 	}
-	if personalCnt >= 1 && personalCnt >= iotCnt && personalCnt > camCnt {
+	if personalCnt > iotCnt && personalCnt > camCnt {
 		r := fmt.Sprintf("device census (%d personal device(s))", personalCnt)
 		if metaArchetype == "guest" && metaReason != "" {
 			r += " and " + metaReason
 		}
 		return "guest", r, dedupeSortedStrings(iotNames)
 	}
-	if iotCnt >= 1 && iotCnt > personalCnt {
+	if iotCnt >= 1 && iotCnt >= personalCnt && (iotCnt > personalCnt || metaArchetype != "guest") {
 		r := fmt.Sprintf("device census (%d IoT/appliance(s))", iotCnt)
 		if metaArchetype == "iot" && metaReason != "" {
 			r += " and " + metaReason
@@ -199,7 +199,7 @@ func classifyIsolatedArchetype(
 	}
 
 	if metaArchetype != "" {
-		return metaArchetype, metaReason, nil
+		return metaArchetype, metaReason, dedupeSortedStrings(iotNames)
 	}
 	return "isolated", "isolated network", nil
 }
@@ -1081,18 +1081,25 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 		if a.ref == b.ref && shared[a.ref] {
 			return
 		}
-		path := o.peerLabel(a)
-		if !single {
-			path += " and " + o.peerLabel(b)
-		}
-		cell, gap := o.peerPorts(a.ref, b.ref, path, single)
-		if cell.Effective != "" {
-			cell.PathKind, cell.DestFunction = g.kind, g.function
-			record(cell)
-			if gap != "" {
-				coverage[gap] = true
+		path := o.peerLabel(a) + " and " + o.peerLabel(b)
+		portsPermit := o.peerPortSettingsKnown(a.ref, b.ref)
+		var needsPeerPort bool
+		if single && a.ref.SwitchMAC != "" && a.ref.PortIdx > 0 && o.customACLsComplete {
+			// A plain source port rules out port isolation. An isolated source port
+			// needs a known peer port, but the source switch ACL can still block traffic.
+			port, ok := o.ports[a.ref]
+			portsPermit = ok && !port.IsolationUnknown && !port.Isolation
+			needsPeerPort = ok && !port.IsolationUnknown && port.Isolation
+		} else {
+			cell, gap := o.peerPorts(a.ref, b.ref, path)
+			if cell.Effective != "" {
+				cell.PathKind, cell.DestFunction = g.kind, g.function
+				record(cell)
+				if gap != "" {
+					coverage[gap] = true
+				}
+				return
 			}
-			return
 		}
 		endpoints := []peerAttachment{a}
 		if !single {
@@ -1126,22 +1133,16 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 			}
 		}
 		fixSockets := strings.Join(names, " and ")
-		knownPorts := o.peerPortSettingsKnown(a.ref, b.ref)
 		permitted := false
 		for _, fam := range families {
 			// A lone client and an AP both leave one side of the ACL query network-wide.
 			checkDir := func(src, dst peerAttachment) IsolationCell {
 				peers := peerEndpoints{src: src.client, dst: dst.client}
-				if single {
-					peers.dst = unifi.Client{}
-				}
 				return o.peerACL(n, peers, a.ref.SwitchMAC, fam, "", 0, nil)
 			}
 			from, to := o.peerLabel(a), o.peerLabel(b)
 			cell := checkDir(a, b)
-			if single {
-				to = "a VLAN peer"
-			} else if cell.Verdict != IsolationViolation || len(snap.SwitchACLs) > 0 {
+			if cell.Verdict != IsolationViolation || len(snap.SwitchACLs) > 0 {
 				// Skip the reverse probe on default-allow when no switch ACLs
 				// exist, since default switch forwarding behaves identically in
 				// both directions and cannot reveal a second named rule.
@@ -1149,7 +1150,7 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 				// Keep one matrix cell per family. A different permitting ACL in
 				// the other direction is also relevant to the operator's fix.
 				if cell.Verdict == IsolationViolation {
-					if knownPorts && reverse.Verdict == IsolationViolation &&
+					if portsPermit && reverse.Verdict == IsolationViolation &&
 						(reverse.DecisiveRuleID != cell.DecisiveRuleID || reverse.DecisiveRuleName != cell.DecisiveRuleName) {
 						g.recordPermit(&reverse, a.ref.SwitchMAC, to, from, fixSockets, limit)
 					}
@@ -1158,8 +1159,13 @@ func (o *Oracle) evaluatePeerContainmentAxis(n unifi.Network) (ContainmentAxis, 
 				}
 			}
 			cell.PathKind, cell.DestFunction = g.kind, g.function
-			if unknownPeerPorts(&cell, knownPorts, path) {
-				coverage["effective switch port settings"] = true
+			if unknownPeerPorts(&cell, portsPermit, path) {
+				if needsPeerPort {
+					cell.MissingInput = "The controller does not identify a second wired peer port on " + n.Name + "."
+					coverage["second wired peer port"] = true
+				} else {
+					coverage["effective switch port settings"] = true
+				}
 			} else if cell.Verdict == IsolationUnknown {
 				coverage[peerLabel(cell.MissingInput)] = true
 			}
@@ -1219,7 +1225,7 @@ evalPairs:
 	for i, a := range wired {
 		if len(wired) == 1 {
 			wiredGap.unit = "wired client-to-VLAN path"
-			if !checkPair(a, a, &wiredGap, true) {
+			if !checkPair(a, peerAttachment{label: "a VLAN peer"}, &wiredGap, true) {
 				break evalPairs
 			}
 		}

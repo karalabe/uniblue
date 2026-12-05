@@ -674,6 +674,15 @@ func TestScannerAllowlistPosture(t *testing.T) {
 			}
 		}
 	}
+	inline := base()
+	inline.SecuritySettings.IPSMode = "ipsinline"
+	inline.SecuritySettings.IPSEnabledNetworksPresent = true
+	inline.SecuritySettings.IPSEnabledNetworkIDs = []string{"scanner"}
+	check(t, inline, ipsTitle, checks.SeverityLow)
+	_, _, ns := AnalyzeUniFiPosture(inline, nil, nil)
+	if !slices.ContainsFunc(ns, func(n PostureNote) bool { return n.Title == "IDS/IPS coverage excludes some LANs" }) {
+		t.Fatal("inline IPS did not report its excluded LAN")
+	}
 	for _, tc := range []struct {
 		name string
 		edit func(*unifi.Snapshot)

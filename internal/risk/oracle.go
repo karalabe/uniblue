@@ -1296,7 +1296,7 @@ func (o *Oracle) peerPath(n unifi.Network, peers peerEndpoints, proto string, po
 	}
 	from, to := o.attachment(a), o.attachment(b)
 	path := o.peerLabel(from) + " and " + o.peerLabel(to)
-	cell, _ := o.peerPorts(from.ref, to.ref, path, false)
+	cell, _ := o.peerPorts(from.ref, to.ref, path)
 	if cell.Effective == "" {
 		cell = o.peerACL(n, peers, from.ref.SwitchMAC, fam, proto, port, nil)
 		unknownPeerPorts(&cell, o.peerPortSettingsKnown(from.ref, to.ref), path)
@@ -1439,22 +1439,22 @@ func (o *Oracle) sameAP(wlan unifi.WLANConfig) IsolationCell {
 // peerPorts checks whether switch port isolation blocks the path or whether
 // physical attachment telemetry is incomplete; an undecided cell requires
 // directional switch ACL evaluation.
-func (o *Oracle) peerPorts(a, b checks.SwitchPortRef, path string, single bool) (IsolationCell, string) {
+func (o *Oracle) peerPorts(a, b checks.SwitchPortRef, path string) (IsolationCell, string) {
 	pa, pb := o.ports[a], o.ports[b]
-	sameSwitch := a.SwitchMAC != "" && a.SwitchMAC == b.SwitchMAC && a.PortIdx > 0 && b.PortIdx > 0
+	distinctPorts := a.SwitchMAC != "" && a.SwitchMAC == b.SwitchMAC && a.PortIdx > 0 && b.PortIdx > 0 && a.PortIdx != b.PortIdx
 	c := IsolationCell{Enforcer: "Switch port isolation", Transport: "all", IPFamily: "both"}
-	if sameSwitch && (single || a != b) {
+	if distinctPorts {
 		c.EnforcerMACs = enforcerMACs(a.SwitchMAC)
 		if o.bypass(&c, a.SwitchMAC) {
 			return c, ""
 		}
 	}
-	if sameSwitch && (single || a != b) && !pa.IsolationUnknown && !pb.IsolationUnknown && pa.Isolation && pb.Isolation {
+	if distinctPorts && !pa.IsolationUnknown && !pb.IsolationUnknown && pa.Isolation && pb.Isolation {
 		c.Verdict, c.Effective = IsolationBlockedOK, "deny"
 		c.DecisiveReason = "Isolated switch ports: " + path
 		return c, ""
 	}
-	if !sameSwitch || (!single && a == b) || !o.customACLsComplete {
+	if !distinctPorts || !o.customACLsComplete {
 		c.Verdict, c.Effective = IsolationUnknown, "unknown"
 		c.MissingInput = "Cannot verify the complete switched path for " + path
 		if !o.customACLsComplete {

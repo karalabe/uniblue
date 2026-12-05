@@ -4588,6 +4588,13 @@ func TestConfigurationPolls(t *testing.T) {
 	if !hasWeak() {
 		t.Fatal("server edit was not audited")
 	}
+	netOutage := fresh()
+	netOutage.Networks = nil
+	netOutage.Visibility.MissingFeeds = []string{"networks (HTTP 404)"}
+	poll(netOutage, false, 2)
+	if len(netOutage.Networks) != 2 || !hasWeak() {
+		t.Fatal("missing networks feed dropped the cached VPN finding")
+	}
 	for _, status := range []string{"unknown", "unavailable"} {
 		outage := fresh()
 		outage.SwitchACLs, outage.Zones, outage.Networks = nil, nil, nil

@@ -2212,7 +2212,7 @@ func (s wanService) mayRouteToAddress(snap *unifi.Snapshot, ip, mac string) bool
 	}
 	for _, p := range snap.FirewallPolicies {
 		if !p.Enabled || !strings.EqualFold(p.Action, "ALLOW") || !strings.EqualFold(p.Source.ZoneName, "External") ||
-			!matchesConnState(p.ConnectionStates, "new") || !matchesPolicyProtocol(p.Protocol, p.ProtocolNegated, s.proto) {
+			!matchesConnState(p.ConnectionStates, "new") || !policyMayMatchProtocol(p, s.proto) {
 			continue
 		}
 		dst := p.Destination

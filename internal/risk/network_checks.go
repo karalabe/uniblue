@@ -152,11 +152,13 @@ func AnalyzeExtendedNetworkChecks(
 					UniFiActions: []string{"require_tunnel_access_policy"},
 				},
 			})
-		case "":
+		case "authenticated":
+			continue
+		default:
 			notes = append(notes, PostureNote{
 				Severity: checks.SeverityInfo,
 				Title:    fmt.Sprintf("Access policy unknown for published admin tunnel %q (%s)", tun.Hostname, tun.Provider),
-				Detail:   fmt.Sprintf("Tunnel %q -> %s:%d omits access_policy; verify whether Zero-Trust/SSO access control is enforced upstream.", tun.Hostname, tun.BackendIP, tun.BackendPort),
+				Detail:   fmt.Sprintf("Tunnel %q -> %s:%d has no recognized access policy. Check whether the tunnel provider requires authentication.", tun.Hostname, tun.BackendIP, tun.BackendPort),
 			})
 		}
 	}
@@ -287,7 +289,7 @@ func AnalyzeExtendedNetworkChecks(
 		earlierAllowsICMPv6 := false
 		for k := 0; k < idx; k++ {
 			prev := sortedPols[k]
-			if !prev.Enabled || !strings.EqualFold(prev.Action, "ALLOW") {
+			if !prev.Enabled || !strings.EqualFold(prev.Action, "ALLOW") || !matchesIPFamily(prev.IPVersion, "ipv6") {
 				continue
 			}
 			if !strings.EqualFold(prev.Source.ZoneName, pol.Source.ZoneName) ||

@@ -215,6 +215,42 @@ func TestIsolationMultiPortIPRangeUnresolvedZoneAndSameVLAN(t *testing.T) {
 	}
 }
 
+// TestUnknownPolicyProtocol confines protocol uncertainty to the rule's endpoints
+// for service, boundary, and automatic return decisions.
+func TestUnknownPolicyProtocol(t *testing.T) {
+	snap, cfg := dualStackContainmentSite()
+	other := zoneRule(0, "Hotspot", "Internal", "BLOCK", "tcp")
+	other.ProtocolNegated = true
+	opaque := zoneRule(1, "Hotspot", "Internal", "ALLOW", "0")
+	opaque.UnsupportedReason, opaque.MatchReturnTraffic = "protocol", true
+	opaque.ProtocolNegated, opaque.ProtocolUnknown = true, true
+	opaque.Destination = unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{"192.0.2.10"}, Ports: []int{8443}}
+	permit := zoneRule(2, "Hotspot", "Internal", "ALLOW", "tcp")
+	permit.Destination = unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{"192.0.2.20"}, Ports: []int{8443}}
+	snap.FirewallPolicies = []unifi.FirewallPolicy{other, opaque, permit}
+	o := NewOracle(snap, cfg)
+	src := Position{NetworkID: "s", IP: "198.51.100.10"}
+	dst := unifi.Client{NetworkID: "a", IP: "192.0.2.10"}
+	for _, cell := range []IsolationCell{o.Service(src, dst, "tcp", 8443, "ipv4"), o.AnyPort(src, dst, "ipv4")} {
+		if cell.Verdict != IsolationUnknown || cell.DecisiveRuleID != opaque.ID || cell.Port != 8443 {
+			t.Errorf("expected only the opaque socket to be unknown: %+v", cell)
+		}
+	}
+	dst.IP = "192.0.2.20"
+	if cell := o.Service(src, dst, "tcp", 8443, "ipv4"); cell.Verdict != IsolationViolation || cell.DecisiveRuleID != permit.ID {
+		t.Errorf("unrelated selector masked the TCP permit: %+v", cell)
+	}
+	q := pathQuery{srcZone: "Internal", dstZone: "Hotspot", srcIP: "192.0.2.10", srcPort: 8443, proto: "tcp", ipFamily: "ipv4", state: "established"}
+	if d := evaluateGatewayPolicies(snap.FirewallPolicies, q); d.action != "unknown" || d.ruleID != opaque.ID {
+		t.Errorf("expected the opaque return rule to be unknown: %+v", d)
+	}
+	opaque.Protocol, opaque.ProtocolNegated, opaque.UnsupportedReason = "ip", false, "match_ip_sec"
+	block := zoneRule(2, "Internal", "Hotspot", "BLOCK", "all")
+	if d := evaluateGatewayPolicies([]unifi.FirewallPolicy{opaque, block}, q); d.action != "unknown" || d.ruleID != opaque.ID {
+		t.Errorf("IPsec permit with ambiguous protocol lost return traffic: %+v", d)
+	}
+}
+
 // TestPortsExternalAPDownlinkMACFormatAndPostureDedupe verifies that an AP
 // connected to an external switch does not trigger multi-MAC false positives,
 // dash/bare config MACs match authorized devices, rogue wired APs are deduped,

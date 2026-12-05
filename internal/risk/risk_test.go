@@ -1578,11 +1578,15 @@ func TestOfflineWANBundleRequiresPublicSocket(t *testing.T) {
 	v6 := unifi.NATRule{Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{Enabled: true, IPVersion: "ipv6", TargetUnknown: true, Proto: "tcp", FwdPort: "443"}}
 	v4 := v6
 	v4.IPVersion = "ipv4"
+	permit := zoneRule(1, "External", "Internal", "ALLOW", "0")
+	permit.ProtocolUnknown, permit.UnsupportedReason = true, "protocol"
 	for _, tc := range []struct {
 		name string
 		snap unifi.Snapshot
 		keep bool
 	}{
+		{"ambiguous firewall protocol", unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{permit}}, true},
+		{"exact multicast protocol", unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{zoneRule(1, "External", "Internal", "ALLOW", "igmp")}}, false},
 		{"dynamic mapping", unifi.Snapshot{DynamicMappings: []unifi.DynamicPortMapping{{InternalIP: ip, IntPort: 443, Transport: "tcp"}}}, true},
 		{"expired mapping", unifi.Snapshot{CollectedAt: now, DynamicMappings: []unifi.DynamicPortMapping{{InternalIP: ip, IntPort: 443, Transport: "tcp", ExpiresAt: &now}}}, false},
 		{"public proxy", unifi.Snapshot{ProxyRoutes: []unifi.ProxyRoute{{PublicExposed: true, BackendIP: ip, BackendPort: 443}}}, true},

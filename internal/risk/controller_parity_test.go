@@ -46,8 +46,11 @@ func TestControllerPolicyParity(t *testing.T) {
 				"networks":               `[{"id":"net-iot","name":"Cameras","zoneId":"z1","management":"GATEWAY"},{"id":"net-lan","name":"LAN","zoneId":"z2","management":"GATEWAY"}]`,
 				"traffic-matching-lists": "[]",
 				"firewall/zones":         `[{"id":"z1","name":"IoT","networkIds":["net-iot"]},{"id":"z2","name":"Internal","networkIds":["net-lan"]},{"id":"z3","name":"Hotspot"}]`,
-				"firewall/policies": `[{"id":"policy","ipsecFilter":"NONE","name":"Transit","index":0,"action":{"type":"ALLOW"},"enabled":true,"ipProtocolScope":{"ipVersion":"IPV4"},"source":{"zoneId":"z1"},"destination":{"zoneId":"z2"}},
-					{"id":"guest","metadata":{"origin":"SYSTEM_DEFINED"},"name":"Pre-Authorization Allowances","index":1,"action":{"type":"ALLOW"},"enabled":true,"source":{"zoneId":"z3"},"destination":{"zoneId":"z2"}}]`,
+				"firewall/policies": `[{"id":"igmp","name":"Multicast control","index":0,"action":{"type":"BLOCK"},"enabled":true,"ipProtocolScope":{"ipVersion":"IPV4","protocolFilter":{"type":"NAMED_PROTOCOL","protocol":{"name":"igmp"}}},"source":{"zoneId":"z1"},"destination":{"zoneId":"z2"}},
+					{"id":"policy","ipsecFilter":"NONE","name":"Transit","index":1,"action":{"type":"ALLOW"},"enabled":true,"ipProtocolScope":{"ipVersion":"IPV4"},"source":{"zoneId":"z1"},"destination":{"zoneId":"z2"}},
+					{"id":"guest","metadata":{"origin":"SYSTEM_DEFINED"},"name":"Pre-Authorization Allowances","index":1,"action":{"type":"ALLOW"},"enabled":true,"source":{"zoneId":"z3"},"destination":{"zoneId":"z2"}},
+					{"id":"allow-ip","index":2,"enabled":true,"action":{"type":"ALLOW"},"ipProtocolScope":{"ipVersion":"IPV6","protocolFilter":{"type":"NAMED_PROTOCOL","protocol":{"name":"ip"}}},"source":{"zoneId":"z1"},"destination":{"zoneId":"z2"}},
+					{"id":"block-all","index":3,"enabled":true,"action":{"type":"BLOCK"},"ipProtocolScope":{"ipVersion":"IPV6"},"source":{"zoneId":"z1"},"destination":{"zoneId":"z2"}}]`,
 				"acl-rules": `[{"id":"acl","name":"Transit ACL","enabled":true,"index":0,"type":"IPV4","action":"ALLOW","enforcingDeviceFilter":{"type":"DEVICES","deviceIds":["dev-sw"]},"sourceFilter":{"type":"NETWORKS","networkIds":["net-iot"]},"destinationFilter":{"type":"NETWORKS","networkIds":["net-lan"]}}]`,
 			}
 			if router == "switch" {
@@ -57,9 +60,12 @@ func TestControllerPolicyParity(t *testing.T) {
 				"global/config/network": `{"mdns_enabled_for":"some","mdns_enabled_for_network_ids":["oid-iot"],"igmp_snooping_for":"some","igmp_snooping_for_network_ids":["net-iot","oid-iot"],"default_security_posture":"ALLOW_ALL"}`,
 				"trafficrules":          `[{"enabled":true,"action":"ALLOW"},{"enabled":true},{"enabled":true,"action":"BLOCK"},{"enabled":true,"predefined":true},{"enabled":false}]`,
 				"trafficroutes":         `[{"enabled":false},{"enabled":true}]`, "object-oriented-network-configs": `[{"enabled":true,"action":{"type":"policy"},"origin":{"type":"object"}}]`,
-				"firewall/zone": `[{"_id":"oid-z1","external_id":"z1","name":"IoT","network_ids":["oid-iot"]},{"_id":"oid-z2","external_id":"z2","name":"Internal","network_ids":["oid-lan"]},{"_id":"oid-z3","name":"Hotspot"}]`,
-				"firewall-policies": `[{"_id":"oid-policy","name":"Transit","enabled":true,"index":0,"predefined":false,"action":"ALLOW","ip_version":"IPV4","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z1","regions":[],"apps":null,"matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}},
-					{"_id":"oid-guest","name":"Pre-Authorization Allowances","enabled":true,"index":1,"predefined":true,"action":"ALLOW","ip_version":"ALL","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z3","matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}}]`,
+				"firewall/zone": `[{"_id":"oid-z1","external_id":"z1","name":"IoT","network_ids":["oid-iot"]},{"_id":"oid-z2","external_id":"z2","name":"Internal","network_ids":["oid-lan"]},{"_id":"oid-z3","name":"Hotspot"},{"_id":"oid-wan","name":"External"}]`,
+				"firewall-policies": `[{"_id":"oid-igmp","name":"Multicast control","enabled":true,"index":0,"action":"BLOCK","ip_version":"IPV4","protocol":"igmp","connection_state_type":"ALL","source":{"zone_id":"oid-z1","matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}},
+					{"_id":"oid-policy","name":"Transit","enabled":true,"index":1,"predefined":false,"action":"ALLOW","ip_version":"IPV4","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z1","regions":[],"apps":null,"matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}},
+					{"_id":"oid-guest","name":"Pre-Authorization Allowances","enabled":true,"index":1,"predefined":true,"action":"ALLOW","ip_version":"ALL","protocol":"all","connection_state_type":"ALL","source":{"zone_id":"oid-z3","matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}},
+					{"_id":"block-tcp","enabled":true,"index":2,"action":"BLOCK","ip_version":"IPV4","protocol":"tcp","connection_state_type":"ALL","source":{"zone_id":"oid-wan","matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}},
+					{"_id":"allow-not-zero","name":"Ambiguous permit","enabled":true,"index":3,"action":"ALLOW","ip_version":"IPV4","protocol":"0","match_opposite_protocol":true,"connection_state_type":"ALL","source":{"zone_id":"oid-wan","matching_target":"ANY","port_matching_type":"ANY"},"destination":{"zone_id":"oid-z2","matching_target":"ANY","port_matching_type":"ANY"}}]`,
 				"acl-rules": `[{"_id":"oid-acl","name":"Transit ACL","enabled":true,"acl_index":0,"type":"IPV4","action":"ALLOW","ip_acl_protocol":"ALL","specific_enforcers":["` + mac + `"],"traffic_source":{"type":"NETWORK","network_ids":["oid-iot"]},"traffic_destination":{"type":"NETWORK","network_ids":["oid-lan"]}}]`,
 			}
 			const v1root = "/proxy/network/integration/v1/sites"
@@ -120,7 +126,7 @@ func TestControllerPolicyParity(t *testing.T) {
 				if err != nil {
 					t.Fatal(mode, err)
 				}
-				if !s.Visibility.GatewayPoliciesAvailable || s.SwitchACLCoverage.Status != "complete" || len(s.FirewallPolicies) != 2 || len(s.SwitchACLs) != 4 || s.FirewallPolicies[0].Index != 0 || s.Networks[0].ZoneName != "IoT" {
+				if !s.Visibility.GatewayPoliciesAvailable || s.SwitchACLCoverage.Status != "complete" || len(s.FirewallPolicies) != 5 || len(s.SwitchACLs) != 4 || s.FirewallPolicies[0].Index != 0 || s.Networks[0].ZoneName != "IoT" {
 					t.Fatalf("%s incomplete snapshot: %+v", mode, s.Visibility)
 				}
 				v := s.Visibility
@@ -156,6 +162,17 @@ func TestControllerPolicyParity(t *testing.T) {
 					}
 				}
 				report := Evaluate(s, nil, config.NetworkConfig{TrustedVLANs: []string{"LAN"}, IsolatedVLANs: []string{"Cameras"}})
+				if mode == "key" {
+					d := evaluateGatewayPolicies(s.FirewallPolicies, pathQuery{srcZone: "IoT", dstZone: "Internal", ipFamily: "ipv6", proto: "tcp", port: 443, state: "new"})
+					if d.action != "unknown" || d.ruleID != "allow-ip" {
+						t.Errorf("key-mode ALLOW ip followed by BLOCK all: %+v", d)
+					}
+				} else if !slices.ContainsFunc(report.Findings, func(f checks.Finding) bool {
+					return f.CheckID == "UB-UNIFI-FW-WAN-LAN" && f.EffectiveSeverity == checks.SeverityHigh &&
+						strings.Contains(f.Evidence, "protocol=not 0") && strings.Contains(f.Evidence, "partially evaluated (protocol)")
+				}) {
+					t.Error("earlier TCP block hid the partially evaluated WAN permit")
+				}
 				if slices.ContainsFunc(report.PostureNotes, func(n PostureNote) bool {
 					return strings.Contains(n.Title, "no trusted servers") && strings.Contains(n.Detail, "Cameras")
 				}) {

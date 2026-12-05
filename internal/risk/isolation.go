@@ -890,7 +890,7 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 
 		// Handle automatic stateful return traffic for ALLOW rules in the reverse direction.
 		if strings.EqualFold(q.state, "established") && pol.MatchReturnTraffic && strings.EqualFold(pol.Action, "ALLOW") {
-			if matchesPolicyProtocol(pol.Protocol, pol.ProtocolNegated, q.proto) {
+			if policyMayMatchProtocol(pol, q.proto) {
 				revSrc, _ := matchesEndpoint(pol.Source, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
 				revDst, _ := matchesEndpoint(pol.Destination, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
 				if revSrc != matchNo && revDst != matchNo && (pol.UnsupportedReason != "" || pol.Schedule != "" || revSrc == matchUnknown || revDst == matchUnknown) {
@@ -914,6 +914,13 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 		if pol.UnsupportedReason != "" {
 			if (pol.Source.ZoneName == "" || strings.EqualFold(pol.Source.ZoneName, q.srcZone)) &&
 				(pol.Destination.ZoneName == "" || strings.EqualFold(pol.Destination.ZoneName, q.dstZone)) {
+				if pol.ProtocolUnknown {
+					src, _ := matchesEndpoint(pol.Source, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
+					dst, _ := matchesEndpoint(pol.Destination, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
+					if src == matchNo || dst == matchNo {
+						return policyDecision{}, false
+					}
+				}
 				return policyDecision{
 					action:       "unknown",
 					ruleID:       pol.ID,
@@ -1435,6 +1442,11 @@ func matchesConnState(states []string, queryState string) bool {
 	return false
 }
 
+// policyMayMatchProtocol keeps ambiguous protocols and their complements in candidate queries.
+func policyMayMatchProtocol(pol unifi.FirewallPolicy, proto string) bool {
+	return pol.ProtocolUnknown || matchesPolicyProtocol(pol.Protocol, pol.ProtocolNegated, proto)
+}
+
 func matchesPolicyProtocol(ruleProto string, negated bool, queryProto string) bool {
 	rp := strings.ToLower(strings.TrimSpace(ruleProto))
 	if rp == "" || rp == "all" || rp == "any" {
@@ -1906,7 +1918,7 @@ func gatewayAdminPolicy(pol unifi.FirewallPolicy, srcZone, fam string) bool {
 	return pol.Enabled && matchesIPFamily(pol.IPVersion, fam) && matchesConnState(pol.ConnectionStates, "new") &&
 		(pol.Destination.ZoneName == "" || strings.EqualFold(pol.Destination.ZoneName, "gateway")) &&
 		(srcZone == "" || pol.Source.ZoneName == "" || strings.EqualFold(pol.Source.ZoneName, srcZone)) &&
-		matchesPolicyProtocol(pol.Protocol, pol.ProtocolNegated, "tcp") &&
+		policyMayMatchProtocol(pol, "tcp") &&
 		slices.ContainsFunc(gatewayAdminPorts, func(p int) bool { return endpointCanMatchPort(pol.Destination, p) })
 }
 
@@ -3318,7 +3330,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 					if !pol.Enabled || !matchesIPFamily(pol.IPVersion, fam) || !matchesConnState(pol.ConnectionStates, "new") {
 						continue
 					}
-					if !matchesPolicyProtocol(pol.Protocol, pol.ProtocolNegated, pr) {
+					if !policyMayMatchProtocol(pol, pr) {
 						continue
 					}
 					if pol.Source.ZoneName != "" && !strings.EqualFold(pol.Source.ZoneName, srcZone) {

@@ -2548,7 +2548,7 @@ func convertIntegrationPolicies(raw []integrationFirewallPolicy, zoneNames map[s
 			origin = rp.Metadata.Origin
 		}
 		proto := "all"
-		protoNegated := false
+		protoNegated, protoUnknown := false, false
 		ipVersion := "both"
 		unsupported := ""
 		if rp.IPProtocolScope != nil {
@@ -2574,6 +2574,9 @@ func convertIntegrationPolicies(raw []integrationFirewallPolicy, zoneNames map[s
 				case pName != "":
 					proto = strings.ToLower(strings.TrimSpace(pName))
 					protoNegated = pf.MatchOpposite
+					if proto == "ip" {
+						protoUnknown, unsupported = true, "protocol"
+					}
 				case pf.Type != "" && !strings.EqualFold(pf.Type, "ALL") && !strings.EqualFold(pf.Type, "ANY"):
 					unsupported = fmt.Sprintf("protocol filter type %q", pf.Type)
 				}
@@ -2626,6 +2629,7 @@ func convertIntegrationPolicies(raw []integrationFirewallPolicy, zoneNames map[s
 			Index:              idx,
 			IPVersion:          ipVersion,
 			Protocol:           proto,
+			ProtocolUnknown:    protoUnknown,
 			ProtocolNegated:    protoNegated,
 			ConnectionStates:   states,
 			MatchReturnTraffic: strings.EqualFold(rp.Action.Type, "ALLOW") && (rp.MatchReturnTraffic || rp.Action.AllowReturnTraffic),

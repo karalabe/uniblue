@@ -526,6 +526,10 @@ func auditFirewallPolicies(snap *unifi.Snapshot, trustedSet map[string]struct{},
 	// Equal-index, scheduled, stateful, target- or port-negated, or unsupported
 	// denies never shadow a later ALLOW.
 	isShadowedByEarlierDeny := func(pos int, pol unifi.FirewallPolicy) bool {
+		proto, negated := pol.Protocol, pol.ProtocolNegated
+		if pol.ProtocolUnknown {
+			proto, negated = "all", false
+		}
 		for k := 0; k < pos; k++ {
 			earlier := sorted[k]
 			if earlier.Index >= pol.Index {
@@ -547,7 +551,7 @@ func auditFirewallPolicies(snap *unifi.Snapshot, trustedSet map[string]struct{},
 				continue
 			}
 			if earlier.Source.AnyTarget && earlier.Destination.AnyTarget && earlier.Destination.CoversAllPorts() &&
-				protocolCovers(earlier.Protocol, earlier.ProtocolNegated, pol.Protocol, pol.ProtocolNegated) &&
+				protocolCovers(earlier.Protocol, earlier.ProtocolNegated, proto, negated) &&
 				len(earlier.ConnectionStates) == 0 && earlier.Schedule == "" &&
 				!earlier.Source.NegateTarget && !earlier.Destination.NegateTarget && !earlier.Destination.NegatePort {
 				return true

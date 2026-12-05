@@ -709,11 +709,25 @@ func AnalyzeUniFiPosture(
 	return summary, findings, notes
 }
 
+// inspectionMode identifies the active IDS or IPS engine for coverage checks.
+func inspectionMode(s *unifi.SiteSecuritySettings) string {
+	if s != nil {
+		switch s.IPSMode {
+		case "ips", "ipsinline":
+			return "ips"
+		case "ids":
+			return "ids"
+		}
+	}
+	return ""
+}
+
 // scannerAllowlistPostureNote reports a missing source exception when a routed
 // probe could encounter inspection or the gateway has already detected one.
 func scannerAllowlistPostureNote(snap *unifi.Snapshot, counts PostureLogCounts) *PostureNote {
 	s := snap.SecuritySettings
-	if s == nil || s.GlobalNetworkOnly || !s.IPSSuppressionKnown || (s.IPSMode != "ips" && s.IPSMode != "ids") || len(snap.ScannerIPs) == 0 {
+	mode := inspectionMode(s)
+	if mode == "" || s.GlobalNetworkOnly || !s.IPSSuppressionKnown || len(snap.ScannerIPs) == 0 {
 		return nil
 	}
 	if !slices.ContainsFunc(snap.Devices, func(d unifi.Device) bool {
@@ -726,9 +740,9 @@ func scannerAllowlistPostureNote(snap *unifi.Snapshot, counts PostureLogCounts) 
 	if counts.ScannerBlockedHits == 0 && (len(local) == 0 || !crossVLAN) {
 		return nil
 	}
-	note := PostureNote{Severity: checks.SeverityLow, Title: "UniBlue scanner IP is not on the UniFi " + strings.ToUpper(s.IPSMode) + " allow list"}
+	note := PostureNote{Severity: checks.SeverityLow, Title: "UniBlue scanner IP is not on the UniFi " + strings.ToUpper(mode) + " allow list"}
 	if len(local) == 0 {
-		if s.IPSMode == "ids" {
+		if mode == "ids" {
 			note.Title = "UniFi IDS flagged recent UniBlue scanner probes"
 		} else {
 			note.Title = "UniFi IPS blocked recent UniBlue scanner probes"
@@ -756,7 +770,7 @@ func scannerAllowlistPostureNote(snap *unifi.Snapshot, counts PostureLogCounts) 
 		}
 		note.Detail = "UniBlue scans from " + strings.Join(sources, ", ") + "."
 	}
-	if s.IPSMode == "ids" {
+	if mode == "ids" {
 		if counts.ScannerBlockedHits > 0 {
 			note.Detail += fmt.Sprintf(" IDS flagged scanner probes in %d of the recent log entries (alert-only mode does not drop traffic).", counts.ScannerBlockedHits)
 		} else {
@@ -856,7 +870,7 @@ func apsWithoutMesh(devices []unifi.Device) bool {
 // honeypot counts even when every eligible LAN is covered.
 func (summary *UniFiPostureSummary) gatewayCoverageNotes(networks []unifi.Network) []PostureNote {
 	s := summary.Settings
-	scopedIPS := s.IPSEnabledNetworksPresent && (s.IPSMode == "ids" || s.IPSMode == "ips")
+	scopedIPS := s.IPSEnabledNetworksPresent && inspectionMode(s) != ""
 	if !scopedIPS && !s.HoneypotEnabled {
 		return nil
 	}

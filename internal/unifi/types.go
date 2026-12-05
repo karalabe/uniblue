@@ -1705,6 +1705,9 @@ type FirewallPolicy struct {
 	// Protocol is the matched IP protocol ("all", "tcp", "udp", "tcp_udp", "icmp", "icmpv6", etc.).
 	Protocol string `json:"protocol,omitempty"`
 
+	// ProtocolUnknown marks a selector whose protocol coverage is ambiguous.
+	ProtocolUnknown bool `json:"protocol_unknown,omitempty"`
+
 	// ProtocolNegated is true when protocolFilter.matchOpposite inverts the
 	// protocol match (e.g., all protocols except UDP).
 	ProtocolNegated bool `json:"protocol_negated,omitempty"`

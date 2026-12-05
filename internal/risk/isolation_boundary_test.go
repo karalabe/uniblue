@@ -537,6 +537,25 @@ func TestProtocolCoversNegatedCompositeDoesNotShadowWANAllow(t *testing.T) {
 	if len(fwFindings) != 1 || fwFindings[0].CheckID != "UB-UNIFI-FW-WAN-LAN" || fwFindings[0].EffectiveSeverity != checks.SeverityCritical {
 		t.Fatalf("expected CRITICAL UB-UNIFI-FW-WAN-LAN when BLOCK NOT tcp precedes ALLOW tcp_udp, got %+v", fwFindings)
 	}
+	for _, tc := range []struct {
+		block, allow               string
+		negBlock, negAllow, report bool
+	}{
+		{"tcp", "0", true, false, true},
+		{"tcp", "0", false, true, true},
+		{"tcp", "", false, true, true},
+		{"all", "0", false, false, false},
+	} {
+		block, allow := &snap.FirewallPolicies[0], &snap.FirewallPolicies[1]
+		block.Protocol, block.ProtocolNegated = tc.block, tc.negBlock
+		allow.Protocol, allow.ProtocolNegated = tc.allow, tc.negAllow
+		allow.ProtocolUnknown, allow.UnsupportedReason = true, "match_ip_sec"
+		fs := auditFirewallPolicies(snap, nil)
+		if !tc.report && len(fs) != 0 || tc.report && (len(fs) != 1 || fs[0].CheckID != "UB-UNIFI-FW-WAN-LAN" ||
+			fs[0].EffectiveSeverity != checks.SeverityHigh || !strings.Contains(fs[0].Evidence, "partially evaluated (match_ip_sec)")) {
+			t.Errorf("protocols %+v: findings %+v", tc, fs)
+		}
+	}
 }
 
 // TestNegatedTargetAllowWithUnparseableSelectorReturnsUnknown verifies that a

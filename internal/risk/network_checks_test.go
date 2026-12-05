@@ -7,6 +7,7 @@
 package risk
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -269,6 +270,34 @@ func TestExtendedNetworkChecksPositiveAndCounterexamples(t *testing.T) {
 	cleanFindings, cleanNotes := AnalyzeExtendedNetworkChecks(cleanSnap, config.NetworkConfig{})
 	if len(cleanFindings) != 0 || len(cleanNotes) != 0 {
 		t.Fatalf("expected 0 findings and 0 notes on clean counterexample snapshot, got findings=%+v notes=%+v", cleanFindings, cleanNotes)
+	}
+	cleanSnap.PublishedTunnels[0].AccessPolicy = "unrecognized"
+	fs, ns := AnalyzeExtendedNetworkChecks(cleanSnap, config.NetworkConfig{})
+	if len(fs) != 0 || len(ns) != 1 || !strings.Contains(ns[0].Title, "Access policy unknown") {
+		t.Fatalf("unrecognized tunnel policy: findings=%+v notes=%+v", fs, ns)
+	}
+}
+
+// TestICMPv6BlockException checks that a permit covers the blocked IPv6 traffic.
+func TestICMPv6BlockException(t *testing.T) {
+	block := zoneRule(2, "External", "Internal", "BLOCK", "icmpv6")
+	for _, tc := range []struct {
+		family, proto, schedule string
+		related, warned         bool
+	}{
+		{"ipv4", "icmpv6", "", false, true}, {"ipv6", "icmpv6", "", false, false},
+		{"both", "all", "", true, false}, {"ipv6", "tcp", "weekly", false, true},
+	} {
+		block.Schedule = tc.schedule
+		permit := zoneRule(1, "External", "Internal", "ALLOW", tc.proto)
+		permit.IPVersion = tc.family
+		if tc.related {
+			permit.ConnectionStates = []string{"established", "related"}
+		}
+		fs, _ := AnalyzeExtendedNetworkChecks(&unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{permit, block}}, config.NetworkConfig{})
+		if got := slices.ContainsFunc(fs, func(f checks.Finding) bool { return f.CheckID == "UB-UNIFI-IPV6-BLANKET-ICMPV6-BLOCK" }); got != tc.warned {
+			t.Errorf("%+v: warning = %t", tc, got)
+		}
 	}
 }
 

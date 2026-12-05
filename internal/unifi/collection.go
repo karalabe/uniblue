@@ -936,7 +936,7 @@ func (vis *SiteVisibility) preservePolicyCounts(prev *SiteVisibility) {
 func (s *Snapshot) NetworkConfigAvailable() bool {
 	return s.Visibility == nil || !s.Visibility.NetworkEnrichmentOutage && !slices.ContainsFunc(s.Visibility.MissingFeeds, func(feed string) bool {
 		name, _, _ := strings.Cut(feed, " (")
-		return name == "network-details"
+		return name == "networks" || name == "network-details"
 	})
 }
 

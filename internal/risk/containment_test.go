@@ -254,6 +254,45 @@ func TestSmartGuestVsIoTContainmentWithSharedHotspotZone(t *testing.T) {
 	}
 }
 
+// TestContainmentCensusTie checks that network metadata breaks a tied census
+// without suppressing IoT findings or overriding a strict majority.
+func TestContainmentCensusTie(t *testing.T) {
+	for _, tc := range []struct {
+		name, domain, want string
+		extra              []string
+	}{
+		{"tie on IoT VLAN", "iot", "iot", nil},
+		{"tie without a VLAN hint", "", "iot", nil},
+		{"tie on guest VLAN", "guest", "guest", nil},
+		{"personal majority on IoT VLAN", "iot", "guest", []string{"iPad"}},
+		{"IoT majority on guest VLAN", "guest", "iot", []string{"shelly-plug"}},
+		{"camera and phone tie with one plug", "", "isolated", []string{"iPhone", "camera", "camera"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cfg := dualStackContainmentSite()
+			cfg.IsolationPolicy = config.IsolationIntent{}
+			n := &s.Networks[2]
+			n.Name = "VLAN30"
+			n.DomainName, n.InternetAccessEnabled = tc.domain, new(true)
+			s.FirewallPolicies = []unifi.FirewallPolicy{zoneRule(1, "Internal", n.ZoneName, "ALLOW", "all")}
+			names := append([]string{"smart-plug", "iPhone"}, tc.extra...)
+			for i, name := range names {
+				s.Clients = append(s.Clients, unifi.Client{MAC: fmt.Sprintf("02:00:00:00:00:%02x", i+1), Name: name, NetworkID: n.ID})
+			}
+			mat, findings, _ := EvaluateIsolation(s, nil, cfg)
+			if len(mat.Containment) != 1 || mat.Containment[0].Archetype != tc.want {
+				t.Errorf("want %s containment, got %+v", tc.want, mat.Containment)
+			}
+			for _, id := range []string{"UB-UNIFI-ISO-IOT-INTERNET", "UB-UNIFI-ISO-IOT-INBOUND"} {
+				found := slices.ContainsFunc(findings, func(f checks.Finding) bool { return f.CheckID == id })
+				if found != (tc.want == "iot") {
+					t.Errorf("%s present = %t on %s network", id, found, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestLockedDownIoTAndIPv6InternetInboundParityLeaks(t *testing.T) {
 	t.Run("fully locked down IoT passes all 4 axes", func(t *testing.T) {
 		snap := &unifi.Snapshot{
@@ -268,10 +307,12 @@ func TestLockedDownIoTAndIPv6InternetInboundParityLeaks(t *testing.T) {
 				{MAC: "aa:bb:cc:00:00:01", Name: "UDM", Type: "udm", IP: "10.0.0.1"},
 				{MAC: "aa:bb:cc:00:00:02", Name: "Switch", Type: "usw", Ports: []unifi.SwitchPort{
 					{PortIdx: 5, Up: true, Isolation: true, MACTableCount: 1},
+					{PortIdx: 6, Up: true, Isolation: true, MACTableCount: 1},
 				}},
 			},
 			Clients: []unifi.Client{
 				{MAC: "11:22:33:44:55:10", Name: "Daikin AC", IP: "10.30.0.20", NetworkName: "IoT", IsWired: true, SwitchMAC: "aa:bb:cc:00:00:02", SwitchPort: 5},
+				{MAC: "02:00:00:00:00:11", Name: "Thermostat", IP: "10.30.0.21", NetworkName: "IoT", IsWired: true, SwitchMAC: "aa:bb:cc:00:00:02", SwitchPort: 6},
 			},
 			FirewallPolicies: []unifi.FirewallPolicy{
 				{ID: "p1", Name: "Block IoT to Internal", Enabled: true, Index: 100, Action: "BLOCK", IPVersion: "both", Protocol: "all",
@@ -361,11 +402,13 @@ func TestLockedDownIoTAndIPv6InternetInboundParityLeaks(t *testing.T) {
 				{MAC: "aa:bb:cc:00:00:01", Name: "UDM Pro", Type: "udm", IP: "10.0.0.1"},
 				{MAC: "aa:bb:cc:00:00:02", Name: "Switch", Type: "usw", Ports: []unifi.SwitchPort{
 					{PortIdx: 1, Up: true, Isolation: true, MACTableCount: 1},
+					{PortIdx: 2, Up: true, Isolation: true, MACTableCount: 1},
 				}},
 			},
 			Clients: []unifi.Client{
 				{MAC: "11:22:33:44:55:99", Name: "Unraid Management Console", IP: "10.2.0.5", NetworkName: "Servers", IsWired: true},
 				{MAC: "11:22:33:44:55:88", Name: "Camera - Fence", IP: "10.3.0.46", NetworkName: "Cameras", IsWired: true, SwitchMAC: "aa:bb:cc:00:00:02", SwitchPort: 1},
+				{MAC: "02:00:00:00:00:12", Name: "Camera - Gate", IP: "10.3.0.47", NetworkName: "Cameras", IsWired: true, SwitchMAC: "aa:bb:cc:00:00:02", SwitchPort: 2},
 			},
 			FirewallPolicies: []unifi.FirewallPolicy{
 				{
@@ -696,6 +739,67 @@ func TestSupplementedPeerACLs(t *testing.T) {
 	c = o.Service(PositionForClient(s.Clients[0]), s.Clients[1], "tcp", 443, "ipv4")
 	if s.SwitchACLCoverage.Status != "partial" || c.Verdict != IsolationUnknown {
 		t.Fatalf("export with a deleted MAC rule: %s coverage, %s via %q", s.SwitchACLCoverage.Status, c.Verdict, c.DecisiveRuleName)
+	}
+}
+
+// TestWiredPeerPortEvidence distinguishes a missing peer attachment from a
+// second isolated port and preserves blocks proved by a switch ACL alone.
+func TestWiredPeerPortEvidence(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		s := wiredPeerSite(1)
+		s.Devices[0].Ports[0].IsolationUnknown = true
+		if missing {
+			s.Devices[0].Ports = nil
+		}
+		axis, cells, _ := NewOracle(s, config.NetworkConfig{}).evaluatePeerContainmentAxis(s.Networks[0])
+		if axis.State != "unknown" || !strings.Contains(axis.Detail, "effective switch port settings") || !slices.ContainsFunc(cells, func(c IsolationCell) bool {
+			return c.Verdict == IsolationUnknown && strings.Contains(c.MissingInput, "Effective switch port settings unavailable")
+		}) {
+			t.Errorf("missing port=%v: %+v, %+v", missing, axis, cells)
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		clients       int
+		first, second bool
+		acl, state    string
+	}{
+		{"unobserved peer", 1, true, true, "", "unknown"},
+		{"unobserved peer with ACL", 1, true, false, "all", "isolated"},
+		{"unobserved peer with directional block", 1, true, false, "outbound", "unknown"},
+		{"unverified global rules", 1, true, false, "custom MAC", "isolated"},
+		{"single plain port", 1, false, true, "", "open"},
+		{"two isolated ports", 2, true, true, "", "isolated"},
+		{"plain peer port", 2, true, false, "", "open"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := wiredPeerSite(2)
+			s.Clients = s.Clients[:tc.clients]
+			s.Devices[0].Ports[0].Isolation, s.Devices[0].Ports[1].Isolation = tc.first, tc.second
+			if tc.acl != "" {
+				anyEP := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+				s.SwitchACLs = []unifi.SwitchACL{{ID: "deny-peers", RuleType: "MAC", Enabled: true, Action: "BLOCK", IPVersion: "both", Protocol: "all", Source: anyEP, Destination: anyEP}}
+				if tc.acl == "outbound" {
+					s.SwitchACLs[0].Source = unifi.PolicyEndpoint{MACs: []string{s.Clients[0].MAC}, AnyPort: true}
+				} else if tc.acl == "custom MAC" {
+					s.SwitchACLCoverage = &unifi.SwitchACLCoverage{Status: "partial", CustomTableComplete: true, Reason: "switch isolation settings are no longer current"}
+				}
+			}
+			axis, cells, _ := NewOracle(s, config.NetworkConfig{}).evaluatePeerContainmentAxis(s.Networks[0])
+			if axis.State != tc.state || axis.Violation != (tc.state == "open") {
+				t.Errorf("peer containment = %+v, want %s", axis, tc.state)
+			}
+			if tc.state == "unknown" && !slices.ContainsFunc(cells, func(c IsolationCell) bool {
+				return c.Verdict == IsolationUnknown && strings.Contains(c.MissingInput, "second wired peer port")
+			}) {
+				t.Errorf("missing peer attachment not identified: %+v", cells)
+			}
+			if tc.acl != "" && tc.state == "isolated" && !slices.ContainsFunc(cells, func(c IsolationCell) bool {
+				return c.DecisiveRuleID == "deny-peers" && c.Verdict == IsolationBlockedOK
+			}) {
+				t.Errorf("missing verified switch ACL block: %+v", cells)
+			}
+		})
 	}
 }
 

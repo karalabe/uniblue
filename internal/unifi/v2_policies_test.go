@@ -36,6 +36,8 @@ func TestV2ACLValidation(t *testing.T) {
 		{"192.0.2.0/24", "bad address", "ips_or_subnets"},
 		{"02:00:00:00:00:01", "02:00:00:00:00:02", "specific_enforcers"},
 		{`["object"]`, `["missing"]`, "network_ids"},
+		{`["object"]`, `[]`, "network_ids"},
+		{`"type":"NETWORK","network_ids":["object"]`, `"type":"CLIENT_MAC","specific_mac_addresses":[]`, "specific_mac_addresses"},
 		{`"TCP_AND_UDP"`, `"QUIC"`, "ip_acl_protocol"},
 		{`"IP_OR_SUBNET"`, `"NEXT_TYPE"`, "traffic_destination"},
 		{`"acl_index":0,`, "", "acl_index"},
@@ -93,6 +95,28 @@ func TestV2ACLValidation(t *testing.T) {
 	var groupWithExtra firewallGroup
 	if err := json.Unmarshal([]byte(`{"_id":"g1","group_type":"port-group","group_members":["443"],"future_meta":true}`), &groupWithExtra); err != nil || len(groupWithExtra.Members) != 1 {
 		t.Fatalf("firewallGroup should ignore unknown metadata keys: err=%v group=%+v", err, groupWithExtra)
+	}
+}
+
+// TestV2PolicyProtocol checks numeric aliases and unmodeled protocol selectors.
+func TestV2PolicyProtocol(t *testing.T) {
+	for _, tc := range []struct{ wire, want, reason string }{
+		{"6", "tcp", ""}, {"17", "udp", ""}, {"1", "icmp", ""}, {"58", "icmpv6", ""},
+		{"", "", "protocol"}, {"0", "0", "protocol"}, {"ip", "ip", "protocol"}, {"hopopt", "hopopt", "protocol"}, {"IGMP", "igmp", ""},
+	} {
+		p := (v2Policy{Action: "ALLOW", Family: "IPV4", Protocol: tc.wire, StateType: "ALL", OppositeProtocol: true}).policy(nil, nil, groupIndex{})
+		if p.Protocol != tc.want || p.UnsupportedReason != tc.reason || p.ProtocolUnknown != (tc.reason != "") || !p.ProtocolNegated {
+			t.Errorf("protocol %q: %+v", tc.wire, p)
+		}
+	}
+	for _, w := range []v2Policy{
+		{StateType: "CUSTOM"}, {StateType: "ALL", IPSec: true},
+		{StateType: "ALL", ICMP: "ECHO_REQUEST"}, {StateType: "ALL", Schedule: &v2Schedule{}},
+	} {
+		w.Action, w.Family, w.Protocol = "ALLOW", "IPV4", "0"
+		if p := w.policy(nil, nil, groupIndex{}); p.Protocol != "0" || !p.ProtocolUnknown {
+			t.Errorf("ambiguous protocol %q with reason %q", p.Protocol, p.UnsupportedReason)
+		}
 	}
 }
 
@@ -573,6 +597,12 @@ func TestGatewayActionAndIPSecParity(t *testing.T) {
 		}
 		if p.Action != "DROP" || p.UnsupportedReason != want {
 			t.Fatal(p)
+		}
+		if err := json.Unmarshal([]byte(`{"ipProtocolScope":{"ipVersion":"IPV4","protocolFilter":{"type":"NAMED_PROTOCOL","protocol":{"name":"ip"}}}}`), &rule); err != nil {
+			t.Fatal(err)
+		}
+		if p := convertIntegrationPolicies([]integrationFirewallPolicy{rule}, nil, nil)[0]; p.Protocol != "ip" || !p.ProtocolUnknown {
+			t.Errorf("ip with IPsec filter %q: protocol %q, reason %q", filter, p.Protocol, p.UnsupportedReason)
 		}
 	}
 	w := v2Policy{Action: "DROP", Protocol: "all", StateType: "ALL", Family: "IPV4"}

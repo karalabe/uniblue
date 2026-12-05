@@ -752,8 +752,17 @@ func (w v2Policy) policy(zones map[string]FirewallZone, nets aliases, groups gro
 		p.IPVersion = "both"
 		p.UnsupportedReason = "ip_version"
 	}
-	if p.Protocol == "" {
-		p.UnsupportedReason = "protocol"
+	switch p.Protocol {
+	case "6":
+		p.Protocol = "tcp"
+	case "17":
+		p.Protocol = "udp"
+	case "1":
+		p.Protocol = "icmp"
+	case "58":
+		p.Protocol = "icmpv6"
+	case "", "0", "ip", "hopopt":
+		p.ProtocolUnknown, p.UnsupportedReason = true, "protocol"
 	}
 	switch w.StateType {
 	case "ALL":
@@ -810,11 +819,11 @@ func (w *v2ACLEndpoint) aclEndpoint(class, path string, nets aliases) PolicyEndp
 	case "ANY", "ALL":
 	case "NETWORK":
 		p.NetworkIDs, _ = nets.resolveIDs(w.Networks)
-		if w.Networks == nil || (len(w.Networks) > 0 && len(p.NetworkIDs) == 0) {
+		if len(p.NetworkIDs) == 0 {
 			p.UnsupportedSelector = path + ".network_ids"
 		}
 	case "CLIENT_MAC":
-		if w.MACs == nil {
+		if len(w.MACs) == 0 {
 			p.UnsupportedSelector = path + ".specific_mac_addresses"
 		}
 		for _, v := range w.MACs {
