@@ -2345,6 +2345,30 @@ func TestIsolatedZonePrefixOrder(t *testing.T) {
 	}
 }
 
+// TestServiceHostOrder distinguishes IPv6-only controllers and printers by address and MAC.
+func TestServiceHostOrder(t *testing.T) {
+	snap := &unifi.Snapshot{Clients: []unifi.Client{
+		{Name: "idrac-a", MAC: "02:00:00:00:00:01", IPv6: []string{"2001:db8::2"}},
+		{Name: "idrac-c", MAC: "02:00:00:00:00:03", IPv6: []string{"2001:db8::1"}},
+		{Name: "idrac-b", MAC: "02:00:00:00:00:02", IPv6: []string{"fe80::b", "2001:db8::1"}},
+		{Name: "idrac-v4", IP: "192.0.2.1"},
+	}}
+	o := NewOracle(snap, config.NetworkConfig{})
+	var printers []checks.Finding
+	for _, cl := range snap.Clients {
+		printers = append(printers, checks.Finding{Client: cl, Port: 631})
+	}
+	for _, hosts := range [][]unifi.Client{o.ManagementControllers(nil), o.identifyPrinterClients(printers)} {
+		var names []string
+		for _, cl := range hosts {
+			names = append(names, cl.Name)
+		}
+		if want := []string{"idrac-b", "idrac-c", "idrac-a", "idrac-v4"}; !slices.Equal(names, want) {
+			t.Fatalf("host order = %v, want %v", names, want)
+		}
+	}
+}
+
 // TestRoutedHostAliases keeps both routable addresses in the matrix and one report per affected service.
 func TestRoutedHostAliases(t *testing.T) {
 	guest := unifi.Network{ID: "guest", Name: "Guest", ZoneName: "Hotspot"}

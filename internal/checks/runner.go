@@ -245,7 +245,7 @@ func (r *Runner) RunAll(ctx context.Context, profiles []probe.HostProfile) []Fin
 	for _, result := range r.AssessAll(ctx, profiles) {
 		all = append(all, result.Findings...)
 	}
-	sort.Slice(all, func(i, j int) bool {
+	sort.SliceStable(all, func(i, j int) bool {
 		if all[i].EffectiveSeverity != all[j].EffectiveSeverity {
 			return all[i].EffectiveSeverity > all[j].EffectiveSeverity
 		}
@@ -255,7 +255,16 @@ func (r *Runner) RunAll(ctx context.Context, profiles []probe.HostProfile) []Fin
 		if all[i].CheckID != all[j].CheckID {
 			return all[i].CheckID < all[j].CheckID
 		}
-		return all[i].Port < all[j].Port
+		if all[i].Port != all[j].Port {
+			return all[i].Port < all[j].Port
+		}
+		if a, b := all[i].Client.PrimaryIP(), all[j].Client.PrimaryIP(); a != b {
+			return a < b
+		}
+		if all[i].Client.MAC != all[j].Client.MAC {
+			return all[i].Client.MAC < all[j].Client.MAC
+		}
+		return all[i].Client.ID < all[j].Client.ID
 	})
 	return all
 }

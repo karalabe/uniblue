@@ -7,6 +7,7 @@
 package risk
 
 import (
+	"cmp"
 	"fmt"
 	"iter"
 	"maps"
@@ -4008,7 +4009,7 @@ func (o *Oracle) ManagementControllers(rawFindings []checks.Finding) []unifi.Cli
 	for _, cl := range bmcByKey {
 		out = append(out, cl)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].IP < out[j].IP })
+	slices.SortFunc(out, compareServiceHosts)
 	return out
 }
 
@@ -4040,8 +4041,19 @@ func (o *Oracle) identifyPrinterClients(rawFindings []checks.Finding) []unifi.Cl
 	for _, cl := range prnByKey {
 		out = append(out, cl)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].IP < out[j].IP })
+	slices.SortFunc(out, compareServiceHosts)
 	return out
+}
+
+// compareServiceHosts orders printers and controllers by IPv4 address, primary address and MAC.
+func compareServiceHosts(a, b unifi.Client) int {
+	if c := cmp.Compare(a.IP, b.IP); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.PrimaryIP(), b.PrimaryIP()); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.MAC, b.MAC)
 }
 
 func containsFold(list []string, target string) bool {

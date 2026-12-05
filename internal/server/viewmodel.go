@@ -2888,7 +2888,7 @@ func buildLogicalLanes(
 			rawName = "Unassigned"
 		}
 		key := strings.ToLower(rawName)
-		if _, ok := labelByNetKey[key]; !ok {
+		if label, ok := labelByNetKey[key]; !ok || rawName < label {
 			labelByNetKey[key] = rawName
 		}
 	}

@@ -388,6 +388,25 @@ probe:
 	}
 }
 
+// TestRunAllIPv6HostOrder checks address, MAC and client ID order among findings on the same port.
+func TestRunAllIPv6HostOrder(t *testing.T) {
+	ports := []int{443, 80}
+	chk := &Check{ID: "web", Probe: ProbeSpec{Type: "observe"}, Preconditions: Preconditions{PortsAny: ports}}
+	profiles := []probe.HostProfile{
+		{Client: unifi.Client{ID: "d", IPv6: []string{"2001:db8::2"}}, OpenPorts: ports},
+		{Client: unifi.Client{ID: "a", IPv6: []string{"2001:db8::2"}}, OpenPorts: ports},
+		{Client: unifi.Client{ID: "b", MAC: "02:00:00:00:00:02", IPv6: []string{"2001:db8::1"}}, OpenPorts: ports},
+		{Client: unifi.Client{ID: "c", MAC: "02:00:00:00:00:01", IPv6: []string{"2001:db8::1"}}, OpenPorts: ports},
+	}
+	var got []string
+	for _, f := range NewRunner([]*Check{chk}, 1).RunAll(t.Context(), profiles) {
+		got = append(got, fmt.Sprintf("%d/%s", f.Port, f.Client.ID))
+	}
+	if want := []string{"80/c", "80/b", "80/a", "80/d", "443/c", "443/b", "443/a", "443/d"}; !slices.Equal(got, want) {
+		t.Fatalf("finding order = %v, want %v", got, want)
+	}
+}
+
 // TestRunHostProbeOptOut checks active and passive checks on the same host,
 // including a TCP service whose verification also sends UDP traffic.
 func TestRunHostProbeOptOut(t *testing.T) {

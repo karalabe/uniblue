@@ -89,6 +89,26 @@ func TestHostPatchAdvisories(t *testing.T) {
 	}
 }
 
+// TestLogicalLaneSpelling keeps configured names and selects one host spelling for extra lanes.
+func TestLogicalLaneSpelling(t *testing.T) {
+	snap := &unifi.Snapshot{Networks: []unifi.Network{{ID: "iot", Name: "IoT"}}}
+	hosts := []ClientView{
+		{Client: unifi.Client{IP: "192.0.2.1", NetworkName: "IOT"}},
+		{Client: unifi.Client{IP: "192.0.2.2", NetworkName: "lab"}},
+		{Client: unifi.Client{IP: "192.0.2.3", NetworkName: "Lab"}},
+	}
+	for range 2 {
+		snap.Clients = []unifi.Client{hosts[0].Client, hosts[1].Client, hosts[2].Client}
+		for _, topo := range []*topology.Model{nil, topology.Build(snap, nil, config.NetworkConfig{})} {
+			lanes := BuildPresentationModel(snap, risk.Report{}, config.NetworkConfig{}, topo, hosts, nil, nil, nil).Logical
+			if len(lanes) != 2 || lanes[0].Name != "IoT" || lanes[1].Name != "Lab" {
+				t.Fatalf("expected IoT and Lab lanes in order, got %+v", lanes)
+			}
+		}
+		hosts[1], hosts[2] = hosts[2], hosts[1]
+	}
+}
+
 // TestBuildPresentationModelInvariants verifies PresentationModel verdict and
 // layout invariants: exact-CVE hosts are Exposed, unscanned hosts are Unknown,
 // BMCs stay pinned in their VLAN lane, and census counts match entity predicates.

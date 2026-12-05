@@ -282,6 +282,7 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 		}
 		m.VLANs = append(m.VLANs, g)
 	}
+	configuredVLANs := len(m.VLANs)
 
 	// Track which internal IPs receive public WAN TCP HTTP/HTTPS forwards.
 	wanWebIPs := make(map[string]bool)
@@ -308,6 +309,9 @@ func Build(snap *unifi.Snapshot, classes map[string]classify.Result, netCfg conf
 			key := strings.ToLower(name)
 			if i, ok := vlanIdxByKey[key]; ok {
 				idx = i
+				if i >= configuredVLANs && name < m.VLANs[i].Name {
+					m.VLANs[i].Name = name
+				}
 			} else {
 				// Fallback bucket if a client's network wasn't returned by the controller.
 				idx = len(m.VLANs)
