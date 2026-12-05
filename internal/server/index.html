@@ -2191,7 +2191,7 @@ function humanServiceChip(svc) {
   if (lbl.includes("ikvm")) return "Remote screen & keyboard";
   if (lbl.includes("tls 1.0")) return "Old encryption (TLS 1.0)";
   if (lbl.includes("vnc")) return svc.port ? `Remote screen (VNC :${svc.port})` : "Remote screen (VNC)";
-  if (lbl.includes("open dns")) return "Open DNS resolver";
+  if (lbl.includes("open dns")) return svc.port ? `DNS resolver :${svc.port}` : "DNS resolver";
   if (lbl.includes("snmp")) return "Open device info (SNMP)";
   if (lbl.includes("telnet")) return "Unencrypted login (Telnet)";
   if (lbl.includes("zehnder")) return "Open ventilation control";
@@ -2306,13 +2306,13 @@ function humanReason(r, ent) {
     },
     "UB-0002": {
       title: "Remote screen sharing (VNC) is open",
-      why: "Screen sharing lets someone view or control this computer's desktop over the network.",
+      why: "This VNC server accepted a passwordless connection. The check does not test screen access or keyboard and mouse control.",
       fix: r.remediation || "Turn off VNC if you don't need it, or require a strong password and restrict it to trusted devices."
     },
     "UB-0010": {
-      title: "Open recursive DNS resolver is reachable",
-      why: "This device answers recursive DNS lookups on UDP 53. Keep it limited to trusted internal networks and never forward port 53 from the internet.",
-      fix: r.remediation || "Verify only authorized internal subnets can query UDP/TCP 53 and keep port 53 blocked from WAN."
+      title: "DNS resolver answered the scanner",
+      why: "This device answered the scanner on UDP 53 and indicated recursion was available. This does not show which other devices can query it.",
+      fix: r.remediation || "Restrict DNS access to authorized subnets and never forward UDP or TCP port 53 from the internet."
     },
     "UB-0012": {
       title: "Accepts the default SNMP community",

@@ -2055,6 +2055,15 @@ const transit = humanReason({ref: "UB-UNIFI-ISO-TRUSTED-TRANSIT"}, {});
 assert.equal(transit.title, "Isolated network can initiate connections into another network");
 assert.match(transit.why, /trusted, management, or other isolated network/);
 assert.match(transit.fix, /other networks/);
+assert.equal(humanServiceChip({label: "Open DNS :53", port: 53}), "DNS resolver :53");
+assert.equal(humanServiceChip({label: "Open DNS"}), "DNS resolver");
+assert.equal(humanServiceChip({label: "DNS resolver :53", port: 53}), "DNS resolver :53");
+const dns = humanReason({ref: "UB-0010"}, {});
+assert.equal(dns.title, "DNS resolver answered the scanner");
+assert.match(dns.why, /answered the scanner on UDP 53/);
+assert.doesNotMatch(dns.title + " " + dns.why, /Open recursive/i);
+const vnc = humanReason({ref: "UB-0002"}, {});
+assert.match(vnc.why, /does not test screen access or keyboard and mouse control/);
 state = {
   view: {
     entities: {},
