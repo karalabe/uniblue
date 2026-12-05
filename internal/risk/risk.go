@@ -59,7 +59,7 @@ type Report struct {
 
 	// InconclusiveKeys marks attempted checks that cannot resolve a stored finding.
 	// These keys do not establish probe evidence or renew an observation timestamp.
-	InconclusiveKeys map[string]bool `json:"-"`
+	InconclusiveKeys InconclusiveEndpoints `json:"-"`
 
 	// GeneratedAt records when the report was evaluated.
 	GeneratedAt time.Time `json:"generated_at"`
@@ -253,6 +253,9 @@ type State struct {
 	// after offlineFindingTTL so permanently departed or excluded hosts do not
 	// stay forever.
 	FindingLastSeen map[string]time.Time `json:"finding_last_seen,omitempty"`
+
+	// FindingEndpoints records the last observation and severity at each supporting address.
+	FindingEndpoints map[string]map[string]findingEndpoint `json:"finding_endpoints,omitempty"`
 
 	// CarriedFindings marks keys kept on online hosts without current evidence, so
 	// ComputeDiff does not report them resolved while their observations are recent.
@@ -853,9 +856,8 @@ func (s *State) CompareSSHHostKeys(profiles []probe.HostProfile) map[string]stri
 	return probe.CompareSSHHostKeys(profiles, s.SSHHostKeys)
 }
 
-// BuildState extracts a compact State baseline from a UniFi snapshot and its
-// evaluated Report, retaining the highest EffectiveSeverity whenever two
-// findings share a key.
+// BuildState extracts a compact baseline from a snapshot and report. Each
+// finding key retains the highest severity among its current observations.
 func BuildState(snap *unifi.Snapshot, report Report, netCfg config.NetworkConfig) *State {
 	return BuildStateWithPrev(nil, snap, report, netCfg, nil)
 }
@@ -865,12 +867,13 @@ func BuildState(snap *unifi.Snapshot, report Report, netCfg config.NetworkConfig
 // temporarily offline or not yet rescanned, preventing false "[NEW TRUSTED
 // DEVICE]" and "[NEW ...]" alert storms across brief reconnects or restarts.
 //
-// Offline hosts retain findings for up to offlineFindingTTL. When probe
-// coverage is available, online hosts also retain them until their next probe
-// or the same deadline.
-func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg config.NetworkConfig, probedHostKeys map[string]struct{}) *State {
+// Endpoint findings expire after offlineFindingTTL. A scan newer than the finding's
+// latest report can resolve a tested address if its check is conclusive. It can also
+// resolve a departed address of the same online host once any flap window ends.
+func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg config.NetworkConfig, coverage *ProbeCoverage) *State {
 	trustedSet, _ := resolveVLANTiers(snap, netCfg)
 	now := time.Now().UTC()
+	probedHostKeys := coverage.HostKeys()
 
 	st := &State{
 		ScoringVersion:  CurrentScoringVersion,
@@ -926,36 +929,35 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 
 	migratedLegacyKeys := make(map[string]struct{})
 	for _, f := range report.Findings {
-		if f.IsInventoryOnly() {
+		seen, ips := coverage.findingObservation(f, now, report.InconclusiveKeys)
+		if seen.IsZero() {
 			continue
 		}
 		k := StateFindingKey(f)
 		for _, legacyKey := range legacyBaseFindingKeys(k) {
 			migratedLegacyKeys[legacyKey] = struct{}{}
 		}
-		sev := f.EffectiveSeverity
-		if existing, ok := st.Findings[k]; !ok || sev > existing {
-			st.Findings[k] = sev
-		}
-		seen := f.ConfirmedAt
-		if seen.IsZero() && !f.RecheckInconclusive {
-			seen = now // findings derived from this snapshot have no separate check timestamp
-			if prev != nil && classicForwardFeedMissing(snap, k) {
-				seen = observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now)
-			}
+		if prev != nil && f.ConfirmedAt.IsZero() && !f.RecheckInconclusive && classicForwardFeedMissing(snap, k) {
+			seen = observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now)
 		}
 		if seen.After(st.FindingLastSeen[k]) {
 			st.FindingLastSeen[k] = seen
 		}
+		sev := f.EffectiveSeverity
+		for ip, ep := range ips {
+			st.recordFindingEndpoint(k, ip, ep)
+		}
+		if len(ips) > 0 {
+			sev = checks.SeverityInfo // score the surviving endpoints after carry-forward
+		}
+		st.Findings[k] = max(st.Findings[k], sev)
 	}
 
 	// Keep a recent client key while its host is absent or unprobed or its check is
 	// inconclusive, so a transient gap does not resolve the finding and alert again
 	if prev != nil && snap != nil {
+		confirmed := report.findingConfirmations()
 		for k, sev := range prev.Findings {
-			if _, exists := st.Findings[k]; exists {
-				continue
-			}
 			if _, migrated := migratedLegacyKeys[k]; migrated {
 				continue
 			}
@@ -964,8 +966,14 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 				st.FindingLastSeen[k] = observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now)
 				continue
 			}
-			hostLow, lastSeen := report.retainedFinding(prev, k, activeHosts, probedHostKeys, now, false)
+			hostLow, lastSeen := report.retainedFinding(prev, k, activeHosts, coverage, confirmed[k], now, st)
 			if lastSeen.IsZero() {
+				continue
+			}
+			if len(prev.FindingEndpoints[k]) > 0 {
+				sev = checks.SeverityInfo
+			}
+			if _, observed := st.Findings[k]; observed {
 				continue
 			}
 			_, isActive := activeHosts[hostLow]
@@ -1012,6 +1020,11 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 			}
 		}
 	}
+	for k, endpoints := range st.FindingEndpoints {
+		for _, ep := range endpoints {
+			st.Findings[k] = max(st.Findings[k], ep.Severity)
+		}
+	}
 
 	if snap != nil {
 		for _, cl := range snap.Clients {
@@ -1047,6 +1060,36 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 	return st
 }
 
+// findingEndpoint keeps the severity attributable to one dated observation.
+type findingEndpoint struct {
+	// Seen dates the observation rather than its publication.
+	Seen time.Time `json:"seen"`
+	// Severity is the effective severity at this address.
+	Severity checks.Severity `json:"severity"`
+	// RecheckedElsewhere dates the latest conclusive scan at another address after the report.
+	RecheckedElsewhere time.Time `json:"-"`
+}
+
+// recordFindingEndpoint keeps the newest observation of an address supporting a finding.
+func (st *State) recordFindingEndpoint(key, ip string, ep findingEndpoint) {
+	if st.FindingEndpoints == nil {
+		st.FindingEndpoints = make(map[string]map[string]findingEndpoint)
+	}
+	if st.FindingEndpoints[key] == nil {
+		st.FindingEndpoints[key] = make(map[string]findingEndpoint)
+	}
+	prev := st.FindingEndpoints[key][ip]
+	if ep.Seen.Equal(prev.Seen) {
+		ep.Severity = max(ep.Severity, prev.Severity)
+	}
+	if !ep.Seen.Before(prev.Seen) {
+		st.FindingEndpoints[key][ip] = ep
+	}
+	if ep.Seen.After(st.FindingLastSeen[key]) {
+		st.FindingLastSeen[key] = ep.Seen
+	}
+}
+
 // recordUpgradeHost dates the marker from the client's most recent legacy observation.
 func (st *State) recordUpgradeHost(host string, seen time.Time) {
 	if host == "" || !seen.After(st.UpgradeCarriedHosts[host]) {
@@ -1070,8 +1113,161 @@ func activeClientHostSet(snap *unifi.Snapshot) map[string]struct{} {
 	return activeHosts
 }
 
-// AddClientHostKeys indexes the host identifiers used in finding and action IDs
-// so the same client can be recognized in the inventory and in probe coverage.
+// ProbeCoverage distinguishes a scanned host from the specific addresses tested on it.
+type ProbeCoverage struct {
+	// hosts indexes identifiers used by host-scoped observations.
+	hosts map[string]struct{}
+	// scans dates the latest completed probe of each host and address.
+	scans map[string]map[string]time.Time
+	// addresses indexes the host's current inventory addresses before sibling projection.
+	addresses map[string][]string
+	// recent dates the end of the flap window for each recently held address.
+	recent map[[2]string]time.Time
+	// HoldDepartedUntil protects departed addresses while serve rebuilds its address history.
+	HoldDepartedUntil time.Time
+}
+
+// InconclusiveEndpoints lists the probe addresses where each check lacked a verdict.
+type InconclusiveEndpoints map[string][]string
+
+// Add records one inconclusive check at its probe address.
+func (m InconclusiveEndpoints) Add(key, ip string) {
+	ip = canonicalIsolationIP(ip)
+	if !slices.Contains(m[key], ip) {
+		m[key] = append(m[key], ip)
+	}
+}
+
+// profileHostKey matches Finding.Key's host when available. The fallback only
+// correlates a profile with its findings and does not change the persisted key.
+func profileHostKey(cl unifi.Client) string {
+	return observationHostKey(cmp.Or(cl.MAC, cl.IP, cl.ID, cl.PrimaryIP()))
+}
+
+// ProbedHosts indexes inventory addresses separately from completed scans.
+func ProbedHosts(clients []unifi.Client, profiles []probe.HostProfile) *ProbeCoverage {
+	p := &ProbeCoverage{hosts: make(map[string]struct{}), scans: make(map[string]map[string]time.Time), addresses: make(map[string][]string)}
+	for _, cl := range clients {
+		host := profileHostKey(cl)
+		ips := cl.AllIPs()
+		for i, ip := range ips {
+			ips[i] = canonicalIsolationIP(ip)
+		}
+		p.addresses[host] = append(p.addresses[host], ips...)
+	}
+	for _, hp := range profiles {
+		ip, err := netip.ParseAddr(hp.ProbeIP)
+		if err != nil || hp.ScannedAt.IsZero() {
+			continue
+		}
+		p.ObserveEndpoint(hp.Client, ip, hp.ScannedAt)
+		cl := hp.Client
+		cl.IP, cl.IPv6 = hp.ProbeIP, nil
+		AddClientHostKeys(p.hosts, cl)
+	}
+	return p
+}
+
+// ObserveEndpoint dates the latest scan of an address without marking the whole host as tested.
+func (p *ProbeCoverage) ObserveEndpoint(cl unifi.Client, ip netip.Addr, seen time.Time) {
+	host, addr := profileHostKey(cl), ip.Unmap().String()
+	if seen.After(p.scans[host][addr]) {
+		if p.scans[host] == nil {
+			p.scans[host] = make(map[string]time.Time)
+		}
+		p.scans[host][addr] = seen
+	}
+}
+
+// HoldAddressUntil keeps scans of a different address from resolving this endpoint
+// while it is still in the host's address history.
+func (p *ProbeCoverage) HoldAddressUntil(cl unifi.Client, ip string, until time.Time) {
+	if p.recent == nil {
+		p.recent = make(map[[2]string]time.Time)
+	}
+	p.recent[[2]string{profileHostKey(cl), canonicalIsolationIP(ip)}] = until
+}
+
+// HostKeys returns the identities covered by a scan, or nil if coverage is unavailable.
+func (p *ProbeCoverage) HostKeys() map[string]struct{} {
+	if p == nil {
+		return nil
+	}
+	return p.hosts
+}
+
+// findingObservation returns the unexpired endpoint evidence behind an actionable finding.
+// The current report dates findings without a source profile.
+func (p *ProbeCoverage) findingObservation(f checks.Finding, now time.Time, inconclusive InconclusiveEndpoints) (time.Time, map[string]findingEndpoint) {
+	if f.IsInventoryOnly() {
+		return time.Time{}, nil
+	}
+	seen := f.ConfirmedAt.UTC()
+	if seen.IsZero() && !f.RecheckInconclusive {
+		return now, nil
+	}
+	if FindingExpired(seen, now) {
+		return time.Time{}, nil
+	}
+	if len(f.ObservedIPs) == 0 {
+		return seen, nil
+	}
+	host := profileHostKey(f.Client)
+	key := StateFindingKey(f)
+	unresolved := inconclusive[key]
+	var latest time.Time
+	ips := make(map[string]findingEndpoint)
+	for _, raw := range f.ObservedIPs {
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
+		addr := ip.Unmap().String()
+		at := cmp.Or(f.EndpointTimes[raw], seen).UTC()
+		ep := findingEndpoint{Seen: at, Severity: f.EffectiveSeverity}
+		if p.carryEndpoint(host, addr, &ep, seen, now, unresolved) {
+			ips[addr] = ep
+			if at.After(latest) {
+				latest = at
+			}
+		}
+	}
+	return latest, ips
+}
+
+// carryEndpoint tests whether an observation still applies. It sets ep.RecheckedElsewhere
+// on a newer conclusive scan of another address. The since cutoff excludes the scan
+// that reports passive evidence, which can predate the scan itself.
+func (p *ProbeCoverage) carryEndpoint(host, ip string, ep *findingEndpoint, since, now time.Time, inconclusive []string) bool {
+	if FindingExpired(ep.Seen, now) {
+		return false
+	}
+	if !ep.RecheckedElsewhere.After(since) {
+		ep.RecheckedElsewhere = time.Time{}
+	}
+	if p == nil {
+		return true
+	}
+	addresses, online := p.addresses[host]
+	if !online {
+		return true
+	}
+	held := slices.Contains(addresses, ip) || !now.After(p.recent[[2]string{host, ip}]) || !now.After(p.HoldDepartedUntil)
+	for scannedIP, scannedAt := range p.scans[host] {
+		if !scannedAt.After(ep.Seen) || !scannedAt.After(since) || slices.Contains(inconclusive, scannedIP) {
+			continue
+		}
+		if scannedIP == ip {
+			return false
+		}
+		if scannedAt.After(ep.RecheckedElsewhere) {
+			ep.RecheckedElsewhere = scannedAt
+		}
+	}
+	return held || ep.RecheckedElsewhere.IsZero()
+}
+
+// AddClientHostKeys indexes the host identifiers used in finding and action IDs.
 func AddClientHostKeys(keys map[string]struct{}, cl unifi.Client) {
 	if mac := strings.ToLower(strings.TrimSpace(cl.MAC)); mac != "" {
 		keys[mac] = struct{}{}
@@ -1152,6 +1348,7 @@ func knownClientIPs(prev *State, online map[string]string) map[string]string {
 // StateFindingKey returns the persisted state key for f. For WAN port forwards,
 // the key is anchored to the stable port-forward identifier rather than the
 // target client's MAC/IP so an offline host never flips the key and re-alerts.
+// Other findings use Finding.Key, which lacks a host component without a MAC or IPv4.
 func StateFindingKey(f checks.Finding) string {
 	if f.CheckID == "UB-UNIFI-PORTFWD" && strings.HasPrefix(f.Property, "portfwd:") {
 		return fmt.Sprintf("%s|%s|%d", f.CheckID, f.Property, f.Port)
@@ -1243,14 +1440,18 @@ func (s *State) WithPendingResolutions(keys []string) *State {
 }
 
 // RecentFindingKeys selects stored findings still within their retention window.
-func (s *State) RecentFindingKeys(candidates []string, now time.Time) map[string]bool {
+func (s *State) RecentFindingKeys(candidates []string, ip string, now time.Time) map[string]bool {
 	var recent map[string]bool
 	if s != nil {
 		for _, key := range candidates {
 			if !isClientScopedFinding(splitFindingKey(key)) || s.pendingResolutions[key] {
 				continue
 			}
-			if _, ok := s.Findings[key]; ok && !FindingExpired(observationLastSeen(s.FindingLastSeen[key], s.UpdatedAt, now), now) {
+			seen := observationLastSeen(s.FindingLastSeen[key], s.UpdatedAt, now)
+			if endpoints := s.FindingEndpoints[key]; len(endpoints) > 0 {
+				seen = endpoints[canonicalIsolationIP(ip)].Seen
+			}
+			if _, ok := s.Findings[key]; ok && !FindingExpired(seen, now) {
 				if recent == nil {
 					recent = make(map[string]bool)
 				}
@@ -1261,20 +1462,46 @@ func (s *State) RecentFindingKeys(candidates []string, now time.Time) map[string
 	return recent
 }
 
+// findingConfirmations indexes the latest scan reporting each finding key.
+func (r Report) findingConfirmations() map[string]time.Time {
+	confirmed := make(map[string]time.Time, len(r.Findings))
+	for _, f := range r.Findings {
+		key := StateFindingKey(f)
+		if f.ConfirmedAt.After(confirmed[key]) {
+			confirmed[key] = f.ConfirmedAt
+		}
+	}
+	return confirmed
+}
+
 // retainedFinding returns the host and last observation of a client finding that
 // stays in state, or a zero time once it is resolved or expired. An inconclusive
 // check keeps the finding even when its host was probed.
-func (r Report) retainedFinding(prev *State, oldKey string, activeHosts, probedHostKeys map[string]struct{}, now time.Time, previouslyCarried bool) (string, time.Time) {
+func (r Report) retainedFinding(prev *State, oldKey string, activeHosts map[string]struct{}, coverage *ProbeCoverage, since, now time.Time, next *State) (string, time.Time) {
 	checkID, hostID := splitFindingKey(oldKey)
 	if !isClientScopedFinding(checkID, hostID) || prev.pendingResolutions[oldKey] {
 		return "", time.Time{}
 	}
 	host := observationHostKey(hostID)
+	if endpoints := prev.FindingEndpoints[oldKey]; len(endpoints) > 0 {
+		var latest time.Time
+		for ip, ep := range endpoints {
+			if coverage.carryEndpoint(host, ip, &ep, since, now, r.InconclusiveKeys[oldKey]) {
+				if next != nil {
+					next.recordFindingEndpoint(oldKey, ip, ep)
+				}
+				if ep.Seen.After(latest) {
+					latest = ep.Seen
+				}
+			}
+		}
+		return host, latest
+	}
 	seen := observationLastSeen(prev.FindingLastSeen[oldKey], prev.UpdatedAt, now)
-	if r.InconclusiveKeys[oldKey] && !FindingExpired(seen, now) {
+	if len(r.InconclusiveKeys[oldKey]) != 0 && !FindingExpired(seen, now) {
 		return host, seen
 	}
-	if carryHostObservation(host, seen, now, activeHosts, probedHostKeys, previouslyCarried) {
+	if carryHostObservation(host, seen, now, activeHosts, coverage.HostKeys(), next == nil && prev.CarriedFindings[oldKey]) {
 		return host, seen
 	}
 	return "", time.Time{}
@@ -1329,32 +1556,30 @@ func ComputeDiff(prev *State, snap *unifi.Snapshot, report Report, netCfg config
 }
 
 // ComputeDiffWithProbed compares a previous baseline against the current scan
-// while honoring probedHostKeys so findings on online-but-unprobed hosts are
-// silently carried forward within offlineFindingTTL rather than emitted as
-// resolved.
-func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, netCfg config.NetworkConfig, probedHostKeys map[string]struct{}) Diff {
+// while retaining recent findings on unprobed hosts or endpoints.
+func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, netCfg config.NetworkConfig, coverage *ProbeCoverage) Diff {
 	if prev.NeedsScoringRebaseline() {
 		return Diff{}
 	}
 	var diff Diff
 	trustedSet, _ := resolveVLANTiers(snap, netCfg)
+	now := time.Now().UTC()
 
 	if prev == nil {
 		for _, f := range report.Findings {
-			if !f.IsInventoryOnly() {
+			if seen, _ := coverage.findingObservation(f, now, report.InconclusiveKeys); !seen.IsZero() {
 				diff.NewFindings = append(diff.NewFindings, f)
 			}
 		}
 		return diff
 	}
 
-	now := time.Now().UTC()
 	activeHosts := activeClientHostSet(snap)
 
 	currentKeys := make(map[string]struct{}, len(report.Findings))
 	matchedPrevKeys := make(map[string]struct{}, len(report.Findings))
 	for _, f := range report.Findings {
-		if f.IsInventoryOnly() {
+		if seen, _ := coverage.findingObservation(f, now, report.InconclusiveKeys); seen.IsZero() {
 			continue
 		}
 		key := StateFindingKey(f)
@@ -1382,6 +1607,7 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 		}
 	}
 
+	confirmed := report.findingConfirmations()
 	for oldKey := range prev.Findings {
 		if _, stillActive := currentKeys[oldKey]; stillActive {
 			continue
@@ -1393,7 +1619,7 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 			continue
 		}
 		if snap != nil {
-			if _, seen := report.retainedFinding(prev, oldKey, activeHosts, probedHostKeys, now, prev.CarriedFindings[oldKey]); !seen.IsZero() {
+			if _, seen := report.retainedFinding(prev, oldKey, activeHosts, coverage, confirmed[oldKey], now, nil); !seen.IsZero() {
 				continue
 			}
 		}

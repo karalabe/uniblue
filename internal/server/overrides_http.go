@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/overrides"
@@ -304,6 +305,10 @@ func (e *Engine) updateOverrides(ctx context.Context, edit overrideEdit) (*Overr
 	defer e.overrideMu.Unlock()
 	e.recomputeMu.Lock()
 	defer e.recomputeMu.Unlock()
+	// Drop expired sibling observations before capturing the override's baseline
+	if scan := e.lastScan; scan != nil && !scan.projectedUntil.IsZero() && time.Now().After(scan.projectedUntil) {
+		e.publishAssessment(ctx, e.collectScanEvidence(), false, nil)
+	}
 	e.mu.RLock()
 	scan, view := e.lastScan, e.current.View
 	in := overrides.EvaluateInput{

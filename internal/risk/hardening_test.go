@@ -75,7 +75,7 @@ func TestLegacyFourPartUDPFindingKeyMigratesWithoutReAlert(t *testing.T) {
 		PortForwards:   map[string]string{},
 	}
 
-	diff := ComputeDiffWithProbed(prev, snap, report, config.NetworkConfig{}, map[string]struct{}{cl.MAC: {}})
+	diff := ComputeDiffWithProbed(prev, snap, report, config.NetworkConfig{}, &ProbeCoverage{hosts: map[string]struct{}{cl.MAC: {}}})
 	if len(diff.NewFindings) != 0 || len(diff.ResolvedKeys) != 0 {
 		t.Fatalf("legacy 4-part UDP key should migrate cleanly without re-alert, got new=%+v resolved=%+v", diff.NewFindings, diff.ResolvedKeys)
 	}

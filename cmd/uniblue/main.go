@@ -163,7 +163,7 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			warnLegacyCWDState(slog.New(slog.NewTextHandler(stderr, nil)), cfg.State.Path)
 		}
 		var diff risk.Diff
-		st := buildCycleState(prev, cycle.snap, cycle.report, cycle, &diff)
+		st := buildCycleState(prev, cycle, risk.ProbedHosts(cycle.snap.Clients, cycle.profiles), &diff)
 		if err := risk.SaveState(cfg.State.Path, st); err != nil {
 			return err
 		}
@@ -723,9 +723,9 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 	if w.prevState.NeedsScoringRebaseline() {
 		w.logger.Info("upgrading scoring baseline silently", "version", risk.CurrentScoringVersion)
 	}
-	probedKeys := probedHostKeys(cycle.profiles)
-	diff := risk.ComputeDiffWithProbed(w.prevState, snap, report, cycle.netCfg, probedKeys)
-	nextState := buildCycleState(w.prevState, snap, report, cycle, &diff)
+	coverage := risk.ProbedHosts(snap.Clients, cycle.profiles)
+	diff := risk.ComputeDiffWithProbed(w.prevState, snap, report, cycle.netCfg, coverage)
+	nextState := buildCycleState(w.prevState, cycle, coverage, &diff)
 	w.logger.Info("scan cycle complete",
 		"new_actions", len(diff.NewActions),
 		"escalated_actions", len(diff.EscalatedActions),
@@ -811,7 +811,7 @@ type watchEndpoint struct {
 // assessChecks adds earlier evidence from the same endpoint when a recheck cannot
 // resolve it. It returns the inconclusive keys separately, so after a restart the
 // state keeps those findings without reporting evidence it no longer holds.
-func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profiles []probe.HostProfile) ([]checks.Finding, map[string]bool) {
+func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profiles []probe.HostProfile) ([]checks.Finding, risk.InconclusiveEndpoints) {
 	results := r.AssessAll(ctx, profiles)
 	if ctx.Err() != nil {
 		return nil, nil
@@ -824,7 +824,7 @@ func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profi
 	}
 	next := make(map[watchEndpoint][]checks.Finding)
 	seenMAC, seenIP := make(map[string]bool), make(map[string]bool)
-	unresolved := make(map[string]bool)
+	unresolved := make(risk.InconclusiveEndpoints)
 	var all []checks.Finding
 	for i, hp := range profiles {
 		cl := hp.Client
@@ -832,13 +832,18 @@ func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profi
 		findings := results[i].Findings
 		if key.ip != "" {
 			seenMAC[key.mac], seenIP[key.ip] = true, true
-			stored := w.prevState.RecentFindingKeys(results[i].InconclusiveKeys, now)
+			stored := w.prevState.RecentFindingKeys(results[i].InconclusiveKeys, key.ip, now)
 			findings = results[i].WithPrevious(w.lastChecks[key], stored, hp)
 			if len(findings) > 0 {
 				next[key] = findings
 			}
+			for _, f := range findings {
+				if f.RecheckInconclusive {
+					unresolved.Add(f.Key(), key.ip)
+				}
+			}
 			for _, k := range results[i].InconclusiveKeys {
-				unresolved[k] = true
+				unresolved.Add(k, key.ip)
 			}
 		}
 		all = append(all, findings...)
@@ -1282,16 +1287,16 @@ func reportUnevaluableCheckHints(stderr io.Writer, list []*checks.Check, target 
 // buildCycleState prepares the next persisted scan baseline for both
 // `uniblue scan -save-state` and `uniblue watch`, suppressing overridden keys
 // and retaining risk override baselines alongside Blast action history.
-func buildCycleState(prev *risk.State, snap *unifi.Snapshot, report risk.Report, cycle *scanResult, diff *risk.Diff) *risk.State {
-	probedKeys := probedHostKeys(cycle.profiles)
-	nextState := risk.BuildStateWithPrev(prev, snap, report, cycle.netCfg, probedKeys)
-	server.ApplyExactCVEsToDiff(diff, prev, nextState, snap, probedKeys, cycle.cveMatches, cycle.exactCVEs, cycle.cveLoaded)
+func buildCycleState(prev *risk.State, cycle *scanResult, coverage *risk.ProbeCoverage, diff *risk.Diff) *risk.State {
+	snap := cycle.snap
+	nextState := risk.BuildStateWithPrev(prev, snap, cycle.report, cycle.netCfg, coverage)
+	server.ApplyExactCVEsToDiff(diff, prev, nextState, snap, coverage.HostKeys(), cycle.cveMatches, cycle.exactCVEs, cycle.cveLoaded)
 	if cycle.riskEval != nil {
 		cycle.riskEval.SuppressDiff(diff, nextState, snap)
 		nextState.RiskOverrideBaselines = cycle.riskEval.NextBaselines
 	}
 	if cycle.blast != nil {
-		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = server.ApplyBlastActionsToDiff(diff, prev, snap, *cycle.blast, probedKeys, diff.NewCVEs, cycle.cveLoaded)
+		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = server.ApplyBlastActionsToDiff(diff, prev, snap, *cycle.blast, coverage.HostKeys(), diff.NewCVEs, cycle.cveLoaded)
 	}
 	return nextState
 }
@@ -1405,9 +1410,15 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 
 	runner := checks.NewRunner(checkList, cfg.Scan.Concurrency)
 	var rawFindings []checks.Finding
-	var unresolved map[string]bool
+	var unresolved risk.InconclusiveEndpoints
 	if watch == nil {
-		rawFindings = runner.RunAll(ctx, profiles)
+		unresolved = make(risk.InconclusiveEndpoints)
+		for i, assessment := range runner.AssessAll(ctx, profiles) {
+			rawFindings = append(rawFindings, assessment.Findings...)
+			for _, k := range assessment.InconclusiveKeys {
+				unresolved.Add(k, profiles[i].EffectiveProbeIP())
+			}
+		}
 	} else {
 		rawFindings, unresolved = watch.assessChecks(ctx, runner, profiles)
 	}
@@ -1567,17 +1578,6 @@ func verifyStatePathWritable(path string) error {
 	_ = f.Close()
 	_ = os.Remove(name)
 	return nil
-}
-
-// probedHostKeys builds the set of host identity keys for all actively probed
-// profiles so state diffing can tell genuinely resolved findings apart from
-// hosts that were skipped or offline during this cycle.
-func probedHostKeys(profiles []probe.HostProfile) map[string]struct{} {
-	out := make(map[string]struct{}, len(profiles)*2)
-	for _, hp := range profiles {
-		risk.AddClientHostKeys(out, hp.Client)
-	}
-	return out
 }
 
 // enrichSiteAndProfiles merges owner-supplied site supplements (switch ACLs,

@@ -1063,6 +1063,18 @@ func TestFindingsFromProfilesDeduplicationAndNormalization(t *testing.T) {
 	if got[0].BaseSeverity != SeverityMedium {
 		t.Fatalf("expected medium severity, got %v", got[0].BaseSeverity)
 	}
+	cl := unifi.Client{IP: "192.0.2.60", MAC: "02:00:00:00:00:60"}
+	hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, ScannedAt: time.Now(), Services: []probe.Service{{
+		Port: 1883, Protocol: "mqtt", Findings: []probe.ServiceFinding{{ID: "mqtt-no-auth", Severity: "high"}},
+	}}}
+	prior := Finding{CheckID: "UB-0026", Client: cl, Port: 1883, ConfirmedAt: hp.ScannedAt.Add(-time.Hour)}
+	for _, inconclusive := range []bool{false, true} {
+		prior.RecheckInconclusive = inconclusive
+		newer := FindingsFromProfiles([]probe.HostProfile{hp}, []Finding{prior})
+		if inconclusive && len(newer) != 0 || !inconclusive && (len(newer) != 1 || newer[0].CheckID != "NERVA-MQTT-NO-AUTH") {
+			t.Errorf("inconclusive=%t: MQTT profile findings %v", inconclusive, newer)
+		}
+	}
 }
 
 // startMockTCP starts a localhost TCP server that handles connections with fn

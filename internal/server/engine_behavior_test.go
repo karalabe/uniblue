@@ -237,7 +237,12 @@ func TestServeRecheckAfterRestart(t *testing.T) {
 // TestRestartSupersededFinding checks that only a recent specific finding
 // suppresses the generic alert after a restart.
 func TestRestartSupersededFinding(t *testing.T) {
+	var negative atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if negative.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		<-req.Context().Done()
 	}))
 	defer srv.Close()
@@ -247,7 +252,8 @@ func TestRestartSupersededFinding(t *testing.T) {
 	generic := &checks.Check{ID: "panel", Severity: checks.SeverityMedium, Preconditions: checks.Preconditions{PortsAny: []int{port}}, Probe: checks.ProbeSpec{Type: "observe"}}
 	specific := &checks.Check{ID: "settings", Severity: checks.SeverityHigh, Property: "read", Supersedes: []string{generic.ID}, Preconditions: generic.Preconditions,
 		Probe: checks.ProbeSpec{Type: "http", Timeout: 100 * time.Millisecond, HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/", Match: checks.MatchSpec{Status: []int{200}}}}}
-	a := checks.NewRunner([]*checks.Check{generic, specific}, 1).AssessHost(t.Context(), hp)
+	runner := checks.NewRunner([]*checks.Check{generic, specific}, 1)
+	a := runner.AssessHost(t.Context(), hp)
 	key := (checks.Finding{CheckID: specific.ID, Client: cl, Port: port, Property: "read"}).Key()
 	if len(a.Findings) != 1 || a.Findings[0].CheckID != generic.ID || !slices.Equal(a.InconclusiveKeys, []string{key}) {
 		t.Fatalf("unexpected current evidence: %+v, unresolved %v", a.Findings, a.InconclusiveKeys)
@@ -282,8 +288,11 @@ func TestRestartSupersededFinding(t *testing.T) {
 		}
 		if age == time.Hour {
 			// Accept a negative and two timeouts before either scanner can publish
-			for _, assessment := range []checks.HostAssessment{{Findings: a.Findings}, a, a} {
-				hp.ScannedAt = hp.ScannedAt.Add(time.Second)
+			for _, denied := range []bool{true, false, false} {
+				negative.Store(denied)
+				hp := hp
+				hp.ScannedAt = time.Now()
+				assessment := runner.AssessHost(t.Context(), hp)
 				if !e.storeHostScan(cl.MAC, cl, hp, assessment, time.Now()) {
 					t.Fatal("newer scan rejected")
 				}
@@ -2056,6 +2065,19 @@ func TestClientIPv4Flapping(t *testing.T) {
 	if tasks := poll(b); len(tasks) != 0 {
 		t.Fatalf("return on IoT queued %+v", tasks)
 	}
+	// A later return uses the last departure time rather than the first bounce
+	now = now.Add(20 * time.Minute)
+	wantMove(a)
+	now = now.Add(5 * time.Minute)
+	if tasks := poll(b); len(tasks) != 0 {
+		t.Fatalf("first bounce queued %+v", tasks)
+	}
+	now = now.Add(10 * time.Minute)
+	wantMove(c)
+	now = now.Add(10 * time.Minute)
+	if tasks := poll(b); len(tasks) != 0 || e.events[0].Type != "client_multi_ip" || e.events[0].IP != b {
+		t.Fatalf("return to a recently departed address queued %+v, event %+v", tasks, e.events[0])
+	}
 	// A brief Wi-Fi absence keeps the host in leave grace, but a returning
 	// client must establish its address history again.
 	e.applySnapshotDelta(t.Context(), &unifi.Snapshot{}, now)
@@ -2189,6 +2211,155 @@ func TestClientRoamKeepsScan(t *testing.T) {
 	}
 }
 
+// TestFindingAfterIPv6Rotation keeps an advertised service when the inventory drops
+// its old IPv6 address before the next IPv4 scan reports it at the new address.
+func TestFindingAfterIPv6Rotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config.Default()
+		cfg.UniFi.URL = "https://unifi"
+		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+		check := &checks.Check{ID: "advertised", Severity: checks.SeverityHigh,
+			Preconditions: checks.Preconditions{MDNSTypeAny: []string{"_https._tcp"}}, Probe: checks.ProbeSpec{Type: "observe"}}
+		e, err := NewEngine(cfg, []*checks.Check{check}, nil, Options{SkipCVE: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		cl := unifi.Client{MAC: "02:00:00:00:ab:01", IP: "192.0.2.10", IPv6: []string{"2001:db8::10"}}
+		e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+		runner := checks.NewRunner(e.checkList, 1)
+		key := "advertised|" + cl.MAC + "|443"
+		for _, step := range []string{"scan", "publish", "rotate", "rescan"} {
+			time.Sleep(time.Minute)
+			switch step {
+			case "scan", "rescan":
+				at := time.Now().Add(-10 * time.Minute)
+				hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, ScannedAt: time.Now(),
+					MDNSServices: []probe.MDNSService{{Port: 443, Type: "_https._tcp", TargetIPs: cl.IPv6, ObservedAt: &at}}}
+				if !e.storeHostScan(cl.MAC, cl, hp, runner.AssessHost(t.Context(), hp), time.Now()) {
+					t.Fatalf("%s: rejected scan", step)
+				}
+			case "rotate":
+				cl.IPv6 = []string{"2001:db8::20"}
+				if tasks := e.applySnapshotDelta(t.Context(), &unifi.Snapshot{Clients: []unifi.Client{cl}}, time.Now()); len(tasks) != 0 {
+					t.Fatalf("IPv6 rotation queued %+v", tasks)
+				}
+			}
+			e.recomputeAndPublish(t.Context(), step == "scan", nil)
+			if _, ok := e.prevRiskState.Findings[key]; !ok || len(e.Snapshot().Events) != 0 {
+				t.Fatalf("%s: findings %v, events %+v", step, e.prevRiskState.Findings, e.Snapshot().Events)
+			}
+		}
+	})
+}
+
+// TestFindingAfterIPv4Move keeps a bridge's finding through a brief flap, and
+// resolves a departed endpoint after both a completed check and the flap window.
+func TestFindingAfterIPv4Move(t *testing.T) {
+	const a, b, c = "192.0.2.10", "192.0.2.11", "192.0.2.12"
+	type step struct {
+		minutes  int
+		ip, scan string
+		keep     bool
+	}
+	for name, steps := range map[string][]step{
+		"returns":          {{60, b, "clean", true}, {8, a, "positive", true}},
+		"restart":          {{60, b, "clean", true}, {1, b, "restart", true}, {7, a, "positive", true}},
+		"restart expires":  {{60, b, "clean", true}, {1, b, "restart", true}, {16, b, "", false}},
+		"early scan":       {{60, b, "clean", true}, {16, b, "", false}},
+		"late scan":        {{60, b, "", true}, {16, b, "inconclusive", true}, {1, b, "clean", false}},
+		"second move":      {{60, b, "clean", true}, {5, c, "inconclusive", true}, {11, "", "", true}, {1, c, "", false}},
+		"cached positive":  {{60, b, "clean", true}, {1, a, "cached", true}, {1, c, "inconclusive", true}, {16, c, "", true}, {1, c, "clean", false}},
+		"protected port":   {{1, a, "protected", true}, {1, a, "clean", false}},
+		"expired sibling":  {{60, b, "", true}, {1, a, "positive", true}, {2, b, "projected", true}, {16, b, "expired", true}},
+		"recent departure": {{60, b, "", true}, {1, a, "positive", true}, {12, c, "", true}, {8, c, "clean", true}, {8, c, "", false}},
+		"leave grace":      {{60, b, "", true}, {1, a, "positive", true}, {12, b, "clean", true}, {16, b, "", false}, {0, "", "", false}, {0, b, "", false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := config.Default()
+				cfg.UniFi.URL = "https://unifi"
+				cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+				e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cl := unifi.Client{MAC: "02:00:00:00:ab:01", IP: a}
+				e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+				e.baselineComplete = true
+				f := checks.Finding{Client: cl, CheckID: "old-service", Port: 80, ObservedIPs: []string{a}, BaseSeverity: checks.SeverityHigh}
+				for _, s := range append([]step{{0, a, "positive", true}}, steps...) {
+					time.Sleep(time.Duration(s.minutes) * time.Minute)
+					if cl.IP != s.ip {
+						cl.IP = s.ip
+						snap := &unifi.Snapshot{}
+						if cl.IP != "" {
+							snap.Clients = []unifi.Client{cl}
+						}
+						e.applySnapshotDelta(t.Context(), snap, time.Now())
+					}
+					if s.scan == "restart" {
+						e, err = NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+						if err != nil {
+							t.Fatal(err)
+						}
+						e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+					}
+					switch s.scan {
+					case "restart", "clean", "positive", "cached", "inconclusive", "protected":
+						hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, ScannedAt: time.Now()}
+						var assessment checks.HostAssessment
+						switch s.scan {
+						case "cached":
+							f.EndpointTimes = map[string]time.Time{a: f.ConfirmedAt}
+							fallthrough
+						case "positive":
+							hp.OpenPorts = []int{80}
+							f.ConfirmedAt = hp.ScannedAt
+							assessment.Findings = []checks.Finding{f}
+						case "protected":
+							hp.OpenPorts, hp.ConnectOnlyPorts = []int{80}, []int{80}
+						case "inconclusive":
+							assessment.InconclusiveKeys = []string{f.Key()}
+						}
+						if !e.storeHostScan(cl.MAC, cl, hp, assessment, time.Now()) {
+							t.Fatalf("%+v: rejected scan", s)
+						}
+					}
+					if s.scan == "expired" {
+						_, err := e.updateOverrides(t.Context(), overrideEdit{category: "asset_tiers", tier: overrides.AssetTierOverride{Host: cl.MAC, Tier: "high"}})
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						e.recomputeAndPublish(t.Context(), s.scan == "restart", nil)
+					}
+					if _, kept := e.prevRiskState.Findings[f.Key()]; kept != s.keep {
+						t.Fatalf("%+v: retained finding=%t", s, kept)
+					}
+					if s.scan == "protected" && !e.prevRiskState.FindingLastSeen[f.Key()].Equal(f.ConfirmedAt) {
+						t.Fatal("protected port recheck refreshed the saved finding")
+					}
+					if s.scan == "projected" || s.scan == "expired" {
+						pub := e.Snapshot()
+						ent := pub.View.Entities[hostEntityID(cl)]
+						listed := slices.ContainsFunc(pub.Report.Findings, func(g checks.Finding) bool { return g.Key() == f.Key() })
+						projected := s.scan == "projected"
+						if ent == nil || (ent.IP == a) != projected || (len(ent.Services) != 0) != projected || listed != projected {
+							t.Fatalf("%s: host %+v, finding listed=%t", s.scan, ent, listed)
+						}
+					}
+				}
+				for _, ev := range e.Snapshot().Events {
+					if ev.Type == "finding_new" && strings.Contains(ev.Summary, f.CheckID) {
+						t.Fatal("cached finding alerted as new")
+					}
+				}
+			})
+		})
+	}
+}
+
 // TestClientIPv4FlapKeepsCVEs follows a sibling's scan through dashboard
 // publication, webhook diffing and reassignment of the observed address.
 func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
@@ -2212,6 +2383,11 @@ func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
 		e.applySnapshotDelta(t.Context(), &unifi.Snapshot{Clients: clients}, time.Now())
 	}
 	e.snap = &unifi.Snapshot{Clients: []unifi.Client{a}}
+	e.baselineComplete = true
+	first := probe.HostProfile{Client: a, ProbeIP: a.IP, ScannedAt: time.Now()}
+	old := checks.Finding{Client: a, CheckID: "old-service", Port: 80, ConfirmedAt: first.ScannedAt, ObservedIPs: []string{a.IP}, BaseSeverity: checks.SeverityHigh}
+	e.storeHostScan(a.MAC, a, first, checks.HostAssessment{Findings: []checks.Finding{old}}, time.Now())
+	e.recomputeAndPublish(t.Context(), true, nil)
 	poll(b)
 	hp := probe.HostProfile{Client: b, ProbeIP: b.IP, ScannedAt: time.Now(), OpenPorts: []int{80},
 		HTTP:     map[int]probe.HTTPBanner{80: {Server: "nginx/1.26.3"}},
@@ -2222,6 +2398,7 @@ func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
 		t.Fatal("could not seed the probe at the current address")
 	}
 	e.recomputeAndPublish(t.Context(), true, nil)
+	notifications := e.webhookSeq
 	poll(a)
 	older := hp
 	hp.ScannedAt = time.Now()
@@ -2229,10 +2406,36 @@ func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
 		t.Fatal("expected only the newer probe of the sibling to be accepted")
 	}
 	empty := probe.HostProfile{Client: a, ProbeIP: a.IP, ScannedAt: time.Now()}
-	if e.storeHostScan(a.MAC, a, empty, checks.HostAssessment{}, time.Now()) {
-		t.Fatal("a clean scan at a different address cleared confirmed findings")
+	if got := e.prevRiskState.FindingLastSeen[old.Key()]; !got.Equal(first.ScannedAt) {
+		t.Fatalf("scan of sibling B changed A's confirmation time to %v", got)
 	}
+	for _, tc := range []struct {
+		name         string
+		hp           probe.HostProfile
+		inconclusive []string
+	}{
+		{"opted out", probe.HostProfile{ProbeOptOuts: []probe.ProbeOptOut{{Port: 80, Transport: "tcp", Mode: "skip-active-probe"}}}, nil},
+		{"raw print", probe.HostProfile{RawPrintPorts: []int{9100}}, nil},
+		{"inconclusive", probe.HostProfile{}, []string{old.Key()}},
+		{"older", probe.HostProfile{ScannedAt: hp.ScannedAt}, nil},
+	} {
+		scan := tc.hp
+		scan.Client, scan.ProbeIP = a, a.IP
+		if scan.ScannedAt.IsZero() {
+			scan.ScannedAt = empty.ScannedAt
+		}
+		e.storeHostScan(a.MAC, a, scan, checks.HostAssessment{InconclusiveKeys: tc.inconclusive}, time.Now())
+		e.recomputeAndPublish(t.Context(), false, nil)
+		if _, kept := e.prevRiskState.Findings[old.Key()]; !kept {
+			t.Fatalf("%s sibling scan resolved A's finding", tc.name)
+		}
+	}
+	empty.ScannedAt = time.Now()
+	e.storeHostScan(a.MAC, a, empty, checks.HostAssessment{}, time.Now())
 	e.recomputeAndPublish(t.Context(), false, nil)
+	if _, kept := e.prevRiskState.Findings[old.Key()]; kept {
+		t.Fatal("a clean recheck of A retained A's old finding")
+	}
 	published := e.Snapshot()
 	ent := published.View.Entities[hostEntityID(a)]
 	if ent == nil || ent.IP != b.IP || ent.ExactCVECount != 1 || e.snap.Clients[0].IP != a.IP {
@@ -2240,7 +2443,7 @@ func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
 	}
 	keys := e.prevRiskState.ExactCVEs
 	cveKey := a.MAC + "|nginx|1.26.3|" + rec.ID
-	if len(keys) != 1 || keys[cveKey] == "" || e.webhookSeq != 0 {
+	if len(keys) != 1 || keys[cveKey] == "" || e.webhookSeq != notifications {
 		t.Fatalf("CVE alert keys %v, queued webhooks %d", keys, e.webhookSeq)
 	}
 	if !slices.ContainsFunc(published.View.Blast.Actions, func(action blast.Action) bool {
@@ -2264,7 +2467,7 @@ func TestClientIPv4FlapKeepsCVEs(t *testing.T) {
 		t.Fatalf("reassigned probe address: bridge %+v, new owner %+v", bridge, owner)
 	}
 	if len(e.prevRiskState.ExactCVEs) != 1 || e.prevRiskState.ExactCVEs[cveKey] == "" ||
-		len(e.findingsByMAC[a.MAC]) != 1 || e.webhookSeq != 0 {
+		len(e.findingsByMAC[a.MAC]) != 1 || e.webhookSeq != notifications {
 		t.Fatalf("reassignment changed attribution: keys %v, findings %+v, queued webhooks %d", e.prevRiskState.ExactCVEs, e.findingsByMAC, e.webhookSeq)
 	}
 	if e.storeHostScan(a.MAC, a, hp, positive, time.Now()) || !e.storeHostScan(a.MAC, a, empty, checks.HostAssessment{}, time.Now()) {

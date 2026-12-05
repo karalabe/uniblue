@@ -86,6 +86,9 @@ type Finding struct {
 	// records or controller findings).
 	ObservedIPs []string `json:"observed_ips,omitzero"`
 
+	// EndpointTimes dates passive evidence that may predate the profile containing it.
+	EndpointTimes map[string]time.Time `json:"-"`
+
 	// BaseSeverity is the check's intrinsic severity before UniFi topology scoring.
 	BaseSeverity Severity `json:"base_severity"`
 
@@ -111,8 +114,8 @@ type Finding struct {
 	// Evidence summarizes what the probe observed without leaking redacted secrets.
 	Evidence string `json:"evidence"`
 
-	// ConfirmedAt records when the check last matched, and a retained finding keeps
-	// that time. Findings from other sources leave it zero.
+	// ConfirmedAt dates the observation, including a match derived from a cached profile.
+	// Findings derived from the current controller snapshot leave it zero.
 	ConfirmedAt time.Time `json:"-"`
 
 	// RecheckInconclusive marks evidence kept from an earlier scan because the
@@ -487,6 +490,9 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 			result.verdicts.record(chk, hp.Client, port, verdict)
 			if verdict == match {
 				confirmed := time.Now().UTC()
+				if chk.Probe.Type == "observe" && !hp.ScannedAt.IsZero() {
+					confirmed = hp.ScannedAt
+				}
 				for _, supID := range chk.Supersedes {
 					superseded[checkPort{supID, port}] = true
 				}
@@ -500,6 +506,7 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 						Property:          chk.Property,
 						Transport:         ep.transport,
 						ObservedIPs:       ep.ips,
+						EndpointTimes:     ep.times,
 						BaseSeverity:      chk.Severity,
 						EffectiveSeverity: chk.Severity,
 						Client:            hp.Client,
@@ -914,6 +921,7 @@ func (r *Runner) probeProtocol(probeCtx context.Context, chk *Check, ip string, 
 type findingEndpoint struct {
 	transport string
 	ips       []string
+	times     map[string]time.Time
 }
 
 // observationIPs intersects explicit target addresses and family with the
@@ -958,25 +966,36 @@ func findingEndpoints(chk *Check, hp probe.HostProfile, port int) []findingEndpo
 		if addr, err := netip.ParseAddr(hp.EffectiveProbeIP()); err == nil {
 			ips = append(ips, addr.Unmap().String())
 		}
-		return []findingEndpoint{{chk.DefaultTransport(), ips}}
+		return []findingEndpoint{{transport: chk.DefaultTransport(), ips: ips}}
 	}
-	byTransport := make(map[string][]string)
-	add := func(transport, family string, targets []string) {
+	byTransport := make(map[string]findingEndpoint)
+	add := func(transport, family string, targets []string, observed *time.Time) {
 		if transport == "" {
 			transport = chk.DefaultTransport()
 		}
 		transport = strings.ToLower(transport)
 		// Keep an explicitly empty observation when the address is unresolved.
-		ips := byTransport[transport]
-		if ips == nil {
-			ips = []string{}
+		ep := byTransport[transport]
+		ep.transport = transport
+		if ep.ips == nil {
+			ep.ips = []string{}
 		}
 		for _, ip := range observationIPs(hp.Client, family, targets) {
-			if !slices.Contains(ips, ip) {
-				ips = append(ips, ip)
+			if !slices.Contains(ep.ips, ip) {
+				ep.ips = append(ep.ips, ip)
+			}
+			at := hp.ScannedAt
+			if observed != nil {
+				at = *observed
+			}
+			if at.After(ep.times[ip]) {
+				if ep.times == nil {
+					ep.times = make(map[string]time.Time)
+				}
+				ep.times[ip] = at
 			}
 		}
-		byTransport[transport] = ips
+		byTransport[transport] = ep
 	}
 	for _, md := range hp.MDNSServices {
 		if md.Port == port && matchesMDNSService(chk, md) {
@@ -984,27 +1003,27 @@ func findingEndpoints(chk *Check, hp probe.HostProfile, port int) []findingEndpo
 			if !md.Reflected && md.ResponderIP != "" && len(targets) == 0 {
 				targets = []string{md.ResponderIP}
 			}
-			add(md.Transport, md.AddressFamily, targets)
+			add(md.Transport, md.AddressFamily, targets, md.ObservedAt)
 		}
 	}
 	for _, svc := range hp.Services {
 		if svc.Port == port && slices.ContainsFunc(chk.Preconditions.ServiceProtoAny, func(want string) bool {
 			return strings.EqualFold(want, svc.Protocol)
 		}) {
-			add(svc.Transport, svc.AddressFamily, []string{hp.ServiceIP(svc)})
+			add(svc.Transport, svc.AddressFamily, []string{hp.ServiceIP(svc)}, svc.ObservedAt)
 		}
 	}
 	if chk.compiled.upnpDevice != nil || chk.compiled.upnpService != nil {
 		for _, dev := range hp.UPnPDevices {
 			if dev.Port == port && matchesUPnPDevice(chk, dev) {
-				add("tcp", dev.AddressFamily, nil)
+				add("tcp", dev.AddressFamily, nil, dev.ObservedAt)
 			}
 		}
 	}
 	if chk.compiled.wsType != nil {
 		for _, rec := range hp.WSDiscovery {
 			if slices.Contains(rec.Ports, port) && matchesWSRecord(chk, rec) {
-				add("tcp", rec.AddressFamily, nil)
+				add("tcp", rec.AddressFamily, nil, rec.ObservedAt)
 			}
 		}
 	}
@@ -1013,11 +1032,11 @@ func findingEndpoints(chk *Check, hp probe.HostProfile, port int) []findingEndpo
 		if hp.HasPort(port) && (len(chk.Preconditions.PortsAny) > 0 || len(chk.Preconditions.PortsAll) > 0) {
 			ips = observationIPs(hp.Client, "", []string{hp.EffectiveProbeIP()})
 		}
-		byTransport[chk.DefaultTransport()] = ips
+		return []findingEndpoint{{transport: chk.DefaultTransport(), ips: ips}}
 	}
 	var endpoints []findingEndpoint
-	for transport, ips := range byTransport {
-		endpoints = append(endpoints, findingEndpoint{transport, ips})
+	for _, ep := range byTransport {
+		endpoints = append(endpoints, ep)
 	}
 	sort.Slice(endpoints, func(i, j int) bool { return endpoints[i].transport < endpoints[j].transport })
 	return endpoints

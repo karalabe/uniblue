@@ -332,16 +332,23 @@ type clientIPv4History struct {
 	attachment clientAttachment
 	seen       map[string]time.Time
 	lastReturn time.Time
+	// scans records finding coverage that left a sibling's positive profile selected.
+	scans map[netip.Addr]siblingScan
+}
+
+// siblingScan keeps the date and unresolved checks without retaining another host profile.
+type siblingScan struct {
+	at           time.Time
+	inconclusive []string
 }
 
 // expire forgets old leases so an address reused later starts a new episode.
 func (h *clientIPv4History) expire(now time.Time) {
 	if !h.lastReturn.IsZero() && now.Sub(h.lastReturn) > ipv4FlapWindow {
-		clear(h.seen)
 		h.lastReturn = time.Time{}
-		return
 	}
 	maps.DeleteFunc(h.seen, func(_ string, seen time.Time) bool { return now.Sub(seen) > ipv4FlapWindow })
+	maps.DeleteFunc(h.scans, func(ip netip.Addr, _ siblingScan) bool { _, ok := h.seen[ip.String()]; return !ok })
 }
 
 // hostScanTask describes a targeted single-host probe queued on client join,
@@ -1656,12 +1663,13 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	}
 	k := clientKey(cl)
 	e.mu.Lock()
-	stored := false
+	stored, selected := false, false
 	if e.snap != nil {
 		now := time.Now()
 		for _, cur := range e.snap.Clients {
 			if clientKey(cur) == k && e.storeHostScan(k, cur, hp, assessment, now) {
 				stored = true
+				selected = hp.ProbeIP == e.profilesByMAC[k].ProbeIP
 				break
 			}
 		}
@@ -1672,6 +1680,9 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	}
 
 	e.recomputeAndPublish(ctx, false, nil)
+	if !selected {
+		return
+	}
 
 	// Emit a crisp scan-result event using the freshly evaluated findings
 	// (avoids issuing duplicate check probes against the host).
@@ -1815,6 +1826,7 @@ func (e *Engine) recordIPv4Change(k string, prev, cl unifi.Client, now time.Time
 	if len(h.seen) > maxClientIPv4s {
 		// Resume normal move handling when address churn outgrows a small bridge.
 		h.seen = map[string]time.Time{prevIP: now, ip: now}
+		clear(h.scans)
 		h.lastReturn = time.Time{}
 	} else if known {
 		first = h.lastReturn.IsZero()
@@ -1862,14 +1874,36 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 		return false
 	}
 	var previous []checks.Finding
-	stored := e.prevRiskState.RecentFindingKeys(assessment.InconclusiveKeys, now)
+	stored := e.prevRiskState.RecentFindingKeys(assessment.InconclusiveKeys, hp.EffectiveProbeIP(), now)
+	unresolved := make(map[string]bool, len(assessment.InconclusiveKeys))
+	for _, key := range assessment.InconclusiveKeys {
+		unresolved[key] = true
+	}
 	if existing, ok := e.profilesByMAC[k]; ok {
 		if existing.ScannedAt.After(hp.ScannedAt) {
 			return false
 		}
 		if existing.ProbeIP != hp.ProbeIP && len(e.findingsByMAC[k]) > 0 &&
 			e.hasSibling(k, attachment, hp.ProbeIP, existing.ProbeIP, now) {
-			if len(assessment.Findings) == 0 || hp.ScannedAt.IsZero() || len(hp.ConnectOnlyPorts) > 0 || len(assessment.InconclusiveKeys) > 0 {
+			if hp.ScannedAt.IsZero() || len(hp.ConnectOnlyPorts) > 0 {
+				return false
+			}
+			if len(assessment.Findings) == 0 && len(checks.FindingsFromProfiles([]probe.HostProfile{hp}, nil)) == 0 {
+				if len(hp.ProbeOptOuts) != 0 || len(hp.RawPrintPorts) != 0 {
+					return false
+				}
+				h := e.ipv4ByMAC[k]
+				ip := netip.MustParseAddr(hp.ProbeIP)
+				if !hp.ScannedAt.After(h.scans[ip].at) {
+					return false
+				}
+				if h.scans == nil {
+					h.scans = make(map[netip.Addr]siblingScan)
+				}
+				h.scans[ip] = siblingScan{hp.ScannedAt, assessment.InconclusiveKeys}
+				return true
+			}
+			if len(assessment.InconclusiveKeys) > 0 {
 				return false
 			}
 		}
@@ -1877,23 +1911,31 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 			previous = slices.DeleteFunc(slices.Clone(e.findingsByMAC[k]), func(f checks.Finding) bool {
 				return risk.FindingExpired(f.ConfirmedAt, now)
 			})
+			// The last accepted scan may have resolved a key before its baseline was published
+			for key := range unresolved {
+				if !e.inconclusiveByMAC[k][key] && !slices.ContainsFunc(e.findingsByMAC[k], func(f checks.Finding) bool { return f.Key() == key }) {
+					delete(unresolved, key)
+					delete(stored, key)
+				}
+			}
 		}
-		// The last accepted scan may have resolved a key before its baseline was published
-		maps.DeleteFunc(stored, func(key string, _ bool) bool {
-			return !e.inconclusiveByMAC[k][key] && !slices.ContainsFunc(e.findingsByMAC[k], func(f checks.Finding) bool { return f.Key() == key })
-		})
 	}
 	findings := assessment.WithPrevious(previous, stored, hp)
+	for _, f := range findings {
+		if f.RecheckInconclusive {
+			unresolved[f.Key()] = true
+		}
+	}
 	hp.Client = cur
 	e.profilesByMAC[k] = hp
 	e.findingsByMAC[k] = findings
-	if len(stored) == 0 {
+	if len(unresolved) == 0 {
 		delete(e.inconclusiveByMAC, k)
 	} else {
 		if e.inconclusiveByMAC == nil {
 			e.inconclusiveByMAC = make(map[string]map[string]bool)
 		}
-		e.inconclusiveByMAC[k] = stored
+		e.inconclusiveByMAC[k] = unresolved
 	}
 	return true
 }
@@ -2256,10 +2298,10 @@ func scanCompleteSummary(reason string, snap StateSnapshot) string {
 		reason, clients, pluralS(clients), findings, pluralS(findings), exact, pluralS(exact))
 }
 
-// projectSiblingProbeIPs updates the evaluation copy of the inventory and
-// returns the corresponding IPv4 addresses for profiles and findings. An empty
-// entry withholds an ambiguous scan so another host cannot inherit its CVEs.
-func projectSiblingProbeIPs(clients []unifi.Client, profiles map[string]probe.HostProfile) map[string]string {
+// projectSiblingProbeIPs updates the evaluation copy of the inventory and returns the
+// projected addresses and their earliest expiry. An empty entry withholds an ambiguous
+// address or one no longer in the host's history.
+func (e *Engine) projectSiblingProbeIPs(clients []unifi.Client, now time.Time) (map[string]string, time.Time) {
 	siblings := make(map[string]string)
 	owners := make(map[string]string)
 	claim := func(ip, key string) {
@@ -2276,7 +2318,7 @@ func projectSiblingProbeIPs(clients []unifi.Client, profiles map[string]probe.Ho
 			continue
 		}
 		claim(current, k)
-		hp := profiles[k]
+		hp := e.profilesByMAC[k]
 		ip := hp.ProbeIP
 		if cl.MAC == "" || ip == "" || ip == current || attachmentOf(cl) != attachmentOf(hp.Client) {
 			continue
@@ -2284,10 +2326,16 @@ func projectSiblingProbeIPs(clients []unifi.Client, profiles map[string]probe.Ho
 		observed, _ := netip.ParseAddr(ip)
 		inventory, _ := netip.ParseAddr(current)
 		if observed.Is4() && inventory.Is4() {
+			h := e.ipv4ByMAC[k]
+			if h == nil || h.attachment != attachmentOf(cl) || now.Sub(h.seen[ip]) > ipv4FlapWindow {
+				siblings[k] = ""
+				continue
+			}
 			siblings[k] = ip
 			claim(ip, k)
 		}
 	}
+	var earliest time.Time
 	for i, cl := range clients {
 		k := clientKey(cl)
 		ip := siblings[k]
@@ -2296,20 +2344,26 @@ func projectSiblingProbeIPs(clients []unifi.Client, profiles map[string]probe.Ho
 		}
 		if owners[ip] != k {
 			siblings[k] = ""
-		} else if attachmentOf(cl) == attachmentOf(profiles[k].Client) {
+		} else if attachmentOf(cl) == attachmentOf(e.profilesByMAC[k].Client) {
 			clients[i].IP = ip
+			until := e.ipv4ByMAC[k].seen[ip].Add(ipv4FlapWindow)
+			if earliest.IsZero() || until.Before(earliest) {
+				earliest = until
+			}
 		}
 	}
-	return siblings
+	return siblings, earliest
 }
 
 // scanEvidence retains the observations from one scan so edits can re-evaluate
 // policy without reading controller feeds, enrichment files or CVE shards again.
 type scanEvidence struct {
-	source, snapshot      *unifi.Snapshot
+	source, snapshot *unifi.Snapshot
+	// projectedUntil limits reuse of sibling addresses between publications.
+	projectedUntil        time.Time
 	profiles              []probe.HostProfile
-	probedHostKeys        map[string]struct{}
-	inconclusiveKeys      map[string]bool
+	inconclusiveKeys      risk.InconclusiveEndpoints
+	coverage              *risk.ProbeCoverage
 	findings              []checks.Finding
 	sshHostKeys           map[string]string
 	deviceChildren        map[string][]probe.ChildDevice
@@ -2352,10 +2406,9 @@ func (e *Engine) collectScanEvidence() *scanEvidence {
 
 	// IP-based consumers must resolve the observed endpoint to the same MAC in
 	// the inventory, profile and findings. Live rescans still use e.snap.
-	siblings := projectSiblingProbeIPs(snap.Clients, e.profilesByMAC)
+	siblings, projectedUntil := e.projectSiblingProbeIPs(snap.Clients, time.Now())
 	profiles := make([]probe.HostProfile, 0, len(e.profilesByMAC))
-	probedHostKeys := make(map[string]struct{}, len(e.profilesByMAC)*2)
-	inconclusiveKeys := make(map[string]bool)
+	inconclusiveKeys := make(risk.InconclusiveEndpoints)
 	var cachedFindings []checks.Finding
 	for k, hp := range e.profilesByMAC {
 		ip, sibling := siblings[k]
@@ -2366,14 +2419,33 @@ func (e *Engine) collectScanEvidence() *scanEvidence {
 			hp.Client.IP = ip
 		}
 		profiles = append(profiles, hp.Clone())
-		probedHostKeys[k] = struct{}{}
-		risk.AddClientHostKeys(probedHostKeys, hp.Client)
-		maps.Copy(inconclusiveKeys, e.inconclusiveByMAC[k])
+		for key := range e.inconclusiveByMAC[k] {
+			inconclusiveKeys.Add(key, hp.EffectiveProbeIP())
+		}
 		for _, f := range e.findingsByMAC[k] {
 			if sibling {
 				f.Client.IP = ip
 			}
 			cachedFindings = append(cachedFindings, f)
+		}
+	}
+	coverage := risk.ProbedHosts(snapPtr.Clients, profiles)
+	coverage.HoldDepartedUntil = e.startedAt.Add(ipv4FlapWindow)
+	for _, cl := range snapPtr.Clients {
+		if h := e.ipv4ByMAC[clientKey(cl)]; h != nil && h.attachment == attachmentOf(cl) {
+			for ip, at := range h.seen {
+				coverage.HoldAddressUntil(cl, ip, at.Add(ipv4FlapWindow))
+			}
+			selected := e.profilesByMAC[clientKey(cl)]
+			for ip, scan := range h.scans {
+				if ip.String() == selected.ProbeIP && !scan.at.After(selected.ScannedAt) {
+					continue
+				}
+				coverage.ObserveEndpoint(cl, ip, scan.at)
+				for _, key := range scan.inconclusive {
+					inconclusiveKeys.Add(key, ip.String())
+				}
+			}
 		}
 	}
 	prevRisk := e.prevRiskState
@@ -2433,7 +2505,7 @@ func (e *Engine) collectScanEvidence() *scanEvidence {
 		}
 	}
 	return &scanEvidence{
-		source: snapPtr, snapshot: snap, profiles: profiles, probedHostKeys: probedHostKeys, inconclusiveKeys: inconclusiveKeys,
+		source: snapPtr, snapshot: snap, projectedUntil: projectedUntil, profiles: profiles, coverage: coverage, inconclusiveKeys: inconclusiveKeys,
 		sshHostKeys: keys, findings: rawFindings, deviceChildren: devChildren, matches: allCVEMatches, signals: targetSignals,
 		cveLoaded: cveLoaded, cveMatched: cveMatched,
 	}
@@ -2484,7 +2556,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	e.mu.RUnlock()
 
 	snap, profiles, rawFindings := scan.snapshot, scan.profiles, scan.findings
-	devChildren, probedHostKeys := scan.deviceChildren, scan.probedHostKeys
+	devChildren, coverage := scan.deviceChildren, scan.coverage
 	allCVEMatches, targetSignals := scan.matches, scan.signals
 	cveMatched, cveLoaded := scan.cveMatched, scan.cveLoaded
 	netCfg, merged := e.effectiveNetworkConfig(snap)
@@ -2604,8 +2676,9 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		if rebaselining {
 			e.logger.Info("upgrading scoring baseline silently", "version", risk.CurrentScoringVersion)
 		}
-		diff := risk.ComputeDiffWithProbed(prevRisk, snap, report, netCfg, probedHostKeys)
-		nextState = risk.BuildStateWithPrev(prevRisk, snap, report, netCfg, probedHostKeys)
+		diff := risk.ComputeDiffWithProbed(prevRisk, snap, report, netCfg, coverage)
+		nextState = risk.BuildStateWithPrev(prevRisk, snap, report, netCfg, coverage)
+		probedHostKeys := coverage.HostKeys()
 		ApplyExactCVEsToDiff(&diff, prevRisk, nextState, snap, probedHostKeys, allCVEMatches, exactCVEs, cveMatched)
 		riskEval.SuppressDiff(&diff, nextState, snap)
 		nextState.RiskOverrideBaselines = riskEval.NextBaselines

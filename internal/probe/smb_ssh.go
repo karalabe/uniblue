@@ -268,6 +268,8 @@ type SSHInfo struct {
 	WeakMACs []string `json:"weak_macs,omitempty"`
 	// AuthMethods lists the methods offered after the credential-free SSH query.
 	AuthMethods []string `json:"auth_methods,omitempty"`
+	// AuthObservedAt dates the cached authentication answer independently of this handshake.
+	AuthObservedAt time.Time `json:"-"`
 	// NoneAuthAccepted reports that the server accepted SSH without credentials.
 	NoneAuthAccepted bool `json:"none_auth_accepted,omitempty"`
 	// BruteForceProtected is set when the host refuses connections mid-audit (Fail2ban/rate-limit signal).
@@ -564,6 +566,7 @@ func (f *Fingerprinter) auditSSH(ctx context.Context, hp *HostProfile) {
 		// Keep any authentication evidence received before a key audit was rate-limited.
 		learned := answer.NoneAuthAccepted || len(answer.AuthMethods) > 0 || len(answer.AcceptedKeys) > 0
 		if ctx.Err() == nil && learned && (!dropped || answer.BruteForceProtected) {
+			answer.AuthObservedAt = now.UTC()
 			entry.result = answer
 			entry.methodsQueried, entry.keysAudited = true, auditKeys
 			entry.expiresAt = now.Add(time.Hour)
@@ -574,6 +577,7 @@ func (f *Fingerprinter) auditSSH(ctx context.Context, hp *HostProfile) {
 		}
 	}
 	result := &entry.result
+	info.AuthObservedAt = result.AuthObservedAt
 	if !f.DisableSSHAuthProbe {
 		info.AuthMethods = slices.Clone(result.AuthMethods)
 	}

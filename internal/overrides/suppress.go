@@ -85,6 +85,7 @@ func (e *RiskEvaluation) SuppressDiff(diff *risk.Diff, nextState *risk.State, sn
 	forget := func(key string) {
 		delete(nextState.Findings, key)
 		delete(nextState.FindingLastSeen, key)
+		delete(nextState.FindingEndpoints, key)
 		delete(nextState.CarriedFindings, key)
 	}
 	for key := range e.suppressedFindings {

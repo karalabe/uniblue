@@ -9,6 +9,7 @@ package checks
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/karalabe/uniblue/internal/probe"
 )
@@ -17,34 +18,40 @@ import (
 // SSH posture observations from hp.SSH into Finding values used by scoring and
 // alerts.
 //
-// Nerva findings whose (host, port, transport, property) is already covered by
-// an existing finding are skipped, while independent properties on the same
-// port (such as an expired TLS certificate alongside an HTTP product finding)
-// are preserved.
+// An existing finding on the same endpoint suppresses a Nerva finding for the
+// same property unless the Nerva observation is newer. Undated findings and
+// inconclusive rechecks suppress matches regardless of scan time.
 func FindingsFromProfiles(profiles []probe.HostProfile, existing []Finding) []Finding {
 	// Key deduplication strictly by (hostIP, port, transport, property) so
 	// independent security properties on the same endpoint (e.g., an HTTP
 	// product check vs. an expired TLS cert, TLS protocol version vs. TLS weak
 	// cipher, or SMBv1 vs. SMB signing) never suppress each other.
-	coveredByExisting := make(map[string]struct{}, len(existing))
+	coveredByExisting := make(map[string]time.Time, len(existing))
 	for _, f := range existing {
 		prop := existingFindingProperty(f)
 		if prop == "" {
 			continue
 		}
+		confirmed := f.ConfirmedAt
+		if f.RecheckInconclusive {
+			confirmed = time.Time{}
+		}
 		for _, ip := range f.EndpointIPs() {
 			key := fmt.Sprintf("%s|%d|%s|%s", ip, f.Port, f.EffectiveTransport(), prop)
-			coveredByExisting[key] = struct{}{}
+			if at, ok := coveredByExisting[key]; !ok || confirmed.IsZero() || !at.IsZero() && confirmed.After(at) {
+				coveredByExisting[key] = confirmed
+			}
 		}
 	}
 
-	// Track the highest-severity Nerva finding per dedup key so weaker findings
-	// emitted earlier on the same port/property never drop higher-severity ones.
+	// Keep the latest positive per endpoint and property, using the highest
+	// severity when the same scan reports more than one finding.
 	bestIdxByKey := make(map[string]int)
 	var out []Finding
 	for _, hp := range profiles {
+		scannedAt := hp.ScannedAt
 		if s := hp.SSH; s != nil {
-			f := Finding{Category: "ssh", Client: hp.Client, ObservedIPs: []string{hp.EffectiveProbeIP()}, Port: s.Port,
+			f := Finding{Category: "ssh", Client: hp.Client, ConfirmedAt: scannedAt, ObservedIPs: []string{hp.EffectiveProbeIP()}, Port: s.Port,
 				Transport: "tcp", BaseSeverity: SeverityMedium, EffectiveSeverity: SeverityMedium}
 			if s.SharedHostKey {
 				f.CheckID, f.Property = "UB-SSH-SHARED-KEY", "ssh-shared-host-key"
@@ -57,6 +64,9 @@ func FindingsFromProfiles(profiles []probe.HostProfile, existing []Finding) []Fi
 				f.Title = "The SSH host key changed"
 				f.Evidence = "This device and port presented a different key at the last scan. Check whether someone replaced or rotated it."
 				out = append(out, f)
+			}
+			if !s.AuthObservedAt.IsZero() {
+				f.EndpointTimes = map[string]time.Time{hp.EffectiveProbeIP(): s.AuthObservedAt}
 			}
 			if s.NoneAuthAccepted {
 				nf := f
@@ -95,7 +105,7 @@ func FindingsFromProfiles(profiles []probe.HostProfile, existing []Finding) []Fi
 			for _, sf := range svc.Findings {
 				prop := nervaFindingProperty(sf.ID)
 				key := fmt.Sprintf("%s|%d|%s|%s", endpoint, svc.Port, transport, prop)
-				if _, ok := coveredByExisting[key]; ok {
+				if at, ok := coveredByExisting[key]; ok && (at.IsZero() || !scannedAt.After(at)) {
 					continue
 				}
 
@@ -117,6 +127,7 @@ func FindingsFromProfiles(profiles []probe.HostProfile, existing []Finding) []Fi
 					Property:          prop,
 					Transport:         transport,
 					ObservedIPs:       ips,
+					ConfirmedAt:       scannedAt,
 					BaseSeverity:      sev,
 					EffectiveSeverity: sev,
 					Client:            hp.Client,
@@ -127,8 +138,12 @@ func FindingsFromProfiles(profiles []probe.HostProfile, existing []Finding) []Fi
 						UniFiActions: actions,
 					},
 				}
+				if svc.ObservedAt != nil && len(ips) == 1 {
+					candidate.EndpointTimes = map[string]time.Time{ips[0]: *svc.ObservedAt}
+				}
 				if idx, seen := bestIdxByKey[key]; seen {
-					if candidate.BaseSeverity > out[idx].BaseSeverity {
+					prev := out[idx]
+					if scannedAt.After(prev.ConfirmedAt) || scannedAt.Equal(prev.ConfirmedAt) && candidate.BaseSeverity > prev.BaseSeverity {
 						out[idx] = candidate
 					}
 					continue

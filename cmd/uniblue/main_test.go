@@ -269,9 +269,11 @@ func TestWatchCheckRetryAndRestart(t *testing.T) {
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
 	cl := unifi.Client{IP: "127.0.0.1", MAC: "02:00:00:00:00:01"}
 	profiles := []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{port}, ScannedAt: time.Now()}}
-	panel := &checks.Check{ID: "panel", Severity: checks.SeverityMedium, Preconditions: checks.Preconditions{PortsAny: []int{port}}, Probe: checks.ProbeSpec{Type: "observe"}}
+	advert := []probe.MDNSService{{Type: "_http._tcp", Port: port, TargetIPs: []string{cl.IP}}}
+	profiles[0].MDNSServices = advert
+	panel := &checks.Check{ID: "panel", Severity: checks.SeverityMedium, Preconditions: checks.Preconditions{MDNSTypeAny: []string{"_http._tcp"}}, Probe: checks.ProbeSpec{Type: "observe"}}
 	chk := &checks.Check{ID: "status", Property: "ready", Severity: checks.SeverityHigh, Supersedes: []string{panel.ID},
-		Preconditions: checks.Preconditions{PortsAny: []int{port}},
+		Preconditions: panel.Preconditions,
 		Probe: checks.ProbeSpec{Type: "http", Timeout: 100 * time.Millisecond, HTTPStepSpec: checks.HTTPStepSpec{
 			Method: "GET", Path: "/", Match: checks.MatchSpec{Status: []int{200}},
 		}},
@@ -284,6 +286,7 @@ func TestWatchCheckRetryAndRestart(t *testing.T) {
 	start := func() *watchSession {
 		w := &watchSession{cfg: cfg, logger: slog.New(slog.DiscardHandler), loadFn: risk.LoadState, saveFn: risk.SaveState}
 		w.scanFn = func(ctx context.Context) (*scanResult, error) {
+			profiles[0].ScannedAt = time.Now()
 			report.Findings, report.InconclusiveKeys = w.assessChecks(ctx, r, profiles)
 			return &scanResult{snap: &unifi.Snapshot{Clients: []unifi.Client{cl}}, profiles: profiles, report: report}, nil
 		}
@@ -318,6 +321,13 @@ func TestWatchCheckRetryAndRestart(t *testing.T) {
 	if seen.Before(beforeMatch) || seen.After(afterMatch) {
 		t.Errorf("last confirmation %s outside successful scan %s to %s", seen, beforeMatch, afterMatch)
 	}
+	profiles[0].MDNSServices = nil
+	profiles[0].ProbeOptOuts = []probe.ProbeOptOut{{Port: port, Transport: "tcp", Mode: "skip-active-probe"}}
+	run(0)
+	if w.prevState.Findings[key] != checks.SeverityHigh || !w.prevState.FindingLastSeen[key].Equal(seen) {
+		t.Fatalf("protected port: keys %v, seen %v", w.prevState.Findings, w.prevState.FindingLastSeen[key])
+	}
+	profiles[0].MDNSServices, profiles[0].ProbeOptOuts = advert, nil
 	w = start()
 	run(0)
 	if len(report.Findings) != 0 || w.prevState.Findings[key] != checks.SeverityHigh || !w.prevState.FindingLastSeen[key].Equal(seen) {
@@ -1251,6 +1261,103 @@ func TestWatchControllerPinStorage(t *testing.T) {
 	}
 }
 
+// TestWatchFindingProbeAddress checks finding alerts and severity across repeated
+// profiles, changes of probe address, and expiry of unresolved observations.
+func TestWatchFindingProbeAddress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const a, b = "fd00::a", "fd00::b"
+		cl := unifi.Client{MAC: "02:00:00:00:00:50", IPv6: []string{a, b}}
+		other := unifi.Client{MAC: "02:00:00:00:00:51", IPv6: []string{a}}
+		key := "NERVA-SMB-V1-ENABLED|" + cl.MAC + "|445|smb-v1"
+		cycle := &scanResult{snap: &unifi.Snapshot{Clients: []unifi.Client{cl, other}}}
+		cfg := config.Default()
+		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+		var sent []risk.Diff
+		w := &watchSession{cfg: cfg, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), minSev: checks.SeverityHigh,
+			loadFn: risk.LoadState, saveFn: risk.SaveState,
+			scanFn:       func(context.Context) (*scanResult, error) { return cycle, nil },
+			sendWithIDFn: func(_ context.Context, _, _ string, d risk.Diff) error { sent = append(sent, d); return nil },
+		}
+		run := func(ip string, at time.Time, severity, wantSeverity, wantChange string, wantSeen time.Time) {
+			t.Helper()
+			service := func(level string) []probe.Service {
+				return []probe.Service{{Port: 445, Protocol: "smb", Transport: "tcp", Findings: []probe.ServiceFinding{{ID: "smb-v1-enabled", Severity: level}}}}
+			}
+			hp := probe.HostProfile{Client: cl, ProbeIP: ip, ScannedAt: at}
+			if severity != "" {
+				hp.Services = service(severity)
+			}
+			older := hp
+			older.ScannedAt, older.Services = at.Add(-time.Hour), service("high")
+			cycle.profiles = []probe.HostProfile{hp, older, {Client: other, ProbeIP: a, ScannedAt: time.Now()}}
+			var cached []checks.Finding
+			if len(sent) == 0 {
+				check := &checks.Check{ID: "cached-smb", Property: "smb-v1", Severity: checks.SeverityHigh,
+					Preconditions: checks.Preconditions{ServiceProtoAny: []string{"smb"}}, Probe: checks.ProbeSpec{Type: "observe"}}
+				cached = checks.NewRunner([]*checks.Check{check}, 1).RunHost(t.Context(), older)
+				if len(cached) != 1 {
+					t.Fatalf("expected one cached passive finding, got %v", cached)
+				}
+			}
+			cycle.report.Findings = append(cached, checks.FindingsFromProfiles(cycle.profiles, cached)...)
+			// A new forward makes watch deliver the diff even when the finding is unchanged
+			i := len(sent)
+			cycle.snap.PortForwards = []unifi.PortForward{{Enabled: true, Proto: "tcp", DstPort: fmt.Sprint(8000 + i), FwdIP: "192.0.2.1", FwdPort: "80"}}
+			if err := w.runCycle(t.Context()); err != nil || len(sent) != i+1 {
+				t.Fatalf("scan at %s: err=%v, deliveries=%d", ip, err, len(sent))
+			}
+			d := sent[i]
+			sev, retained := w.prevState.Findings[key]
+			if len(d.NewFindings) > 1 || (len(d.NewFindings) == 1) != (wantChange == "new") || len(d.EscalatedFindings) != 0 || slices.Contains(d.ResolvedKeys, key) != (wantChange == "resolved") ||
+				retained != (wantSeverity != "") || retained && sev.String() != wantSeverity || !w.prevState.FindingLastSeen[key].Equal(wantSeen) {
+				t.Fatalf("scan at %q: new=%v escalated=%v resolved=%v retained=%t severity=%s seen=%v", ip, d.NewFindings, d.EscalatedFindings, d.ResolvedKeys, retained, sev, w.prevState.FindingLastSeen[key])
+			}
+		}
+		first := time.Now().UTC()
+		run(a, first, "critical", "critical", "new", first)
+		time.Sleep(6 * 24 * time.Hour)
+		run(a, first, "critical", "critical", "", first)
+		w.stateLoaded = false
+		second := time.Now().UTC()
+		run(b, second, "", "critical", "", first)
+		run(a, first.Add(-time.Hour), "", "critical", "", first)
+		run(b, second, "medium", "critical", "", second)
+		w.stateLoaded = false
+		run(a, first, "critical", "critical", "", second)
+		time.Sleep(time.Second)
+		run("fd00:0:0:0:0:0:0:a", time.Now(), "", "medium", "", second)
+		time.Sleep(2 * 24 * time.Hour)
+		run(a, first, "critical", "medium", "", second)
+		run(b, time.Now(), "", "", "resolved", time.Time{})
+		run("", time.Now(), "high", "high", "new", time.Now())
+		unresolved := time.Now().UTC()
+		time.Sleep(time.Second)
+		run("", unresolved, "high", "high", "", unresolved)
+		time.Sleep(8 * 24 * time.Hour)
+		run("", unresolved, "high", "", "resolved", time.Time{})
+
+		// A fresh profile can contain an older advertisement or cached authentication answer
+		seen := time.Now().UTC().Add(-time.Hour)
+		hp := probe.HostProfile{Client: cl, ProbeIP: b, ScannedAt: time.Now(),
+			SSH:          &probe.SSHInfo{Port: 22, NoneAuthAccepted: true, AuthObservedAt: seen},
+			MDNSServices: []probe.MDNSService{{Port: 443, Type: "_https._tcp", TargetIPs: []string{a}, ObservedAt: &seen}},
+		}
+		check := &checks.Check{ID: "advertised", Severity: checks.SeverityHigh,
+			Preconditions: checks.Preconditions{MDNSTypeAny: []string{"_https._tcp"}}, Probe: checks.ProbeSpec{Type: "observe"}}
+		cycle.profiles = []probe.HostProfile{hp}
+		cycle.report.Findings = append(checks.NewRunner([]*checks.Check{check}, 1).RunHost(t.Context(), hp), checks.FindingsFromProfiles(cycle.profiles, nil)...)
+		st := buildCycleState(nil, cycle, risk.ProbedHosts(cycle.snap.Clients, cycle.profiles), new(risk.Diff))
+		if len(st.Findings) != 2 {
+			t.Fatalf("expected the advertised service and SSH finding, got %v", st.Findings)
+		}
+		for key, at := range st.FindingLastSeen {
+			if !at.Equal(seen) {
+				t.Errorf("fresh profile re-dated %s to %v, want %v", key, at, seen)
+			}
+		}
+	})
+}
+
 // TestWatchExactCVEAlerts follows a gateway firmware match through quiet seeding, a new
 // advisory, cache loss, a restart, and KEV promotion. A burst of 151 advisories then
 // splits into two deliveries, and the baseline advances only once both arrive.
@@ -1900,7 +2007,7 @@ func TestExecuteCycleNATGrace(t *testing.T) {
 			t.Fatal(scan.blast.Actions)
 		}
 		diff := risk.ComputeDiff(w.prevState, s, scan.report, scan.netCfg)
-		w.prevState = buildCycleState(w.prevState, s, scan.report, scan, &diff)
+		w.prevState = buildCycleState(w.prevState, scan, risk.ProbedHosts(s.Clients, scan.profiles), &diff)
 		return diff
 	}
 	watch := watchSession{cfg: cfg}
@@ -1918,6 +2025,38 @@ func TestExecuteCycleNATGrace(t *testing.T) {
 	cycle(&watch, http.StatusServiceUnavailable, false)
 	cycle(&watch, http.StatusOK, true)
 	cycle(&watchSession{cfg: cfg}, http.StatusForbidden, false)
+
+	t.Run("saved scan with DNS probe disabled", func(t *testing.T) {
+		const key = "UB-0010|02:00:00:00:00:53|53|dns-open-recursion|udp"
+		const absent = "other|02:00:00:00:00:53|8000"
+		seen := time.Now().UTC().Add(-time.Hour)
+		if err := risk.SaveState(cfg.State.Path, &risk.State{ScoringVersion: risk.CurrentScoringVersion, UpdatedAt: seen,
+			Findings: map[string]checks.Severity{key: checks.SeverityLow, absent: checks.SeverityHigh},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "site.yaml")
+		settings := fmt.Sprintf(`unifi: {url: %s, api_key: fixture, insecure_skip_verify: true}
+state: {path: %s}
+scan: {ports: [1]}
+network: {passive_flows_path: %s}
+overrides:
+  probe_opt_outs: [{host: '02:00:00:00:00:53', transport: udp, port: 53, mode: skip-active-probe}]
+`, ctrl.URL, cfg.State.Path, cfg.Network.PassiveFlowsPath)
+		if err := os.WriteFile(path, []byte(settings), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runScan(t.Context(), []string{"-config", path, "-save-state", "-no-cve"}, io.Discard, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		st, err := risk.LoadState(cfg.State.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, kept := st.Findings[absent]; kept || st.Findings[key] != checks.SeverityLow || !st.FindingLastSeen[key].Equal(seen) {
+			t.Fatalf("saved findings %v, last seen %v", st.Findings, st.FindingLastSeen)
+		}
+	})
 }
 
 // TestWatchNetworkAndACLGrace follows a legacy-only VPN and a custom ACL

@@ -642,16 +642,12 @@ func TestOnlineUnprobedHostCarryForwardTTL(t *testing.T) {
 	raw := []checks.Finding{
 		{CheckID: "UB-0001", BaseSeverity: checks.SeverityHigh, Client: host, Port: 23},
 	}
-	probedAll := map[string]struct{}{
-		host.MAC:  {},
-		host.IP:   {},
-		other.MAC: {},
-		other.IP:  {},
+	profiles := []probe.HostProfile{
+		{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()},
+		{Client: other, ProbeIP: other.IP, ScannedAt: time.Now()},
 	}
-	probedWithoutHost := map[string]struct{}{
-		other.MAC: {},
-		other.IP:  {},
-	}
+	probedAll := ProbedHosts(snap.Clients, profiles)
+	probedWithoutHost := ProbedHosts(snap.Clients, profiles[1:])
 
 	// Cycle 1: host is online and probed.
 	rep1 := Evaluate(snap, raw, netCfg)
@@ -709,9 +705,9 @@ func TestOnlineUnprobedHostCarryForwardTTL(t *testing.T) {
 
 // TestInconclusiveFindingKeys retains only recent, unresolved keys on a probed host.
 func TestInconclusiveFindingKeys(t *testing.T) {
-	host := unifi.Client{MAC: "02:00:00:00:00:01"}
+	host := unifi.Client{MAC: "02:00:00:00:00:01", IP: "192.0.2.1"}
 	snap := &unifi.Snapshot{Clients: []unifi.Client{host}}
-	probed := map[string]struct{}{host.MAC: {}}
+	probed := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()}})
 	key := "status|" + host.MAC + "|80|ready"
 	expired, negative := key+"|udp", "status|"+host.MAC+"|443|ready"
 	seen := time.Now().UTC().Add(-time.Hour)
@@ -719,7 +715,7 @@ func TestInconclusiveFindingKeys(t *testing.T) {
 		Findings:        map[string]checks.Severity{key: checks.SeverityHigh, expired: checks.SeverityHigh, negative: checks.SeverityHigh},
 		FindingLastSeen: map[string]time.Time{expired: seen.Add(-8 * 24 * time.Hour)},
 	}
-	report := Report{InconclusiveKeys: map[string]bool{key: true, expired: true}}
+	report := Report{InconclusiveKeys: InconclusiveEndpoints{key: {host.IP}, expired: {host.IP}}}
 	diff := ComputeDiffWithProbed(prev, snap, report, config.NetworkConfig{}, probed)
 	if len(diff.NewFindings)+len(diff.EscalatedFindings) != 0 || !slices.Equal(diff.ResolvedKeys, []string{negative, expired}) {
 		t.Fatalf("unexpected finding diff: %+v", diff)
@@ -730,8 +726,70 @@ func TestInconclusiveFindingKeys(t *testing.T) {
 	}
 	unknown := (checks.Finding{CheckID: "status", Client: unifi.Client{IPv6: []string{"2001:db8::1"}}, Port: 80, Property: "ready"}).Key()
 	prev.Findings[unknown] = checks.SeverityHigh
-	if got := prev.RecentFindingKeys([]string{key, expired, "status||80|ready"}, time.Now()); len(got) != 1 || !got[key] {
+	if got := prev.RecentFindingKeys([]string{key, expired, "status||80|ready"}, host.IP, time.Now()); len(got) != 1 || !got[key] {
 		t.Fatalf("stored keys eligible to suppress another finding: %v", got)
+	}
+	sibling := host
+	sibling.IP = "192.0.2.2"
+	prev.recordFindingEndpoint(key, host.IP, findingEndpoint{Seen: seen, Severity: checks.SeverityMedium})
+	prev.recordFindingEndpoint(key, sibling.IP, findingEndpoint{Seen: seen, Severity: checks.SeverityHigh})
+	prev.recordFindingEndpoint(key, "192.0.2.3", findingEndpoint{Seen: seen.Add(-8 * 24 * time.Hour), Severity: checks.SeverityHigh})
+	if prev.RecentFindingKeys([]string{key}, "192.0.2.3", time.Now())[key] || !prev.RecentFindingKeys([]string{key}, host.IP, time.Now())[key] {
+		t.Error("a fresh finding at another address changed eligibility here")
+	}
+	partial := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP}})
+	if diff := ComputeDiffWithProbed(prev, snap, Report{}, config.NetworkConfig{}, partial); slices.Contains(diff.ResolvedKeys, negative) {
+		t.Error("an unfinished scan resolved a finding")
+	}
+	coverage := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()}, {Client: sibling, ProbeIP: sibling.IP, ScannedAt: time.Now()}})
+	next = BuildStateWithPrev(prev, snap, report, config.NetworkConfig{}, coverage)
+	if next.Findings[key] != checks.SeverityMedium || !next.FindingLastSeen[key].Equal(seen) || len(next.FindingEndpoints[key]) != 1 || next.FindingEndpoints[key][host.IP].Seen != seen {
+		t.Fatalf("an inconclusive check retained a clean sibling: %+v", next.FindingEndpoints[key])
+	}
+}
+
+// TestFindingAfterLeaseChange follows a service through a move, a clean scan,
+// and the service's return at the new address with increasing severity.
+func TestFindingAfterLeaseChange(t *testing.T) {
+	host := unifi.Client{MAC: "02:00:00:00:00:50", IP: "192.0.2.10"}
+	f := checks.Finding{CheckID: "NERVA-SMB-V1-ENABLED", Property: "smb-v1", Port: 445, Client: host,
+		ConfirmedAt: time.Now().UTC().Add(-time.Hour), ObservedIPs: []string{host.IP}, EffectiveSeverity: checks.SeverityCritical}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{host}}
+	prev := BuildState(snap, Report{Findings: []checks.Finding{f}}, config.NetworkConfig{})
+	snap.Clients[0].IP = "192.0.2.11"
+	for _, tc := range []struct {
+		stage string
+		level checks.Severity
+	}{
+		{"inconclusive", checks.SeverityCritical}, {"clean", checks.SeverityInfo},
+		{"new", checks.SeverityMedium}, {"escalated", checks.SeverityCritical},
+	} {
+		hp := probe.HostProfile{Client: snap.Clients[0], ProbeIP: snap.Clients[0].IP, ScannedAt: time.Now()}
+		report := Report{}
+		switch tc.stage {
+		case "inconclusive":
+			report.InconclusiveKeys = InconclusiveEndpoints{f.Key(): {hp.ProbeIP}}
+			report.Findings = []checks.Finding{f}
+		case "clean":
+			report.Findings = []checks.Finding{f} // stale cached profile
+		default:
+			f.Client, f.ObservedIPs, f.ConfirmedAt, f.EffectiveSeverity = hp.Client, []string{hp.ProbeIP}, hp.ScannedAt, tc.level
+			report.Findings = []checks.Finding{f}
+		}
+		coverage := ProbedHosts(snap.Clients, []probe.HostProfile{hp})
+		if tc.stage == "inconclusive" {
+			fresh := ComputeDiffWithProbed(nil, snap, report, config.NetworkConfig{}, coverage)
+			if len(fresh.NewFindings) != 1 || fresh.NewFindings[0].Key() != f.Key() {
+				t.Fatalf("inconclusive scan hid the current finding: %+v", fresh.NewFindings)
+			}
+		}
+		d := ComputeDiffWithProbed(prev, snap, report, config.NetworkConfig{}, coverage)
+		prev = BuildStateWithPrev(prev, snap, report, config.NetworkConfig{}, coverage)
+		severity, kept := prev.Findings[f.Key()]
+		if kept != (tc.stage != "clean") || kept && severity != tc.level || slices.Contains(d.ResolvedKeys, f.Key()) != (tc.stage == "clean") ||
+			(len(d.NewFindings) == 1) != (tc.stage == "new") || (len(d.EscalatedFindings) == 1) != (tc.stage == "escalated") {
+			t.Errorf("%s: retained=%t severity=%s, new=%d escalated=%d resolved=%v", tc.stage, kept, severity, len(d.NewFindings), len(d.EscalatedFindings), d.ResolvedKeys)
+		}
 	}
 }
 
@@ -768,7 +826,7 @@ func TestLegacyThreePartStateKeyMigration(t *testing.T) {
 	}
 
 	// BuildStateWithPrev replaces the legacy 3-part key with the 4-part key.
-	next := BuildStateWithPrev(prev, snap, rep, netCfg, map[string]struct{}{host.MAC: {}, host.IP: {}})
+	next := BuildStateWithPrev(prev, snap, rep, netCfg, ProbedHosts(snap.Clients, []probe.HostProfile{{Client: host, ProbeIP: host.IP, ScannedAt: time.Now()}}))
 	if _, hasNew := next.Findings[newKey]; !hasNew {
 		t.Fatalf("expected migrated 4-part key %q in next state, got %+v", newKey, next.Findings)
 	}
@@ -961,7 +1019,7 @@ func TestUnnamedDNATRemoval(t *testing.T) {
 
 // actionCycle advances the action and client identity baselines together, as a saved scan does.
 func actionCycle(prev *State, snap *unifi.Snapshot, current []ActionAlert, probed map[string]struct{}, cveMatched bool) (*State, Diff) {
-	next := BuildStateWithPrev(prev, snap, Report{}, config.NetworkConfig{}, probed)
+	next := BuildStateWithPrev(prev, snap, Report{}, config.NetworkConfig{}, &ProbeCoverage{hosts: probed})
 	var d Diff
 	d.NewActions, d.EscalatedActions, d.ResolvedActionIDs, next.Actions, next.ActionLastSeen, next.ActionPeakAt, next.CarriedActions, next.ActionAssets, next.KnownClientIPs = ComputeActionDiff(prev, snap, current, probed, cveMatched)
 	return next, d
