@@ -271,8 +271,8 @@ func TestAnomalyTrackerPortTamperAndBehavioralSignals(t *testing.T) {
 			ActiveVPNUsers: 0,
 		},
 		SecuritySettings: &unifi.SiteSecuritySettings{
-			SSHEnabled: false,
-			IPSMode:    "ips",
+			SSHEnabledKnown: true,
+			IPSMode:         "ips",
 		},
 		RecentLogs: []unifi.ControllerLogEvent{
 			{ID: "old-1", Category: "SECURITY", Event: "THREAT_BLOCKED", Severity: "high", Message: "old"},
@@ -369,8 +369,8 @@ func TestAnomalyTrackerPortTamperAndBehavioralSignals(t *testing.T) {
 			},
 		},
 		SecuritySettings: &unifi.SiteSecuritySettings{
-			SSHEnabled:      true, // drifted!
-			SSHPasswordAuth: true,
+			SSHEnabledKnown: true,
+			SSHEnabled:      true,
 			IPSMode:         "ips",
 		},
 	}

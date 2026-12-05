@@ -723,10 +723,10 @@ func parseSecuritySettings(items []map[string]any) *SiteSecuritySettings {
 			suppression = m
 		case "mgmt":
 			s.AutoUpgradeEnabled = settingBool(m, "auto_upgrade")
-			s.SSHEnabled = mapBool(m, "x_ssh_enabled")
+			s.SSHEnabled, s.SSHEnabledKnown = m["x_ssh_enabled"].(bool)
 			s.SSHPasswordAuth, s.SSHPasswordAuthKnown = m["x_ssh_auth_password_enabled"].(bool)
 			if keys, ok := m["x_ssh_keys"].([]any); ok {
-				s.SSHKeyCount = len(keys)
+				s.SSHKeyCount, s.SSHKeyCountKnown = len(keys), true
 			}
 		case "usg":
 			s.ReceiveRedirects = settingBool(m, "receive_redirects")

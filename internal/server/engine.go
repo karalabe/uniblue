@@ -3683,7 +3683,9 @@ func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) bool {
 		next.PolicySelectorsAvailable() != e.snap.PolicySelectorsAvailable() ||
 		next.SecuritySettings.ReportsUPnP() != e.snap.SecuritySettings.ReportsUPnP() ||
 		next.SecuritySettings.GuestAccessExpired() != e.snap.SecuritySettings.GuestAccessExpired() ||
-		next.SecuritySettings != nil && e.snap.SecuritySettings != nil && next.SecuritySettings.SwitchIsolationUnavailable != e.snap.SecuritySettings.SwitchIsolationUnavailable ||
+		next.SecuritySettings.ReportsSSH() != e.snap.SecuritySettings.ReportsSSH() ||
+		next.SecuritySettings != nil && e.snap.SecuritySettings != nil && (next.SecuritySettings.SSHPasswordAuthKnown != e.snap.SecuritySettings.SSHPasswordAuthKnown ||
+			next.SecuritySettings.SwitchIsolationUnavailable != e.snap.SecuritySettings.SwitchIsolationUnavailable) ||
 		next.SwitchACLCoverage != nil && e.snap.SwitchACLCoverage != nil && *next.SwitchACLCoverage != *e.snap.SwitchACLCoverage)
 	e.lastSwitchPortsOK, e.lastClientEnrichOK = switchPortsOK, clientEnrichOK
 	if next.NetworkConfigAvailable() {

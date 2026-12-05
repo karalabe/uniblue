@@ -65,6 +65,9 @@ type anomalyTracker struct {
 	lastWANStatus    string
 	lastSettingsSig  string
 	lastUPnPEnabled  *bool
+	lastSSHEnabled   *bool
+	lastSSHPassword  *bool
+	lastSSHKeyCount  *int
 	lastWLANSig      string
 	initialized      bool
 }
@@ -588,15 +591,24 @@ func wlansAvailableForDrift(snap *unifi.Snapshot) bool {
 }
 
 // updateSettingsBaseline records s and reports whether it differs from the last
-// observation. UPnP compares only across polls that report it, so an omitted flag
-// is not a change.
+// observation. UPnP and SSH compare only across polls that report the setting.
 func (a *anomalyTracker) updateSettingsBaseline(s *unifi.SiteSecuritySettings) bool {
 	sig := settingsOnlySignature(s)
 	changed := a.lastSettingsSig != "" && sig != a.lastSettingsSig
 	a.lastSettingsSig = sig
-	if s.ReportsUPnP() {
-		changed = changed || a.lastUPnPEnabled != nil && *a.lastUPnPEnabled != s.UPnPEnabled
-		a.lastUPnPEnabled = new(s.UPnPEnabled)
+	observe := func(last *bool, known, value bool) *bool {
+		if !known {
+			return last
+		}
+		changed = changed || last != nil && *last != value
+		return new(value)
+	}
+	a.lastUPnPEnabled = observe(a.lastUPnPEnabled, s.ReportsUPnP(), s.UPnPEnabled)
+	a.lastSSHEnabled = observe(a.lastSSHEnabled, s.ReportsSSH(), s.SSHEnabled)
+	a.lastSSHPassword = observe(a.lastSSHPassword, s.SSHPasswordAuthKnown, s.SSHPasswordAuth)
+	if s.SSHKeyCountKnown {
+		changed = changed || a.lastSSHKeyCount != nil && *a.lastSSHKeyCount != s.SSHKeyCount
+		a.lastSSHKeyCount = new(s.SSHKeyCount)
 	}
 	return changed
 }
@@ -611,6 +623,9 @@ func settingsOnlySignature(s *unifi.SiteSecuritySettings) string {
 	// so renaming a VLAN does not report a change to the fallback assignment.
 	settings := *s
 	settings.UPnPEnabled, settings.UPnPEnabledKnown = false, false
+	settings.SSHEnabled, settings.SSHEnabledKnown = false, false
+	settings.SSHPasswordAuth, settings.SSHPasswordAuthKnown = false, false
+	settings.SSHKeyCount = 0
 	settings.Dot1XFallbackNetworkName = ""
 	settings.EnabledConntrackALGs = slices.Sorted(slices.Values(s.EnabledConntrackALGs))
 	record, _ := json.Marshal(settings)

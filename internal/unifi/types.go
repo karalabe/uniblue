@@ -1337,6 +1337,9 @@ type SiteSecuritySettings struct {
 	// SSHEnabled reports whether UniFi Device SSH is enabled site-wide.
 	SSHEnabled bool `json:"ssh_enabled"`
 
+	// SSHEnabledKnown distinguishes an explicit Device SSH setting from missing telemetry.
+	SSHEnabledKnown bool `json:"ssh_enabled_known,omitempty"`
+
 	// SSHPasswordAuth reports whether password authentication is enabled for Device SSH.
 	SSHPasswordAuth bool `json:"ssh_password_auth"`
 
@@ -1345,6 +1348,9 @@ type SiteSecuritySettings struct {
 
 	// SSHKeyCount is the number of SSH public keys configured for Device Authentication.
 	SSHKeyCount int `json:"ssh_key_count"`
+
+	// SSHKeyCountKnown tracks whether the settings poll included the key list for drift comparison.
+	SSHKeyCountKnown bool `json:"-"`
 
 	// UPnPEnabled reports whether gateway UPnP automatic port forwarding is enabled.
 	UPnPEnabled bool `json:"upnp_enabled"`
@@ -1389,6 +1395,11 @@ func (s *SiteSecuritySettings) ReportsUPnP() bool {
 // GuestAccessExpired reports whether guest access policies have outlived their settings grace window.
 func (s *SiteSecuritySettings) GuestAccessExpired() bool {
 	return s != nil && s.guestAccessExpired
+}
+
+// ReportsSSH recognizes explicit settings and enabled Device SSH in older snapshots.
+func (s *SiteSecuritySettings) ReportsSSH() bool {
+	return s != nil && (s.SSHEnabledKnown || s.SSHEnabled)
 }
 
 // PortAuthenticationEnabled reports whether the controller confirmed site-wide 802.1X.

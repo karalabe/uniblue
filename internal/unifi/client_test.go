@@ -2098,13 +2098,24 @@ func TestAdoptedSSHPasswordSetting(t *testing.T) {
 		value          any
 		enabled, known bool
 	}{{nil, false, false}, {"false", false, false}, {false, false, true}, {true, true, true}} {
-		row := map[string]any{"key": "mgmt", "x_ssh_enabled": true}
+		row := map[string]any{"key": "mgmt"}
 		if tc.value != nil {
+			row["x_ssh_enabled"] = tc.value
 			row["x_ssh_auth_password_enabled"] = tc.value
 		}
 		s := parseSecuritySettings([]map[string]any{row})
-		if s.SSHPasswordAuth != tc.enabled || s.SSHPasswordAuthKnown != tc.known {
+		if s.SSHEnabled != tc.enabled || s.SSHEnabledKnown != tc.known || s.SSHPasswordAuth != tc.enabled || s.SSHPasswordAuthKnown != tc.known {
 			t.Fatal(tc, s)
+		}
+	}
+	for _, tc := range []struct {
+		keys  any
+		count int
+		known bool
+	}{{nil, 0, false}, {[]any{}, 0, true}, {[]any{map[string]any{}}, 1, true}} {
+		s := parseSecuritySettings([]map[string]any{{"key": "mgmt", "x_ssh_keys": tc.keys}})
+		if s.SSHKeyCount != tc.count || s.SSHKeyCountKnown != tc.known {
+			t.Errorf("SSH keys: got %d known=%v, want %d known=%v", s.SSHKeyCount, s.SSHKeyCountKnown, tc.count, tc.known)
 		}
 	}
 }

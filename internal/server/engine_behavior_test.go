@@ -4565,6 +4565,33 @@ func TestConfigurationPolls(t *testing.T) {
 		s.SecuritySettings = &unifi.SiteSecuritySettings{UPnPEnabledKnown: known}
 		poll(s, true, 0)
 	}
+	for _, tc := range []struct {
+		ssh, password *bool
+		keys          *int
+		events        int
+	}{
+		{new(false), new(false), new(2), 0}, {nil, new(false), new(2), 0}, {new(false), new(false), new(2), 0},
+		{new(true), new(false), new(2), 1}, {new(true), nil, new(2), 1}, {new(true), new(true), new(2), 2},
+		{nil, nil, nil, 2}, {new(true), new(true), new(2), 2}, {nil, nil, nil, 2}, {new(true), new(true), new(0), 3},
+	} {
+		s := fresh()
+		s.Visibility.SettingsAvailable = true
+		s.SecuritySettings = &unifi.SiteSecuritySettings{UPnPEnabledKnown: true, SSHEnabledKnown: tc.ssh != nil, SSHEnabled: tc.ssh != nil && *tc.ssh,
+			SSHPasswordAuthKnown: tc.password != nil, SSHPasswordAuth: tc.password != nil && *tc.password}
+		if tc.keys != nil {
+			s.SecuritySettings.SSHKeyCount, s.SecuritySettings.SSHKeyCountKnown = *tc.keys, true
+		}
+		poll(s, true, 0)
+		var drift int
+		for _, ev := range e.Snapshot().Events {
+			if ev.Type == "config_drift" {
+				drift++
+			}
+		}
+		if drift != tc.events {
+			t.Fatalf("SSH enabled=%t known=%t password known=%t: got %d drift events, want %d", s.SecuritySettings.SSHEnabled, tc.ssh != nil, tc.password != nil, drift, tc.events)
+		}
+	}
 	poll(fresh(), true, 0)
 	detailOutage := fresh()
 	detailOutage.Visibility.MissingFeeds = []string{"network-details (HTTP 503)"}
