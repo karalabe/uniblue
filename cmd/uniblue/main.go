@@ -812,6 +812,9 @@ type watchEndpoint struct {
 // resolve it. It returns the inconclusive keys separately, so after a restart the
 // state keeps those findings without reporting evidence it no longer holds.
 func (w *watchSession) assessChecks(ctx context.Context, r *checks.Runner, profiles []probe.HostProfile) ([]checks.Finding, risk.InconclusiveEndpoints) {
+	if w.prevState != nil {
+		r.SetPreviousFindings(w.prevState.Findings)
+	}
 	results := r.AssessAll(ctx, profiles)
 	if ctx.Err() != nil {
 		return nil, nil
@@ -1379,6 +1382,7 @@ func executeCycle(ctx context.Context, cfg *config.Config, checkList []*checks.C
 	// identity-gated checks (MAC/hostname) so specialty ports are only dialed on
 	// matching hosts instead of every host on the LAN.
 	fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, checkList, snap.PortHintsByIP()))
+	fp.CheckPortHints = prev.CheckPortHints(checkList, time.Now())
 	profiles := fp.FingerprintAll(ctx, snap.Clients)
 	if err := ctx.Err(); err != nil {
 		return nil, err

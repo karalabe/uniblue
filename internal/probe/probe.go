@@ -34,6 +34,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/karalabe/uniblue/internal/config"
@@ -244,6 +245,9 @@ type HostProfile struct {
 	// OpenPorts lists the TCP ports from the scan list that accepted a connection.
 	OpenPorts []int `json:"open_ports,omitempty"`
 
+	// UnverifiedTCPPorts holds previous check ports not confirmed closed or fingerprinted.
+	UnverifiedTCPPorts map[int]bool `json:"-"`
+
 	// ProbeOptOuts lists the per-port probing restrictions in effect for this scan.
 	ProbeOptOuts []ProbeOptOut `json:"probe_opt_outs,omitempty"`
 
@@ -398,6 +402,7 @@ func (h HostProfile) IsRawPrintPort(port int) bool {
 // recordOpenPort records an open TCP port on h and marks it connect-only when
 // protected by the raw print or serial sink guard, returning true for sink ports.
 func (h *HostProfile) recordOpenPort(port int) bool {
+	delete(h.UnverifiedTCPPorts, port)
 	h.OpenPorts = append(h.OpenPorts, port)
 	if !h.IsRawPrintPort(port) {
 		return false
@@ -438,6 +443,7 @@ func (h HostProfile) Clone() HostProfile {
 		cp.SSH = &info
 	}
 	cp.ConnectOnlyPorts = slices.Clone(h.ConnectOnlyPorts)
+	cp.UnverifiedTCPPorts = maps.Clone(h.UnverifiedTCPPorts)
 	cp.ProbeOptOuts = slices.Clone(h.ProbeOptOuts)
 	if len(h.Client.IPv6) > 0 {
 		cp.Client.IPv6 = append([]string(nil), h.Client.IPv6...)
@@ -548,6 +554,10 @@ type Fingerprinter struct {
 	// hostPortHints maps specific client IPs to extra TCP ports discovered from
 	// UniFi port forwards, firewall policies, or per-host LAN discovery.
 	hostPortHints map[string][]int
+
+	// CheckPortHints lists previous finding ports by client MAC or fallback IP. A port
+	// absent from the current scan plan receives only a TCP connection attempt.
+	CheckPortHints map[string][]int
 
 	// discovery holds optional LAN-wide multicast observations (mDNS, SSDP,
 	// WS-Discovery) collected once per FingerprintAll sweep.
@@ -1070,6 +1080,19 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 	dialer := net.Dialer{Timeout: dialTimeout}
 
 	priorityPorts, baselinePorts := f.splitPortsForHost(allIPs...)
+	historyStart := len(priorityPorts)
+	history := f.CheckPortHints[cmp.Or(cl.MAC, cl.IP)]
+	if len(history) > 0 {
+		profile.UnverifiedTCPPorts = make(map[int]bool, len(history))
+	}
+	for _, p := range history {
+		profile.UnverifiedTCPPorts[p] = true
+		_, hinted := slices.BinarySearch(priorityPorts[:historyStart], p)
+		_, baseline := slices.BinarySearch(baselinePorts, p)
+		if !hinted && !baseline {
+			priorityPorts = append(priorityPorts, p)
+		}
+	}
 	priorityCount := len(priorityPorts)
 	ports := make([]int, 0, priorityCount+len(baselinePorts))
 	ports = append(ports, priorityPorts...)
@@ -1092,8 +1115,21 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 			}
 		}
 
+		historyOnly := i >= historyStart && i < priorityCount
+		if historyOnly && (profile.IsRawPrintPort(port) || profile.IsActiveProbeOptedOut("tcp", port)) {
+			continue
+		}
 		addr := net.JoinHostPort(targetIP, strconv.Itoa(port))
 		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			delete(profile.UnverifiedTCPPorts, port)
+		}
+		if historyOnly {
+			if err == nil {
+				conn.Close()
+			}
+			continue
+		}
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				// Apply the silent-host cutoff only to baseline ports so
@@ -1188,7 +1224,7 @@ func (f *Fingerprinter) FingerprintHost(ctx context.Context, cl unifi.Client) Ho
 	// adaptively walk upward to discover additional VM displays without sending
 	// extra probes to hosts that do not speak VNC.
 	if profile.HasPort(5900) || profile.HasPort(5901) {
-		f.walkVNCDisplays(ctx, dialer, targetIP, ports, &profile)
+		f.walkVNCDisplays(ctx, dialer, targetIP, slices.Concat(priorityPorts[:historyStart], baselinePorts), &profile)
 	}
 
 	f.auditSSH(ctx, &profile)
@@ -1286,6 +1322,9 @@ func (f *Fingerprinter) walkVNCDisplays(ctx context.Context, dialer net.Dialer, 
 
 		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
 		if err != nil {
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				delete(profile.UnverifiedTCPPorts, port)
+			}
 			misses++
 			if misses >= vncWalkMaxConsecutiveMisses {
 				return

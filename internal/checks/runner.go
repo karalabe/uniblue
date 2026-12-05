@@ -193,6 +193,9 @@ type Runner struct {
 	// checks is the validated set of checks to evaluate.
 	checks []*Check
 
+	// previous indexes persisted finding ports by host for missed passive selectors.
+	previous map[string]map[string]checkPort
+
 	// concurrency limits how many hosts are checked simultaneously.
 	concurrency int
 
@@ -208,6 +211,22 @@ type Runner struct {
 // check evaluation inside RunAll.
 func (r *Runner) SetProgressFunc(fn func(done, total int, host string)) {
 	r.onProgress = fn
+}
+
+// SetPreviousFindings supplies only historical keys, never evidence for a fresh finding.
+func (r *Runner) SetPreviousFindings(keys map[string]Severity) {
+	r.previous = make(map[string]map[string]checkPort)
+	for key := range keys {
+		id, rest, _ := strings.Cut(key, "|")
+		host, rest, ok := strings.Cut(rest, "|")
+		port, _, _ := strings.Cut(rest, "|")
+		if n, err := strconv.Atoi(port); ok && err == nil && n >= 0 && n <= 65535 {
+			if r.previous[host] == nil {
+				r.previous[host] = make(map[string]checkPort)
+			}
+			r.previous[host][key] = checkPort{id, n}
+		}
+	}
 }
 
 // NewRunner constructs a Runner for the provided checks and worker count.
@@ -373,11 +392,16 @@ const (
 type checkOutcome struct {
 	probeVerdict
 	unresolved string
-	supersedes []string
+	check      *Check
 }
 
 // checkVerdicts indexes per-port outcomes within a host assessment.
 type checkVerdicts map[checkPort]checkOutcome
+
+// findingKey identifies the property and transport of a check on this endpoint.
+func (chk *Check) findingKey(cl unifi.Client, port int) string {
+	return (Finding{Client: cl, CheckID: chk.ID, Port: port, Property: chk.Property, Transport: chk.DefaultTransport()}).Key()
+}
 
 // record never replaces a match, since one port can satisfy several selectors.
 func (v checkVerdicts) record(chk *Check, cl unifi.Client, port int, verdict probeVerdict) {
@@ -387,10 +411,16 @@ func (v checkVerdicts) record(chk *Check, cl unifi.Client, port int, verdict pro
 	}
 	o := checkOutcome{probeVerdict: verdict}
 	if verdict == inconclusive {
-		f := Finding{Client: cl, CheckID: chk.ID, Port: port, Property: chk.Property, Transport: chk.DefaultTransport()}
-		o.unresolved, o.supersedes = f.Key(), chk.Supersedes
+		o.unresolved, o.check = chk.findingKey(cl, port), chk
 	}
 	v[k] = o
+}
+
+// missingSelector records eligible ports before an active check loses its passive trigger.
+// An empty port list means the prior advertisement supplied the destination port.
+type missingSelector struct {
+	check *Check
+	ports []int
 }
 
 // HostAssessment records current matches and the outcome of each assessed check and port.
@@ -402,39 +432,60 @@ type HostAssessment struct {
 	// verdicts holds the outcome per assessed check and port, so WithPrevious can
 	// distinguish a check that did not run from a negative one.
 	verdicts checkVerdicts
+	// missing records active checks skipped because their passive selector did not match.
+	missing map[string]missingSelector
+}
+
+// missingCheck returns the skipped active check if the previous endpoint is still eligible.
+func (a HostAssessment) missingCheck(k checkPort, key string, hp probe.HostProfile) *Check {
+	s, ok := a.missing[k.id]
+	if !ok || len(s.ports) > 0 && !slices.Contains(s.ports, k.port) {
+		return nil
+	}
+	if s.check.DefaultTransport() == "tcp" && !hp.ScannedAt.IsZero() && !hp.HasPort(k.port) && !hp.UnverifiedTCPPorts[k.port] {
+		return nil
+	}
+	if key != s.check.findingKey(hp.Client, k.port) {
+		return nil
+	}
+	return s.check
 }
 
 // WithPrevious keeps each earlier finding whose check was inconclusive, or did not
 // run because fingerprinting did not finish or the port is an open raw print,
 // opted-out or connect-only port. A finding kept for an inconclusive check also
 // drops fresh matches of the checks it supersedes. The caller supplies only
-// findings for the same client, network and probe address. Stored keys can suppress
-// generic findings but do not supply evidence after a restart.
+// findings for the same client, network and probe address. When evidence is absent,
+// a stored key for an inconclusive check can suppress a generic match but never adds a finding.
 func (a HostAssessment) WithPrevious(previous []Finding, stored map[string]bool, hp probe.HostProfile) []Finding {
 	findings := slices.Clone(a.Findings)
 	superseded := make(map[checkPort]bool)
 	if len(stored) != 0 {
 		for k, v := range a.verdicts {
-			if stored[v.unresolved] {
-				for _, id := range v.supersedes {
+			if stored[v.unresolved] && !slices.ContainsFunc(previous, func(f Finding) bool { return f.Key() == v.unresolved }) {
+				for _, id := range v.check.Supersedes {
 					superseded[checkPort{id, k.port}] = true
 				}
 			}
 		}
 	}
 	for _, f := range previous {
-		v, tested := a.verdicts[checkPort{f.CheckID, f.Port}]
+		k := checkPort{f.CheckID, f.Port}
+		v, tested := a.verdicts[k]
+		chk := v.check
 		if tested {
 			if v.probeVerdict != inconclusive {
 				continue
 			}
-			for _, id := range v.supersedes {
-				superseded[checkPort{id, f.Port}] = true
-			}
-		} else if !hp.ScannedAt.IsZero() {
+		} else if chk = a.missingCheck(k, f.Key(), hp); chk == nil && !hp.ScannedAt.IsZero() {
 			protected := hp.HasPort(f.Port) && (hp.IsRawPrintPort(f.Port) || hp.IsActiveProbeOptedOut(f.EffectiveTransport(), f.Port))
 			if !protected && !slices.Contains(hp.ConnectOnlyPorts, f.Port) {
 				continue
+			}
+		}
+		if chk != nil && chk.coversSuperseded(f.Observation) {
+			for _, id := range chk.Supersedes {
+				superseded[checkPort{id, f.Port}] = true
 			}
 		}
 		f.Client = hp.Client
@@ -442,6 +493,11 @@ func (a HostAssessment) WithPrevious(previous []Finding, stored map[string]bool,
 		findings = append(findings, f)
 	}
 	return slices.DeleteFunc(findings, func(f Finding) bool { return superseded[checkPort{f.CheckID, f.Port}] })
+}
+
+// coversSuperseded reports whether the observation supports all replacement grants.
+func (chk *Check) coversSuperseded(obs Observation) bool {
+	return len(chk.Supersedes) > 0 && len(EffectiveGrants(chk, obs)) == len(chk.Grants)
 }
 
 // RunHost returns only current positive matches for a stateless scan.
@@ -456,13 +512,33 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 	// Track (checkID|port) pairs superseded by more specific device checks on
 	// the same host so operators aren't shown redundant generic warnings.
 	superseded := make(map[checkPort]bool)
+	possible := hp
+	if len(hp.UnverifiedTCPPorts) > 0 {
+		possible.OpenPorts = slices.Clone(hp.OpenPorts)
+		for port := range hp.UnverifiedTCPPorts {
+			possible.OpenPorts = append(possible.OpenPorts, port)
+		}
+	}
 
 	for _, chk := range r.checks {
 		if ctx.Err() != nil {
 			break
 		}
-		ports, ok := matchPreconditions(chk, hp, result.verdicts)
-		if !ok {
+		ports, gate := matchPreconditions(chk, hp, result.verdicts)
+		eligible, missed := ports, gate == inconclusive
+		if len(hp.UnverifiedTCPPorts) > 0 && !isNonTCPProbe(chk.Probe.Type) && len(chk.Preconditions.PortsAny)+len(chk.Preconditions.PortsAll) > 0 {
+			// Unverified ports may keep a stored result but cannot authorize a request
+			var possibleGate probeVerdict
+			eligible, possibleGate = matchPreconditions(chk, possible, result.verdicts)
+			missed = possibleGate != noMatch
+		}
+		if missed {
+			if result.missing == nil {
+				result.missing = make(map[string]missingSelector)
+			}
+			result.missing[chk.ID] = missingSelector{chk, eligible}
+		}
+		if gate != match {
 			continue
 		}
 		for _, port := range ports {
@@ -503,7 +579,7 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 					confirmed = hp.ScannedAt
 				}
 				// Static coverage holds only when the response supports the replacement grants
-				if len(chk.Supersedes) > 0 && len(EffectiveGrants(chk, obs)) == len(chk.Grants) {
+				if chk.coversSuperseded(obs) {
 					for _, supID := range chk.Supersedes {
 						superseded[checkPort{supID, port}] = true
 					}
@@ -542,6 +618,17 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 		result.verdicts[key] = checkOutcome{probeVerdict: noMatch}
 	}
 	result.Findings = slices.DeleteFunc(result.Findings, func(f Finding) bool { return superseded[checkPort{f.CheckID, f.Port}] })
+	host := hp.Client.MAC
+	if host == "" {
+		host = hp.Client.IP
+	}
+	for key, k := range r.previous[host] {
+		if _, decided := result.verdicts[k]; !decided {
+			if chk := result.missingCheck(k, key, hp); chk != nil {
+				result.verdicts.record(chk, hp.Client, k.port, inconclusive)
+			}
+		}
+	}
 	for _, outcome := range result.verdicts {
 		if outcome.probeVerdict == inconclusive {
 			result.InconclusiveKeys = append(result.InconclusiveKeys, outcome.unresolved)
@@ -550,17 +637,16 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 	return result
 }
 
-// matchPreconditions selects the ports to probe. It records a verdict for an open
-// port that fails only an HTTP precondition, so a missing fingerprint can keep
-// earlier evidence while a contradicting one resolves it.
-func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts) ([]int, bool) {
+// matchPreconditions selects eligible ports. An inconclusive result identifies an active
+// check missing a passive selector and never authorizes a request.
+func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts) ([]int, probeVerdict) {
 	allowUDPPortMatch := isNonTCPProbe(chk.Probe.Type) && chk.Probe.Type != "observe"
 
 	// Match open ports first since it is the cheapest filter and also selects
 	// which concrete ports the verification probe should target.
 	for _, p := range chk.Preconditions.PortsAll {
 		if !hostHasObservedPort(hp, p, allowUDPPortMatch) {
-			return nil, false
+			return nil, noMatch
 		}
 	}
 	var matchedPorts []int
@@ -574,17 +660,18 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 	// satisfies the trigger so UDP-only servers work without TCP open ports.
 	portsOrServiceProto := allowUDPPortMatch && len(chk.Preconditions.PortsAny) > 0 && len(chk.Preconditions.ServiceProtoAny) > 0
 	if !portsOrServiceProto && len(chk.Preconditions.PortsAny) > 0 && len(matchedPorts) == 0 {
-		return nil, false
+		return nil, noMatch
 	}
 	if len(matchedPorts) == 0 && len(chk.Preconditions.PortsAll) > 0 {
 		matchedPorts = append(matchedPorts, chk.Preconditions.PortsAll...)
 	}
 
 	if !matchesClientIdentity(chk, hp.Client) {
-		return nil, false
+		return nil, noMatch
 	}
 
 	// Match passive mDNS / DNS-SD service preconditions.
+	var missing bool
 	var discoveredPorts []int
 	if len(chk.Preconditions.MDNSTypeAny) > 0 {
 		mdnsMatched := false
@@ -598,7 +685,7 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 			}
 		}
 		if !mdnsMatched {
-			return nil, false
+			missing = true
 		}
 	}
 
@@ -615,7 +702,7 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 			}
 		}
 		if !upnpMatched {
-			return nil, false
+			missing = true
 		}
 	}
 
@@ -630,7 +717,7 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 			discoveredPorts = append(discoveredPorts, rec.Ports...)
 		}
 		if !wsMatched {
-			return nil, false
+			missing = true
 		}
 	}
 
@@ -649,8 +736,11 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 			}
 		}
 		if !svcMatched && (!portsOrServiceProto || len(matchedPorts) == 0) {
-			return nil, false
+			missing = true
 		}
+	}
+	if missing && chk.Probe.Type == "observe" {
+		return nil, noMatch
 	}
 
 	// A missing fingerprint or a temporary error page does not contradict an earlier match
@@ -671,13 +761,23 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 				if contradicted && !temporaryHTTPStatus(banner.StatusCode, chk.Preconditions.HTTPStatusAny) {
 					v = noMatch
 				}
+				if missing && v == inconclusive {
+					webPorts = append(webPorts, p)
+					continue
+				}
 				verdicts.record(chk, hp.Client, p, v)
 			}
 		}
 		if len(webPorts) == 0 {
-			return nil, false
+			return nil, noMatch
 		}
 		matchedPorts = webPorts
+	}
+	if missing {
+		if chk.Probe.Port != 0 {
+			return []int{chk.Probe.Port}, inconclusive
+		}
+		return matchedPorts, inconclusive
 	}
 
 	if len(matchedPorts) == 0 && len(discoveredPorts) > 0 {
@@ -709,15 +809,15 @@ func matchPreconditions(chk *Check, hp probe.HostProfile, verdicts checkVerdicts
 
 	// Allow probe.port to pin a single specific port once preconditions pass.
 	if chk.Probe.Port > 0 {
-		return []int{chk.Probe.Port}, true
+		return []int{chk.Probe.Port}, match
 	}
 	if len(matchedPorts) == 0 && (chk.Probe.Type == "observe" || isNonTCPProbe(chk.Probe.Type)) {
-		return []int{0}, true
+		return []int{0}, match
 	}
 	if len(matchedPorts) == 0 {
-		return nil, false
+		return nil, noMatch
 	}
-	return matchedPorts, true
+	return matchedPorts, match
 }
 
 // matchesMDNSService reports whether a single passive mDNS service record

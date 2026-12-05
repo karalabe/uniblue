@@ -1579,10 +1579,13 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	e.mu.RLock()
 	snap := e.snap
 	hints := snap.PortHintsByIP()
+	checkHints := e.prevRiskState.CheckPortHints(e.checkList, time.Now())
 	sitePrefixes := snapshotSubnets(snap)
 	var prevSSHKeys map[string]string
+	var prevFindings map[string]checks.Severity
 	if e.prevRiskState != nil {
 		prevSSHKeys = e.prevRiskState.SSHHostKeys
+		prevFindings = e.prevRiskState.Findings
 	}
 	var devices []unifi.Device
 	if snap != nil {
@@ -1620,6 +1623,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 		fp.SetCachedDiscovery(cachedDisc)
 	}
 	fp.SetHostPortHints(checks.PlanHostPorts([]unifi.Client{cl}, e.checkList, hints))
+	fp.CheckPortHints = checkHints
 	profiles := fp.FingerprintAll(ctx, []unifi.Client{cl})
 	if cachedDisc == nil {
 		if disc := fp.Discovery(); disc != nil {
@@ -1636,6 +1640,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	enrichedSingle := []probe.HostProfile{hp.Clone()}
 	attachConfiguredEnrichments(nil, enrichedSingle, netCfg)
 	runner := checks.NewRunner(e.checkList, 1)
+	runner.SetPreviousFindings(prevFindings)
 	assessment := runner.AssessHost(ctx, enrichedSingle[0])
 
 	if ctx.Err() != nil {
@@ -1842,7 +1847,8 @@ func (e *Engine) forgetHostScan(k string) {
 // on the same attachment. ScannedAt prevents an older scan from replacing one
 // that started more recently. An empty or partial scan of a different sibling
 // cannot clear findings on the observed endpoint. An inconclusive check on the
-// same endpoint keeps its earlier evidence. The caller must hold e.mu and look
+// same endpoint keeps its earlier evidence. Without that evidence, a recent stored
+// key can still suppress checks it supersedes. The caller must hold e.mu and look
 // up cur by k in the active snapshot.
 func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile, assessment checks.HostAssessment, now time.Time) bool {
 	attachment := attachmentOf(cur)
@@ -2000,11 +2006,14 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	e.mu.RLock()
 	startGen := e.deltaGen
 	prevSnapHint := e.snap
+	checkHints := e.prevRiskState.CheckPortHints(e.checkList, time.Now())
 	missingClients := e.missingClientHistoryLocked()
 	lastSwitchPortsOK, lastClientEnrichOK := e.lastSwitchPortsOK, e.lastClientEnrichOK
 	var prevSSHKeys map[string]string
+	var prevFindings map[string]checks.Severity
 	if e.prevRiskState != nil {
 		prevSSHKeys = e.prevRiskState.SSHHostKeys
+		prevFindings = e.prevRiskState.Findings
 	}
 	e.mu.RUnlock()
 
@@ -2042,6 +2051,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	fp.SetAllowedSubnets(snapshotSubnets(snap))
 	fp.SetTrustedReflectors(snapshotReflectorIPs(snap))
 	fp.SetHostPortHints(checks.PlanHostPorts(snap.Clients, e.checkList, snap.PortHintsByIP()))
+	fp.CheckPortHints = checkHints
 	fp.SetProgressFunc(func(phase string, done, total int, host string) {
 		switch phase {
 		case "discovery":
@@ -2113,6 +2123,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	// its own copy, since this snapshot becomes the baseline for grace and drift checks.
 	attachConfiguredEnrichments(nil, enriched, netCfg)
 	runner := checks.NewRunner(e.checkList, e.cfg.Scan.Concurrency)
+	runner.SetPreviousFindings(prevFindings)
 	runner.SetProgressFunc(func(done, total int, host string) {
 		pct := 68
 		if total > 0 {

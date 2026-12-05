@@ -356,7 +356,7 @@ func TestEmbeddedPanelAndCUPSAuthGuards(t *testing.T) {
 			OpenPorts: []int{80},
 			HTTP:      map[int]probe.HTTPBanner{80: {Scheme: "http", StatusCode: 200, Title: "My Network Controller"}},
 		}
-		if _, ok := matchPreconditions(chk, genericHP, checkVerdicts{}); ok {
+		if _, gate := matchPreconditions(chk, genericHP, checkVerdicts{}); gate == match {
 			t.Fatal("UB-0040 must not match generic 'Controller' title")
 		}
 
@@ -392,7 +392,7 @@ func TestEmbeddedPanelAndCUPSAuthGuards(t *testing.T) {
 			OpenPorts: []int{80},
 			HTTP:      map[int]probe.HTTPBanner{80: {Scheme: "http", StatusCode: 200, Title: "Tasmota - Main Menu"}},
 		}
-		if _, ok := matchPreconditions(chk, tasmotaHP, checkVerdicts{}); !ok {
+		if _, gate := matchPreconditions(chk, tasmotaHP, checkVerdicts{}); gate != match {
 			t.Fatal("UB-0040 preconditions must match stock Tasmota title")
 		}
 		page = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Tasmota - Main Menu</title>` +
@@ -806,13 +806,13 @@ func TestBuiltinCheckFixes_HomeKit_deCONZ_VNC_STUN_OT_ActiveMQ(t *testing.T) {
 	hk := byID["UB-2026-0022"]
 	for _, sf := range []string{"sf=1", "sf=3", "sf=5", "sf=7", "sf=11"} {
 		hp := probe.HostProfile{MDNSServices: []probe.MDNSService{{Type: "_hap._tcp", Port: 51826, TXT: []string{sf}}}}
-		if _, ok := matchPreconditions(hk, hp, checkVerdicts{}); !ok {
+		if _, gate := matchPreconditions(hk, hp, checkVerdicts{}); gate != match {
 			t.Fatalf("UB-2026-0022 must match unpaired %s", sf)
 		}
 	}
 	for _, sf := range []string{"sf=0", "sf=2", "sf=4", "sf=10"} {
 		hp := probe.HostProfile{MDNSServices: []probe.MDNSService{{Type: "_hap._tcp", Port: 51826, TXT: []string{sf}}}}
-		if _, ok := matchPreconditions(hk, hp, checkVerdicts{}); ok {
+		if _, gate := matchPreconditions(hk, hp, checkVerdicts{}); gate == match {
 			t.Fatalf("UB-2026-0022 must NOT match paired %s", sf)
 		}
 	}
@@ -855,9 +855,9 @@ func TestBuiltinCheckFixes_HomeKit_deCONZ_VNC_STUN_OT_ActiveMQ(t *testing.T) {
 		t.Fatalf("UB-0002 must only add 5900 and 5901 globally, got %v", global)
 	}
 	walkedHP := probe.HostProfile{OpenPorts: []int{5900, 5905}}
-	ports, ok := matchPreconditions(vnc, walkedHP, checkVerdicts{})
-	if !ok || len(ports) != 2 || ports[0] != 5900 || ports[1] != 5905 {
-		t.Fatalf("UB-0002 must probe walked VNC displays alongside 5900, got ok=%v ports=%v", ok, ports)
+	ports, gate := matchPreconditions(vnc, walkedHP, checkVerdicts{})
+	if gate != match || len(ports) != 2 || ports[0] != 5900 || ports[1] != 5905 {
+		t.Fatalf("UB-0002 must probe walked VNC displays alongside 5900, got gate=%v ports=%v", gate, ports)
 	}
 
 	// Passive-flow UDP STUN/TURN and BACnet/KNXip match UB-0017 and UB-0049
@@ -935,7 +935,7 @@ func TestBuiltinCheckFixes_HomeKit_deCONZ_VNC_STUN_OT_ActiveMQ(t *testing.T) {
 	// ActiveMQ matches Nerva's activemq-openwire protocol name.
 	broker := byID["UB-0028"]
 	hpAMQ := probe.HostProfile{Services: []probe.Service{{Port: 61616, Protocol: "activemq-openwire"}}}
-	if _, ok := matchPreconditions(broker, hpAMQ, checkVerdicts{}); !ok {
+	if _, gate := matchPreconditions(broker, hpAMQ, checkVerdicts{}); gate != match {
 		t.Fatal("UB-0028 must match Nerva activemq-openwire protocol")
 	}
 }
@@ -1060,22 +1060,22 @@ func TestHTTPMatchersAndPassiveUDPPreconditionsInMemory(t *testing.T) {
 
 	// 3. UB-0017 STUN/TURN preconditions match UDP-only passive flows and TCP hints, not unrelated hosts.
 	stun := byID["UB-0017"]
-	if ports, ok := matchPreconditions(stun, probe.HostProfile{
+	if ports, gate := matchPreconditions(stun, probe.HostProfile{
 		Services: []probe.Service{{Port: 3478, Transport: "udp", Protocol: "stun"}},
-	}, checkVerdicts{}); !ok || len(ports) != 1 || ports[0] != 3478 {
-		t.Fatalf("UB-0017 must match UDP-only passive stun flow, got ok=%v ports=%v", ok, ports)
+	}, checkVerdicts{}); gate != match || len(ports) != 1 || ports[0] != 3478 {
+		t.Fatalf("UB-0017 must match UDP-only passive stun flow, got gate=%v ports=%v", gate, ports)
 	}
-	if ports, ok := matchPreconditions(stun, probe.HostProfile{
+	if ports, gate := matchPreconditions(stun, probe.HostProfile{
 		Services: []probe.Service{{Port: 3478, Transport: "udp", Protocol: "unknown"}},
-	}, checkVerdicts{}); !ok || len(ports) != 1 || ports[0] != 3478 {
-		t.Fatalf("UB-0017 must match UDP-only port 3478 observation, got ok=%v ports=%v", ok, ports)
+	}, checkVerdicts{}); gate != match || len(ports) != 1 || ports[0] != 3478 {
+		t.Fatalf("UB-0017 must match UDP-only port 3478 observation, got gate=%v ports=%v", gate, ports)
 	}
-	if ports, ok := matchPreconditions(stun, probe.HostProfile{
+	if ports, gate := matchPreconditions(stun, probe.HostProfile{
 		OpenPorts: []int{5349},
-	}, checkVerdicts{}); !ok || len(ports) != 1 || ports[0] != 3478 {
-		t.Fatalf("UB-0017 must match TCP 5349 hint and target UDP 3478, got ok=%v ports=%v", ok, ports)
+	}, checkVerdicts{}); gate != match || len(ports) != 1 || ports[0] != 3478 {
+		t.Fatalf("UB-0017 must match TCP 5349 hint and target UDP 3478, got gate=%v ports=%v", gate, ports)
 	}
-	if _, ok := matchPreconditions(stun, probe.HostProfile{OpenPorts: []int{80, 443}}, checkVerdicts{}); ok {
+	if _, gate := matchPreconditions(stun, probe.HostProfile{OpenPorts: []int{80, 443}}, checkVerdicts{}); gate == match {
 		t.Fatal("UB-0017 must NOT match unrelated host without STUN/TURN ports or services")
 	}
 

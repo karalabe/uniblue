@@ -726,7 +726,8 @@ func TestInconclusiveFindingKeys(t *testing.T) {
 	}
 	unknown := (checks.Finding{CheckID: "status", Client: unifi.Client{IPv6: []string{"2001:db8::1"}}, Port: 80, Property: "ready"}).Key()
 	prev.Findings[unknown] = checks.SeverityHigh
-	if got := prev.RecentFindingKeys([]string{key, expired, "status||80|ready"}, host.IP, time.Now()); len(got) != 1 || !got[key] {
+	absent := "status|" + host.MAC + "|8080|ready"
+	if got := prev.RecentFindingKeys([]string{key, expired, absent, "status||80|ready"}, host.IP, time.Now()); len(got) != 1 || !got[key] {
 		t.Fatalf("stored keys eligible to suppress another finding: %v", got)
 	}
 	sibling := host
@@ -745,6 +746,12 @@ func TestInconclusiveFindingKeys(t *testing.T) {
 	next = BuildStateWithPrev(prev, snap, report, config.NetworkConfig{}, coverage)
 	if next.Findings[key] != checks.SeverityMedium || !next.FindingLastSeen[key].Equal(seen) || len(next.FindingEndpoints[key]) != 1 || next.FindingEndpoints[key][host.IP].Seen != seen {
 		t.Fatalf("an inconclusive check retained a clean sibling: %+v", next.FindingEndpoints[key])
+	}
+	prev.FindingLastSeen[negative] = seen.Add(-8 * 24 * time.Hour)
+	prev.Findings["other|"+host.MAC+"|8080"] = checks.SeverityHigh
+	tcp := &checks.Check{ID: "status", Property: "ready", Probe: checks.ProbeSpec{Type: "http"}}
+	if hints := prev.CheckPortHints([]*checks.Check{tcp}, time.Now()); len(hints) != 1 || !slices.Equal(hints[host.MAC], []int{80}) {
+		t.Errorf("expected only the recent TCP check's port: %v", hints)
 	}
 }
 

@@ -261,7 +261,8 @@ type State struct {
 	// ComputeDiff does not report them resolved while their observations are recent.
 	CarriedFindings map[string]bool `json:"carried_findings,omitempty"`
 
-	// pendingResolutions excludes disproved findings from carry-forward while delivery retries.
+	// pendingResolutions holds keys an undelivered diff resolved. They neither carry
+	// forward nor suppress other findings while delivery retries.
 	pendingResolutions map[string]bool
 
 	// TrustedClients maps normalized MAC addresses previously seen on a trusted
@@ -1439,7 +1440,8 @@ func (s *State) WithPendingResolutions(keys []string) *State {
 	return &pending
 }
 
-// RecentFindingKeys selects stored findings still within their retention window.
+// RecentFindingKeys selects recent client findings at this probe address, except
+// those resolved by an undelivered diff.
 func (s *State) RecentFindingKeys(candidates []string, ip string, now time.Time) map[string]bool {
 	var recent map[string]bool
 	if s != nil {
@@ -1460,6 +1462,39 @@ func (s *State) RecentFindingKeys(candidates []string, ip string, now time.Time)
 		}
 	}
 	return recent
+}
+
+// CheckPortHints returns recent TCP check ports by client identity. An old port can
+// be checked for closure without its former advertisement or application probe.
+func (s *State) CheckPortHints(list []*checks.Check, now time.Time) map[string][]int {
+	if s == nil {
+		return nil
+	}
+	tcp := make(map[string]*checks.Check)
+	for _, chk := range list {
+		if !chk.Preconditions.DiscoveryOnly && chk.Probe.Type != "observe" && chk.DefaultTransport() == "tcp" {
+			tcp[chk.ID] = chk
+		}
+	}
+	hints := make(map[string][]int)
+	for key := range s.Findings {
+		id, rest, _ := strings.Cut(key, "|")
+		host, rest, ok := strings.Cut(rest, "|")
+		chk := tcp[id]
+		if !ok || chk == nil || !isClientScopedFinding(id, host) || s.pendingResolutions[key] || FindingExpired(observationLastSeen(s.FindingLastSeen[key], s.UpdatedAt, now), now) {
+			continue
+		}
+		port, property, _ := strings.Cut(rest, "|")
+		n, err := strconv.Atoi(port)
+		if err == nil && n > 0 && n <= 65535 && property == chk.Property {
+			hints[host] = append(hints[host], n)
+		}
+	}
+	for host, ports := range hints {
+		slices.Sort(ports)
+		hints[host] = slices.Compact(ports)
+	}
+	return hints
 }
 
 // findingConfirmations indexes the latest scan reporting each finding key.

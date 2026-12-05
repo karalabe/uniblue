@@ -236,8 +236,79 @@ func TestServeRecheckAfterRestart(t *testing.T) {
 	}
 }
 
-// TestRestartSupersededFinding checks that only a recent specific finding
-// suppresses the generic alert after a restart.
+// TestRestartMissingAdvertisement keeps a stored service while its unadvertised port
+// accepts connections. Closing the listener resolves the finding without a new match.
+func TestRestartMissingAdvertisement(t *testing.T) {
+	cl := unifi.Client{IP: "127.0.0.58", MAC: "02:00:00:00:00:58"}
+	listener, err := net.Listen("tcp4", cl.IP+":8090")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	cfg := config.Default()
+	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	seen := time.Now().UTC().Add(-time.Hour)
+	f := checks.Finding{CheckID: "speaker", Client: cl, Port: 8090, ConfirmedAt: seen, ObservedIPs: []string{cl.IP}, EffectiveSeverity: checks.SeverityMedium}
+	if err := risk.SaveState(cfg.State.Path, &risk.State{ScoringVersion: risk.CurrentScoringVersion, UpdatedAt: seen.Add(-8 * 24 * time.Hour), Findings: map[string]checks.Severity{f.Key(): checks.SeverityMedium}}); err != nil {
+		t.Fatal(err)
+	}
+	chk := &checks.Check{ID: f.CheckID, Preconditions: checks.Preconditions{MDNSTypeAny: []string{"_speaker._tcp"}}, Probe: checks.ProbeSpec{Type: "http"}}
+	for _, stage := range []string{"expired", "advertised port", "explicit port", "closed"} {
+		switch stage {
+		case "advertised port":
+			if err := risk.SaveState(cfg.State.Path, risk.BuildState(snap, risk.Report{Findings: []checks.Finding{f}}, cfg.Network)); err != nil {
+				t.Fatal(err)
+			}
+		case "explicit port":
+			chk.Preconditions.PortsAny = []int{8090}
+		case "closed":
+			listener.Close()
+		}
+		e, err := NewEngine(cfg, []*checks.Check{chk}, []int{1}, Options{SkipCVE: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.snap, e.baselineComplete = snap, true
+		e.scanSingleHost(t.Context(), hostScanTask{client: cl})
+		st, err := risk.LoadState(cfg.State.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, kept := st.Findings[f.Key()]
+		want := stage != "expired" && stage != "closed"
+		if kept != want || kept && !st.FindingEndpoints[f.Key()][cl.IP].Seen.Equal(seen) || len(e.findingsByMAC[cl.MAC]) != 0 {
+			t.Fatalf("%s: kept=%t, endpoint=%v, fresh findings=%v", stage, kept, st.FindingEndpoints[f.Key()], e.findingsByMAC[cl.MAC])
+		}
+		if stage != "closed" {
+			listener.(*net.TCPListener).SetDeadline(time.Now().Add(20 * time.Millisecond))
+			count := 0
+			for {
+				conn, err := listener.Accept()
+				if os.IsTimeout(err) {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				conn.SetReadDeadline(time.Now().Add(time.Second))
+				_, err = conn.Read(make([]byte, 1))
+				conn.Close()
+				if err != io.EOF {
+					t.Fatalf("%s: expected no payload, read %v", stage, err)
+				}
+				count++
+			}
+			if want && count != 1 || !want && count != 0 {
+				t.Fatalf("%s: got %d connections", stage, count)
+			}
+		}
+	}
+}
+
+// TestRestartSupersededFinding checks suppression after a restart. A newer negative
+// survives overlapping scans and a cache eviction after its webhook enqueue fails.
 func TestRestartSupersededFinding(t *testing.T) {
 	var negative atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -256,11 +327,16 @@ func TestRestartSupersededFinding(t *testing.T) {
 		Probe: checks.ProbeSpec{Type: "http", Timeout: 100 * time.Millisecond, HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/", Match: checks.MatchSpec{Status: []int{200}}}}}
 	runner := checks.NewRunner([]*checks.Check{generic, specific}, 1)
 	a := runner.AssessHost(t.Context(), hp)
-	key := (checks.Finding{CheckID: specific.ID, Client: cl, Port: port, Property: "read"}).Key()
+	key := fmt.Sprintf("settings|%s|%d|read", cl.MAC, port)
+	panelKey := fmt.Sprintf("panel|%s|%d", cl.MAC, port)
 	if len(a.Findings) != 1 || a.Findings[0].CheckID != generic.ID || !slices.Equal(a.InconclusiveKeys, []string{key}) {
 		t.Fatalf("unexpected current evidence: %+v, unresolved %v", a.Findings, a.InconclusiveKeys)
 	}
-	for _, age := range []time.Duration{time.Hour, 8 * 24 * time.Hour} {
+	for _, tc := range []struct {
+		age          time.Duration
+		enqueueFails bool
+	}{{time.Hour, false}, {8 * 24 * time.Hour, false}, {time.Hour, true}} {
+		age := tc.age
 		cfg := config.Default()
 		cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
 		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
@@ -275,6 +351,7 @@ func TestRestartSupersededFinding(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
+		e.webhookRunning = true
 		if !e.storeHostScan(cl.MAC, cl, hp, a, time.Now()) {
 			t.Fatal("scan rejected after restart")
 		}
@@ -284,13 +361,14 @@ func TestRestartSupersededFinding(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, stored := state.Findings[a.Findings[0].Key()]
+		_, stored := state.Findings[panelKey]
 		if want := age > 7*24*time.Hour; alert != want || stored != want {
 			t.Errorf("prior finding %v old: generic alert=%t stored=%t, want both %t", age, alert, stored, want)
 		}
 		if age == time.Hour {
+			outbox := cfg.State.Path + ".pending-webhooks.json"
 			// Accept a negative and two timeouts before either scanner can publish
-			for _, denied := range []bool{true, false, false} {
+			for i, denied := range []bool{true, false, false} {
 				negative.Store(denied)
 				hp := hp
 				hp.ScannedAt = time.Now()
@@ -298,10 +376,24 @@ func TestRestartSupersededFinding(t *testing.T) {
 				if !e.storeHostScan(cl.MAC, cl, hp, assessment, time.Now()) {
 					t.Fatal("newer scan rejected")
 				}
+				if i == 0 && tc.enqueueFails {
+					if err := os.Mkdir(outbox, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					e.recomputeAndPublish(t.Context(), false, nil)
+					if err := os.Remove(outbox); err != nil {
+						t.Fatal(err)
+					}
+					e.forgetHostScan(cl.MAC)
+				}
 			}
 			e.recomputeAndPublish(t.Context(), false, nil)
-			_, genericStored := e.prevRiskState.Findings[a.Findings[0].Key()]
-			_, specificStored := e.prevRiskState.Findings[key]
+			state, err = risk.LoadState(cfg.State.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, genericStored := state.Findings[panelKey]
+			_, specificStored := state.Findings[key]
 			if !genericStored || specificStored {
 				t.Errorf("after overlapping scans: generic stored=%t, specific stored=%t", genericStored, specificStored)
 			}

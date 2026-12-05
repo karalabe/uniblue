@@ -79,6 +79,33 @@ func TestFingerprintHostAndExclusions(t *testing.T) {
 	}
 }
 
+// TestPreviousPortOverlap checks that history does not hide a listener independently
+// found in the current scan. An interrupted sweep does not establish a closed port.
+func TestPreviousPortOverlap(t *testing.T) {
+	cl := unifi.Client{IP: "127.0.0.59"}
+	for _, port := range []string{"5900", "5902"} {
+		ln, err := net.Listen("tcp4", net.JoinHostPort(cl.IP, port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+	}
+	fp := NewFingerprinter([]int{5900}, 1, 50*time.Millisecond, nil)
+	for _, hints := range [][]int{nil, {5902}} {
+		fp.CheckPortHints = map[string][]int{cl.IP: hints}
+		if hp := fp.FingerprintHost(t.Context(), cl); !hp.HasPort(5902) {
+			t.Fatalf("history %v hid an independently observed port: %v", hints, hp.OpenPorts)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	fp.CheckPortHints[cl.IP] = []int{5900, 8090}
+	hp := fp.FingerprintHost(ctx, cl)
+	if !hp.UnverifiedTCPPorts[5900] || !hp.UnverifiedTCPPorts[8090] {
+		t.Fatalf("unvisited stored ports were resolved: %v", hp.UnverifiedTCPPorts)
+	}
+}
+
 // TestActiveProbeOptOut counts connections and bytes on a protected web port
 // while a second listener on the host completes normal TLS fingerprinting.
 func TestActiveProbeOptOut(t *testing.T) {

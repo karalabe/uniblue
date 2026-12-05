@@ -1161,15 +1161,15 @@ func TestIoTBuiltinHTTPChecksAuthVsUnauth(t *testing.T) {
 		normalMac := probe.HostProfile{OpenPorts: []int{22}}
 		jailbrokenIOS := probe.HostProfile{OpenPorts: []int{22, 62078}}
 
-		if _, ok := matchPreconditions(chk, stockIOS, checkVerdicts{}); ok {
+		if _, gate := matchPreconditions(chk, stockIOS, checkVerdicts{}); gate == match {
 			t.Fatal("stock iOS (62078 only) must NOT match jailbreak SSH check")
 		}
-		if _, ok := matchPreconditions(chk, normalMac, checkVerdicts{}); ok {
+		if _, gate := matchPreconditions(chk, normalMac, checkVerdicts{}); gate == match {
 			t.Fatal("normal Mac/Linux (22 only) must NOT match jailbreak SSH check")
 		}
-		ports, ok := matchPreconditions(chk, jailbrokenIOS, checkVerdicts{})
-		if !ok || len(ports) != 1 || ports[0] != 22 {
-			t.Fatalf("jailbroken iOS (22+62078) expected probe port [22], got ok=%v ports=%v", ok, ports)
+		ports, gate := matchPreconditions(chk, jailbrokenIOS, checkVerdicts{})
+		if gate != match || len(ports) != 1 || ports[0] != 22 {
+			t.Fatalf("jailbroken iOS (22+62078) expected probe port [22], got gate=%v ports=%v", gate, ports)
 		}
 	})
 
@@ -1451,6 +1451,49 @@ func TestMissingHTTPFingerprint(t *testing.T) {
 	}
 }
 
+// TestMissingPassiveSelector keeps earlier active evidence without treating a missed
+// advertisement as a fresh finding or sending a request without its selector.
+func TestMissingPassiveSelector(t *testing.T) {
+	const id = "UB-0043"
+	chk := loadBuiltinMap(t)[id]
+	r := NewRunner([]*Check{chk}, 1)
+	r.httpClient.Transport = stepTransport(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected request to %s", req.URL)
+		return nil, nil
+	})
+	hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{8080}, ScannedAt: time.Now()}
+	old := Finding{CheckID: id, Client: hp.Client, Port: 8080, Evidence: "previous capabilities", ConfirmedAt: time.Now().Add(-time.Hour)}
+	closed := old
+	closed.Port = 80
+	a := r.AssessHost(t.Context(), hp)
+	if len(a.Findings) != 0 || len(a.InconclusiveKeys) != 0 {
+		t.Fatalf("host without history: fresh=%v inconclusive=%v", a.Findings, a.InconclusiveKeys)
+	}
+	got := a.WithPrevious([]Finding{old, closed}, nil, hp)
+	if len(got) != 1 || got[0].Key() != old.Key() || got[0].Evidence != old.Evidence || got[0].ConfirmedAt != old.ConfirmedAt || !got[0].RecheckInconclusive {
+		t.Fatalf("retained findings = %+v, want unchanged evidence on the open port only", got)
+	}
+	r.SetPreviousFindings(map[string]Severity{old.Key(): SeverityMedium, closed.Key(): SeverityMedium})
+	a = r.AssessHost(t.Context(), hp)
+	if len(a.Findings) != 0 || !slices.Equal(a.InconclusiveKeys, []string{old.Key()}) {
+		t.Fatalf("restart: fresh=%v inconclusive=%v, want only the stored open port key", a.Findings, a.InconclusiveKeys)
+	}
+	chk.Preconditions.PortsAny = []int{old.Port}
+	chk.Preconditions.HTTPStatusAny = []int{200}
+	hp.HTTP = map[int]probe.HTTPBanner{old.Port: {StatusCode: 401}}
+	a = r.AssessHost(t.Context(), hp)
+	if got := a.WithPrevious([]Finding{old}, nil, hp); len(got) != 0 || len(a.InconclusiveKeys) != 0 {
+		t.Fatalf("a contradicted status retained evidence: %+v, %v", got, a.InconclusiveKeys)
+	}
+	delete(hp.HTTP, old.Port)
+	old.Property = "other"
+	r.SetPreviousFindings(map[string]Severity{old.Key(): SeverityMedium})
+	a = r.AssessHost(t.Context(), hp)
+	if got := a.WithPrevious([]Finding{old}, nil, hp); len(got) != 0 || len(a.InconclusiveKeys) != 0 {
+		t.Fatalf("a different property retained evidence: %+v, %v", got, a.InconclusiveKeys)
+	}
+}
+
 // TestRetainedSupersedes keeps the generic match unless a specific finding survives on its port.
 func TestRetainedSupersedes(t *testing.T) {
 	hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{80, 8080}, ScannedAt: time.Now()}
@@ -1467,6 +1510,13 @@ func TestRetainedSupersedes(t *testing.T) {
 	}
 	if len(a.WithPrevious(nil, nil, hp)) != 2 {
 		t.Error("inconclusive specific check suppressed a generic match without previous evidence")
+	}
+	specific.Grants = []GrantSpec{{Effect: GrantRead, Basis: BasisProven}}
+	a = r.AssessHost(t.Context(), hp)
+	old := Finding{Client: hp.Client, CheckID: specific.ID, Port: 80, Observation: Observation{Level: ObsService}}
+	got = a.WithPrevious([]Finding{old}, map[string]bool{old.Key(): true}, hp)
+	if len(got) != 3 {
+		t.Errorf("retained service-only response suppressed generic evidence: %+v", got)
 	}
 }
 
