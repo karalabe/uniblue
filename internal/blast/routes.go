@@ -792,6 +792,30 @@ func (b *builder) routes() {
 		}
 	}
 	b.linkEgressBundles(deferredEgress)
+
+	// Compact identical edges after assigning every cut, keeping priority evidence on its route
+	remap := make([][]int, len(b.edges))
+	seen := make(map[edge]int)
+	for from, row := range b.edges {
+		clear(seen)
+		remap[from] = make([]int, len(row))
+		unique := row[:0]
+		for i, e := range row {
+			index, ok := seen[e]
+			if !ok {
+				index = len(unique)
+				seen[e] = index
+				unique = append(unique, e)
+			}
+			remap[from][i] = index
+		}
+		b.edges[from] = unique
+	}
+	for _, refs := range b.highProfileSources {
+		for i, ref := range refs {
+			refs[i].index = remap[ref.from][ref.index]
+		}
+	}
 }
 
 func joinNames(names []string) string {

@@ -1044,6 +1044,8 @@ type apiInfraTarget struct {
 	TargetID string `json:"target_id"`
 	// Scope distinguishes the controller from its physical host.
 	Scope string `json:"scope"`
+	// OmittedLegs counts transport legs excluded from the response.
+	OmittedLegs int `json:"omitted_legs"`
 }
 
 // getBlastJSON exercises the authenticated HTTP router and checks its JSON envelope.
@@ -1079,9 +1081,22 @@ func TestBlastAPI(t *testing.T) {
 		// InfraBlast selects the identity fields of each infrastructure report.
 		InfraBlast []apiInfraTarget `json:"infra_blast"`
 	}
+	var bounded response
+	body := getBlastJSON(t, h, "blast?include_infra_legs=false", token, http.StatusOK, &bounded)
+	if strings.Contains(body, `"legs":`) || !strings.Contains(body, `"omitted_legs":`) || len(bounded.InfraBlast) != len(snap.View.InfraBlast) {
+		t.Fatal("bounded response must summarize transport legs without dropping scopes")
+	}
+	for i, scope := range bounded.InfraBlast {
+		if full := snap.View.InfraBlast[i]; scope.TargetID != full.TargetID || scope.OmittedLegs != len(full.Legs) {
+			t.Errorf("scope %s omits %d legs, want %d", scope.TargetID, scope.OmittedLegs, len(full.Legs))
+		}
+	}
 	for _, opt := range []string{"", "?include_simulation=false", "?include_simulation=0", "?include_simulation=1", "?include_simulation=true", "?include_simulation=+TRUE+"} {
 		var got response
 		body := getBlastJSON(t, h, "blast"+opt, token, http.StatusOK, &got)
+		if !strings.Contains(body, `"legs":`) || strings.Contains(body, `"omitted_legs":`) {
+			t.Fatal("expected full infrastructure legs by default")
+		}
 		include := opt == "?include_simulation=1" || opt == "?include_simulation=true" || opt == "?include_simulation=+TRUE+"
 		if strings.Contains(body, `"simulation":`) != include || include && !reflect.DeepEqual(got.Simulation, snap.View.Blast.Simulation) ||
 			got.Site != snap.Site || !got.UpdatedAt.Equal(snap.UpdatedAt) ||

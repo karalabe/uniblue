@@ -252,7 +252,7 @@ All `/api/v1/*` endpoints return JSON (except the SSE stream) and share one erro
 | `GET /api/v1/devices` | UniFi infrastructure device inventory (gateways, switches, APs, controllers, NVRs), filterable by `?state=&role=` |
 | `GET /api/v1/devices/{id}` | Single UniFi device detail by entity ID (`dev:<mac>`), MAC, or LAN or primary WAN IP |
 | `GET /api/v1/isolation` | Effective VLAN/zone isolation matrix (`?verdict=violation&source=...&dest=...`) |
-| `GET /api/v1/blast` | Prioritized and suppressed actions, exposures, cloud egress, and UniFi gear scopes (`?lane=fix-now\|reduce-exposure\|verify&priority=P1..P5&host=<id\|mac\|ip>&include_simulation=true`) |
+| `GET /api/v1/blast` | Prioritized and suppressed actions, exposures, cloud egress, and UniFi gear scopes (`?lane=fix-now\|reduce-exposure\|verify&priority=P1..P5&host=<id\|mac\|ip>&include_simulation=true&include_infra_legs=false`). Set `include_infra_legs=false` to return `omitted_legs` counts instead of individual transport legs. |
 | `GET /api/v1/overrides` | Effective overrides, ownership, drift status, and YAML export |
 | `PUT /api/v1/overrides/{risks\|physical_locations\|probe_opt_outs\|asset_tiers}` | Create or update one dashboard override. Send the rule as a JSON object in the request body. |
 | `DELETE /api/v1/overrides/risks?id=` | Remove the disposition for an action ID |

@@ -49,6 +49,8 @@ type InfraReport struct {
 	// Legs lists assessed inbound, outbound, and VPN transport legs traversing or
 	// terminating at the target device, one direction at a time.
 	Legs []TransportSurvival `json:"legs,omitempty"`
+	// OmittedLegs counts assessed legs excluded from a summary response.
+	OmittedLegs int `json:"omitted_legs,omitempty"`
 }
 
 func deviceLabel(d unifi.Device) string { return cmp.Or(d.Name, d.Model, d.MAC) }

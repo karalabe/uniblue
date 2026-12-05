@@ -1527,18 +1527,32 @@ func (e *Engine) handleBlast(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_parameter", fmt.Sprintf("unknown priority %q", priority))
 		return
 	}
-	var includeSimulation bool
-	if q.Has("include_simulation") {
-		switch strings.ToLower(strings.TrimSpace(q.Get("include_simulation"))) {
+	includeSimulation, includeLegs := false, true
+	for _, opt := range []struct {
+		key  string
+		dest *bool
+	}{{"include_simulation", &includeSimulation}, {"include_infra_legs", &includeLegs}} {
+		if !q.Has(opt.key) {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(q.Get(opt.key))) {
 		case "true", "1":
-			includeSimulation = true
+			*opt.dest = true
 		case "false", "0":
+			*opt.dest = false
 		default:
-			writeAPIError(w, http.StatusBadRequest, "invalid_parameter", "include_simulation must be true, false, 1, or 0")
+			writeAPIError(w, http.StatusBadRequest, "invalid_parameter", opt.key+" must be true, false, 1, or 0")
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, siteBlast(e.Snapshot(), lane, priority, strings.TrimSpace(q.Get("host")), includeSimulation))
+	report := siteBlast(e.Snapshot(), lane, priority, strings.TrimSpace(q.Get("host")), includeSimulation)
+	if !includeLegs {
+		for i := range report.InfraBlast {
+			r := &report.InfraBlast[i]
+			r.OmittedLegs, r.Legs = len(r.Legs), nil
+		}
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 // siteBlastResponse adds scan metadata and infrastructure scopes to the software exposure report.
