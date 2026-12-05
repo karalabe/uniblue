@@ -3503,6 +3503,31 @@ func TestSourceAddressUncertainty(t *testing.T) {
 	}
 }
 
+// TestLocalListenerMissingSourceAddress keeps a same-network IPv6 listener unverified
+// without a recorded IPv6 source address. Client isolation still blocks the path.
+func TestLocalListenerMissingSourceAddress(t *testing.T) {
+	in, src, dst := routedSimulation()
+	dst.NetworkID, dst.NetworkName = src.NetworkID, src.NetworkName
+	dst.IP, dst.IPv6 = "", []string{"2001:db8:1::2"}
+	src.APMAC, src.ESSID = "02:00:00:00:00:01", "Visitors"
+	dst.APMAC, dst.ESSID = src.APMAC, src.ESSID
+	in.Snapshot.Clients = []unifi.Client{src, dst}
+	in.Snapshot.WLANs = []unifi.WLANConfig{{Name: src.ESSID, NetworkID: src.NetworkID, Enabled: true}}
+	observed(&in, dst, 8000, checks.GrantControl)
+	in.Findings[0].ObservedIPs = dst.IPv6
+	for _, isolated := range []bool{false, true} {
+		in.Snapshot.WLANs[0].L2Isolation = isolated
+		sim := Evaluate(in).Simulation
+		for _, mode := range []SimulationMode{ModeProven, ModeRealistic, ModeWorstCase} {
+			r, ok := sim.SimulateHost(src.ID, mode, nil)
+			possible := slices.ContainsFunc(r.UnknownTargets, func(n SimNode) bool { return n.ID == dst.ID })
+			if !ok || possible != (mode == ModeWorstCase && !isolated) || r.TotalReach != 0 {
+				t.Errorf("%s isolated=%t: reached %d, listener unverified %t", mode, isolated, r.TotalReach, possible)
+			}
+		}
+	}
+}
+
 // TestUnverifiedWANEntry marks a host's entry as WAN unverified while ingress telemetry
 // is missing, without adding a WAN route. The mark applies to local entry and to a known
 // WAN route, and it survives cutting that route.

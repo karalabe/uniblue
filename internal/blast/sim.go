@@ -1022,6 +1022,9 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 			e.Tier, e.Label, e.Via = tier, "Reachability unverified", cell.MissingInput
 			if pos.IP == "" {
 				e.Via = "No routed " + strings.Replace(cell.IPFamily, "ip", "IP", 1) + " source address recorded"
+				if src.client.NetworkID == dstID && dstID != "" {
+					e.Via = "No IPv6 source address recorded"
+				}
 				if cell.MissingInput != "" {
 					e.Via += ". " + cell.MissingInput
 				}
@@ -1040,6 +1043,10 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 				sources = append(sources, sourceAddress{ip, family(ip)})
 			}
 		}
+		localSources := sources[:len(sources):len(sources)]
+		if !slices.ContainsFunc(localSources, func(s sourceAddress) bool { return s.fam == "ipv6" }) {
+			localSources = append(localSources, sourceAddress{fam: "ipv6"})
+		}
 		for _, p := range network.Prefixes() {
 			missing := sourceAddress{fam: family(p.Addr().String())}
 			if !hasRoutableInFamily(src.client, missing.fam) && !slices.Contains(sources, missing) {
@@ -1051,9 +1058,13 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 				continue
 			}
 			sameNet := srcNet != "" && srcNet == networkKey(b.network(dst.client.NetworkID, dst.client.NetworkName))
-			for _, source := range sources {
+			addresses := sources
+			if sameNet {
+				addresses = localSources
+			}
+			for _, source := range addresses {
 				ip, fam := source.ip, source.fam
-				if sameNet && ip == "" || !sameNet && ip != "" && !isRoutableAddr(ip, fam) {
+				if !sameNet && ip != "" && !isRoutableAddr(ip, fam) {
 					continue
 				}
 				pos := risk.PositionForClient(src.client)
@@ -1066,7 +1077,7 @@ func (b *builder) buildSimulation(report Report) *Simulation {
 					}
 				}
 				servicePolicy := b.Oracle.Service
-				if ip == "" {
+				if ip == "" && !sameNet {
 					servicePolicy = b.Oracle.ConfiguredSourceService
 				}
 				for s, services := range listeners[dst.host] {
