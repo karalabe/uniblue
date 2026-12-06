@@ -192,7 +192,7 @@ func TestIsolationMultiPortIPRangeUnresolvedZoneAndSameVLAN(t *testing.T) {
 	}
 
 	// Unresolved ZoneID yields unknown; negated UDP protocol matches TCP.
-	unresDec := evaluateGatewayPolicies([]unifi.FirewallPolicy{
+	unresDec := evaluateGatewayPolicies(nil, []unifi.FirewallPolicy{
 		{
 			ID: "p-unres", Name: "Unresolved Zone Block", Enabled: true, Index: 1, Action: "BLOCK",
 			Source:      unifi.PolicyEndpoint{ZoneName: "Hotspot", AnyTarget: true, AnyPort: true},
@@ -202,7 +202,7 @@ func TestIsolationMultiPortIPRangeUnresolvedZoneAndSameVLAN(t *testing.T) {
 	if unresDec.action != "unknown" {
 		t.Fatalf("expected unresolved zone ID to return unknown, got %+v", unresDec)
 	}
-	negDec := evaluateGatewayPolicies([]unifi.FirewallPolicy{
+	negDec := evaluateGatewayPolicies(nil, []unifi.FirewallPolicy{
 		{
 			ID: "p-neg-proto", Name: "Allow Not-UDP", Enabled: true, Index: 1, Action: "ALLOW",
 			Protocol: "udp", ProtocolNegated: true,
@@ -241,12 +241,12 @@ func TestUnknownPolicyProtocol(t *testing.T) {
 		t.Errorf("unrelated selector masked the TCP permit: %+v", cell)
 	}
 	q := pathQuery{srcZone: "Internal", dstZone: "Hotspot", srcIP: "192.0.2.10", srcPort: 8443, proto: "tcp", ipFamily: "ipv4", state: "established"}
-	if d := evaluateGatewayPolicies(snap.FirewallPolicies, q); d.action != "unknown" || d.ruleID != opaque.ID {
+	if d := evaluateGatewayPolicies(snap.Networks, snap.FirewallPolicies, q); d.action != "unknown" || d.ruleID != opaque.ID {
 		t.Errorf("expected the opaque return rule to be unknown: %+v", d)
 	}
 	opaque.Protocol, opaque.ProtocolNegated, opaque.UnsupportedReason = "ip", false, "match_ip_sec"
 	block := zoneRule(2, "Internal", "Hotspot", "BLOCK", "all")
-	if d := evaluateGatewayPolicies([]unifi.FirewallPolicy{opaque, block}, q); d.action != "unknown" || d.ruleID != opaque.ID {
+	if d := evaluateGatewayPolicies(snap.Networks, []unifi.FirewallPolicy{opaque, block}, q); d.action != "unknown" || d.ruleID != opaque.ID {
 		t.Errorf("IPsec permit with ambiguous protocol lost return traffic: %+v", d)
 	}
 }
@@ -765,7 +765,7 @@ func TestIPv6TransitWithIPv4PinholeYieldsBlockedOK(t *testing.T) {
 	}
 
 	// Direct unit check: IPv4 selector with empty target IP on an IPv6 query returns matchNo.
-	m, _ := matchesEndpoint(unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{"192.168.1.40"}, Ports: []int{631}}, "Internal", "", "", "", "", 631, "ipv6")
+	m, _ := matchesEndpoint(nil, unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{"192.168.1.40"}, Ports: []int{631}}, "Internal", "", "", "", "", 631, "ipv6")
 	if m != matchNo {
 		t.Fatalf("expected IPv4-only selector against IPv6 query to return matchNo, got %v", m)
 	}
@@ -1297,9 +1297,9 @@ func TestSharedPrinterAdminSocket(t *testing.T) {
 	}
 }
 
-// TestOfflineWorkflowPrefixOwnership places an offline workflow destination by its
-// unique longest prefix, and leaves it unresolved on a tie, a WAN prefix, or a
-// network outside the declared destination.
+// TestOfflineWorkflowPrefixOwnership checks the longest LAN or VPN prefix for an offline
+// host. An empty zone leaves WAN-only addresses unresolved. An explicit External zone
+// can select an address that no local network claims.
 func TestOfflineWorkflowPrefixOwnership(t *testing.T) {
 	sensors := unifi.Network{ID: "s", Name: "Sensors", ZoneName: "IoT", Subnet: "192.0.2.1/24"}
 	servers := unifi.Network{ID: "srv", Name: "Servers", ZoneName: "Internal", Subnet: "198.51.100.129/25"}
@@ -1324,7 +1324,7 @@ func TestOfflineWorkflowPrefixOwnership(t *testing.T) {
 		{"routed VPN", []unifi.Network{vpn, wan}, "VPN", vpnAllow.ID, ""},
 		{"equal prefixes", []unifi.Network{servers, tied}, "Internal", "", "prefix"},
 		{"no containing prefix", nil, "Internal", "", "prefix"},
-		{"WAN only", []unifi.Network{wan}, "External", "", "prefix"},
+		{"WAN prefix without a declared zone", []unifi.Network{wan}, "", "", "prefix"},
 		{"wrong declared network", []unifi.Network{lan, servers}, "Default", "", "outside the configured destination"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1343,5 +1343,237 @@ func TestOfflineWorkflowPrefixOwnership(t *testing.T) {
 			}
 			t.Fatalf("missing metrics cell for %s", ap.DestIP)
 		})
+	}
+}
+
+// pinnedWorkflowCell returns the isolation verdict for one host-pinned UDP workflow.
+func pinnedWorkflowCell(t *testing.T, s *unifi.Snapshot, zone, ip string, port int) IsolationCell {
+	t.Helper()
+	ap := config.ApprovedPath{Function: "pinned-service", SourceZone: "IoT", DestZone: zone, DestIP: ip, Transport: "udp", Port: port}
+	matrix, _, _ := EvaluateIsolation(s, nil, config.NetworkConfig{IsolationPolicy: config.IsolationIntent{ApprovedPaths: []config.ApprovedPath{ap}}})
+	for _, c := range matrix.Cells {
+		if c.DestFunction == ap.Function && c.DestIP == ip && c.Port == port && c.Transport == "udp" {
+			return c
+		}
+	}
+	t.Fatalf("missing workflow for %s UDP/%d", ip, port)
+	return IsolationCell{}
+}
+
+// TestPinnedWorkflowZones checks the decisive policy for a gateway interface or external
+// resolver, including policies scoped to a controller network or a specific destination IP.
+func TestPinnedWorkflowZones(t *testing.T) {
+	src := unifi.Network{ID: "iot", Name: "Sensors", ZoneName: "IoT", Subnet: "192.168.10.1/24"}
+	wan := unifi.Network{ID: "wan1", Name: "Uplink", Purpose: "wan"}
+	for _, tc := range []struct {
+		name, ip, selector, zone string
+		port                     int
+		net                      unifi.Network
+	}{
+		{"gateway interface", "192.168.10.1", "Gateway", "Gateway", 123, unifi.Network{}},
+		{"gateway inferred from device", "192.0.2.1", "", "Gateway", 123, unifi.Network{}},
+		{"gateway WAN address", "198.51.100.1", "Gateway", "Gateway", 123, unifi.Network{}},
+		{"gateway WAN interface", "203.0.113.1", "Gateway", "Gateway", 123, unifi.Network{}},
+		{"external resolver", "1.1.1.1", "External", "External", 53, unifi.Network{}},
+		{"unique WAN", "1.1.1.1", "External", "External", 53, wan},
+		{"named WAN", "1.1.1.1", "Uplink", "External", 53, wan},
+	} {
+		for _, action := range []string{"ALLOW", "BLOCK"} {
+			t.Run(tc.name+"/"+action, func(t *testing.T) {
+				rule := zoneRule(1, "IoT", tc.zone, action, "udp")
+				rule.Destination = unifi.PolicyEndpoint{ZoneName: tc.zone, IPs: []string{tc.ip}, Ports: []int{tc.port}}
+				s := &unifi.Snapshot{Networks: []unifi.Network{src}, Devices: []unifi.Device{{Type: "udm", IP: "192.0.2.1"}},
+					Health:           &unifi.SystemHealth{WANIP: "198.51.100.1", WANInterfaces: []unifi.WANInterface{{Name: "wan2", IP: "203.0.113.1", Up: true}}},
+					FirewallPolicies: []unifi.FirewallPolicy{rule}}
+				if tc.net.ID != "" {
+					s.Networks = append(s.Networks, tc.net)
+					s.FirewallPolicies[0].Destination.IPs = nil
+					s.FirewallPolicies[0].Destination.NetworkIDs = []string{tc.net.ID}
+				}
+				if tc.selector == wan.Name {
+					s.Networks = append(s.Networks, unifi.Network{ID: "wan2", Name: "Backup", ZoneName: "External"})
+				}
+				want := IsolationApproved
+				if action == "BLOCK" {
+					want = IsolationBrokenDependency
+				}
+				got := pinnedWorkflowCell(t, s, tc.selector, tc.ip, tc.port)
+				if got.Verdict != want || got.DestZone != tc.zone || got.DecisiveRuleID != rule.ID ||
+					tc.net.Name != "" && got.DestNetwork != tc.net.Name {
+					t.Fatalf("workflow = %+v, want %s via %s", got, want, rule.ID)
+				}
+			})
+		}
+	}
+}
+
+// TestPinnedWorkflowOwnership rejects zone mismatches and leaves ambiguous destinations unknown.
+func TestPinnedWorkflowOwnership(t *testing.T) {
+	s := &unifi.Snapshot{
+		Networks: []unifi.Network{
+			{ID: "iot", Name: "Sensors", ZoneName: "IoT", Subnet: "192.168.10.1/24"},
+			{ID: "vpn", Name: "Remote", ZoneName: "VPN"},
+			{ID: "a", Name: "A", Subnet: "203.0.113.1/24"}, {ID: "b", Name: "B", Subnet: "203.0.113.2/24"},
+		},
+		Clients: []unifi.Client{{IP: "192.168.10.22", NetworkID: "iot"}, {IP: "198.51.100.10", NetworkID: "vpn", ClientType: "vpn"}},
+		Devices: []unifi.Device{{Type: "udm", State: "pending", IP: "192.168.10.3"}},
+		Health:  &unifi.SystemHealth{VPNConnections: []unifi.VPNConnection{{LocalIP: "198.51.100.11"}}},
+	}
+	for _, tc := range []struct{ ip, zone, missing string }{
+		{"192.168.10.22", "Gateway", "outside the configured destination"},
+		{"192.168.10.22", "External", "outside the configured destination"},
+		{"192.168.10.30", "External", "outside the configured destination"},
+		{"192.168.10.1", "External", "outside the configured destination"},
+		{"192.168.10.1", "IoT", "outside the configured destination"},
+		{"192.168.10.3", "Gateway", "outside the configured destination"},
+		{"198.51.100.10", "External", "outside the configured destination"},
+		{"198.51.100.11", "External", "prefix"},
+		{"203.0.113.10", "External", "prefix"},
+		{"10.20.30.40", "", "prefix"},
+		{"1.1.1.1", "", "prefix"},
+		{"fe80::53", "External", "prefix"},
+	} {
+		if c := pinnedWorkflowCell(t, s, tc.zone, tc.ip, 53); c.Verdict != IsolationUnknown || !strings.Contains(c.MissingInput, tc.missing) {
+			t.Errorf("%s in %q = %+v, want unknown with %q", tc.ip, tc.zone, c, tc.missing)
+		}
+	}
+}
+
+// TestPinnedExternalEgress checks the Internet setting, routing switch ACLs, and WAN
+// network selectors for DNS traffic from a device-isolated VLAN.
+func TestPinnedExternalEgress(t *testing.T) {
+	s := &unifi.Snapshot{Networks: []unifi.Network{{ID: "iot", Name: "Sensors", ZoneName: "IoT", InternetAccessEnabled: new(true)}},
+		Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, SwitchACLsAvailable: true}}
+	cell := func() IsolationCell { return pinnedWorkflowCell(t, s, "External", "1.1.1.1", 53) }
+	if c := cell(); c.Verdict != IsolationApproved || c.DecisiveRuleName != "External default" || c.DestNetwork != "Internet" {
+		t.Errorf("enabled Internet access = %+v", c)
+	}
+	s.Networks[0].InternetAccessEnabled = nil
+	if c := cell(); c.Verdict != IsolationUnknown || !strings.Contains(c.MissingInput, "External default") {
+		t.Errorf("missing Internet setting = %+v", c)
+	}
+	s.FirewallPolicies = []unifi.FirewallPolicy{zoneRule(1, "IoT", "External", "ALLOW", "udp")}
+	s.Networks[0].InternetAccessEnabled = new(false)
+	if c := cell(); c.Verdict != IsolationBrokenDependency || !strings.Contains(c.DecisiveReason, "disabled") {
+		t.Errorf("disabled Internet access = %+v", c)
+	}
+	s.Networks[0].InternetAccessEnabled = new(true)
+	s.Networks[0].RouterDeviceMAC = "02:00:00:00:00:10"
+	s.SwitchACLCoverage = &unifi.SwitchACLCoverage{Status: "partial", CustomTableComplete: true}
+	s.SwitchACLs = []unifi.SwitchACL{{ID: "dns", Enabled: true, Action: "DROP", RuleType: "IPV4", Protocol: "udp",
+		Source: unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}, Destination: unifi.PolicyEndpoint{IPs: []string{"1.1.1.1"}, Ports: []int{53}}}}
+	if c := cell(); c.Verdict != IsolationBrokenDependency || c.DecisiveRuleID != "dns" || c.PathKind != "switch-routed" {
+		t.Errorf("switch-routed DNS = %+v", c)
+	}
+	src := s.Networks[0]
+	peers := unifi.PolicyEndpoint{NetworkIDs: []string{src.ID}, AnyPort: true}
+	s.SecuritySettings = &unifi.SiteSecuritySettings{DeviceIsolationNetworkIDs: []string{src.ID}}
+	s.Devices = []unifi.Device{{MAC: src.RouterDeviceMAC, Type: "usw", SupportsL3Routing: new(true), SupportsGlobalACLs: new(true)}}
+	s.SwitchACLCoverage = &unifi.SwitchACLCoverage{Status: "complete", CustomTableComplete: true}
+	s.SwitchACLs = []unifi.SwitchACL{{ID: "global-switch:device-isolation:" + src.ID, Name: "Device Isolation (ACL)",
+		Enabled: true, RuleType: "MAC", Action: "BLOCK", IPVersion: "both", Protocol: "all",
+		Source: peers, Destination: peers, DeviceMACs: []string{src.RouterDeviceMAC}, NetworkIDs: []string{src.ID}}}
+	s.Networks = append(s.Networks, unifi.Network{ID: "wan1", Name: "Primary", Purpose: "wan"},
+		unifi.Network{ID: "wan2", Name: "Backup", Purpose: "wan2"})
+	s.Health = &unifi.SystemHealth{WANInterfaces: []unifi.WANInterface{
+		{Name: "wan", NetworkID: "wan1", Up: true}, {Name: "wan2", NetworkID: "wan2", Up: true},
+	}}
+	if c := cell(); c.Verdict != IsolationApproved || c.DestNetwork != "Internet" || c.DecisiveRuleID != s.FirewallPolicies[0].ID {
+		t.Errorf("DNS across both active uplinks = %+v", c)
+	}
+	block := zoneRule(0, "IoT", "External", "BLOCK", "udp")
+	block.Destination = unifi.PolicyEndpoint{ZoneName: "External", NetworkIDs: []string{"wan2"}, Ports: []int{53}}
+	s.FirewallPolicies = append(s.FirewallPolicies, block)
+	if c := cell(); c.Verdict != IsolationUnknown || c.DestNetwork != "Internet" || c.DecisiveRuleID != block.ID {
+		t.Errorf("ambiguous backup policy = %+v", c)
+	}
+	if c := pinnedWorkflowCell(t, s, "Backup", "1.1.1.1", 53); c.Verdict != IsolationBrokenDependency || c.DecisiveRuleID != block.ID {
+		t.Errorf("DNS on the backup uplink = %+v", c)
+	}
+	s.Health.WANInterfaces[0].Up = false
+	for _, alias := range []string{"External", "Internet"} {
+		if c := pinnedWorkflowCell(t, s, alias, "1.1.1.1", 53); c.Verdict != IsolationBrokenDependency || c.DestNetwork != "Backup" || c.DecisiveRuleID != block.ID {
+			t.Errorf("DNS on the sole active uplink for %s = %+v", alias, c)
+		}
+	}
+	s.Health.WANInterfaces[0].Up, s.Health.WANInterfaces[1].Up = true, false
+	if c := cell(); c.Verdict != IsolationApproved || c.DestNetwork != "Primary" || c.DecisiveRuleID != s.FirewallPolicies[0].ID {
+		t.Errorf("DNS on the primary uplink = %+v", c)
+	}
+	s.Health.WANInterfaces[1].Up = true
+	s.FirewallPolicies[1].Destination.NetworkIDs = []string{src.ID, "unrecognized"}
+	if c := cell(); c.Verdict != IsolationUnknown || c.DecisiveRuleID != block.ID {
+		t.Errorf("unrecognized network selector = %+v", c)
+	}
+}
+
+// TestPinnedPrivateExternalEgress checks that Blast and the isolation matrix agree
+// on a private upstream resolver and reject a local address declared External.
+func TestPinnedPrivateExternalEgress(t *testing.T) {
+	src := unifi.Network{ID: "iot", Name: "Sensors", ZoneName: "IoT", Subnet: "192.168.10.1/24"}
+	wan := unifi.Network{ID: "wan1", Name: "Uplink", Purpose: "wan"}
+	rule := zoneRule(1, "IoT", "External", "ALLOW", "udp")
+	rule.Destination = unifi.PolicyEndpoint{ZoneName: "External", NetworkIDs: []string{wan.ID}, Ports: []int{5353}}
+	s := &unifi.Snapshot{Networks: []unifi.Network{src, wan}, FirewallPolicies: []unifi.FirewallPolicy{rule}}
+	for _, zone := range []string{"External", "Internet"} {
+		for _, tc := range []struct {
+			ip      string
+			action  string
+			verdict IsolationVerdict
+		}{
+			{"10.20.30.53", "ALLOW", IsolationApproved},
+			{"10.20.30.53", "BLOCK", IsolationBrokenDependency},
+			{"192.168.10.53", "ALLOW", IsolationUnknown},
+		} {
+			s.FirewallPolicies[0].Action = tc.action
+			ap := config.ApprovedPath{SourceZone: "IoT", DestZone: zone, DestIP: tc.ip, Transport: "udp", Port: 5353}
+			cell := pinnedWorkflowCell(t, s, zone, tc.ip, ap.Port)
+			allowed := NewOracle(s, config.NetworkConfig{}).AllowsApprovedEgress(src, ap)
+			if cell.Verdict != tc.verdict || allowed != (tc.verdict == IsolationApproved) {
+				t.Errorf("%s to %s in %s: matrix = %s, approved egress = %t", tc.action, tc.ip, zone, cell.Verdict, allowed)
+			}
+		}
+	}
+}
+
+// TestExternalBoundaryPinnedAddress verifies that every packet in the boundary search
+// targets the fixed host even when the default Internet sample has a different policy.
+func TestExternalBoundaryPinnedAddress(t *testing.T) {
+	src := unifi.Network{Name: "Sensors", ZoneName: "IoT", Subnet: "192.0.2.1/24"}
+	dst := unifi.Network{Name: "Internet", ZoneName: "External", Subnet: "0.0.0.0/0"}
+	rule := zoneRule(1, "IoT", "External", "ALLOW", "all")
+	rule.Destination = unifi.PolicyEndpoint{ZoneName: "External", IPs: []string{"9.9.9.9"}, AnyPort: true}
+	o := NewOracle(&unifi.Snapshot{Networks: []unifi.Network{src}, FirewallPolicies: []unifi.FirewallPolicy{rule}}, config.NetworkConfig{})
+	peers := &peerEndpoints{dst: unifi.Client{IP: "9.9.9.9"}}
+	cell := o.evaluateBoundary(nil, config.IsolationIntent{}, src, dst, "IoT", "External", "ipv4", "allow", peers)
+	if cell.Verdict != IsolationApproved || cell.DestIP != "9.9.9.9" || cell.DecisiveRuleID != rule.ID {
+		t.Fatalf("fixed external destination = %+v", cell)
+	}
+}
+
+// TestPartialPeerACLBoundary verifies that a conclusive block for one source MAC
+// leaves other same-VLAN packets unknown when built-in MAC rules are missing.
+func TestPartialPeerACLBoundary(t *testing.T) {
+	const mac = "02:00:00:00:00:01"
+	n := unifi.Network{ID: "sensors", Name: "Sensors", ZoneName: "IoT", Subnet: "192.0.2.1/24", RouterDeviceMAC: "02:00:00:00:00:10"}
+	any := unifi.PolicyEndpoint{AnyTarget: true, AnyPort: true}
+	s := &unifi.Snapshot{Networks: []unifi.Network{n}, SwitchACLCoverage: &unifi.SwitchACLCoverage{
+		Status: "partial", Reason: "built-in MAC rules unavailable", CustomTableComplete: true},
+		SwitchACLs: []unifi.SwitchACL{
+			{ID: "mac", Enabled: true, Action: "BLOCK", RuleType: "MAC", Source: unifi.PolicyEndpoint{MACs: []string{mac}, AnyPort: true}, Destination: any},
+			{ID: "ip", Enabled: true, Action: "DROP", RuleType: "IPV4", Source: any, Destination: any},
+		}}
+	o := NewOracle(s, config.NetworkConfig{})
+	intent := config.IsolationIntent{ApprovedPaths: []config.ApprovedPath{{SourceZone: "IoT", SourceMACs: []string{mac}}}}
+	if c := o.evaluateBoundary(nil, intent, n, n, "IoT", "IoT", "ipv4", "deny", nil); c.Verdict != IsolationUnknown || c.MissingInput != s.SwitchACLCoverage.Reason {
+		t.Fatalf("partial same-VLAN boundary = %+v", c)
+	}
+	for _, tc := range []struct{ src, dst, action string }{
+		{"Sensors", "Uplink", "deny"}, {"", "", "deny"}, {"Sensors", "Sensors", "unknown"},
+	} {
+		q := pathQuery{srcNetName: tc.src, dstNetName: tc.dst, srcMAC: "02:00:00:00:00:02", ipFamily: "ipv4"}
+		if d := o.evaluateSwitchACLs(n.RouterDeviceMAC, q); d.action != tc.action || tc.action == "deny" && d.ruleID != "ip" {
+			t.Errorf("ID-less %q to %q = %+v, want %s", tc.src, tc.dst, d, tc.action)
+		}
 	}
 }

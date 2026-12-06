@@ -271,7 +271,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 			}
 			srcZone := strings.TrimSpace(srcNet.ZoneName)
 			for _, ep := range endpoints {
-				for fam, targetIP := range hostTargets(bmc, []string{"ipv4", "ipv6"}) {
+				for fam, targetIP := range hostTargets(bmc, []string{"ipv4", "ipv6"}, "") {
 					if fam == "ipv6" && !siteHasIPv6Context(snap, srcNet, bmcNet, bmc, false) {
 						continue
 					}
@@ -357,7 +357,7 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 			srcZone := strings.TrimSpace(srcNet.ZoneName)
 
 			noted := make(map[string]bool)
-			for fam, prnAddr := range hostTargets(prn, []string{"ipv4", "ipv6"}) {
+			for fam, prnAddr := range hostTargets(prn, []string{"ipv4", "ipv6"}, "") {
 				if fam == "ipv6" && !siteHasIPv6Context(snap, srcNet, prnNet, prn, false) {
 					continue
 				}
@@ -522,21 +522,11 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 		var targets []approvedTarget
 		var missingInput, recommendedFix string
 		if ap.DestIP != "" {
-			dstClient := unifi.Client{IP: ap.DestIP}
-			for _, cl := range snap.Clients {
-				if clientHasIP(cl, ap.DestIP) {
-					dstClient = cl
-					break
-				}
-			}
-			dstNet := o.network(dstClient.NetworkID, dstClient.NetworkName)
-			if dstClient.NetworkID == "" && dstClient.NetworkName == "" {
-				dstNet = o.NetworkForAddress(ap.DestIP)
-			}
-			if dstNet.Name == "" {
+			dstClient, dstNet := o.approvedHostDestination(ap)
+			if dstNet.Name == "" && dstNet.ZoneName == "" {
 				missingInput = fmt.Sprintf("No attachment or unique LAN or VPN prefix identifies the destination network for %s.", ap.DestIP)
-			} else if ap.DestZone != "" && !strings.EqualFold(dstNet.ZoneName, ap.DestZone) && !strings.EqualFold(dstNet.Name, ap.DestZone) {
-				missingInput = fmt.Sprintf("Destination %s belongs to %s, outside the configured destination %q.", ap.DestIP, dstNet.Name, ap.DestZone)
+			} else if !approvedDestinationZone(ap.DestZone, dstNet.ZoneName, dstNet.Name) {
+				missingInput = fmt.Sprintf("Destination %s belongs to %s, outside the configured destination %q.", ap.DestIP, firstNonEmptyStr(dstNet.Name, dstNet.ZoneName), ap.DestZone)
 				dstNet = unifi.Network{}
 			}
 			targets = append(targets, approvedTarget{client: dstClient, net: dstNet})
@@ -591,17 +581,10 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 			dstNet := tgt.net
 			dstZone := firstNonEmptyStr(dstNet.ZoneName, ap.DestZone)
 			dstName := firstNonEmptyStr(dstClient.DisplayName(), ap.DestIP, dstNet.Name)
-			if ap.DestIP != "" {
-				// A host approval covers only the named address, even on a dual-stack client.
-				dstClient.IP, dstClient.IPv6 = ap.DestIP, nil
-			}
 			for _, srcNet := range srcNets {
 				srcZone := strings.TrimSpace(srcNet.ZoneName)
 				noted := make(map[string]bool)
-				for fam, dstAddr := range hostTargets(dstClient, fams) {
-					if ap.DestIP != "" && dstAddr == "" {
-						continue
-					}
+				for fam, dstAddr := range hostTargets(dstClient, fams, ap.DestIP) {
 					if missingInput != "" {
 						addCell(IsolationCell{
 							SourceZone: srcZone, SourceNetwork: srcNet.Name,
@@ -844,6 +827,103 @@ func (o *Oracle) evaluateIsolation(rawFindings []checks.Finding, netCfg config.N
 	return matrix, findings, notes
 }
 
+// approvedHostDestination resolves a pinned workflow address from interface, client, or
+// prefix ownership. Only an explicit External zone or uplink selects unclaimed addresses.
+func (o *Oracle) approvedHostDestination(ap config.ApprovedPath) (unifi.Client, unifi.Network) {
+	ip := canonicalIsolationIP(ap.DestIP)
+	cl := unifi.Client{IP: ip}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.IsGlobalUnicast() {
+		return cl, unifi.Network{}
+	}
+	gateway := false
+	local := false
+	for _, d := range o.snap.Devices {
+		if canonicalIsolationIP(d.IP) == ip {
+			local = true
+			if d.IsGateway() && !d.IsUnadopted() {
+				cl = unifi.Client{IP: ip, Name: d.Name, MAC: d.MAC}
+				gateway = true
+				break
+			}
+		}
+	}
+	if h := o.snap.Health; h != nil {
+		gateway = gateway || canonicalIsolationIP(h.WANIP) == ip || slices.ContainsFunc(h.WANInterfaces, func(w unifi.WANInterface) bool {
+			return canonicalIsolationIP(w.IP) == ip
+		})
+		local = local || slices.ContainsFunc(h.VPNConnections, func(v unifi.VPNConnection) bool {
+			return canonicalIsolationIP(v.LocalIP) == ip
+		})
+	}
+	if gateway || slices.Contains(allGatewayIPsForFamily(o.snap, "", selectorFamilyTri(ip), unifi.Network{}, nil), ip) {
+		return cl, o.approvedZoneNetwork("Gateway", ap.DestZone)
+	}
+	if clients := o.clientsByIP[ip]; len(clients) > 0 {
+		local = true
+		cl = clients[0]
+		if len(clients) > 1 {
+			return unifi.Client{IP: ip}, unifi.Network{}
+		}
+		if cl.NetworkID != "" || cl.NetworkName != "" {
+			return cl, o.network(cl.NetworkID, cl.NetworkName)
+		}
+	}
+	n, match := lookupNetworkByIP(o.snap, ip)
+	if local || match != matchNo || ap.DestZone == "" {
+		return cl, n
+	}
+	n = o.approvedZoneNetwork("External", ap.DestZone)
+	if approvedDestinationZone(ap.DestZone, n.ZoneName, n.Name) {
+		return cl, n
+	}
+	return cl, unifi.Network{}
+}
+
+// approvedZoneNetwork resolves a zone member by name, by sole membership, or by
+// the sole active WAN interface when several uplinks belong to External.
+func (o *Oracle) approvedZoneNetwork(zone, selector string) unifi.Network {
+	zoneOnly := approvedDestinationZone(selector, zone, "")
+	var member unifi.Network
+	count := 0
+	for _, n := range o.snap.Networks {
+		if !strings.EqualFold(n.ZoneName, zone) && !(zone == "External" && isWANNetwork(n)) {
+			continue
+		}
+		n.ZoneName = zone
+		if !zoneOnly && strings.EqualFold(selector, n.Name) {
+			return n
+		}
+		member = n
+		count++
+	}
+	if count == 1 {
+		return member
+	}
+	if count > 1 && zone == "External" && zoneOnly && o.snap.Health != nil {
+		var active *unifi.WANInterface
+		for i := range o.snap.Health.WANInterfaces {
+			w := &o.snap.Health.WANInterfaces[i]
+			if w.Up {
+				if active != nil {
+					return unifi.Network{ZoneName: zone}
+				}
+				active = w
+			}
+		}
+		if active != nil {
+			if n, ok := o.netByID[active.NetworkID]; ok && isWANNetwork(n) {
+				n.ZoneName = zone
+				return n
+			}
+		}
+	}
+	if count == 0 && zone == "Gateway" {
+		return o.network(GatewayNetworkID, "Gateway")
+	}
+	return unifi.Network{ZoneName: zone}
+}
+
 // applyDecisionToCell copies dec's effective action, decisive rule metadata,
 // and missing-input note onto cell, then derives cell.Verdict by comparing
 // dec.action against cell.Expected.
@@ -881,7 +961,7 @@ func applyDecisionToCell(cell *IsolationCell, dec policyDecision) {
 // negation, and port selectors. When multiple enabled policies share the same
 // Index and produce conflicting or unknown outcomes for q, the verdict degrades
 // conservatively to unknown rather than depending on response order.
-func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) policyDecision {
+func evaluateGatewayPolicies(networks []unifi.Network, policies []unifi.FirewallPolicy, q pathQuery) policyDecision {
 	evalPolicy := func(pol unifi.FirewallPolicy) (policyDecision, bool) {
 		if !pol.Enabled {
 			return policyDecision{}, false
@@ -893,8 +973,8 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 		// Handle automatic stateful return traffic for ALLOW rules in the reverse direction.
 		if strings.EqualFold(q.state, "established") && pol.MatchReturnTraffic && strings.EqualFold(pol.Action, "ALLOW") {
 			if policyMayMatchProtocol(pol, q.proto) {
-				revSrc, _ := matchesEndpoint(pol.Source, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
-				revDst, _ := matchesEndpoint(pol.Destination, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
+				revSrc, _ := matchesEndpoint(networks, pol.Source, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
+				revDst, _ := matchesEndpoint(networks, pol.Destination, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
 				if revSrc != matchNo && revDst != matchNo && (pol.UnsupportedReason != "" || pol.Schedule != "" || revSrc == matchUnknown || revDst == matchUnknown) {
 					return policyDecision{action: "unknown", ruleID: pol.ID, ruleName: pol.Name, missingInput: "conditional automatic return traffic"}, true
 				}
@@ -917,8 +997,8 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 			if (pol.Source.ZoneName == "" || strings.EqualFold(pol.Source.ZoneName, q.srcZone)) &&
 				(pol.Destination.ZoneName == "" || strings.EqualFold(pol.Destination.ZoneName, q.dstZone)) {
 				if pol.ProtocolUnknown {
-					src, _ := matchesEndpoint(pol.Source, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
-					dst, _ := matchesEndpoint(pol.Destination, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
+					src, _ := matchesEndpoint(networks, pol.Source, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
+					dst, _ := matchesEndpoint(networks, pol.Destination, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
 					if src == matchNo || dst == matchNo {
 						return policyDecision{}, false
 					}
@@ -936,11 +1016,11 @@ func evaluateGatewayPolicies(policies []unifi.FirewallPolicy, q pathQuery) polic
 			return policyDecision{}, false
 		}
 
-		srcMatch, srcReason := matchesEndpoint(pol.Source, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
+		srcMatch, srcReason := matchesEndpoint(networks, pol.Source, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
 		if srcMatch == matchNo {
 			return policyDecision{}, false
 		}
-		dstMatch, dstReason := matchesEndpoint(pol.Destination, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
+		dstMatch, dstReason := matchesEndpoint(networks, pol.Destination, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
 		if dstMatch == matchNo {
 			return policyDecision{}, false
 		}
@@ -1092,36 +1172,70 @@ func (o *Oracle) switchEnforcesACL(mac string, acl *unifi.SwitchACL) bool {
 	return len(acl.DeviceMACs) == 0 || mac != "" && slices.Contains(acl.DeviceMACs, mac)
 }
 
+// matchNetworkIDs compares a network selector with the path endpoint. An unidentified
+// External uplink cannot match a list consisting entirely of known non-WAN networks.
+func matchNetworkIDs(networks []unifi.Network, ids []string, zone, id, name string) triMatch {
+	if len(ids) == 0 || id != "" && containsFold(ids, id) || name != "" && containsFold(ids, name) {
+		return matchYes
+	}
+	if id != "" || name != "" {
+		return matchNo
+	}
+	if !strings.EqualFold(zone, "External") {
+		return matchUnknown
+	}
+	for _, ref := range ids {
+		i := slices.IndexFunc(networks, func(n unifi.Network) bool { return n.ID != "" && strings.EqualFold(n.ID, ref) })
+		if i < 0 || isWANNetwork(networks[i]) {
+			return matchUnknown
+		}
+	}
+	return matchNo
+}
+
+// switchACLNetworkScope matches an ACL scoped to either network on the path.
+func switchACLNetworkScope(networks []unifi.Network, ids []string, srcZone, srcID, srcName, dstZone, dstID, dstName string) triMatch {
+	src := matchNetworkIDs(networks, ids, srcZone, srcID, srcName)
+	if src == matchYes {
+		return matchYes
+	}
+	dst := matchNetworkIDs(networks, ids, dstZone, dstID, dstName)
+	if dst == matchNo {
+		return src
+	}
+	return dst
+}
+
 // evaluateSwitchACLs returns the first matching rule among switchMAC's ordered ACLs
 // for the directed query q, or the default switch forwarding. With unverified built-in
 // rules, a same-VLAN packet that reaches an IP rule or the default stays unknown,
 // since an unseen built-in MAC rule could match first.
 func (o *Oracle) evaluateSwitchACLs(switchMAC string, q pathQuery) policyDecision {
 	switchMAC = config.CanonicalMAC(switchMAC)
+	srcNet := unifi.Network{ID: q.srcNetID, Name: q.srcNetName}
+	sameVLAN := srcNet.MatchesIdentity(q.dstNetID, q.dstNetName)
 	for i := range o.sortedACLs {
 		acl := &o.sortedACLs[i]
-		if o.switchACLStatus != "complete" && q.srcNetID == q.dstNetID && !strings.EqualFold(acl.RuleType, "MAC") {
+		if o.switchACLStatus != "complete" && sameVLAN && !strings.EqualFold(acl.RuleType, "MAC") {
 			return policyDecision{action: "unknown", missingInput: o.switchACLReason}
 		}
 		if !acl.Enabled || !o.switchEnforcesACL(switchMAC, acl) {
 			continue
 		}
-		if len(acl.NetworkIDs) > 0 {
-			netHit := (q.srcNetID != "" && containsFold(acl.NetworkIDs, q.srcNetID)) ||
-				(q.srcNetName != "" && containsFold(acl.NetworkIDs, q.srcNetName)) ||
-				(q.dstNetID != "" && containsFold(acl.NetworkIDs, q.dstNetID)) ||
-				(q.dstNetName != "" && containsFold(acl.NetworkIDs, q.dstNetName))
-			if !netHit {
-				continue
-			}
+		scope := switchACLNetworkScope(o.snap.Networks, acl.NetworkIDs, q.srcZone, q.srcNetID, q.srcNetName, q.dstZone, q.dstNetID, q.dstNetName)
+		if scope == matchNo {
+			continue
 		}
 		if !matchesIPFamily(acl.IPVersion, q.ipFamily) || !matchesProtocol(acl.Protocol, q.proto) {
 			continue
 		}
-		sm, sr := matchesEndpoint(acl.Source, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
-		dm, dr := matchesEndpoint(acl.Destination, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
+		sm, sr := matchesEndpoint(o.snap.Networks, acl.Source, q.srcZone, q.srcNetID, q.srcNetName, q.srcIP, q.srcMAC, q.srcPort, q.ipFamily)
+		dm, dr := matchesEndpoint(o.snap.Networks, acl.Destination, q.dstZone, q.dstNetID, q.dstNetName, q.dstIP, q.dstMAC, q.port, q.ipFamily)
 		if sm == matchNo || dm == matchNo {
 			continue
+		}
+		if scope == matchUnknown {
+			return policyDecision{action: "unknown", ruleID: acl.ID, ruleName: acl.Name, missingInput: "The path's networks could not be verified against the switch ACL scope"}
 		}
 		if sm == matchUnknown || dm == matchUnknown {
 			return policyDecision{action: "unknown", ruleID: acl.ID, ruleName: acl.Name, missingInput: firstNonEmptyStr(sr, dr)}
@@ -1141,7 +1255,7 @@ func (o *Oracle) evaluateSwitchACLs(switchMAC string, q pathQuery) policyDecisio
 	if o.switchACLStatus != "complete" {
 		return policyDecision{action: "unknown", missingInput: o.switchACLReason}
 	}
-	if q.srcNetID == q.dstNetID && o.snap.SecuritySettings.HasDeviceIsolation(q.srcNetID) {
+	if sameVLAN && o.snap.SecuritySettings.HasDeviceIsolation(q.srcNetID) {
 		dev := o.devicesByMAC[switchMAC]
 		if (dev == nil || dev.SupportsGlobalACLs == nil) && !slices.Contains(o.snap.SecuritySettings.SwitchACLExclusions, switchMAC) {
 			return policyDecision{action: "unknown", missingInput: fmt.Sprintf("Device Isolation (ACL) is enabled for %s, but switch ACL capability could not be verified on %s.", q.srcNetName, o.deviceNameByMAC(switchMAC))}
@@ -1165,7 +1279,7 @@ const (
 // dimensions so an unrelated rule does not cause a spurious unknown verdict
 // (an unresolved zone ID or unsupported selector can still return matchUnknown
 // earlier).
-func matchesEndpoint(ep unifi.PolicyEndpoint, zone, netID, netName, ip, mac string, port int, ipFamily string) (triMatch, string) {
+func matchesEndpoint(networks []unifi.Network, ep unifi.PolicyEndpoint, zone, netID, netName, ip, mac string, port int, ipFamily string) (triMatch, string) {
 	if ep.ZoneID != "" && ep.ZoneName == "" {
 		return matchUnknown, fmt.Sprintf("unresolved firewall zone ID %q", ep.ZoneID)
 	}
@@ -1220,12 +1334,7 @@ func matchesEndpoint(ep unifi.PolicyEndpoint, zone, netID, netName, ip, mac stri
 			}
 		}
 		if len(ep.NetworkIDs) > 0 {
-			switch {
-			case netID == "" && netName == "":
-				combine(matchUnknown)
-			case !containsFold(ep.NetworkIDs, netID) && !containsFold(ep.NetworkIDs, netName):
-				combine(matchNo)
-			}
+			combine(matchNetworkIDs(networks, ep.NetworkIDs, zone, netID, netName))
 		}
 		if len(ep.MACs) > 0 {
 			switch {
@@ -1331,12 +1440,18 @@ func ipMatchesSelectorTri(targetIP, selector, fam string) triMatch {
 	return matchUnknown
 }
 
-// hostTargets yields routable addresses for cross-VLAN checks. When a host has
-// no routable address in a family it yields "" so zone-level checks still
-// evaluate, except when a host only has non-routable IPv6 addresses (such as
-// link-local fe80::), which cannot be reached across VLANs.
-func hostTargets(cl unifi.Client, families []string) iter.Seq2[string, string] {
+// hostTargets yields the pinned address in its requested family, including addresses
+// with unresolved ownership. For discovery it yields routable addresses or an empty
+// zone-level target, and skips IPv6 hosts with only non-routable addresses.
+func hostTargets(cl unifi.Client, families []string, pinnedIP string) iter.Seq2[string, string] {
 	return func(yield func(string, string) bool) {
+		if pinnedIP != "" {
+			ip := canonicalIsolationIP(pinnedIP)
+			if fam := selectorFamilyTri(ip); slices.Contains(families, fam) {
+				yield(fam, ip)
+			}
+			return
+		}
 		for _, fam := range families {
 			raw := peerAddresses(cl, fam)
 			ips := slices.DeleteFunc(slices.Clone(raw), isNonRoutableIP)
@@ -1494,11 +1609,24 @@ func siteHasIPv6Context(snap *unifi.Snapshot, a, b unifi.Network, cl unifi.Clien
 	return false
 }
 
+// approvedDestinationZone matches a zone or network name. Gateway and the
+// External aliases select their zones even if a LAN has the same name.
+func approvedDestinationZone(selector, zone, network string) bool {
+	switch {
+	case strings.EqualFold(selector, "Internet"), strings.EqualFold(selector, "External"):
+		return strings.EqualFold(zone, "External")
+	case strings.EqualFold(selector, "Gateway"):
+		return strings.EqualFold(zone, "Gateway")
+	default:
+		return selector == "" || strings.EqualFold(selector, zone) || strings.EqualFold(selector, network)
+	}
+}
+
 // approvalScope matches the network pair, transport and family shared by all
 // packet classes considered for an approved workflow.
 func approvalScope(ap config.ApprovedPath, srcZone, srcNet, dstZone, dstNet, proto, fam string) bool {
 	return (ap.SourceZone == "" || strings.EqualFold(ap.SourceZone, srcZone) || strings.EqualFold(ap.SourceZone, srcNet)) &&
-		(ap.DestZone == "" || strings.EqualFold(ap.DestZone, dstZone) || strings.EqualFold(ap.DestZone, dstNet)) &&
+		approvedDestinationZone(ap.DestZone, dstZone, dstNet) &&
 		(ap.Transport == "" || matchesProtocol(ap.Transport, proto)) && (ap.IPVersion == "" || matchesIPFamily(ap.IPVersion, fam))
 }
 
@@ -1521,6 +1649,12 @@ func matchesApprovedDestination(ap config.ApprovedPath, srcZone, srcNet string, 
 // workflowCell verifies the declared source classes of a service workflow.
 // Dedicated services also check for unintended access from outside those classes.
 func (o *Oracle) workflowCell(srcNet, dstNet unifi.Network, q pathQuery, host, function, hint string, paths []config.ApprovedPath, declaredOnly bool) IsolationCell {
+	eval := o
+	if strings.EqualFold(q.dstZone, "External") {
+		scoped := *o
+		scoped.sortedPolicies = o.policiesWithExternalDefault(srcNet)
+		eval = &scoped
+	}
 	var applicable []config.ApprovedPath
 	for _, ap := range paths {
 		dst := unifi.Client{NetworkName: dstNet.Name, IP: q.dstIP}
@@ -1529,19 +1663,19 @@ func (o *Oracle) workflowCell(srcNet, dstNet unifi.Network, q pathQuery, host, f
 		}
 	}
 	if len(applicable) == 0 && !declaredOnly {
-		return o.evaluateRoutedPath(srcNet, dstNet, q, host, function, "deny")
+		return eval.evaluateRoutedPath(srcNet, dstNet, q, host, function, "deny")
 	}
 	for _, ap := range applicable {
 		if len(ap.SourceIPs)+len(ap.SourceMACs) == 0 && ap.SourceGroup == "" && ap.PolicyName == "" {
-			return o.evaluateRoutedPath(srcNet, dstNet, q, host, function, "allow")
+			return eval.evaluateRoutedPath(srcNet, dstNet, q, host, function, "allow")
 		}
 	}
 
-	return o.evaluateRoutedPathAcrossSourceNetwork(srcNet, dstNet, q, host, function, "deny",
+	return eval.evaluateRoutedPathAcrossSourceNetwork(srcNet, dstNet, q, host, function, "deny",
 		sampleNetworkIPForFamily(srcNet, o.snap, q.ipFamily), applicable, func(c *IsolationCell) bool {
 			intended := false
 			for _, ap := range applicable {
-				if approvedAddress(ap, c.SourceIP, c.SourceMAC, q.ipFamily) == matchNo || !o.workflowSource(ap, *c, srcNet.ID) {
+				if approvedAddress(ap, c.SourceIP, c.SourceMAC, q.ipFamily) == matchNo || !eval.workflowSource(ap, *c, srcNet.ID) {
 					continue
 				}
 				intended = true
@@ -1603,7 +1737,7 @@ func (o *Oracle) workflowSource(ap config.ApprovedPath, c IsolationCell, netID s
 			ep.NegateTarget = false
 		}
 		ep.AnyPort = true
-		match, _ := matchesEndpoint(ep, c.SourceZone, netID, c.SourceNetwork, c.SourceIP, c.SourceMAC, 0, c.IPFamily)
+		match, _ := matchesEndpoint(o.snap.Networks, ep, c.SourceZone, netID, c.SourceNetwork, c.SourceIP, c.SourceMAC, 0, c.IPFamily)
 		return match == matchYes
 	}
 	for _, p := range o.sortedPolicies {
@@ -1835,7 +1969,7 @@ func approvedAddress(ap config.ApprovedPath, ip, mac, fam string) triMatch {
 	if len(ap.SourceIPs)+len(ap.SourceMACs) == 0 {
 		return matchYes
 	}
-	match, _ := matchesEndpoint(unifi.PolicyEndpoint{AnyPort: true, IPs: ap.SourceIPs, MACs: ap.SourceMACs}, "", "", "", ip, mac, 0, fam)
+	match, _ := matchesEndpoint(nil, unifi.PolicyEndpoint{AnyPort: true, IPs: ap.SourceIPs, MACs: ap.SourceMACs}, "", "", "", ip, mac, 0, fam)
 	return match
 }
 
@@ -2552,10 +2686,10 @@ func representativePortInInterval(iv unifi.PortRange) int {
 
 // endpointCanMatchTarget reports whether ep's zone/network/IP/MAC selectors can
 // match (or return matchUnknown for) the given concrete (ip, mac) candidate.
-func endpointCanMatchTarget(ep unifi.PolicyEndpoint, zone, netID, netName, ip, mac, fam string) bool {
+func endpointCanMatchTarget(networks []unifi.Network, ep unifi.PolicyEndpoint, zone, netID, netName, ip, mac, fam string) bool {
 	epNoPort := ep
 	epNoPort.AnyPort = true
-	m, _ := matchesEndpoint(epNoPort, zone, netID, netName, ip, mac, 0, fam)
+	m, _ := matchesEndpoint(networks, epNoPort, zone, netID, netName, ip, mac, 0, fam)
 	return m != matchNo
 }
 
@@ -2894,11 +3028,10 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 			dstIPSample = fixedDst[0]
 		}
 	}
-	// Exclude non-public, bogon, and local site subnets when searching the
-	// External zone so internet-egress witnesses always target public space.
+	// Search public space only when the External destination is unspecified
 	var externalExclusions []string
 	var excludedPrefixes []netip.Prefix
-	if dstZone == "External" && (peers == nil || !peers.concrete) {
+	if dstZone == "External" && len(fixedDst) == 0 && (peers == nil || !peers.concrete) {
 		externalExclusions = []string{
 			"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
 			"169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "192.0.2.0/24",
@@ -2923,7 +3056,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 	}
 	baseDstIP := func(proto string, port int) string {
 		if len(fixedDst) != 0 {
-			return dstIPSample
+			return fixedDst[0]
 		}
 		if approvedIPs, _ := approvedHostIPsFor(o.snap, rawFindings, intent.ApprovedPaths, srcZone, srcNet.Name, dstNet, proto, port, fam); len(approvedIPs) > 0 {
 			if outside := sampleIPOutsideSelectors(dstNet, o.snap, fam, approvedIPs); outside != "" {
@@ -3126,6 +3259,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 	if useSwitch && o.switchACLStatus != "complete" {
 		defaultAllows = true
 	}
+	partialPeerACLs := o.switchACLStatus != "complete" && srcNet.MatchesIdentity(dstNet.ID, dstNet.Name)
 	incompleteCoverage := false
 	totalRuleEvals := 0
 
@@ -3278,14 +3412,9 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 			if !o.pathEnforcesACL(path, acl) {
 				continue
 			}
-			if len(acl.NetworkIDs) > 0 {
-				netHit := (srcNet.ID != "" && containsFold(acl.NetworkIDs, srcNet.ID)) ||
-					(srcNet.Name != "" && containsFold(acl.NetworkIDs, srcNet.Name)) ||
-					(dstNet.ID != "" && containsFold(acl.NetworkIDs, dstNet.ID)) ||
-					(dstNet.Name != "" && containsFold(acl.NetworkIDs, dstNet.Name))
-				if !netHit {
-					continue
-				}
+			scope := switchACLNetworkScope(o.snap.Networks, acl.NetworkIDs, srcZone, srcNet.ID, srcNet.Name, dstZone, dstNet.ID, dstNet.Name)
+			if scope == matchNo {
+				continue
 			}
 			if acl.Source.ZoneName != "" && !strings.EqualFold(acl.Source.ZoneName, srcZone) {
 				continue
@@ -3293,7 +3422,8 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 			if acl.Destination.ZoneName != "" && !strings.EqualFold(acl.Destination.ZoneName, dstZone) {
 				continue
 			}
-			indet := acl.Source.UnsupportedSelector != "" || acl.Destination.UnsupportedSelector != ""
+			indet := scope == matchUnknown || acl.Source.UnsupportedSelector != "" || acl.Destination.UnsupportedSelector != "" ||
+				partialPeerACLs && !strings.EqualFold(acl.RuleType, "MAC")
 			recordRuleEndpoints(strings.EqualFold(acl.Action, "ALLOW"), acl.Source, acl.Destination, indet)
 		}
 		if useGateway {
@@ -3456,7 +3586,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 			}
 			for _, sip := range effSrcReps {
 				for _, smac := range srcMACs {
-					if endpointCanMatchTarget(ar.src, srcZone, srcNet.ID, srcNet.Name, sip, smac, fam) {
+					if endpointCanMatchTarget(o.snap.Networks, ar.src, srcZone, srcNet.ID, srcNet.Name, sip, smac, fam) {
 						matchSrc = append(matchSrc, endpointCandidate{ip: sip, mac: smac})
 					}
 				}
@@ -3472,7 +3602,7 @@ func (o *Oracle) searchBoundary(rawFindings []checks.Finding, intent config.Isol
 			}
 			for _, dip := range effDstReps {
 				for _, dmac := range dstMACs {
-					if endpointCanMatchTarget(ar.dst, dstZone, dstNet.ID, dstNet.Name, dip, dmac, fam) {
+					if endpointCanMatchTarget(o.snap.Networks, ar.dst, dstZone, dstNet.ID, dstNet.Name, dip, dmac, fam) {
 						matchDst = append(matchDst, endpointCandidate{ip: dip, mac: dmac})
 					}
 				}

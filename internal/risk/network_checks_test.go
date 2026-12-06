@@ -122,7 +122,7 @@ func TestIsolationPolicyPrecedenceAndReturnStateHandling(t *testing.T) {
 		},
 	}
 
-	dec := evaluateGatewayPolicies(policies, pathQuery{
+	dec := evaluateGatewayPolicies(nil, policies, pathQuery{
 		srcZone:  "Hotspot",
 		dstZone:  "Internal",
 		dstIP:    "10.0.1.30",
@@ -136,7 +136,7 @@ func TestIsolationPolicyPrecedenceAndReturnStateHandling(t *testing.T) {
 	}
 
 	// Unsupported selector must yield unknown rather than silently matching or missing.
-	unkDec := evaluateGatewayPolicies([]unifi.FirewallPolicy{{
+	unkDec := evaluateGatewayPolicies(nil, []unifi.FirewallPolicy{{
 		ID:          "r-opaque",
 		Name:        "Region Filter Allow",
 		Enabled:     true,

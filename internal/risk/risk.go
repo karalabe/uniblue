@@ -547,7 +547,7 @@ func Evaluate(snap *unifi.Snapshot, rawFindings []checks.Finding, netCfg config.
 			cl = owners[0]
 		} else {
 			cl = unifi.Client{IP: pf.FwdIP, Name: pf.Name}
-			if net, ok := lookupNetworkByIP(snap, pf.FwdIP); ok {
+			if net, match := lookupNetworkByIP(snap, pf.FwdIP); match == matchYes {
 				cl.NetworkID = net.ID
 				cl.NetworkName = net.Name
 				cl.VLAN = net.VLAN
@@ -854,6 +854,16 @@ func PrivateResolver(f checks.Finding) bool {
 	return true
 }
 
+// privateResolverWANFeedMissing reports whether incomplete WAN telemetry leaves a
+// private resolver at its base severity without evidence of a matching forward.
+func privateResolverWANFeedMissing(snap *unifi.Snapshot, f checks.Finding) bool {
+	if snap == nil || snap.Visibility == nil || f.EffectiveSeverity != f.BaseSeverity {
+		return false
+	}
+	v := snap.Visibility
+	return (!v.PortForwardsAvailable || !v.NATRulesAvailable || !v.SettingsAvailable || !v.GatewayPoliciesAvailable) && PrivateResolver(f)
+}
+
 // CompareSSHHostKeys compares current observations with the last saved scan, if any.
 func (s *State) CompareSSHHostKeys(profiles []probe.HostProfile) map[string]string {
 	if s == nil {
@@ -935,12 +945,17 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 	st.KnownClientIPs = wanBackendOwners(snap, knownClientIPs(prev, onlineOwners), onlineOwners, st.Actions)
 
 	migratedLegacyKeys := make(map[string]struct{})
+	heldResolvers := make(map[string]struct{})
 	for _, f := range report.Findings {
+		k := StateFindingKey(f)
+		if privateResolverWANFeedMissing(snap, f) {
+			holdFindingKeys(heldResolvers, k)
+			continue
+		}
 		seen, ips := coverage.findingObservation(f, now, report.InconclusiveKeys)
 		if seen.IsZero() {
 			continue
 		}
-		k := StateFindingKey(f)
 		for _, legacyKey := range legacyBaseFindingKeys(k) {
 			migratedLegacyKeys[legacyKey] = struct{}{}
 		}
@@ -968,20 +983,37 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 			if _, migrated := migratedLegacyKeys[k]; migrated {
 				continue
 			}
+			_, observed := st.Findings[k]
+			if _, held := heldResolvers[k]; held {
+				// Keep the last measured exposure and its observation dates through the outage
+				st.Findings[k] = max(st.Findings[k], sev)
+				if seen := observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now); seen.After(st.FindingLastSeen[k]) {
+					st.FindingLastSeen[k] = seen
+				}
+				for ip, ep := range prev.FindingEndpoints[k] {
+					st.recordFindingEndpoint(k, ip, ep)
+				}
+				if !observed && prev.CarriedFindings[k] {
+					if st.CarriedFindings == nil {
+						st.CarriedFindings = make(map[string]bool)
+					}
+					st.CarriedFindings[k] = true
+				}
+				continue
+			}
 			if classicForwardFeedMissing(snap, k) {
-				st.Findings[k] = sev
-				st.FindingLastSeen[k] = observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now)
+				if !observed {
+					st.Findings[k] = sev
+					st.FindingLastSeen[k] = observationLastSeen(prev.FindingLastSeen[k], prev.UpdatedAt, now)
+				}
 				continue
 			}
 			hostLow, lastSeen := report.retainedFinding(prev, k, activeHosts, coverage, confirmed[k], now, st)
-			if lastSeen.IsZero() {
+			if observed || lastSeen.IsZero() {
 				continue
 			}
 			if len(prev.FindingEndpoints[k]) > 0 {
 				sev = checks.SeverityInfo
-			}
-			if _, observed := st.Findings[k]; observed {
-				continue
 			}
 			_, isActive := activeHosts[hostLow]
 			if isActive {
@@ -1504,10 +1536,13 @@ func (s *State) CheckPortHints(list []*checks.Check, now time.Time) map[string][
 	return hints
 }
 
-// findingConfirmations indexes the latest scan reporting each finding at each address.
+// findingConfirmations indexes the latest scan reporting an actionable finding at each address.
 func (r Report) findingConfirmations() map[string]map[string]time.Time {
 	confirmed := make(map[string]map[string]time.Time, len(r.Findings))
 	for _, f := range r.Findings {
+		if f.IsInventoryOnly() {
+			continue
+		}
 		key := StateFindingKey(f)
 		for _, raw := range f.ObservedIPs {
 			ip, err := netip.ParseAddr(raw)
@@ -1526,9 +1561,8 @@ func (r Report) findingConfirmations() map[string]map[string]time.Time {
 	return confirmed
 }
 
-// retainedFinding returns the host and last observation of a client finding that
-// stays in state, or a zero time once it is resolved or expired. An inconclusive
-// check keeps the finding even when its host was probed.
+// retainedFinding returns the host and latest observation carried from prev, or a zero
+// time when none survives. When next is supplied, it carries only missing endpoints.
 func (r Report) retainedFinding(prev *State, oldKey string, activeHosts map[string]struct{}, coverage *ProbeCoverage, since map[string]time.Time, now time.Time, next *State) (string, time.Time) {
 	checkID, hostID := splitFindingKey(oldKey)
 	if !isClientScopedFinding(checkID, hostID) || prev.pendingResolutions[oldKey] {
@@ -1538,6 +1572,12 @@ func (r Report) retainedFinding(prev *State, oldKey string, activeHosts map[stri
 	if endpoints := prev.FindingEndpoints[oldKey]; len(endpoints) > 0 {
 		var latest time.Time
 		for ip, ep := range endpoints {
+			// A current score supersedes the baseline even when both use the same scan
+			if next != nil {
+				if _, observed := next.FindingEndpoints[oldKey][ip]; observed {
+					continue
+				}
+			}
 			if coverage.carryEndpoint(host, ip, &ep, since[ip], now, r.InconclusiveKeys[oldKey]) {
 				if next != nil {
 					next.recordFindingEndpoint(oldKey, ip, ep)
@@ -1589,6 +1629,15 @@ func legacyBaseFindingKeys(key string) []string {
 	return []string{base3}
 }
 
+// holdFindingKeys keeps the current and legacy forms of a finding available
+// for comparison when incomplete telemetry prevents rescoring it.
+func holdFindingKeys(held map[string]struct{}, key string) {
+	held[key] = struct{}{}
+	for _, legacy := range legacyBaseFindingKeys(key) {
+		held[legacy] = struct{}{}
+	}
+}
+
 // splitFindingKey extracts the CheckID and host identifier from a Finding.Key()
 // formatted as "<CheckID>|<host>|<port>[|<property>]".
 func splitFindingKey(key string) (checkID, host string) {
@@ -1619,6 +1668,9 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 
 	if prev == nil {
 		for _, f := range report.Findings {
+			if privateResolverWANFeedMissing(snap, f) {
+				continue
+			}
 			if seen, _ := coverage.findingObservation(f, now, report.InconclusiveKeys); !seen.IsZero() {
 				diff.NewFindings = append(diff.NewFindings, f)
 			}
@@ -1631,10 +1683,14 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 	currentKeys := make(map[string]struct{}, len(report.Findings))
 	matchedPrevKeys := make(map[string]struct{}, len(report.Findings))
 	for _, f := range report.Findings {
+		key := StateFindingKey(f)
+		if privateResolverWANFeedMissing(snap, f) {
+			holdFindingKeys(currentKeys, key)
+			continue
+		}
 		if seen, _ := coverage.findingObservation(f, now, report.InconclusiveKeys); seen.IsZero() {
 			continue
 		}
-		key := StateFindingKey(f)
 		currentKeys[key] = struct{}{}
 		if prev.upgradingForwardFinding(key) {
 			continue
@@ -2251,11 +2307,11 @@ func (s wanService) mayRouteToAddress(snap *unifi.Snapshot, ip, mac string) bool
 	if isNonRoutableIP(ip) {
 		return false
 	}
-	network, found := lookupNetworkByIP(snap, ip)
+	network, ownership := lookupNetworkByIP(snap, ip)
 	if network.IsThirdPartyGateway() || len(snap.DynamicMappings) == 0 && snap.UPnPAppliesToNetwork(network) {
 		return true
 	}
-	if v := snap.Visibility; !found && v != nil && (!snap.NetworkConfigAvailable() || v.PolicyInventoryUnavailable("networks") || v.NetworkEnrichmentUnavailable()) {
+	if v := snap.Visibility; ownership != matchYes && v != nil && (!snap.NetworkConfigAvailable() || v.PolicyInventoryUnavailable("networks") || v.NetworkEnrichmentUnavailable()) {
 		return true
 	}
 	fam := "ipv4"
@@ -2276,7 +2332,7 @@ func (s wanService) mayRouteToAddress(snap *unifi.Snapshot, ip, mac string) bool
 			continue
 		}
 		zone := cmp.Or(network.ZoneName, dst.ZoneName)
-		if match, _ := matchesEndpoint(dst, zone, network.ID, network.Name, ip, mac, s.port, fam); match != matchNo {
+		if match, _ := matchesEndpoint(snap.Networks, dst, zone, network.ID, network.Name, ip, mac, s.port, fam); match != matchNo {
 			return true
 		}
 	}
@@ -2695,7 +2751,7 @@ func (o *Oracle) explicitTransitBlocks(src, dst unifi.Network, fam string, pinho
 			q.srcIP, q.dstIP = srcIP, dstIP
 			for _, probe := range []pathQuery{{proto: "tcp", port: 443, srcPort: 49152}, {proto: "udp", port: 53}} {
 				q.proto, q.port, q.srcPort = probe.proto, probe.port, probe.srcPort
-				if dec := evaluateGatewayPolicies(o.sortedPolicies, q); dec.action != "deny" || dec.ruleID == "" {
+				if dec := evaluateGatewayPolicies(o.snap.Networks, o.sortedPolicies, q); dec.action != "deny" || dec.ruleID == "" {
 					return false
 				}
 			}
@@ -2704,21 +2760,20 @@ func (o *Oracle) explicitTransitBlocks(src, dst unifi.Network, fam string, pinho
 	return true
 }
 
-// lookupNetworkByIP resolves an address to the network owning its longest matching
-// prefix. WAN, External, and Gateway networks never match, and a tie resolves nothing.
-func lookupNetworkByIP(snap *unifi.Snapshot, rawIP string) (unifi.Network, bool) {
+// lookupNetworkByIP resolves the longest matching LAN or VPN prefix. It returns
+// matchUnknown when several networks share that prefix and matchNo when none claims it.
+func lookupNetworkByIP(snap *unifi.Snapshot, rawIP string) (unifi.Network, triMatch) {
 	if snap == nil {
-		return unifi.Network{}, false
+		return unifi.Network{}, matchNo
 	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
 	if err != nil {
-		return unifi.Network{}, false
+		return unifi.Network{}, matchNo
 	}
 	addr = addr.Unmap()
 	best, bits := -1, -1
 	for i, n := range snap.Networks {
-		zone := strings.TrimSpace(n.ZoneName)
-		if strings.EqualFold(zone, "External") || strings.EqualFold(zone, "Gateway") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(n.Purpose)), "wan") {
+		if isWANNetwork(n) || strings.EqualFold(strings.TrimSpace(n.ZoneName), "Gateway") {
 			continue
 		}
 		for _, pfx := range n.Prefixes() {
@@ -2733,10 +2788,13 @@ func lookupNetworkByIP(snap *unifi.Snapshot, rawIP string) (unifi.Network, bool)
 			}
 		}
 	}
-	if best < 0 {
-		return unifi.Network{}, false
+	if bits < 0 {
+		return unifi.Network{}, matchNo
 	}
-	return snap.Networks[best], true
+	if best < 0 {
+		return unifi.Network{}, matchUnknown
+	}
+	return snap.Networks[best], matchYes
 }
 
 // matchesVLAN reports whether a client's resolved network name or numeric VLAN

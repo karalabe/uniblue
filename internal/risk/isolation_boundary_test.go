@@ -1327,7 +1327,7 @@ func TestPartialPortRangeApprovalAndPartialSourceBlockNeverHideAccess(t *testing
 						if isTransitProbeApproved(snap, nil, aps, IsolationCell{SourceZone: "Guest", SourceNetwork: "Guest", SourceIP: sip, DestZone: snap.Networks[0].ZoneName, DestNetwork: snap.Networks[0].Name, DestIP: dip, Transport: "tcp", Port: port, IPFamily: "ipv4"}) == matchYes {
 							continue
 						}
-						dec := evaluateGatewayPolicies(pols, pathQuery{
+						dec := evaluateGatewayPolicies(nil, pols, pathQuery{
 							srcZone: "Guest", srcNetID: "net-guest", srcNetName: "Guest", srcIP: sip,
 							dstZone: "Internal", dstNetID: "net-office", dstNetName: "Office", dstIP: dip,
 							proto: "tcp", port: port, ipFamily: "ipv4", state: "new",

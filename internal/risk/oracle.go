@@ -284,8 +284,14 @@ func (o *Oracle) internetEgress(n unifi.Network, peers peerEndpoints, fam string
 	scoped := *o
 	scoped.sortedPolicies = o.policiesWithExternalDefault(n)
 	if ap != nil {
-		// A fixed Internet destination also applies to workflows covering every port.
-		peers.dst.IP = ap.DestIP
+		if ap.DestIP != "" {
+			client, dst := o.approvedHostDestination(*ap)
+			if !strings.EqualFold(dst.ZoneName, "External") {
+				return IsolationCell{Effective: "unknown", Verdict: IsolationUnknown, MissingInput: "The pinned address has no verified External destination"}
+			}
+			external = dst
+			peers.dst = unifi.Client{IP: ap.DestIP, MAC: client.MAC}
+		}
 		return scoped.approvedWitness(n, external, n.ZoneName, fam, peers, *ap)
 	}
 	return scoped.evaluateBoundary(nil, config.IsolationIntent{}, n, external, n.ZoneName, "External", fam, "deny", &peers)
@@ -298,7 +304,10 @@ func (o *Oracle) AllowsApprovedEgress(n unifi.Network, ap config.ApprovedPath) b
 		return false
 	}
 	for _, fam := range []string{"ipv4", "ipv6"} {
-		if fam == "ipv6" && !siteHasIPv6Context(o.snap, n, n, unifi.Client{}, false) {
+		if ap.DestIP != "" && fam != selectorFamilyTri(ap.DestIP) {
+			continue
+		}
+		if fam == "ipv6" && !siteHasIPv6Context(o.snap, n, n, unifi.Client{IP: ap.DestIP}, false) {
 			continue
 		}
 		if approvalScope(ap, n.ZoneName, n.Name, "External", "Internet", ap.Transport, fam) &&
@@ -791,7 +800,7 @@ func nonRoutableExternalCIDRs(fam string) []string {
 
 // isWANNetwork reports whether n represents an External/WAN uplink.
 func isWANNetwork(n unifi.Network) bool {
-	return strings.EqualFold(n.ZoneName, "External") || strings.EqualFold(n.Purpose, "wan") || strings.EqualFold(n.Purpose, "wan2")
+	return strings.EqualFold(strings.TrimSpace(n.ZoneName), "External") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(n.Purpose)), "wan")
 }
 
 // routableClient keeps unicast addresses usable across VLANs and reports
@@ -1056,29 +1065,11 @@ func (o *Oracle) endpointPath(srcNet, dstNet unifi.Network, srcZone, dstZone str
 	eval := o
 	if strings.EqualFold(dstZone, "External") {
 		if srcNet.InternetAccessEnabled != nil && !*srcNet.InternetAccessEnabled && !o.compromised[config.CanonicalMAC(o.gwMAC)] {
-			c := IsolationCell{
-				SourceZone:    firstNonEmptyStr(srcZone, srcNet.Name),
-				SourceNetwork: srcNet.Name,
-				DestZone:      "External",
-				DestNetwork:   firstNonEmptyStr(dstNet.Name, "Internet"),
-				DestHost:      peers.dst.DisplayName(),
-				DestFunction:  "service",
-				Transport:     firstNonEmptyStr(proto, "all"),
-				Port:          port,
-				IPFamily:      fam,
-				PathKind:      "gateway-routed",
-				Enforcer:      o.gwName,
-				EnforcerMACs:  enforcerMACs(o.gwMAC),
-				Expected:      "deny",
-			}
+			q := pathQuery{srcZone: srcZone, dstZone: "External", proto: firstNonEmptyStr(proto, "all"), port: port, ipFamily: fam}
 			if ips := peerAddresses(peers.dst, fam); len(ips) > 0 {
-				c.DestIP = ips[0]
+				q.dstIP = ips[0]
 			}
-			applyDecisionToCell(&c, policyDecision{
-				action: "deny",
-				reason: "Allow Internet Access is disabled on the network",
-			})
-			return o.gatewayCoverage(c)
+			return o.routedCell(srcNet, dstNet, q, peers.dst.DisplayName(), "service", "deny")
 		}
 		// External egress always traverses the gateway and falls back to the
 		// network's Allow Internet Access toggle when no explicit rule matches.
@@ -1617,10 +1608,18 @@ func (o *Oracle) routedCell(srcNet, dstNet unifi.Network, q pathQuery, destHost,
 		PathKind:      "gateway-routed",
 		Expected:      expected,
 	}
+	if cell.DestNetwork == "" && strings.EqualFold(q.dstZone, "External") {
+		cell.DestNetwork = "Internet"
+	}
 	if srcNet.IsThirdPartyGateway() || dstNet.IsThirdPartyGateway() {
 		cell.PathKind = "third-party-routed"
 		applyDecisionToCell(&cell, policyDecision{action: "unknown", missingInput: "UniFi Zone-Based Firewall does not route Third-Party Gateway (vlan-only) networks."})
 		return cell
+	}
+	if strings.EqualFold(q.dstZone, "External") && srcNet.InternetAccessEnabled != nil && !*srcNet.InternetAccessEnabled && !o.compromised[config.CanonicalMAC(o.gwMAC)] {
+		cell.Enforcer, cell.EnforcerMACs = o.gwName, enforcerMACs(o.gwMAC)
+		applyDecisionToCell(&cell, policyDecision{action: "deny", reason: "Allow Internet Access is disabled on the network"})
+		return o.gatewayCoverage(cell)
 	}
 	// An unspecified address represents an entire family in baseline probes.
 	// Concrete non-routable peers can only communicate on the local link.
@@ -1702,7 +1701,7 @@ func (o *Oracle) enforcerCell(cell IsolationCell, owner string, q pathQuery) Iso
 			cell.SourceNetwork, cell.DestNetwork,
 		)})
 	default:
-		applyDecisionToCell(&cell, evaluateGatewayPolicies(o.sortedPolicies, q))
+		applyDecisionToCell(&cell, evaluateGatewayPolicies(o.snap.Networks, o.sortedPolicies, q))
 	}
 	return o.gatewayCoverage(cell)
 }

@@ -1763,7 +1763,194 @@ func TestPrivateRecursiveDNS(t *testing.T) {
 	}
 }
 
-// TestResolverWANPaths checks DNS scoring against configured ingress and incomplete telemetry.
+// TestPrivateResolverForwardResolution checks state and alerts as a WAN forward closes and reopens.
+func TestPrivateResolverForwardResolution(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:53", IP: "10.0.0.53", NetworkID: "lan"}
+	forward := unifi.PortForward{ID: "dns", Enabled: true, Proto: "udp", DstPort: "53", FwdIP: cl.IP}
+	snap := &unifi.Snapshot{
+		Networks:         []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}},
+		Clients:          []unifi.Client{cl},
+		PortForwards:     []unifi.PortForward{forward},
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true},
+		Visibility:       &unifi.SiteVisibility{SettingsAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true},
+	}
+	cfg := config.NetworkConfig{}
+	f := checks.Finding{CheckID: "UB-0010", Port: 53, Transport: "udp", Client: cl, ObservedIPs: []string{cl.IP},
+		BaseSeverity: checks.SeverityLow, ClaimKind: checks.ClaimConfirmedPermission, ConfirmedAt: time.Now().UTC().Add(-time.Hour)}
+	key := f.Key()
+	prev := BuildState(snap, Evaluate(snap, []checks.Finding{f}, cfg), cfg)
+	if prev.FindingEndpoints[key][cl.IP].Severity != checks.SeverityCritical {
+		t.Fatalf("published DNS endpoint = %+v", prev.FindingEndpoints[key])
+	}
+	snap.PortForwards = nil
+	f.ConfirmedAt = f.ConfirmedAt.Add(time.Minute)
+	coverage := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, ScannedAt: f.ConfirmedAt, SweepComplete: true}})
+	report := Evaluate(snap, []checks.Finding{f}, cfg)
+	if !slices.ContainsFunc(report.Findings, func(g checks.Finding) bool {
+		return g.Key() == key && g.IsInventoryOnly() && g.ConfirmedAt.Equal(f.ConfirmedAt)
+	}) {
+		t.Fatal("missing inventory observation of private recursion on the second scan")
+	}
+	diff := ComputeDiffWithProbed(prev, snap, report, cfg, coverage)
+	next := BuildStateWithPrev(prev, snap, report, cfg, coverage)
+	if _, kept := next.Findings[key]; kept || len(next.FindingEndpoints[key]) != 0 || !slices.Contains(diff.ResolvedKeys, key) {
+		t.Fatalf("closed DNS forward retained %v, resolved %v", next.FindingEndpoints[key], diff.ResolvedKeys)
+	}
+	snap.PortForwards = []unifi.PortForward{forward}
+	diff = ComputeDiffWithProbed(next, snap, Evaluate(snap, []checks.Finding{f}, cfg), cfg, coverage)
+	if !slices.ContainsFunc(diff.NewFindings, func(g checks.Finding) bool { return g.Key() == key && g.EffectiveSeverity == checks.SeverityCritical }) {
+		t.Fatalf("reopened DNS forward produced new findings %v", diff.NewFindings)
+	}
+}
+
+// TestPrivateResolverWANFeedOutages checks the resolver baseline across missing WAN
+// feeds and fresh sweeps, including a confirmed exposure that spans an outage.
+func TestPrivateResolverWANFeedOutages(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:53", IP: "10.0.0.53", NetworkID: "lan"}
+	v := &unifi.SiteVisibility{SettingsAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}
+	snap := &unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Clients: []unifi.Client{cl},
+		SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Visibility: v}
+	cfg := config.NetworkConfig{}
+	f := checks.Finding{CheckID: "UB-0010", Port: 53, Transport: "udp", Client: cl, ObservedIPs: []string{cl.IP},
+		BaseSeverity: checks.SeverityLow, ClaimKind: checks.ClaimConfirmedPermission, ConfirmedAt: time.Now().UTC().Add(-time.Hour)}
+	key := f.Key()
+	var prev *State
+	poll := func() Diff {
+		t.Helper()
+		report := Evaluate(snap, []checks.Finding{f}, cfg)
+		coverage := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, ScannedAt: f.ConfirmedAt, SweepComplete: true}})
+		diff := ComputeDiffWithProbed(prev, snap, report, cfg, coverage)
+		prev = BuildStateWithPrev(prev, snap, report, cfg, coverage)
+		return diff
+	}
+	quiet := func(stage string) {
+		t.Helper()
+		diff := poll()
+		if len(diff.NewFindings)+len(diff.ResolvedKeys)+len(diff.EscalatedFindings) != 0 {
+			t.Fatalf("%s: unexpected finding alerts %+v", stage, diff)
+		}
+		if _, tracked := prev.Findings[key]; tracked || len(prev.FindingEndpoints[key]) != 0 {
+			t.Fatalf("%s: private resolver entered baseline at %v", stage, prev.FindingEndpoints[key])
+		}
+	}
+	held := func(stage string, want checks.Severity) {
+		t.Helper()
+		seen, ep := prev.FindingLastSeen[key], prev.FindingEndpoints[key][cl.IP]
+		f.ConfirmedAt = f.ConfirmedAt.Add(time.Minute)
+		diff := poll()
+		if len(diff.NewFindings)+len(diff.ResolvedKeys)+len(diff.EscalatedFindings) != 0 || prev.Findings[key] != want ||
+			prev.FindingEndpoints[key][cl.IP] != ep || !prev.FindingLastSeen[key].Equal(seen) {
+			t.Fatalf("%s changed the baseline: diff %+v, endpoint %+v", stage, diff, prev.FindingEndpoints[key][cl.IP])
+		}
+	}
+	quiet("healthy")
+	v.PortForwardsAvailable = false
+	quiet("forward feed outage")
+	v.PortForwardsAvailable = true
+	quiet("forward feed recovery")
+	f.ConfirmedAt = f.ConfirmedAt.Add(time.Minute)
+	quiet("conclusive sweep")
+	v.SettingsAvailable = false
+	quiet("settings outage")
+	v.SettingsAvailable = true
+	quiet("settings recovery")
+
+	forward := unifi.PortForward{ID: "dns", Enabled: true, Proto: "udp", DstPort: "53", FwdIP: cl.IP}
+	snap.PortForwards = []unifi.PortForward{forward}
+	if diff := poll(); !slices.ContainsFunc(diff.NewFindings, func(g checks.Finding) bool {
+		return g.Key() == key && g.EffectiveSeverity == checks.SeverityCritical
+	}) {
+		t.Fatalf("opening DNS forward produced new findings %v", diff.NewFindings)
+	}
+	snap.PortForwards, v.PortForwardsAvailable = nil, false
+	held("forward feed outage", checks.SeverityCritical)
+	v.PortForwardsAvailable = true
+	f.ConfirmedAt = f.ConfirmedAt.Add(time.Minute)
+	if diff := poll(); !slices.Contains(diff.ResolvedKeys, key) {
+		t.Fatalf("closed forward and conclusive sweep produced resolved keys %v", diff.ResolvedKeys)
+	}
+	if _, tracked := prev.Findings[key]; tracked || len(prev.FindingEndpoints[key]) != 0 {
+		t.Fatalf("closed forward retained endpoint %+v", prev.FindingEndpoints[key])
+	}
+
+	snap.SecuritySettings.UPnPEnabled = true
+	if diff := poll(); !slices.ContainsFunc(diff.NewFindings, func(g checks.Finding) bool {
+		return g.Key() == key && g.EffectiveSeverity == checks.SeverityLow
+	}) {
+		t.Fatalf("unknown UPnP leases produced new findings %v", diff.NewFindings)
+	}
+	v.NATRulesAvailable = false
+	held("NAT feed outage", checks.SeverityLow)
+}
+
+// TestEndpointRescoring checks that a topology change can lower and raise the score
+// of the same probe observation while an unprobed sibling keeps its own score.
+func TestEndpointRescoring(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:54", IP: "192.0.2.54", IPv6: []string{"2001:db8::54"}}
+	f := checks.Finding{CheckID: "UB-0004", Port: 554, Client: cl, ObservedIPs: []string{cl.IP},
+		BaseSeverity: checks.SeverityMedium, ConfirmedAt: time.Now().UTC().Add(-time.Hour)}
+	key := f.Key()
+	cfg := config.NetworkConfig{}
+	forward := unifi.PortForward{ID: "camera", Enabled: true, Proto: "tcp", DstPort: "554", FwdIP: cl.IP}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}, PortForwards: []unifi.PortForward{forward}}
+	sibling := f
+	sibling.ObservedIPs, sibling.BaseSeverity = cl.IPv6, checks.SeverityLow
+	prev := BuildState(snap, Evaluate(snap, []checks.Finding{f, sibling}, cfg), cfg)
+	if prev.Findings[key] != checks.SeverityCritical || prev.FindingEndpoints[key][cl.IP].Severity != checks.SeverityCritical {
+		t.Fatalf("published listener = %s, endpoints %v", prev.Findings[key], prev.FindingEndpoints[key])
+	}
+	snap.PortForwards = nil
+	weaker := f
+	weaker.BaseSeverity = checks.SeverityLow
+	coverage := ProbedHosts(snap.Clients, []probe.HostProfile{{Client: cl, ProbeIP: cl.IP, ScannedAt: f.ConfirmedAt, SweepComplete: true}})
+	report := Evaluate(snap, []checks.Finding{f, weaker}, cfg)
+	next := BuildStateWithPrev(prev, snap, report, cfg, coverage)
+	ep := next.FindingEndpoints[key][cl.IP]
+	if next.Findings[key] != checks.SeverityMedium || ep.Severity != checks.SeverityMedium || !ep.Seen.Equal(f.ConfirmedAt) || next.CarriedFindings[key] {
+		t.Errorf("closed forward = %s, endpoint %+v, carried %t", next.Findings[key], ep, next.CarriedFindings[key])
+	}
+	if other := next.FindingEndpoints[key][cl.IPv6[0]]; other.Severity != checks.SeverityLow || !other.Seen.Equal(sibling.ConfirmedAt) {
+		t.Errorf("unprobed sibling = %+v", other)
+	}
+	snap.PortForwards = []unifi.PortForward{forward}
+	diff := ComputeDiffWithProbed(next, snap, Evaluate(snap, []checks.Finding{f}, cfg), cfg, coverage)
+	if len(diff.EscalatedFindings) != 1 || diff.EscalatedFindings[0].Key() != key || diff.EscalatedFindings[0].EffectiveSeverity != checks.SeverityCritical {
+		t.Fatalf("reopened forward escalations = %v", diff.EscalatedFindings)
+	}
+}
+
+// TestPreservedForwardEscalation checks that new SSH evidence on a preserved forward
+// raises the baseline once without renewing the forwarding table's observation time.
+func TestPreservedForwardEscalation(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:22", IP: "192.0.2.22"}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}, Visibility: &unifi.SiteVisibility{PortForwardsAvailable: true},
+		PortForwards: []unifi.PortForward{{ID: "ssh", Enabled: true, Proto: "tcp", DstPort: "22", FwdPort: "22", FwdIP: cl.IP}}}
+	cfg := config.NetworkConfig{}
+	hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, SSH: &probe.SSHInfo{Port: 22, AuthMethods: []string{"publickey"}}}
+	const key = "UB-UNIFI-PORTFWD|portfwd:ssh|22"
+	prev := BuildState(snap, Evaluate(snap, nil, cfg, hp), cfg)
+	if prev.Findings[key] != checks.SeverityMedium {
+		t.Fatalf("key-only SSH forward = %s", prev.Findings[key])
+	}
+	seen := prev.FindingLastSeen[key]
+	snap.Visibility.PortForwardsAvailable = false
+	hp.SSH.AuthMethods = []string{"password"}
+	report := Evaluate(snap, nil, cfg, hp)
+	diff := ComputeDiff(prev, snap, report, cfg)
+	if len(diff.EscalatedFindings) != 1 || StateFindingKey(diff.EscalatedFindings[0]) != key {
+		t.Fatalf("first outage poll escalations = %v", diff.EscalatedFindings)
+	}
+	next := BuildStateWithPrev(prev, snap, report, cfg, nil)
+	if next.Findings[key] != checks.SeverityHigh || !next.FindingLastSeen[key].Equal(seen) || next.CarriedFindings[key] {
+		t.Errorf("preserved forward = %s, last seen %v, carried %t", next.Findings[key], next.FindingLastSeen[key], next.CarriedFindings[key])
+	}
+	if diff := ComputeDiff(next, snap, report, cfg); len(diff.EscalatedFindings) != 0 {
+		t.Errorf("second outage poll escalations = %v", diff.EscalatedFindings)
+	}
+}
+
+// TestResolverWANPaths checks live DNS scores and initial alerts against
+// configured ingress, unknown UPnP leases, and incomplete WAN telemetry.
 func TestResolverWANPaths(t *testing.T) {
 	cl := unifi.Client{ID: "resolver", IP: "10.0.0.53", NetworkID: "lan"}
 	f := checks.Finding{CheckID: "UB-0010", Client: cl, Port: 53, Transport: "tcp", ClaimKind: checks.ClaimConfirmedPermission, BaseSeverity: checks.SeverityLow}
@@ -1771,37 +1958,51 @@ func TestResolverWANPaths(t *testing.T) {
 		name   string
 		modify func(*unifi.Snapshot)
 		want   checks.Severity
+		alert  bool
 	}{
-		{"local", func(s *unifi.Snapshot) {}, checks.SeverityInfo},
+		{"local", func(s *unifi.Snapshot) {}, checks.SeverityInfo, false},
 		{"unresolved forward source", func(s *unifi.Snapshot) {
 			s.PortForwards = []unifi.PortForward{{Enabled: true, Proto: "tcp", DstPort: "53", FwdIP: cl.IP, SourceUnknown: true}}
-		}, checks.SeverityMedium},
+		}, checks.SeverityMedium, true},
+		{"unresolved forward source during settings outage", func(s *unifi.Snapshot) {
+			s.Visibility.SettingsAvailable = false
+			s.PortForwards = []unifi.PortForward{{Enabled: true, Proto: "tcp", DstPort: "53", FwdIP: cl.IP, SourceUnknown: true}}
+		}, checks.SeverityMedium, true},
 		{"mapping", func(s *unifi.Snapshot) {
 			s.DynamicMappings = []unifi.DynamicPortMapping{{Protocol: "upnp", InternalIP: cl.IP, IntPort: 53, ExtPort: 53, Transport: "tcp"}}
-		}, checks.SeverityCritical},
+		}, checks.SeverityCritical, true},
 		{"other socket", func(s *unifi.Snapshot) {
 			s.DynamicMappings = []unifi.DynamicPortMapping{{InternalIP: cl.IP, IntPort: 53, Transport: "udp"}}
-		}, checks.SeverityInfo},
+		}, checks.SeverityInfo, false},
 		{"proxy", func(s *unifi.Snapshot) {
 			s.ProxyRoutes = []unifi.ProxyRoute{{PublicExposed: true, BackendIP: cl.IP, BackendPort: 53}}
-		}, checks.SeverityCritical},
+		}, checks.SeverityCritical, true},
 		{"tunnel", func(s *unifi.Snapshot) {
 			s.PublishedTunnels = []unifi.PublishedTunnel{{BackendIP: cl.IP, BackendPort: 53}}
-		}, checks.SeverityCritical},
+		}, checks.SeverityCritical, true},
 		{"firewall", func(s *unifi.Snapshot) {
 			s.FirewallPolicies = []unifi.FirewallPolicy{{ID: "dns", Enabled: true, Action: "ALLOW", Protocol: "tcp", Source: unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true}, Destination: unifi.PolicyEndpoint{ZoneName: "Internal", AnyTarget: true, Ports: []int{53}}}}
-		}, checks.SeverityCritical},
-		{"unknown leases", func(s *unifi.Snapshot) { s.SecuritySettings = &unifi.SiteSecuritySettings{UPnPEnabled: true} }, checks.SeverityLow},
-		{"missing settings", func(s *unifi.Snapshot) { s.SecuritySettings = nil }, checks.SeverityLow},
-		{"unknown forwards", func(s *unifi.Snapshot) { s.Visibility.PortForwardsAvailable = false }, checks.SeverityLow},
-		{"unknown firewall", func(s *unifi.Snapshot) { s.Visibility.GatewayPoliciesAvailable = false }, checks.SeverityLow},
+		}, checks.SeverityCritical, true},
+		{"unknown leases", func(s *unifi.Snapshot) { s.SecuritySettings.UPnPEnabled = true }, checks.SeverityLow, true},
+		{"missing settings", func(s *unifi.Snapshot) { s.SecuritySettings = nil }, checks.SeverityLow, true},
+		{"unknown forwards", func(s *unifi.Snapshot) { s.Visibility.PortForwardsAvailable = false }, checks.SeverityLow, false},
+		{"unknown NAT rules", func(s *unifi.Snapshot) { s.Visibility.NATRulesAvailable = false }, checks.SeverityLow, false},
+		{"unknown settings feed", func(s *unifi.Snapshot) { s.Visibility.SettingsAvailable = false }, checks.SeverityLow, false},
+		{"unknown firewall", func(s *unifi.Snapshot) { s.Visibility.GatewayPoliciesAvailable = false }, checks.SeverityLow, false},
 	} {
 		s := &unifi.Snapshot{SecuritySettings: &unifi.SiteSecuritySettings{UPnPEnabledKnown: true}, Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, Clients: []unifi.Client{cl}, Visibility: &unifi.SiteVisibility{SettingsAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true, GatewayPoliciesAvailable: true}}
 		tc.modify(s)
-		r := Evaluate(s, []checks.Finding{f}, config.NetworkConfig{})
+		cfg := config.NetworkConfig{}
+		r := Evaluate(s, []checks.Finding{f}, cfg)
 		i := slices.IndexFunc(r.Findings, func(g checks.Finding) bool { return g.CheckID == f.CheckID })
 		if i < 0 || r.Findings[i].EffectiveSeverity != tc.want || r.Findings[i].IsInventoryOnly() != (tc.want == checks.SeverityInfo) {
 			t.Fatalf("%s: %+v", tc.name, r.Findings)
+		}
+		diff := ComputeDiff(nil, s, r, cfg)
+		alert := slices.ContainsFunc(diff.NewFindings, func(g checks.Finding) bool { return g.Key() == f.Key() })
+		sev, tracked := BuildState(s, r, cfg).Findings[f.Key()]
+		if alert != tc.alert || tracked != tc.alert || tracked && sev != tc.want {
+			t.Errorf("%s: new alert = %t, tracked = %t, baseline = %s", tc.name, alert, tracked, sev)
 		}
 	}
 }

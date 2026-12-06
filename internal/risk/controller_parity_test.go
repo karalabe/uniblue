@@ -137,7 +137,7 @@ func TestControllerPolicyParity(t *testing.T) {
 					t.Fatalf("%s guest settings: %+v", mode, g)
 				}
 				for _, ip := range []string{"198.51.100.8", "198.51.100.9"} {
-					dec := evaluateGatewayPolicies(s.FirewallPolicies, pathQuery{srcZone: "Hotspot", dstZone: "Internal", dstIP: ip, ipFamily: "ipv4", state: "new"})
+					dec := evaluateGatewayPolicies(s.Networks, s.FirewallPolicies, pathQuery{srcZone: "Hotspot", dstZone: "Internal", dstIP: ip, ipFamily: "ipv4", state: "new"})
 					if (ip == "198.51.100.8" && dec.action != "allow") || (ip == "198.51.100.9" && dec.action != "deny") {
 						t.Fatalf("%s guest access to %s: %+v", mode, ip, dec)
 					}
@@ -163,7 +163,7 @@ func TestControllerPolicyParity(t *testing.T) {
 				}
 				report := Evaluate(s, nil, config.NetworkConfig{TrustedVLANs: []string{"LAN"}, IsolatedVLANs: []string{"Cameras"}})
 				if mode == "key" {
-					d := evaluateGatewayPolicies(s.FirewallPolicies, pathQuery{srcZone: "IoT", dstZone: "Internal", ipFamily: "ipv6", proto: "tcp", port: 443, state: "new"})
+					d := evaluateGatewayPolicies(s.Networks, s.FirewallPolicies, pathQuery{srcZone: "IoT", dstZone: "Internal", ipFamily: "ipv6", proto: "tcp", port: 443, state: "new"})
 					if d.action != "unknown" || d.ruleID != "allow-ip" {
 						t.Errorf("key-mode ALLOW ip followed by BLOCK all: %+v", d)
 					}
@@ -296,7 +296,7 @@ func TestACLClassAndCompoundTargets(t *testing.T) {
 	}{
 		{"iot", "192.0.2.4", "02:00:00:00:00:01", matchYes}, {"iot", "192.0.2.5", "02:00:00:00:00:01", matchNo}, {"iot", "192.0.2.4", "", matchUnknown}, {"other", "192.0.2.4", "", matchNo},
 	} {
-		got, _ := matchesEndpoint(ep, "", tc.net, "", tc.ip, tc.mac, 443, "ipv4")
+		got, _ := matchesEndpoint(nil, ep, "", tc.net, "", tc.ip, tc.mac, 443, "ipv4")
 		if got != tc.want {
 			t.Errorf("%+v: %v", tc, got)
 		}
@@ -307,7 +307,7 @@ func TestACLClassAndCompoundTargets(t *testing.T) {
 		p.MatchReturnTraffic = true
 		p.Source = anyEndpoint
 		p.Destination = anyEndpoint
-		if d := evaluateGatewayPolicies([]unifi.FirewallPolicy{p}, pathQuery{state: "established"}); d.action != "unknown" {
+		if d := evaluateGatewayPolicies(nil, []unifi.FirewallPolicy{p}, pathQuery{state: "established"}); d.action != "unknown" {
 			t.Fatal(d)
 		}
 	}
@@ -317,7 +317,7 @@ func TestACLClassAndCompoundTargets(t *testing.T) {
 	tieAllow := unifi.FirewallPolicy{ID: "a", Name: "Allow", Enabled: true, Index: 100, Action: "ALLOW", IPVersion: "ipv4", Protocol: "all", Source: anyEndpoint, Destination: anyEndpoint}
 	tieBlock := unifi.FirewallPolicy{ID: "b", Name: "Block", Enabled: true, Index: 100, Action: "BLOCK", IPVersion: "ipv4", Protocol: "all", Source: anyEndpoint, Destination: anyEndpoint}
 	for _, order := range [][]unifi.FirewallPolicy{{tieAllow, tieBlock}, {tieBlock, tieAllow}} {
-		if d := evaluateGatewayPolicies(order, pathQuery{ipFamily: "ipv4", state: "new", proto: "tcp", port: 443}); d.action != "unknown" {
+		if d := evaluateGatewayPolicies(nil, order, pathQuery{ipFamily: "ipv4", state: "new", proto: "tcp", port: 443}); d.action != "unknown" {
 			t.Fatalf("expected ambiguous same-index tie to return unknown, got %+v", d)
 		}
 	}
@@ -500,7 +500,7 @@ func TestNamedGroupUnionApproval(t *testing.T) {
 		Destination: unifi.PolicyEndpoint{AnyPort: true, AnyTarget: true}}
 	for _, ip := range p.Source.IPs {
 		var cell IsolationCell
-		applyDecisionToCell(&cell, evaluateGatewayPolicies([]unifi.FirewallPolicy{p}, pathQuery{srcIP: ip, ipFamily: "ipv4"}))
+		applyDecisionToCell(&cell, evaluateGatewayPolicies(nil, []unifi.FirewallPolicy{p}, pathQuery{srcIP: ip, ipFamily: "ipv4"}))
 		if cell.Effective != "allow" || cell.MatchesApprovedSource(config.ApprovedPath{SourceGroup: "Admins"}) != (ip == "192.0.2.1") {
 			t.Fatal(ip, cell)
 		}
