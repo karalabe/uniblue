@@ -1685,7 +1685,7 @@ assert.match(html("view-devices"), /Containment unverified/);
 
 // Inventory-only children and LAN listeners have distinct reachability labels
 const child = {id: "child:bridge/z1", kind: "child", label: "Hall Sensor", state: "unknown", state_label: "Child inventory", direct_lan_reachability: "non-ip-radio", identity_source: "zigbee2mqtt"};
-const host = {id: "host:guest", kind: "host", label: "Guest Printer", state: "ok", scanned_at: "2026-01-01T00:00:00Z", services: [
+const host = {id: "host:guest", kind: "host", label: "Guest Printer", state: "ok", scanned_at: "2026-01-01T00:00:00Z", assessment_complete: true, services: [
   {transport: "tcp", port: 631, label: "IPP", reachable: "unknown"},
   {transport: "tcp", port: 80, label: "HTTP", reachable: "vlan-only"},
   {transport: "tcp", port: 443, label: "HTTPS", reachable: "lan"}
@@ -1870,17 +1870,20 @@ assert.doesNotMatch(fresh, /Previous check|Latest recheck was inconclusive/);`)
 func TestDashboardConnectOnlyListeners(t *testing.T) {
 	runDashboardScript(t, `
 const html = id => document.getElementById(id).innerHTML;
-const guardedOnly = {id: "host:guard", kind: "host", label: "Relay Box", ip: "192.0.2.21", state: "unknown", connect_only_ports: [2222]};
-const guardedExposed = {id: "host:pos", kind: "host", label: "Shop Server", ip: "192.0.2.22", state: "exposed", max_severity: "high", connect_only_ports: [2222],
+const guardedOnly = {id: "host:guard", kind: "host", label: "Relay Box", ip: "192.0.2.21", state: "unknown", connect_only_ports: [2222], unassessed_ports: [2222]};
+const guardedExposed = {id: "host:pos", kind: "host", label: "Shop Server", ip: "192.0.2.22", state: "exposed", max_severity: "high", connect_only_ports: [2222], unassessed_ports: [2222],
   reasons: [{id: "r1", kind: "check", ref: "UB-0001", port: 23, state: "exposed", severity: "high", title: "Cleartext Telnet"}]};
+const confirmedPrinter = {id: "host:printer", kind: "host", label: "Office LaserJet", ip: "192.0.2.24", state: "ok", scanned_at: "2026-01-01T00:00:00Z", assessment_complete: true, connect_only_ports: [9100]};
 const silent = {id: "host:silent", kind: "host", label: "Quiet Box", ip: "192.0.2.23", state: "unknown"};
 state = {
   view: {
-    entities: {[guardedOnly.id]: guardedOnly, [guardedExposed.id]: guardedExposed, [silent.id]: silent},
-    logical: [{name: "LAN", pinned_host_ids: [guardedExposed.id], unknown_host_ids: [guardedOnly.id, silent.id], total_hosts: 3}]
+    entities: {[guardedOnly.id]: guardedOnly, [guardedExposed.id]: guardedExposed, [confirmedPrinter.id]: confirmedPrinter, [silent.id]: silent},
+    logical: [{name: "LAN", pinned_host_ids: [guardedExposed.id], unknown_host_ids: [guardedOnly.id, silent.id], clean_host_ids: [confirmedPrinter.id], total_hosts: 4}],
+    service_coverage: {total_observed_endpoints: 2, connect_only_ports: 3, by_state: {"observed-protocol": 2}}
   }
 };
 assert.equal(humanStateLabel(guardedOnly), "Unassessed");
+assert.equal(humanStateLabel(confirmedPrinter), "Looks good");
 assert.equal(humanStateLabel(silent), "Unassessed");
 state.scanning = true;
 assert.equal(humanStateLabel(silent), "Checking…");
@@ -1889,6 +1892,7 @@ state.scanning = false;
 renderDevices();
 const devs = html("view-devices");
 assert.match(devs, /TCP\/2222 unassessed/);
+assert.doesNotMatch(devs, /TCP\/9100 unassessed/);
 
 drawerStack = [guardedOnly.id];
 renderDrawer();
@@ -1902,11 +1906,68 @@ body = html("drawer-body");
 assert.match(body, /Cleartext Telnet/);
 assert.match(body, /Guarded listener \(TCP\/2222\) received no application probes and remains unassessed \(not confirmed as a printer or serial device\)\./);
 
+drawerStack = [confirmedPrinter.id];
+renderDrawer();
+body = html("drawer-body");
+assert.match(body, /looks healthy/);
+assert.doesNotMatch(body, /Guarded listener|not confirmed as a printer|Partially assessed/);
+
+drawerStack = ["panel:coverage"];
+renderDrawer();
+body = html("drawer-body");
+assert.match(body, /Connect-only guarded ports \(no payload sent\): 3/);
+assert.doesNotMatch(body, /Connect-only guarded ports \(unassessed\)/);
+
 drawerStack = [silent.id];
 renderDrawer();
 body = html("drawer-body");
 assert.match(body, /has not completed assessment yet/);
 assert.doesNotMatch(body, /Guarded listener/);`)
+}
+
+// TestDashboardAssessmentCompleteFilter checks that partially assessed hosts with a
+// scan timestamp remain counted as unassessed in header progress, Checkup, and the
+// Devices filter.
+func TestDashboardAssessmentCompleteFilter(t *testing.T) {
+	runDashboardScript(t, `
+const html = id => document.getElementById(id).innerHTML;
+document.querySelector = () => null;
+for (const id of ["status-pill", "nb-ck", "nb-hs", "nb-dv", "nb-ov", "app-footer"]) {
+  Object.assign(document.getElementById(id), {style: {}, parentElement: {}, firstElementChild: {}, lastElementChild: {}});
+}
+const okHost = {id: "host:ok", kind: "host", label: "Desk PC", ip: "192.0.2.10", state: "ok", scanned_at: "2026-01-01T00:00:00Z", assessment_complete: true};
+const partialHost = {id: "host:partial", kind: "host", label: "Slow Camera", ip: "192.0.2.11", state: "unknown", scanned_at: "2026-01-01T00:00:00Z"};
+const vm = {
+  entities: {[okHost.id]: okHost, [partialHost.id]: partialHost},
+  census: {unassessed_count: 1},
+  logical: [{name: "LAN", unknown_host_ids: [partialHost.id], clean_host_ids: [okHost.id], total_hosts: 2}],
+  physical: [],
+  queue: [],
+  wan_flows: [],
+  blast: {actions: []}
+};
+state = {view: vm, scanning: true};
+renderHeader();
+renderCheckup();
+assert.match(document.getElementById("status-lbl").textContent, /Checking 1\/2/);
+assert.match(html("view-checkup"), /Checked 1 of 2 devices so far/);
+assert.match(html("view-checkup"), /Checking 1\/2/);
+deviceFilter = "checking";
+renderDevices();
+let devs = html("view-devices");
+assert.match(devs, /data-filter="checking">Checking \(1\)/);
+assert.match(devs, /Slow Camera/);
+assert.doesNotMatch(devs, /Desk PC/);
+
+state.scanning = false;
+renderHeader();
+renderCheckup();
+assert.match(html("view-checkup"), /data-device-filter="checking"[^]*?1 unassessed/);
+renderDevices();
+devs = html("view-devices");
+assert.match(devs, /data-filter="checking">Unassessed \(1\)/);
+assert.match(devs, /Slow Camera/);
+assert.doesNotMatch(devs, /Desk PC/);`)
 }
 
 // TestDashboardPatchAdvisories renders the drawer fragment with each kind of

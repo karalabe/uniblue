@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -270,53 +271,305 @@ func TestScanCoverageAcrossOutages(t *testing.T) {
 	}
 }
 
-// TestFullScanDuringPoll admits a sweep across an ordinary poll. A failed poll
-// during the fetch prevents admission; one during the sweep discards its result.
+// TestFullScanDuringPoll checks which overlapping polls interrupt an active sweep
+// and when the engine retries or reports the interruption.
 func TestFullScanDuringPoll(t *testing.T) {
-	for _, when := range []string{"healthy fetch", "failure during fetch", "failure during check"} {
-		t.Run(when, func(t *testing.T) {
-			cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "127.0.0.1"}
-			mux := http.NewServeMux()
-			ctrl := httptest.NewTLSServer(mux)
-			defer ctrl.Close()
-			port := ctrl.Listener.Addr().(*net.TCPAddr).Port
-			check := &checks.Check{ID: "service", Probe: checks.ProbeSpec{Type: "http", Port: port, Scheme: "https", Timeout: time.Second,
-				HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/service", Match: checks.MatchSpec{Status: []int{http.StatusOK}}}}}
-			cfg := config.Default()
-			cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = ctrl.URL, "fixture", "fixture"
-			cfg.UniFi.InsecureSkipVerify = true
-			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
-			e, err := NewEngine(cfg, []*checks.Check{check}, []int{port}, Options{SkipCVE: true})
-			if err != nil {
-				t.Fatal(err)
+	const stationsPath = "/proxy/network/api/s/default/stat/sta"
+	const settingsPath = "/proxy/network/api/s/default/rest/setting"
+	const stations = `{"data":[{"mac":"02:00:00:00:00:01","ip":"127.0.0.1"}]}`
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "127.0.0.1"}
+	newEngine := func(t *testing.T, mux *http.ServeMux) *Engine {
+		t.Helper()
+		ctrl := httptest.NewTLSServer(mux)
+		t.Cleanup(ctrl.Close)
+		port := ctrl.Listener.Addr().(*net.TCPAddr).Port
+		check := &checks.Check{ID: "service", Probe: checks.ProbeSpec{Type: "http", Port: port, Scheme: "https", Timeout: time.Second,
+			HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/service", Match: checks.MatchSpec{Status: []int{http.StatusOK}}}}}
+		cfg := config.Default()
+		cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = ctrl.URL, "fixture", "fixture"
+		cfg.UniFi.InsecureSkipVerify = true
+		cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+		e, err := NewEngine(cfg, []*checks.Check{check}, []int{port}, Options{SkipCVE: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.adoptSnapshotLocked(scanInventory(cl), time.Now())
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == settingsPath {
+				io.WriteString(w, `{"data":[{"key":"ips","honeypot_enabled":false}]}`)
+				return
 			}
-			e.adoptSnapshotLocked(scanInventory(cl), time.Now())
-			var checked atomic.Bool
-			mux.HandleFunc("/service", func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, `{"data":[]}`)
+		})
+		return e
+	}
+	for _, when := range []string{"healthy fetch", "failure during fetch", "failure during check", "passive during poll"} {
+		t.Run(when, func(t *testing.T) {
+			mux := http.NewServeMux()
+			e := newEngine(t, mux)
+			var checked, interrupted, failPoll atomic.Bool
+			mux.HandleFunc("/service", func(w http.ResponseWriter, r *http.Request) {
 				checked.Store(true)
-				if when == "failure during check" {
-					e.controllerUnavailable()
+				if when == "failure during check" && !interrupted.Swap(true) {
+					failPoll.Store(true)
+					e.pollDelta(r.Context())
+					failPoll.Store(false)
 				}
 				w.WriteHeader(http.StatusOK)
 			})
-			mux.HandleFunc("/proxy/network/api/s/default/stat/sta", func(w http.ResponseWriter, r *http.Request) {
-				if when == "failure during fetch" {
-					e.controllerUnavailable()
-				} else {
-					e.applySnapshotDelta(r.Context(), scanInventory(cl), time.Now())
+			mux.HandleFunc(stationsPath, func(w http.ResponseWriter, r *http.Request) {
+				if failPoll.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
 				}
-				fmt.Fprintf(w, `{"data":[{"mac":%q,"ip":%q}]}`, cl.MAC, cl.IP)
+				if when == "failure during fetch" && !interrupted.Swap(true) {
+					e.controllerUnavailable()
+				} else if when == "healthy fetch" {
+					e.applySnapshotDelta(r.Context(), scanInventory(cl), time.Now())
+				} else if when == "passive during poll" && !interrupted.Swap(true) {
+					e.pollDelta(r.Context())
+				}
+				io.WriteString(w, stations)
 			})
-			mux.HandleFunc("/proxy/network/api/s/default/rest/setting", func(w http.ResponseWriter, _ *http.Request) {
-				io.WriteString(w, `{"data":[{"key":"ips","honeypot_enabled":false}]}`)
-			})
-			mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"data":[]}`) })
-			if err := e.runFullScan(t.Context(), "fixture"); err != nil {
+			if when == "passive during poll" {
+				mux.HandleFunc(settingsPath, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) })
+				if err := e.runFullScan(t.Context(), "fixture"); err != nil {
+					t.Fatalf("passive scan returned %v", err)
+				}
+				state := e.Snapshot()
+				if checked.Load() || e.lastProbeGap.IsZero() || !e.probeBlocked || !e.baselineComplete || state.LastFullScanAt.IsZero() ||
+					len(state.Clients) != 1 || state.Clients[0].LastScannedAt != nil || state.Clients[0].AssessmentComplete {
+					t.Fatalf("passive scan sent check=%t, blocked=%t, full scan at %v, clients=%+v", checked.Load(), e.probeBlocked, state.LastFullScanAt, state.Clients)
+				}
+				return
+			}
+			err := e.runFullScan(t.Context(), "fixture")
+			if when != "healthy fetch" {
+				if !errors.Is(err, errScanInterruptedByPoll) {
+					t.Fatalf("interrupted scan returned %v, want %v", err, errScanInterruptedByPoll)
+				}
+				state := e.Snapshot()
+				if checked.Load() != (when == "failure during check") || !e.probeBlocked || e.baselineComplete ||
+					!state.LastFullScanAt.IsZero() || state.ScanProgress != nil || len(e.profilesByMAC) != 0 || e.lastDiscovery != nil ||
+					slices.ContainsFunc(state.Events, func(ev LiveEvent) bool { return ev.Type == "scan_complete" }) {
+					t.Fatalf("interrupted scan sent check=%t, blocked=%t, complete=%t, events=%v", checked.Load(), e.probeBlocked, e.baselineComplete, state.Events)
+				}
+				checked.Store(false)
+				err = e.runFullScan(t.Context(), "initial baseline retry")
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			cv := e.Snapshot().Clients[0]
-			if checked.Load() != (when != "failure during fetch") || cv.AssessmentComplete != (when == "healthy fetch") || (cv.LastScannedAt != nil) != cv.AssessmentComplete {
+			if !checked.Load() || !e.baselineComplete || e.probeBlocked || !cv.AssessmentComplete || cv.LastScannedAt == nil {
 				t.Fatalf("sent check=%t, published client=%+v", checked.Load(), cv)
+			}
+		})
+	}
+
+	t.Run("post-baseline", func(t *testing.T) {
+		mux := http.NewServeMux()
+		e := newEngine(t, mux)
+		var failPoll atomic.Bool
+		var checksSent, interruptionsLeft atomic.Int32
+		mux.HandleFunc(stationsPath, func(w http.ResponseWriter, _ *http.Request) {
+			if failPoll.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			io.WriteString(w, stations)
+		})
+		mux.HandleFunc("/service", func(w http.ResponseWriter, r *http.Request) {
+			checksSent.Add(1)
+			if interruptionsLeft.Load() > 0 {
+				interruptionsLeft.Add(-1)
+				failPoll.Store(true)
+				e.pollDelta(r.Context())
+				failPoll.Store(false)
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+
+		events, unsubscribe := e.Subscribe()
+		defer unsubscribe()
+		waitResult := func(want string) LiveEvent {
+			t.Helper()
+			deadline := time.After(10 * time.Second)
+			for {
+				select {
+				case ev := <-events:
+					if ev.Type == "scan_error" || ev.Type == "scan_complete" {
+						if ev.Type != want {
+							t.Fatalf("got %+v, want %s", ev, want)
+						}
+						return ev
+					}
+				case <-deadline:
+					t.Fatalf("timed out waiting for %s after %d checks", want, checksSent.Load())
+				}
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		var worker sync.WaitGroup
+		var delays []time.Duration
+		worker.Go(func() {
+			e.fullScanLoop(ctx, func(delay time.Duration) <-chan time.Time {
+				delays = append(delays, delay)
+				if msg := e.Snapshot().LastScanError; msg != "" {
+					t.Errorf("published error during retry backoff: %q", msg)
+				}
+				return time.After(0)
+			})
+		})
+		defer func() { cancel(); worker.Wait() }()
+
+		e.TriggerFullRescan()
+		waitResult("scan_complete")
+		baseline := e.Snapshot().LastFullScanAt
+		interruptionsLeft.Store(1)
+		e.TriggerFullRescan()
+		waitResult("scan_complete")
+		recovered := e.Snapshot()
+		if baseline.IsZero() || !recovered.LastFullScanAt.After(baseline) || recovered.LastScanError != "" ||
+			!recovered.Clients[0].AssessmentComplete || checksSent.Load() != 3 {
+			t.Fatalf("retry completed at %v, error %q, checks sent %d", recovered.LastFullScanAt, recovered.LastScanError, checksSent.Load())
+		}
+
+		interruptionsLeft.Store(4)
+		e.TriggerFullRescan()
+		ev := waitResult("scan_error")
+		cancel()
+		worker.Wait()
+		state := e.Snapshot()
+		if ev.Severity != "high" || state.LastScanError != errScanInterruptedByPoll.Error() ||
+			!state.LastFullScanAt.Equal(recovered.LastFullScanAt) || checksSent.Load() != 7 {
+			t.Fatalf("exhausted retries: event %+v, last error %q, checks sent %d", ev, state.LastScanError, checksSent.Load())
+		}
+		if !slices.Equal(delays, []time.Duration{5 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second}) {
+			t.Errorf("unexpected scheduled retries %v", delays)
+		}
+	})
+}
+
+// newHostScanTestEngine directs a single-host HTTP check to the fixture's /service handler.
+func newHostScanTestEngine(t *testing.T) (*Engine, *http.ServeMux) {
+	t.Helper()
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	check := &checks.Check{ID: "service", Probe: checks.ProbeSpec{Type: "http", Port: port, Scheme: "http", Timeout: time.Second,
+		HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/service", Match: checks.MatchSpec{Status: []int{http.StatusOK}}}}}
+	cfg := config.Default()
+	cfg.UniFi.URL = "https://controller.example"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, []*checks.Check{check}, []int{port}, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.lastDiscovery, e.lastDiscoveryAt = new(probe.LANDiscovery), time.Now()
+	return e, mux
+}
+
+// TestHostScanRetriesAcrossOutages checks that recovery requeues an interrupted scan
+// with the latest parked client and the notification requests for that identity.
+func TestHostScanRetriesAcrossOutages(t *testing.T) {
+	cl := unifi.Client{ID: "station", MAC: "02:00:00:00:00:01", IP: "127.0.0.1"}
+	renamed := cl
+	renamed.Name = "Office printer"
+	e, mux := newHostScanTestEngine(t)
+	var requests atomic.Int32
+	mux.HandleFunc("/service", func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			e.controllerUnavailable()
+			e.scanSingleHost(r.Context(), hostScanTask{client: renamed, quietOnEmpty: true})
+		case 2:
+			e.controllerUnavailable()
+			e.applySnapshotDelta(r.Context(), scanInventory(cl), time.Now())
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	for _, task := range []hostScanTask{{client: cl, retryOnEmpty: true}, {client: cl, quietOnEmpty: true}} {
+		outage := scanInventory(cl)
+		outage.Visibility.MissingFeeds = []string{"client-enrichment (HTTP 503)"}
+		e.applySnapshotDelta(t.Context(), outage, time.Now())
+		e.scanSingleHost(t.Context(), task)
+		if len(e.parkedScans) != 1 || len(e.hostScanCh) != 0 || requests.Load() != 0 {
+			t.Fatalf("station outage parked %d scans, queued %d, sent %d checks", len(e.parkedScans), len(e.hostScanCh), requests.Load())
+		}
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		if attempt <= 2 {
+			e.applySnapshotDelta(t.Context(), scanInventory(cl), time.Now())
+		}
+		if len(e.hostScanCh) != 1 || len(e.parkedScans) != 0 {
+			t.Fatalf("attempt %d has %d queued and %d parked scans", attempt, len(e.hostScanCh), len(e.parkedScans))
+		}
+		task := <-e.hostScanCh
+		if task.client.ID != cl.ID || attempt > 1 && task.client.Name != renamed.Name ||
+			!task.retryOnEmpty || task.quietOnEmpty || task.gapRetries != attempt-1 {
+			t.Fatalf("unexpected retry task %+v", task)
+		}
+		e.scanSingleHost(t.Context(), task)
+		if attempt == 1 && (len(e.parkedScans) != 1 || len(e.hostScanCh) != 0) {
+			t.Fatal("in-flight task did not stay parked during the controller outage")
+		}
+		if got := e.profilesByMAC[cl.MAC]; (got.ProbeIP == cl.IP && got.SweepComplete) != (attempt == 3) || requests.Load() != int32(attempt) {
+			t.Fatalf("attempt %d sent %d checks, stored profile %+v", attempt, requests.Load(), got)
+		}
+	}
+}
+
+// TestInterruptedHostScanLimit checks that a newer profile or three interrupted
+// retries end the task without scheduling another probe on recovery.
+func TestInterruptedHostScanLimit(t *testing.T) {
+	cl := unifi.Client{ID: "station", MAC: "02:00:00:00:00:01", IP: "127.0.0.1"}
+	for _, tc := range []struct {
+		name     string
+		attempts int
+	}{
+		{"retry limit", 4},
+		{"newer profile", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, mux := newHostScanTestEngine(t)
+			e.adoptSnapshotLocked(scanInventory(cl), time.Now())
+			var requests atomic.Int32
+			mux.HandleFunc("/service", func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				if tc.name == "newer profile" {
+					now := time.Now().UTC()
+					hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, ScannedAt: now, SweepComplete: true, AssessmentComplete: true}
+					e.mu.Lock()
+					if !e.storeHostScan(cl.MAC, cl, hp, checks.HostAssessment{}, now) {
+						t.Error("rejected the newer host scan")
+					}
+					e.mu.Unlock()
+				}
+				e.controllerUnavailable()
+				w.WriteHeader(http.StatusOK)
+			})
+			task := hostScanTask{client: cl}
+			for attempt := 1; attempt <= tc.attempts; attempt++ {
+				e.scanSingleHost(t.Context(), task)
+				if requests.Load() != int32(attempt) {
+					t.Fatalf("attempt %d sent %d checks", attempt, requests.Load())
+				}
+				if attempt == tc.attempts && len(e.parkedScans) != 0 {
+					t.Fatalf("parked another scan after %d attempts", attempt)
+				}
+				e.applySnapshotDelta(t.Context(), scanInventory(cl), time.Now())
+				if attempt < tc.attempts {
+					select {
+					case task = <-e.hostScanCh:
+					default:
+						t.Fatalf("missing retry after attempt %d", attempt)
+					}
+				}
+			}
+			if len(e.hostScanCh) != 0 || e.profilesByMAC[cl.MAC].AssessmentComplete != (tc.name == "newer profile") {
+				t.Fatalf("queued %d retries, stored profile %+v", len(e.hostScanCh), e.profilesByMAC[cl.MAC])
 			}
 		})
 	}
@@ -444,11 +697,7 @@ func TestStoreHostScanRecheck(t *testing.T) {
 		})
 	}
 	for _, incomplete := range []bool{false, true} {
-		hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{port, 9100}}
-		if !incomplete {
-			hp.ScannedAt = time.Now()
-			hp.SweepComplete = true
-		}
+		hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{port, 9100}, ScannedAt: time.Now(), SweepComplete: !incomplete}
 		old := []checks.Finding{
 			{Client: cl, CheckID: "slow", Port: port, Evidence: "last complete response", ConfirmedAt: time.Now()},
 			{Client: cl, CheckID: "locked", Port: port, Evidence: "now challenged"},
@@ -505,43 +754,94 @@ func TestStoreHostScanRecheck(t *testing.T) {
 	}
 }
 
-// TestServeRecheckAfterRestart keeps a persisted key and its observation time while
-// a recheck after restart is inconclusive, and drops the key after a complete scan.
+// TestServeRecheckAfterRestart keeps a stored finding through inconclusive checks,
+// suppresses duplicate alerts on confirmation, and resolves a definitive negative.
 func TestServeRecheckAfterRestart(t *testing.T) {
-	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "192.0.2.1"}
-	const key = "status|02:00:00:00:00:01|443|ready"
-	cfg := config.Default()
-	cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
-	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
-	seen := time.Now().UTC().Add(-time.Hour)
-	if err := risk.SaveState(cfg.State.Path, &risk.State{ScoringVersion: risk.CurrentScoringVersion, UpdatedAt: seen,
-		Findings: map[string]checks.Severity{key: checks.SeverityHigh}, FindingLastSeen: map[string]time.Time{key: seen},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
-	hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, OpenPorts: []int{443}, ScannedAt: time.Now(), SweepComplete: true}
-	for _, partial := range []bool{true, false} {
-		var assessment checks.HostAssessment
-		if partial {
-			assessment.InconclusiveKeys = []string{key}
-		}
-		if !e.storeHostScan(cl.MAC, cl, hp, assessment, time.Now()) {
-			t.Fatal("same-endpoint scan rejected")
-		}
-		e.recomputeAndPublish(t.Context(), true, nil)
-		state, err := risk.LoadState(cfg.State.Path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		severity, kept := state.Findings[key]
-		if kept != partial || kept && (severity != checks.SeverityHigh || !state.FindingLastSeen[key].Equal(seen)) {
-			t.Errorf("partial = %t, persisted = %t, severity = %v, last seen = %v", partial, kept, severity, state.FindingLastSeen[key])
-		}
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "127.0.0.1"}
+	mux := http.NewServeMux()
+	ctrl := httptest.NewTLSServer(mux)
+	defer ctrl.Close()
+	mux.HandleFunc("/proxy/network/api/s/default/stat/sta", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"data":[{"mac":%q,"ip":%q}]}`, cl.MAC, cl.IP)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"data":[]}`) })
+	var status atomic.Int32
+	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(status.Load()))
+	})
+	port := ctrl.Listener.Addr().(*net.TCPAddr).Port
+	gate := checks.Preconditions{PortsAny: []int{port}}
+	generic := &checks.Check{ID: "panel", Preconditions: gate, Probe: checks.ProbeSpec{Type: "observe"}}
+	specific := &checks.Check{ID: "status", Property: "ready", Severity: checks.SeverityHigh, Supersedes: []string{generic.ID}, Preconditions: gate,
+		Probe: checks.ProbeSpec{Type: "http", Scheme: "https", Timeout: time.Second,
+			HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/status", Match: checks.MatchSpec{Status: []int{http.StatusOK}}}}}
+	key := fmt.Sprintf("status|%s|%d|ready", cl.MAC, port)
+	for _, prior := range []string{"none", "passive", "incomplete"} {
+		t.Run(prior, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.UniFi.URL, cfg.UniFi.Username, cfg.UniFi.Password = ctrl.URL, "fixture", "fixture"
+			cfg.UniFi.InsecureSkipVerify = true
+			cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+			seen := time.Now().UTC().Add(-time.Hour)
+			if err := risk.SaveState(cfg.State.Path, &risk.State{ScoringVersion: risk.CurrentScoringVersion, UpdatedAt: seen,
+				Findings: map[string]checks.Severity{key: checks.SeverityHigh}, FindingLastSeen: map[string]time.Time{key: seen},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e, err := NewEngine(cfg, []*checks.Check{generic, specific}, nil, Options{SkipCVE: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.webhookRunning = true
+			if prior == "passive" {
+				if err := e.runFullScan(t.Context(), "startup"); err != nil {
+					t.Fatal(err)
+				}
+				if hp, ok := e.profilesByMAC[cl.MAC]; !ok || hp.ProbeIP != "" || !hp.ScannedAt.IsZero() || hp.SweepComplete {
+					t.Fatalf("expected a passive profile, got %+v", hp)
+				}
+			}
+			e.adoptSnapshotLocked(scanInventory(cl), time.Now())
+			hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, ScannedAt: time.Now()}
+			if prior == "incomplete" {
+				if !e.storeHostScan(cl.MAC, cl, hp, checks.HostAssessment{}, hp.ScannedAt) {
+					t.Fatal("incomplete sweep rejected")
+				}
+				e.recomputeAndPublish(t.Context(), true, nil)
+			}
+			hp.SweepComplete, hp.AssessmentComplete, hp.OpenPorts = true, true, []int{port}
+			runner := checks.NewRunner(e.checkList, 1)
+			for _, code := range []int32{http.StatusServiceUnavailable, http.StatusOK, http.StatusUnauthorized} {
+				status.Store(code)
+				hp.ScannedAt = time.Now()
+				a := runner.AssessHost(t.Context(), hp)
+				if code == http.StatusServiceUnavailable && (!slices.Equal(a.InconclusiveKeys, []string{key}) || len(a.Findings) != 1 || a.Findings[0].CheckID != generic.ID) {
+					t.Fatalf("unexpected inconclusive recheck %+v", a)
+				}
+				if !e.storeHostScan(cl.MAC, cl, hp, a, hp.ScannedAt) {
+					t.Fatal("same-endpoint scan rejected")
+				}
+				if code == http.StatusServiceUnavailable && (!e.inconclusiveByMAC[cl.MAC][key] || len(e.findingsByMAC[cl.MAC]) != 0) {
+					t.Fatalf("retained keys %v, generic findings %v", e.inconclusiveByMAC[cl.MAC], e.findingsByMAC[cl.MAC])
+				}
+				e.recomputeAndPublish(t.Context(), true, nil)
+				state, err := risk.LoadState(cfg.State.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, kept := state.Findings[key]
+				if kept != (code != http.StatusUnauthorized) ||
+					code == http.StatusServiceUnavailable && (state.Findings[key] != checks.SeverityHigh || !state.FindingLastSeen[key].Equal(seen)) ||
+					code == http.StatusOK && !state.FindingLastSeen[key].After(seen) {
+					t.Fatalf("status %d: stored severity %v, last seen %v", code, state.Findings[key], state.FindingLastSeen[key])
+				}
+				for _, batch := range e.pendingWebhooks {
+					if slices.ContainsFunc(batch.diff.NewFindings, func(f checks.Finding) bool { return f.Key() == key }) {
+						t.Fatalf("status %d queued a duplicate new finding for %s", code, key)
+					}
+				}
+			}
+		})
 	}
 }
 

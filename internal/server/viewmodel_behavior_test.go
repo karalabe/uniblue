@@ -1997,10 +1997,10 @@ for (const id of ["status-pill", "nb-ck", "nb-hs", "nb-dv", "nb-ov", "app-footer
   Object.assign(el(id), {style: {}, parentElement: {}, firstElementChild: {}, lastElementChild: {}});
 }
 el("ov-yaml-modal").classList = {contains: () => false};
-const primary = {id: "h1", label: "Files", kind: "host", state: "exposed", scanned_at: "2026-01-01", exact_cve_count: 2,
+const primary = {id: "h1", label: "Files", kind: "host", state: "exposed", scanned_at: "2026-01-01", assessment_complete: true, exact_cve_count: 2,
   services: [{transport: "tcp", port: 443, exposed: true, label: "Old TLS", reachable: "wan"}]};
 const linked = {id: "h2", label: "Camera", kind: "host", state: "exposed", reasons: [{state: "exposed", secondary: true}]};
-const review = {id: "h3", label: "Printer", kind: "host", state: "review", scanned_at: "2026-01-01", reasons: [{kind: "placement", state: "review"}]};
+const review = {id: "h3", label: "Printer", kind: "host", state: "review", scanned_at: "2026-01-01", assessment_complete: true, reasons: [{kind: "placement", state: "review"}]};
 const net = {id: "net", kind: "network", label: "Work", state: "exposed", reasons: [
   {title: "Accepted path", override_status: "active"}, {ref: "segmentation", state: "exposed", title: "Open path from Guest"}]};
 const sw = {id: "switch", label: "In-Wall", kind: "device", state: "ok", child_ids: ["managed"]};

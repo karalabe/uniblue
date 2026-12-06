@@ -57,6 +57,12 @@ const (
 	// or replugged hosts that initially show zero open ports while still booting.
 	defaultBootRetryDelay = 15 * time.Second
 
+	// maxInterruptedScanRetries limits consecutive full-scan retries after a poll interruption.
+	maxInterruptedScanRetries = 3
+
+	// maxHostGapRetries limits retries of one host scan interrupted by controller polls.
+	maxHostGapRetries = 3
+
 	// defaultLeaveGrace avoids flapping offline/online alerts when Wi-Fi clients
 	// briefly sleep or roam between APs. Wired clients evict immediately on leave
 	// or physical switch port link-down.
@@ -92,6 +98,9 @@ const (
 	// completed deliveries are removed from disk and not duplicated on restart.
 	webhookShutdownGrace = 2 * time.Second
 )
+
+// errScanInterruptedByPoll reports that a controller poll invalidated an active sweep.
+var errScanInterruptedByPoll = errors.New("controller poll interrupted active scan")
 
 // Options tunes the live server daemon's polling, reconciliation, and HTTP settings.
 type Options struct {
@@ -361,6 +370,8 @@ type hostScanTask struct {
 	client       unifi.Client
 	retryOnEmpty bool
 	quietOnEmpty bool
+	// gapRetries counts retries scheduled after a controller poll interrupts this task.
+	gapRetries int
 }
 
 // portLiveState captures the previous link and security configuration of a
@@ -699,7 +710,7 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	// Start single-flight full-scan worker so live delta polling continues
 	// uninterrupted even while a multi-minute full LAN scan is running.
-	go e.fullScanLoop(ctx)
+	go e.fullScanLoop(ctx, time.After)
 
 	// Start event ingestion (WebSocket push when supported, plus delta polling on e.opts.PollInterval).
 	if e.ctrl.SupportsWebSocket() {
@@ -1086,51 +1097,61 @@ func (e *Engine) SubscribeWithReplay(lastEventID int64) ([]LiveEvent, chan LiveE
 	}
 }
 
-// fullScanLoop executes queued full scans sequentially in a dedicated goroutine
-// so delta polling stays responsive during multi-minute scans, and retries a
-// failed initial baseline scan with bounded exponential backoff so the UI never
-// stalls indefinitely on the initial progress splash.
-func (e *Engine) fullScanLoop(ctx context.Context) {
-	backoff := 5 * time.Second
+// fullScanLoop runs queued scans sequentially and backs off between retries. After
+// three retries interrupted by polls, it waits for a manual or periodic scan.
+// Other failures retry automatically until the initial baseline completes.
+func (e *Engine) fullScanLoop(ctx context.Context, after func(time.Duration) <-chan time.Time) {
+	const initialBackoff = 5 * time.Second
+	var retry <-chan time.Time
+	var reason string
+	backoff := initialBackoff
+	interruptedRetries := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case reason := <-e.fullRescanCh:
-			err := e.runFullScan(ctx, reason)
-			if err != nil && ctx.Err() == nil {
-				e.logger.Error("full scan failed", "reason", reason, "err", err)
-				e.mu.Lock()
-				e.lastScanError = err.Error()
-				e.current.LastScanError = err.Error()
-				e.scanProgress = nil
-				needInitialRetry := !e.baselineComplete
-				e.emitTransientLocked(LiveEvent{
-					Type:     "scan_error",
-					Severity: "high",
-					Summary:  fmt.Sprintf("Full scan failed (%s): %v", reason, err),
-				})
-				e.mu.Unlock()
-
-				if needInitialRetry {
-					delay := backoff
-					if backoff < 60*time.Second {
-						backoff *= 2
-					}
-					go func(d time.Duration) {
-						t := time.NewTimer(d)
-						select {
-						case <-ctx.Done():
-							t.Stop()
-						case <-t.C:
-							e.queueFullRescan("initial baseline retry")
-						}
-					}(delay)
-				}
-			} else if err == nil {
-				backoff = 5 * time.Second
-			}
+		case reason = <-e.fullRescanCh:
+		case <-retry:
 		}
+		// A queued scan takes the place of any pending retry
+		retry = nil
+		err := e.runFullScan(ctx, reason)
+		if err == nil {
+			interruptedRetries = 0
+			backoff = initialBackoff
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		interrupted := errors.Is(err, errScanInterruptedByPoll)
+		if interrupted && interruptedRetries < maxInterruptedScanRetries {
+			interruptedRetries++
+			e.logger.Warn("retrying interrupted full scan", "reason", reason, "retry_in", backoff)
+			reason = "retry after interrupted scan"
+		} else {
+			e.logger.Error("full scan failed", "reason", reason, "err", err)
+			e.mu.Lock()
+			e.lastScanError = err.Error()
+			e.current.LastScanError = err.Error()
+			baselineComplete := e.baselineComplete
+			e.emitTransientLocked(LiveEvent{
+				Type:     "scan_error",
+				Severity: "high",
+				Summary:  fmt.Sprintf("Full scan failed (%s): %v", reason, err),
+			})
+			e.mu.Unlock()
+			if interrupted {
+				continue
+			}
+			interruptedRetries = 0
+			if baselineComplete {
+				continue
+			}
+			reason = "initial baseline retry"
+		}
+		retry = after(backoff)
+		backoff = min(2*backoff, time.Minute)
 	}
 }
 
@@ -1609,8 +1630,32 @@ func (e *Engine) hostScanWorker(ctx context.Context) {
 	}
 }
 
+// parkHostScanLocked keeps one pending scan per client while preserving requests
+// for a boot retry or a visible result from any task for the same identity.
+func (e *Engine) parkHostScanLocked(task hostScanTask) {
+	if e.parkedScans == nil {
+		e.parkedScans = make(map[string]hostScanTask)
+	}
+	k := clientKey(task.client)
+	if prior, ok := e.parkedScans[k]; ok {
+		// Keep the parked client when an older scan returns for a retry
+		if task.gapRetries > 0 {
+			task, prior = prior, task
+		}
+		if prior.client.ID == task.client.ID {
+			task.retryOnEmpty = task.retryOnEmpty || prior.retryOnEmpty
+			task.quietOnEmpty = task.quietOnEmpty && prior.quietOnEmpty
+			task.gapRetries = max(task.gapRetries, prior.gapRetries)
+		}
+	}
+	e.parkedScans[k] = task
+}
+
 // resumeParkedScansLocked fills available queue slots on recovery and as workers drain them.
 func (e *Engine) resumeParkedScansLocked() {
+	if e.probeBlocked {
+		return
+	}
 	for k, task := range e.parkedScans {
 		select {
 		case e.hostScanCh <- task:
@@ -1629,7 +1674,7 @@ func currentScanClient(snap *unifi.Snapshot, queued unifi.Client) (unifi.Client,
 		return current, false
 	}
 	// Station enrichment can carry both attachment and secondary addresses from the cache
-	if slices.ContainsFunc(snap.Visibility.MissingFeeds, func(f string) bool { return strings.HasPrefix(f, "client-enrichment (") }) {
+	if snap.Visibility.MissingFeed("client-enrichment") {
 		return current, false
 	}
 	found := false
@@ -1677,15 +1722,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 
 	e.mu.Lock()
 	if e.probeBlocked {
-		if e.parkedScans == nil {
-			e.parkedScans = make(map[string]hostScanTask)
-		}
-		k := clientKey(task.client)
-		if prior, ok := e.parkedScans[k]; ok && prior.client.ID == task.client.ID {
-			task.retryOnEmpty = task.retryOnEmpty || prior.retryOnEmpty
-			task.quietOnEmpty = task.quietOnEmpty && prior.quietOnEmpty
-		}
-		e.parkedScans[k] = task
+		e.parkHostScanLocked(task)
 		e.mu.Unlock()
 		return
 	}
@@ -1757,7 +1794,14 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	k := clientKey(cl)
 	e.mu.Lock()
 	stored, selected := false, false
-	if e.snap != nil && e.lastProbeGap == gap {
+	if e.lastProbeGap != gap {
+		if existing := e.profilesByMAC[k]; task.gapRetries < maxHostGapRetries && !existing.ScannedAt.After(hp.ScannedAt) {
+			task.gapRetries++
+			e.parkHostScanLocked(task)
+			// A successful poll can resume scans before this check returns
+			e.resumeParkedScansLocked()
+		}
+	} else if e.snap != nil {
 		now := time.Now()
 		for _, cur := range e.snap.Clients {
 			if clientKey(cur) == k && e.storeHostScan(k, cur, hp, assessment, now) {
@@ -1996,7 +2040,7 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 				return false
 			}
 		}
-		if ip := hp.EffectiveProbeIP(); ip != "" && ip == existing.EffectiveProbeIP() && sameNetwork(hp.Client, existing.Client) {
+		if ip := hp.EffectiveProbeIP(); ip != "" && ip == existing.ProbeIP && !existing.ScannedAt.IsZero() && sameNetwork(hp.Client, existing.Client) {
 			previous = slices.Clone(e.findingsByMAC[k])
 			if !hp.SweepComplete {
 				previous = mergeHostFindings(previous, checks.FindingsFromProfiles([]probe.HostProfile{existing}, previous))
@@ -2004,11 +2048,13 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 			previous = slices.DeleteFunc(previous, func(f checks.Finding) bool {
 				return risk.FindingExpired(f.ConfirmedAt, now)
 			})
-			// The last accepted scan may have resolved a key before its baseline was published
-			for key := range unresolved {
-				if !e.inconclusiveByMAC[k][key] && !slices.ContainsFunc(e.findingsByMAC[k], func(f checks.Finding) bool { return f.Key() == key }) {
-					delete(unresolved, key)
-					delete(stored, key)
+			// A completed sweep can resolve a key before publication advances the baseline
+			if existing.SweepComplete {
+				for key := range unresolved {
+					if !e.inconclusiveByMAC[k][key] && !slices.ContainsFunc(e.findingsByMAC[k], func(f checks.Finding) bool { return f.Key() == key }) {
+						delete(unresolved, key)
+						delete(stored, key)
+					}
 				}
 			}
 		}
@@ -2104,9 +2150,9 @@ func clientHasIP(cl unifi.Client, target string) bool {
 	return false
 }
 
-// runFullScan executes a complete UniFi snapshot + uniform LAN probe sweep and
-// publishes the refreshed StateSnapshot without clobbering live delta updates
-// that occurred while the scan ran.
+// runFullScan fetches the UniFi inventory and publishes the sweep results against
+// the latest snapshot. It returns errScanInterruptedByPoll when a controller poll
+// interrupts an active sweep.
 func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	e.fullScanMu.Lock()
 	defer e.fullScanMu.Unlock()
@@ -2338,6 +2384,14 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 		portEvents, _ := updatePortConfigs(e.lastPorts, currPorts)
 		scanExtraEvents = append(scanExtraEvents, portEvents...)
 		e.lastPorts = currPorts
+	} else if e.snap == nil {
+		e.scanProgress = nil
+		e.mu.Unlock()
+		return errors.New("controller inventory unavailable during full scan")
+	} else if snap.HoneypotSettingsAvailable() && gap != e.lastProbeGap {
+		e.scanProgress = nil
+		e.mu.Unlock()
+		return errScanInterruptedByPoll
 	}
 	activeByKey := make(map[string]unifi.Client, len(e.snap.Clients))
 	for _, cl := range e.snap.Clients {
@@ -2413,9 +2467,9 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 		if !present {
 			continue
 		}
-		if active && gap == e.lastProbeGap {
+		if active {
 			e.storeHostScan(k, cur, hp, assessments[i], now)
-		} else if !active && adopted && cur.PrimaryIP() == hp.Client.PrimaryIP() && sameNetwork(cur, hp.Client) {
+		} else if adopted && cur.PrimaryIP() == hp.Client.PrimaryIP() && sameNetwork(cur, hp.Client) {
 			// An inventory observation can add positive evidence, not clear an active finding
 			if _, ok := e.profilesByMAC[k]; !ok {
 				e.profilesByMAC[k] = hp
@@ -2425,7 +2479,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	}
 	e.baselineComplete = true
 	e.lastScanError = ""
-	if discovery != nil && gap == e.lastProbeGap {
+	if discovery != nil {
 		e.lastDiscovery = discovery
 		e.lastDiscoveryAt = time.Now().UTC()
 	}
@@ -3866,7 +3920,7 @@ func (e *Engine) adoptSnapshotLocked(next *unifi.Snapshot, now time.Time) bool {
 		preserveVPNHealth(e.lastCompleteVPN, next)
 	}
 	if next.HoneypotSettingsAvailable() {
-		e.probeBlocked = false
+		e.probeBlocked = next.Visibility.MissingFeed("client-enrichment")
 		e.resumeParkedScansLocked()
 	} else {
 		changed = e.missingProbeSettingsLocked(next, now) || changed

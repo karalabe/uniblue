@@ -2160,7 +2160,7 @@ function humanStateLabel(ent) {
   if (ent.state === "unknown") {
     if (ent.skipped) return ent.state_label || "Skipped";
     if (ent.kind !== "host") return ent.state_label || "Unknown";
-    if (ent.connect_only_ports && ent.connect_only_ports.length) return "Unassessed";
+    if (ent.unassessed_ports && ent.unassessed_ports.length) return "Unassessed";
     if (!state?.scanning && !state?.scan_progress?.initial) return ent.state_label || "Unassessed";
     return "Checking…";
   }
@@ -3256,7 +3256,7 @@ function renderHeader() {
     if (sp && sp.percent > 0) {
       setStatus(`Scanning ${sp.percent}%…`, "scanning");
     } else {
-      const done = hosts.filter(e => !e.skipped && e.scanned_at).length;
+      const done = hosts.filter(e => !e.skipped && e.assessment_complete).length;
       setStatus(unassessed > 0 ? `Checking ${done}/${scannableCount}…` : "Checking network…", "scanning");
     }
   } else if (state.last_scan_error) {
@@ -3335,7 +3335,7 @@ function renderCheckup() {
   const scannableCount = Math.max(0, hosts.length - skippedCount);
   const unassessed = c.unassessed_count || 0;
   const checking = Boolean(state.scanning || (state.scan_progress && state.scan_progress.initial));
-  const assessedCount = hosts.filter(e => !e.skipped && e.scanned_at).length;
+  const assessedCount = hosts.filter(e => !e.skipped && e.assessment_complete).length;
 
   const bmcHosts = hosts.filter(e => e.is_bmc);
   const exposedBMCs = bmcHosts.filter(e => e.state === "exposed");
@@ -4729,7 +4729,7 @@ function renderDevices() {
     ["bmc", "Hardware controls", ent => ent.is_bmc],
     ["cve", "Security updates", ent => ent.exact_cve_count > 0],
     ["wan", "Open to internet", ent => wanTargetIDSet.has(ent.id) || [ent.ip, ...(ent.ipv6 || [])].some(ip => wanIPSet.has(canonicalLogIP(ip)))],
-    ["checking", "Checking", ent => !ent.skipped && !ent.scanned_at]
+    ["checking", state?.scanning || state?.scan_progress?.initial ? "Checking" : "Unassessed", ent => !ent.skipped && !ent.assessment_complete]
   ];
   const predicate = (filters.find(([key]) => key === deviceFilter) || filters[0])[2];
   const matchesSearch = ent => {
@@ -4946,8 +4946,8 @@ function renderDeviceRow(vm, ent) {
   if (ent.child_ids && ent.child_ids.length) {
     pills.push(`<span class="tag blue">+${ent.child_ids.length} managed</span>`);
   }
-  if (ent.connect_only_ports && ent.connect_only_ports.length) {
-    pills.push(`<span class="tag unk">${esc(ent.connect_only_ports.map(p => "TCP/" + p).join(", "))} unassessed</span>`);
+  if (ent.unassessed_ports && ent.unassessed_ports.length) {
+    pills.push(`<span class="tag unk">${esc(ent.unassessed_ports.map(p => "TCP/" + p).join(", "))} unassessed</span>`);
   }
   const seenWanPorts = new Set();
   const seenExposedLabels = new Set();
@@ -5743,7 +5743,7 @@ function advisoryCounts(summaries, possible = false) {
   return `${products.size} product${products.size === 1 ? "" : "s"} · ${total} ${possible ? "possible " : ""}CVE${total === 1 ? "" : "s"}`;
 }
 
-function connectOnlyText(ports) {
+function unassessedPortsText(ports) {
   if (!ports || !ports.length) return "";
   const list = ports.map(p => "TCP/" + p).join(", ");
   return `Guarded listener${ports.length === 1 ? "" : "s"} (${list}) received no application probes and remain${ports.length === 1 ? "s" : ""} unassessed (not confirmed as a printer or serial device).`;
@@ -5767,7 +5767,7 @@ function plainSummaryForEntity(vm, ent, ports = portsForRow(vm, vm.physical?.fin
   const warnings = activeReasons.filter(r => r.kind !== "cve").length;
   const count = warnings + (ent.exact_cve_count || 0);
   if (ent.kind === "host") {
-    const guarded = connectOnlyText(ent.connect_only_ports);
+    const guarded = unassessedPortsText(ent.unassessed_ports);
     const guardedSuffix = guarded ? ` ${esc(guarded)}` : "";
     if (ent.skipped && ent.state === "unknown") {
       return `Active probing was skipped for <strong>${esc(ent.label)}</strong>${ent.skip_reason ? ` (${esc(ent.skip_reason)})` : ""}.`;
@@ -6311,7 +6311,7 @@ function renderDrawer() {
     b += `<div class="kv"><div class="k">IP Address</div><div class="v mono">${esc(ent.ip || "-")}</div></div>
       <div class="kv"><div class="k">MAC Address</div><div class="v mono">${esc(ent.mac || "-")}</div></div>
       <div class="kv"><div class="k">Network / VLAN</div><div class="v">${esc(ent.network_name || "-")}</div></div>
-      <div class="kv"><div class="k">${ent.kind === "device" ? "Firmware" : "Last Checked"}</div><div class="v mono">${esc(ent.kind === "device" ? (ent.firmware || "-") : (ent.scanned_at ? fmtTime(ent.scanned_at) : (ent.skipped ? (ent.state_label || "Skipped") : (ent.connect_only_ports?.length ? "Partially assessed" : "Unassessed"))))}</div></div>`;
+      <div class="kv"><div class="k">${ent.kind === "device" ? "Firmware" : "Last Checked"}</div><div class="v mono">${esc(ent.kind === "device" ? (ent.firmware || "-") : (ent.scanned_at ? fmtTime(ent.scanned_at) : (ent.skipped ? (ent.state_label || "Skipped") : (ent.unassessed_ports?.length ? "Partially assessed" : "Unassessed"))))}</div></div>`;
   }
   if (ent.kind === "device" && ent.switch_acl_support) {
     const labels = {supported: "Supported", unsupported: "Not supported by hardware", excluded: "Excluded from Global Switch Settings"};
@@ -6514,7 +6514,7 @@ function renderCoveragePanelDrawer(vm) {
   </div></div></div>`;
 
   if (sc.connect_only_ports || sc.probe_opt_out_ports) {
-    b += `<div class="summary-box blue"><strong>Probe restrictions</strong><div>Connect-only guarded ports (unassessed): ${sc.connect_only_ports || 0}</div>
+    b += `<div class="summary-box blue"><strong>Probe restrictions</strong><div>Connect-only guarded ports (no payload sent): ${sc.connect_only_ports || 0}</div>
       <div>Probe opt-out listeners: ${sc.probe_opt_out_ports || 0}</div><div class="small">These counts describe probe behavior and are separate from endpoint totals.</div></div>`;
   }
   b += `<details class="tech" data-details-key="coverage-tech"><summary>Technical breakdown (transports &amp; Nerva plugins)</summary><div class="tech-body"><div class="kv-grid">
