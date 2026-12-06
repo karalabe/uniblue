@@ -2169,7 +2169,7 @@ func wanBackendOwners(snap *unifi.Snapshot, owners, online, actions map[string]s
 			add(t.BackendIP)
 		}
 		for _, p := range snap.FirewallPolicies {
-			if p.Enabled && strings.EqualFold(p.Action, "allow") && strings.EqualFold(p.Source.ZoneName, "External") {
+			if WANPolicyActionID(p) != "" {
 				if host := SinglePolicyHost(p.Destination); host != "" {
 					add(host)
 				}
@@ -2215,6 +2215,139 @@ func SinglePolicyHost(ep unifi.PolicyEndpoint) string {
 		}
 	}
 	return ""
+}
+
+// WANPolicyActionID identifies an enabled external allow by ID or name. It omits
+// automatic port-forward companions because the forward owns their service membership.
+func WANPolicyActionID(p unifi.FirewallPolicy) string {
+	if !p.Enabled || p.IsAutoPortForward() || !strings.EqualFold(p.Action, "allow") || !strings.EqualFold(p.Source.ZoneName, "External") {
+		return ""
+	}
+	kind := "gateway-routed"
+	if strings.EqualFold(p.Destination.ZoneName, "Gateway") {
+		kind = "gateway-local"
+	}
+	return strings.ToLower(strings.TrimSpace("act:" + kind + ":" + cmp.Or(p.ID, p.Name)))
+}
+
+// GatewaySocket identifies a single backend selected by a WAN policy.
+type GatewaySocket struct {
+	// IP is the canonical destination address.
+	IP string
+	// Transport is tcp or udp.
+	Transport string
+	// Port is the destination port.
+	Port int
+}
+
+// IndependentIngress returns the original non-gateway paths and distinct gateway decisions.
+// It removes each decisive allow in turn so later allows count only if no earlier block
+// prevents them. skipAllow can omit a companion rule from the result.
+func (o *Oracle) IndependentIngress(cells []IsolationCell, query func(*Oracle) []IsolationCell, skipAllow func(IsolationCell) bool) []IsolationCell {
+	var out []IsolationCell
+	excluded := make(map[string]bool)
+	seen := make(map[[4]string]bool)
+	for step := 0; step <= len(o.sortedPolicies); step++ {
+		before := len(excluded)
+		for _, c := range cells {
+			if c.PathKind != "gateway-routed" && c.PathKind != "gateway-local" {
+				if step == 0 {
+					out = append(out, c)
+				}
+				continue
+			}
+			if c.Effective == "allow" {
+				if c.DecisiveRuleID != "" {
+					excluded[c.DecisiveRuleID] = true
+				}
+				if skipAllow != nil && skipAllow(c) {
+					continue
+				}
+			}
+			key := [4]string{c.Effective, cmp.Or(c.DecisiveRuleID, c.DecisiveRuleName, c.MissingInput), c.DestIP, c.SourceNetwork}
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, c)
+			}
+		}
+		if len(excluded) == before {
+			break
+		}
+		cells = query(o.WithoutPolicies(excluded))
+	}
+	return out
+}
+
+// WANPolicySockets identifies gateway actions whose rules publish a single backend
+// socket for new connections. Rules with the same action ID cannot be verified individually.
+func WANPolicySockets(snap *unifi.Snapshot, owners map[string]string) map[string]GatewaySocket {
+	type zonedSocket struct {
+		socket GatewaySocket
+		zone   string
+	}
+	candidates := make(map[string]zonedSocket)
+	for _, p := range snap.FirewallPolicies {
+		id := WANPolicyActionID(p)
+		if id == "" {
+			continue
+		}
+		host := SinglePolicyHost(p.Destination)
+		proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+		ports, known := PolicyPortRanges(p.Destination)
+		var socket GatewaySocket
+		if host != "" && matchesConnState(p.ConnectionStates, "new") && (proto == "tcp" || proto == "udp") && !p.ProtocolNegated &&
+			p.UnsupportedReason == "" && p.Source.UnsupportedSelector == "" && p.Destination.UnsupportedSelector == "" &&
+			known && len(ports) == 1 && ports[0].Start == ports[0].End {
+			socket = GatewaySocket{IP: host, Transport: proto, Port: ports[0].Start}
+		}
+		if _, duplicate := candidates[id]; duplicate {
+			socket = GatewaySocket{}
+		}
+		candidates[id] = zonedSocket{socket, strings.ToLower(p.Destination.ZoneName)}
+	}
+	// A resolved network takes precedence. When only the owner is known, evaluate
+	// the ordered firewall rules independently in each candidate zone.
+	published := make(map[string]GatewaySocket)
+	queried := make(map[zonedSocket]bool)
+	var oracle *Oracle
+	for _, candidate := range candidates {
+		socket := candidate.socket
+		owner, claimed := owners[socket.IP]
+		if socket.IP == "" || candidate.zone == "" || queried[candidate] || claimed && owner == "" {
+			continue
+		}
+		queried[candidate] = true
+		if oracle == nil {
+			oracle = NewOracle(snap, config.NetworkConfig{})
+		}
+		dst, network := oracle.approvedHostDestination(config.ApprovedPath{DestIP: socket.IP})
+		if network.ZoneName == "" {
+			if owner == "" || len(oracle.clientsByIP[socket.IP]) != 0 && config.CanonicalMAC(dst.MAC) != owner {
+				continue
+			}
+			if _, match := lookupNetworkByIP(snap, socket.IP); match != matchNo {
+				continue
+			}
+			network = unifi.Network{ZoneName: candidate.zone}
+		} else if !strings.EqualFold(network.ZoneName, candidate.zone) {
+			continue
+		}
+		dst.IP, dst.IPv6 = socket.IP, nil
+		if dst.MAC == "" {
+			dst.MAC, _ = config.ParseCanonicalMAC(owner)
+		}
+		family := selectorFamilyTri(socket.IP)
+		query := func(o *Oracle) []IsolationCell {
+			return o.firewallIngress(network, dst, socket.Transport, socket.Port, family)
+		}
+		for _, c := range oracle.IndependentIngress(query(oracle), query, nil) {
+			id := strings.ToLower("act:" + c.PathKind + ":" + cmp.Or(c.DecisiveRuleID, c.DecisiveRuleName))
+			if c.Effective == "allow" && (c.DestIP == "" || c.DestIP == socket.IP) && candidates[id] == candidate {
+				published[id] = socket
+			}
+		}
+	}
+	return published
 }
 
 // targetsIP accepts both forms of a bundle's host identity.

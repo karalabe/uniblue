@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -31,7 +32,7 @@ const (
 	RiskStatusActive RiskStatus = "active"
 	// RiskStatusDrifted indicates that worsening evidence requires another assessment.
 	RiskStatusDrifted RiskStatus = "drifted"
-	// RiskStatusInactive indicates that the target was absent from the scan.
+	// RiskStatusInactive indicates that the decision has no current match or drift.
 	RiskStatusInactive RiskStatus = "inactive"
 )
 
@@ -85,7 +86,7 @@ type RiskEvaluation struct {
 	FalsePosCount int `json:"false_positive_count"`
 	// DriftedCount counts decisions whose evidence worsened.
 	DriftedCount int `json:"drifted_count"`
-	// InactiveCount counts decisions without live evidence.
+	// InactiveCount counts decisions without a current match or drift.
 	InactiveCount int `json:"inactive_count"`
 
 	activeByAction     map[string]*EvaluatedRisk
@@ -96,12 +97,18 @@ type RiskEvaluation struct {
 	knownOwners    map[string]string
 }
 
+// needsMigration reports whether the saved decision predates owner evidence or lacks
+// the target of an unresolved forward.
+func needsMigration(id string, b *DriftBaseline) bool {
+	return b.EvidenceVersion == 0 || len(b.Targets) == 0 && strings.HasPrefix(RiskKey(id), "act:wan-pf:")
+}
+
 // baselineFor prefers a declaration's saved evidence, then the migrated copy of a legacy
 // dashboard baseline, then the dashboard baseline itself. It returns the legacy baseline's
 // migration key even when a declaration shadows it.
 func baselineFor(r RiskOverride, saved map[string]risk.OverrideBaseline) (*DriftBaseline, string) {
 	var sidecar string
-	if r.Baseline != nil && r.Baseline.EvidenceVersion == 0 {
+	if r.Baseline != nil && needsMigration(r.ID, r.Baseline) {
 		data, _ := json.Marshal(r.Baseline)
 		sidecar = fmt.Sprintf("ui:%s:%x", riskIdentity(r.ID), sha256.Sum256(data))
 	}
@@ -128,8 +135,8 @@ func (o observations) actionIP(key string) netip.Addr {
 	return ip.Unmap()
 }
 
-// capture collects current evidence for id, including surviving bundle members
-// that still serve id's scope when a bundle shrinks below the two-member threshold.
+// capture collects current evidence for id. Surviving bundle members contribute their
+// evidence even when the bundle shrinks. Former gateway members contribute only drift evidence.
 func (o observations) capture(id string, base *DriftBaseline, t targets) *DriftBaseline {
 	key := RiskKey(id)
 	var cur evidence
@@ -146,7 +153,30 @@ func (o observations) capture(id string, base *DriftBaseline, t targets) *DriftB
 		}
 		cur.MemberIDs = sortedUnique(cur.MemberIDs)
 	}
-	if o[key] == nil && len(cur.MemberIDs) == 0 {
+	// A gateway rule can outgrow its service. Keep comparing its publication while
+	// it exists, even when the service has no remaining member to suppress.
+	if base != nil && strings.HasPrefix(key, "act:wan-service:") {
+		seen := make(map[string]bool)
+		for _, pub := range base.GatewayPublications {
+			ruleID := pub.RuleID
+			e := o[ruleID]
+			if e == nil || len(e.policies) == 0 {
+				// Moving a rule to or from the gateway zone changes its action prefix
+				if rule, ok := strings.CutPrefix(ruleID, "act:gateway-routed:"); ok {
+					ruleID = "act:gateway-local:" + rule
+				} else if rule, ok := strings.CutPrefix(ruleID, "act:gateway-local:"); ok {
+					ruleID = "act:gateway-routed:" + rule
+				}
+				e = o[ruleID]
+			}
+			_, member := slices.BinarySearch(cur.MemberIDs, ruleID)
+			if e != nil && !member && !seen[ruleID] {
+				cur.add(DriftBaseline{GatewayPublications: e.GatewayPublications, BackendOwners: e.BackendOwners, AddressConflict: e.AddressConflict})
+				seen[ruleID] = true
+			}
+		}
+	}
+	if o[key] == nil && len(cur.MemberIDs) == 0 && len(cur.GatewayPublications) == 0 {
 		return nil
 	}
 	// Bind an address the action names to the device that claims it, so a new owner drifts
@@ -181,6 +211,10 @@ func CaptureBaseline(actionID string, in EvaluateInput) *DriftBaseline {
 	r.ID = actionID
 	t := scanTargets(in.Snapshot, in.KnownOwners)
 	base, _ := baselineFor(r, in.PrevBaselines)
+	if base != nil {
+		// A fresh assessment covers only current members of the service
+		base = &DriftBaseline{MemberIDs: base.MemberIDs}
+	}
 	return collectObservations(in, t).capture(actionID, base, t)
 }
 
@@ -212,9 +246,12 @@ func splitTarget(s string) (host, socket string) {
 	return s, ""
 }
 
-// coversTarget reports whether base allows every address, transport, and port of cur. Address
-// hosts compare as ranges, and any other host must match exactly.
+// coversTarget reports whether base allows every address, transport, and port of cur.
+// Unresolved sockets and opaque host selectors require an exact match.
 func coversTarget(base, cur string) bool {
+	if strings.HasPrefix(cur, "unresolved:") || strings.HasPrefix(base, "unresolved:") {
+		return base == cur
+	}
 	bh, bs := splitTarget(base)
 	ch, cs := splitTarget(cur)
 	if bh != ch {
@@ -258,15 +295,6 @@ func coversSocket(base, cur string) bool {
 // DetectDrift reports regressions against the evidence the operator originally assessed.
 func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 	var reasons []string
-	changedOwner := base.AddressOwner != cur.AddressOwner
-	for ip, owner := range cur.BackendOwners {
-		if accepted, ok := base.BackendOwners[ip]; ok && owner != accepted {
-			changedOwner = true
-		}
-	}
-	if base.AddressConflict || cur.AddressConflict || changedOwner {
-		reasons = append(reasons, "Device at this IP address changed or could not be verified")
-	}
 	if len(additions(base.LinkedUnusedPorts, cur.LinkedUnusedPorts, RiskKey)) > 0 {
 		reasons = append(reasons, "Port marked unused now has an active link")
 	}
@@ -293,11 +321,30 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 	// A gateway target stays covered only while one accepted publication of its rule allows its
 	// destination, family, and sources together. A negated destination publishes ranges per
 	// family, so a socket that only another family published counts as a family change.
-	var added, families, sources []string
+	var added, families, sources, configuredFamilies []string
 	gatewayTargets := make(map[string]bool)
+	// A rule with several destination hosts has no single backend owner to assess
+	oldHostByRule := make(map[string]string)
+	for _, p := range base.GatewayPublications {
+		for _, t := range p.Targets {
+			host, _ := splitTarget(t)
+			if other, ok := oldHostByRule[p.RuleID]; ok && other != host {
+				host = ""
+			}
+			oldHostByRule[p.RuleID] = host
+		}
+	}
+	narrowedGatewayHosts := make(map[string]bool)
 	var unverified bool
 	for _, p := range cur.GatewayPublications {
 		unverified = unverified || p.DestinationZone == ""
+		// A dedicated rule can select another family even when its single address
+		// supplies no target in that family
+		if strings.HasPrefix(id, "act:wan-service:") && len(p.Targets) == 0 && p.Family != "" &&
+			oldHostByRule[p.RuleID] != "" && slices.Contains(cur.MemberIDs, p.RuleID) &&
+			!slices.ContainsFunc(base.GatewayPublications, func(old risk.GatewayPublication) bool { return old.RuleID == p.RuleID && old.Family == p.Family }) {
+			configuredFamilies = append(configuredFamilies, p.Family)
+		}
 		for _, target := range p.Targets {
 			gatewayTargets[strings.ToLower(target)] = true
 			if len(base.GatewayPublications) == 0 {
@@ -305,7 +352,7 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 			}
 			var destination, family, source, missing bool
 			var sameSocketFamily, otherSocketFamily bool
-			_, socket := splitTarget(target)
+			host, socket := splitTarget(target)
 			for _, old := range base.GatewayPublications {
 				if old.RuleID != p.RuleID {
 					continue
@@ -328,12 +375,15 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 					continue
 				}
 				if !exact && !slices.ContainsFunc(old.Targets, func(t string) bool {
-					host, oldSocket := splitTarget(t)
+					oldHost, oldSocket := splitTarget(t)
 					if !coversSocket(oldSocket, socket) {
 						return false
 					}
 					sameSocketFamily = sameSocketFamily || old.Family == p.Family
-					return coversTarget(t, target) || strings.HasPrefix(host, "zone:") && (p.DestinationNegated || len(old.DestinationMACs)+len(old.DestinationNetworks) > 0)
+					// Zone and identity constraints already match. A zone target allows
+					// every address within those constraints, including a narrower IP.
+					return coversTarget(t, target) || strings.HasPrefix(oldHost, "zone:") &&
+						(!old.DestinationNegated || len(old.DestinationMACs)+len(old.DestinationNetworks) > 0)
 				}) {
 					continue
 				}
@@ -345,6 +395,9 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 						coversRanges(old.SourceIPs, p.SourceIPs, func(a, b [2]netip.Addr) bool { return a[1].Less(b[0]) }, containsIPRange) &&
 						coversRanges(old.SourcePorts, p.SourcePorts, func(a, b unifi.PortRange) bool { return a.End < b.Start }, func(a, b unifi.PortRange) bool { return a.Start <= b.Start && b.End <= a.End }) {
 						source = true
+						if oldHostByRule[p.RuleID] != host {
+							narrowedGatewayHosts[host] = true
+						}
 						break
 					}
 				}
@@ -363,12 +416,37 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 			}
 		}
 	}
+	changedOwner := base.AddressOwner != cur.AddressOwner
+	for ip, owner := range cur.BackendOwners {
+		if accepted, ok := base.BackendOwners[ip]; ok {
+			changedOwner = changedOwner || accepted != owner
+		} else if !narrowedGatewayHosts[ip] {
+			// A forward can move to another address on its assessed backend
+			sameDevice := false
+			if strings.HasPrefix(id, "act:wan-pf:") && owner != "" {
+				for _, old := range base.BackendOwners {
+					sameDevice = sameDevice || old == owner
+				}
+			}
+			changedOwner = changedOwner || !sameDevice
+		}
+	}
+	if base.AddressConflict || cur.AddressConflict || changedOwner {
+		reasons = slices.Insert(reasons, 0, "Device at this IP address changed or could not be verified")
+	}
 	if len(base.GatewayPublications) == 0 && len(gatewayTargets) > 0 {
 		reasons = append(reasons, "Saved without gateway source or IP family evidence; review the current rule")
 	} else if unverified {
 		reasons = append(reasons, "Gateway rule coverage could not be verified")
 	}
 	for _, target := range additions(base.Targets, cur.Targets, strings.ToLower) {
+		// An unresolved forward can acquire its first target token while its recorded
+		// backend addresses still match. Legacy baselines can also lack address evidence.
+		if strings.HasPrefix(id, "act:wan-pf:") && len(base.Targets) == 0 && strings.HasPrefix(target, "unresolved:") {
+			if base.EvidenceVersion == 0 && base.BackendOwners == nil || maps.EqualFunc(base.BackendOwners, cur.BackendOwners, func(_, _ string) bool { return true }) {
+				continue
+			}
+		}
 		if !gatewayTargets[target] && !slices.ContainsFunc(base.Targets, func(b string) bool { return coversTarget(b, target) }) {
 			added = append(added, target)
 		}
@@ -378,6 +456,9 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 	}
 	if len(families) > 0 {
 		reasons = append(reasons, "Published IP family changed: "+strings.Join(sortedUnique(families), ", "))
+	}
+	if len(configuredFamilies) > 0 {
+		reasons = append(reasons, "Gateway rule IP family widened to include "+strings.Join(sortedUnique(configuredFamilies), ", "))
 	}
 	if len(sources) > 0 {
 		reasons = append(reasons, "Published source changed: "+strings.Join(sortedUnique(sources), ", "))
@@ -396,13 +477,14 @@ func DetectDrift(actionID string, base, cur DriftBaseline) []string {
 
 // migrateBaseline fills missing evidence from the scan and compares gateway targets in their
 // saved format. On drift it returns the original baseline with reasons from the filled copy.
-// When only an owner is missing, it keeps the original baseline for the next scan.
+// When an owner is missing, it retains the measured forward target and retries the owner
+// on the next scan.
 func (o observations) migrateBaseline(key string, base, cur *DriftBaseline) (*DriftBaseline, []string) {
 	b := base.Clone()
 	if b.AddressOwner == "" {
 		b.AddressOwner = cur.AddressOwner
 	}
-	if b.BackendOwners == nil {
+	if b.EvidenceVersion == 0 && b.BackendOwners == nil {
 		b.BackendOwners = cur.BackendOwners
 	}
 	if b.LinkedUnusedPorts == nil {
@@ -434,6 +516,9 @@ func (o observations) migrateBaseline(key string, base, cur *DriftBaseline) (*Dr
 	if reasons := DetectDrift(key, b, *cur); len(reasons) != 0 {
 		return base, reasons
 	}
+	if len(b.Targets) == 0 && strings.HasPrefix(key, "act:wan-pf:") {
+		b.Targets = slices.Clone(cur.Targets)
+	}
 	// Retry when a later scan can identify the owner of each newly tracked address
 	if b.AddressOwner == "" && o.actionIP(key).IsValid() {
 		return base, nil
@@ -441,6 +526,10 @@ func (o observations) migrateBaseline(key string, base, cur *DriftBaseline) (*Dr
 	if base.BackendOwners == nil {
 		for _, owner := range b.BackendOwners {
 			if owner == "" {
+				if len(base.Targets) == 0 && len(b.Targets) > 0 && strings.HasPrefix(key, "act:wan-pf:") {
+					b.BackendOwners = nil
+					return &b, nil
+				}
 				return base, nil
 			}
 		}
@@ -478,7 +567,7 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 			v.Effective = &b
 		}
 		if v.Effective != nil && v.Observed != nil {
-			if v.Effective.EvidenceVersion == 0 {
+			if needsMigration(key, v.Effective) {
 				v.Effective, v.DriftReasons = obs.migrateBaseline(key, v.Effective, v.Observed)
 			} else {
 				v.DriftReasons = DetectDrift(key, *v.Effective, *v.Observed)
@@ -491,15 +580,18 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 		// active baseline, so removing the declaration restores the dashboard's own assessment
 		if sidecar != "" {
 			b := v.Effective
-			if saved, ok := in.PrevBaselines[sidecar]; ok {
-				b = &saved
-			} else if base != v.Rule.Baseline {
+			if r.Source != SourceUI {
 				b = v.Rule.Baseline
-				if cur := obs.capture(key, b, t); cur != nil {
-					b, _ = obs.migrateBaseline(key, b, cur)
+				if saved, ok := in.PrevBaselines[sidecar]; ok {
+					b = &saved
+				}
+				if needsMigration(key, b) {
+					if cur := obs.capture(key, b, t); cur != nil {
+						b, _ = obs.migrateBaseline(key, b, cur)
+					}
 				}
 			}
-			if b.EvidenceVersion != 0 {
+			if b.EvidenceVersion != 0 || !slices.Equal(b.Targets, v.Rule.Baseline.Targets) {
 				e.NextBaselines[sidecar] = b.Clone()
 			}
 		}
@@ -531,6 +623,10 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 			v.Status = RiskStatusDrifted
 			e.DriftedCount++
 			covered = e.driftedByAction
+		} else if len(v.MatchedIDs) == 0 {
+			v.Status = RiskStatusInactive
+			e.InactiveCount++
+			continue
 		} else {
 			v.Status = RiskStatusActive
 			if r.Disposition == DispositionFalsePositive {

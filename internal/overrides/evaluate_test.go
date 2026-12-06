@@ -213,6 +213,10 @@ func TestGatewayPublicationCoverage(t *testing.T) {
 		{"unresolved current port group", ports(false, []int{443}), unknownPorts, "Gateway rule coverage could not be verified"},
 		{"different regions share one unsupported label", unknownRegion, unknownRegion, "Gateway rule coverage could not be verified"},
 		{"narrow explicit destination prefix", destinations(false, "0.0.0.0/0"), destinations(false, "192.0.2.0/24"), ""},
+		{"zone narrows to CIDR", family("ipv4"), destinations(false, "192.0.2.0/24"), ""},
+		{"zone narrows to host", family("ipv4"), destinations(false, "192.0.2.8"), ""},
+		{"range narrows to host", destinations(false, "192.0.2.0/24"), destinations(false, "192.0.2.8"), ""},
+		{"host widens to zone", destinations(false, "192.0.2.8"), family("ipv4"), "Published target changed:"},
 		{"unchanged destination MAC binding", boundIP, boundIP, ""},
 		{"remove destination MAC binding", boundIP, destinations(false, "192.0.2.8"), "Published target changed:"},
 		{"exclude destinations from any", family("ipv4"), destinations(true, "192.0.2.1"), ""},
@@ -264,6 +268,34 @@ func TestGatewayPublicationCoverage(t *testing.T) {
 				t.Fatal("evaluation replaced the original decision evidence")
 			}
 		})
+	}
+}
+
+// TestGatewayZoneIdentity checks that a zone rename preserves coverage for both current
+// baselines and saved targets that use the zone ID. Changing the zone ID reopens the rule.
+func TestGatewayZoneIdentity(t *testing.T) {
+	const id = "act:gateway-routed:web"
+	p := unifi.FirewallPolicy{ID: "web", Action: "ALLOW", Enabled: true, Protocol: "tcp", IPVersion: "ipv4",
+		Source:      unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true},
+		Destination: unifi.PolicyEndpoint{ZoneID: "zone-1", ZoneName: "Servers", AnyTarget: true, Ports: []int{443}}}
+	in := EvaluateInput{Snapshot: &unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{p}},
+		Merged: Merged{Risks: []RiskOverride{{ID: id, Source: SourceUI, Disposition: DispositionAccept}}}}
+	base := CaptureBaseline(id, in)
+	if !slices.Equal(base.Targets, []string{"zone:servers:tcp/443"}) {
+		t.Fatalf("saved zone targets: %v", base.Targets)
+	}
+	for _, target := range []string{"zone:zone-1:tcp/443", "zone:servers:tcp/443"} {
+		base.Targets[0], base.GatewayPublications[0].Targets[0] = target, target
+		in.Merged.Risks[0].Baseline = base
+		dst := &in.Snapshot.FirewallPolicies[0].Destination
+		dst.ZoneName, dst.ZoneID = "Applications", "zone-1"
+		if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusActive {
+			t.Errorf("renamed %s: %v", target, v.DriftReasons)
+		}
+		dst.ZoneID = "zone-2"
+		if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusDrifted || !slices.Contains(v.DriftReasons, "Published target changed: zone:applications:tcp/443") {
+			t.Errorf("moved %s: %v", target, v.DriftReasons)
+		}
 	}
 }
 
@@ -345,6 +377,11 @@ func TestPublicationOwners(t *testing.T) {
 		if got := EvaluateRisks(in).Rules[0].Status; got != RiskStatusActive {
 			t.Fatalf("%s unchanged: %s", id, got)
 		}
+		base := in.Merged.Risks[0].Baseline.Clone()
+		base.BackendOwners = nil
+		if got := DetectDrift(id, base, *in.Merged.Risks[0].Baseline); !slices.Contains(got, "Device at this IP address changed or could not be verified") {
+			t.Errorf("%s newly tracked backend: %v", id, got)
+		}
 		state := risk.BuildState(&site, risk.Report{}, config.NetworkConfig{})
 		site.Clients = nil
 		for range 2 {
@@ -395,6 +432,118 @@ func TestPublicationOwners(t *testing.T) {
 	in.Snapshot.PortForwards[0].FwdIP, in.Snapshot.PortForwards[0].TargetUnknown = backend, false
 	if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusDrifted || !slices.Contains(v.DriftReasons, "Published target changed: "+backend+":tcp/443") {
 		t.Errorf("forward gained a target: %v", v.DriftReasons)
+	}
+}
+
+// TestUnresolvedDNATDrift checks that a direct decision reopens the forward and its finding
+// when the translated socket becomes unverified, the backend changes, or its owner changes.
+func TestUnresolvedDNATDrift(t *testing.T) {
+	const ip, next = "192.0.2.10", "192.0.2.11"
+	const owner = "00:00:5e:00:53:01"
+	const id = "act:wan-pf:dnat:web"
+	for _, tc := range []struct {
+		name       string
+		wasUnknown bool
+		currentIP  string
+		currentMAC string
+		reason     string
+	}{
+		{"socket becomes unresolved", false, ip, owner, "Published target changed: unresolved:" + ip + ":tcp/!443->443"},
+		{"unchanged unresolved socket", true, ip, owner, ""},
+		{"new address on same backend", true, next, owner, "Published target changed: unresolved:" + next + ":tcp/!443->443"},
+		{"new device and address", true, next, "00:00:5e:00:53:02", "Device at this IP address changed or could not be verified"},
+		{"missing backend", true, "", owner, "Published target changed: unresolved::tcp/!443->443"},
+		{"opaque backend", true, "unresolved-group", owner, "Published target changed: unresolved:unresolved-group:tcp/!443->443"},
+		{"replacement owner", true, ip, "00:00:5e:00:53:02", "Device at this IP address changed or could not be verified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := &unifi.Snapshot{Clients: []unifi.Client{{IP: ip, MAC: owner}}, NATRules: []unifi.NATRule{{
+				Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{
+					ID: "web", Enabled: true, Proto: "tcp", DstPort: "443", FwdIP: ip, FwdPort: "443", TargetUnknown: tc.wasUnknown},
+			}}}
+			in := EvaluateInput{Snapshot: snap, Merged: Merged{Risks: []RiskOverride{{ID: id, Source: SourceConfig, Disposition: DispositionAccept}}}}
+			if tc.wasUnknown {
+				snap.NATRules[0].DstPort = "!443"
+			}
+			in.PrevBaselines = EvaluateRisks(in).NextBaselines
+			r := &snap.NATRules[0]
+			r.FwdIP, r.TargetUnknown, r.DstPort = tc.currentIP, true, "!443"
+			snap.Clients[0].MAC = tc.currentMAC
+			if tc.currentIP == next {
+				snap.Clients[0].IP = next
+			}
+			e := EvaluateRisks(in)
+			pf := snap.AllWANForwards()[0]
+			f := checks.Finding{CheckID: "UB-UNIFI-PORTFWD", Property: "portfwd:" + pf.FindingID()}
+			v := e.Rules[0]
+			if tc.currentIP == next && tc.currentMAC == owner && !slices.Equal(v.DriftReasons, []string{tc.reason}) {
+				t.Errorf("same device at its new address: %v", v.DriftReasons)
+			}
+			if tc.reason == "" {
+				if v.Status != RiskStatusActive || !e.IsPortForwardSuppressed(snap, pf) || !e.IsFindingSuppressed(snap, f) {
+					t.Fatalf("unchanged DNAT: %+v", v)
+				}
+			} else if v.Status != RiskStatusDrifted || !slices.Contains(v.DriftReasons, tc.reason) ||
+				e.IsPortForwardSuppressed(snap, pf) || e.IsFindingSuppressed(snap, f) {
+				t.Fatalf("DNAT edit needs %q and an open finding: %+v", tc.reason, v)
+			}
+			if tc.wasUnknown {
+				// An owner-only baseline retains the same backend identity across an upgrade
+				base := in.PrevBaselines[id]
+				base.Targets = nil
+				in.PrevBaselines[id] = base
+				legacy := EvaluateRisks(in).Rules[0]
+				if legacy.Status != v.Status || tc.reason != "" && !slices.Contains(legacy.DriftReasons, tc.reason) {
+					t.Errorf("owner-only DNAT baseline: %+v", legacy)
+				}
+			}
+		})
+	}
+}
+
+// TestUnresolvedForwardMigration checks that a targetless assessment acquires the current
+// unresolved socket and detects subsequent edits to either transport or port selector.
+func TestUnresolvedForwardMigration(t *testing.T) {
+	const id, ip, owner = "act:wan-pf:dnat:web", "192.0.2.10", "00:00:5e:00:53:01"
+	for _, host := range []string{ip, "", "group"} {
+		for _, version := range []int{0, 1} {
+			for _, source := range []Source{SourceUI, SourceConfig} {
+				base := DriftBaseline{EvidenceVersion: version, ExposureScope: "wan"}
+				if version == 1 && host == ip {
+					base.BackendOwners = map[string]string{ip: owner}
+				}
+				snap := &unifi.Snapshot{Clients: []unifi.Client{{IP: ip, MAC: owner}}, NATRules: []unifi.NATRule{{
+					Type: "DNAT", ExternalNetwork: true, PortForward: unifi.PortForward{
+						ID: "web", Enabled: true, Proto: "tcp", DstPort: "!443", FwdIP: host, TargetUnknown: true},
+				}}}
+				if version == 0 {
+					snap.Clients = nil
+				}
+				rule := RiskOverride{ID: id, Disposition: DispositionAccept, Source: source}
+				in := EvaluateInput{Snapshot: snap, PrevBaselines: map[string]risk.OverrideBaseline{id: base}}
+				if source == SourceUI {
+					rule.Baseline = &base
+					_, key := baselineFor(rule, nil)
+					in.PrevBaselines = map[string]risk.OverrideBaseline{key: base}
+				}
+				in.Merged.Risks = []RiskOverride{rule}
+				for range 2 {
+					e := EvaluateRisks(in)
+					if v := e.Rules[0]; v.Status != RiskStatusActive || !slices.Equal(v.Effective.Targets, []string{"unresolved:" + host + ":tcp/!443"}) {
+						t.Fatalf("%s v%d %q migration: %+v", source, version, host, v)
+					}
+					in.PrevBaselines = e.NextBaselines
+				}
+				snap.Clients = []unifi.Client{{IP: ip, MAC: owner}}
+				for _, edit := range [][2]string{{"tcp", "!22"}, {"udp", "!443"}} {
+					snap.NATRules[0].Proto, snap.NATRules[0].DstPort = edit[0], edit[1]
+					want := "Published target changed: unresolved:" + host + ":" + edit[0] + "/" + edit[1]
+					if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusDrifted || !slices.Equal(v.DriftReasons, []string{want}) {
+						t.Errorf("%s v%d %q edited selector: %v", source, version, host, v.DriftReasons)
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -482,7 +631,7 @@ func TestPublicationBaselineLifecycle(t *testing.T) {
 	}
 	snap.Clients = []unifi.Client{conflict}
 	snap.PortForwards[0].TargetUnknown = true
-	if b := CaptureBaseline(id, EvaluateInput{Snapshot: snap}); b == nil || b.BackendOwners[ip] != conflict.MAC || len(b.Targets) != 0 {
+	if b := CaptureBaseline(id, EvaluateInput{Snapshot: snap}); b == nil || b.BackendOwners[ip] != conflict.MAC || !slices.Equal(b.Targets, []string{"unresolved:" + ip + ":tcp/443"}) {
 		t.Errorf("unknown socket on known backend: %+v", b)
 	}
 }
@@ -575,18 +724,118 @@ func TestSavedDecisionMigration(t *testing.T) {
 	}
 }
 
+// TestWANServiceGatewayMembership checks which gateway rules independently publish an
+// accepted service while its backend is online or offline.
+func TestWANServiceGatewayMembership(t *testing.T) {
+	const ip, mac = "192.0.2.2", "00:00:5e:00:53:02"
+	const id, forward = "act:wan-service:" + mac + ":tcp/443", "act:wan-pf:web"
+	allow := unifi.FirewallPolicy{ID: "fw1", Name: "Allow HTTPS", Origin: "USER_DEFINED", Index: 20,
+		Enabled: true, Action: "ALLOW", Protocol: "tcp", IPVersion: "ipv4",
+		Source:      unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true},
+		Destination: unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{ip}, Ports: []int{443}}}
+	auto := allow
+	auto.Name, auto.Origin = "Allow Port Forward web", "SYSTEM_DEFINED"
+	if !auto.IsAutoPortForward() {
+		t.Fatal("expected a controller-managed forward companion")
+	}
+	block := allow
+	block.ID, block.Index, block.Action = "block", 10, "BLOCK"
+	response := allow
+	response.ConnectionStates = []string{"established", "related"}
+	wrongZone := allow
+	wrongZone.Destination.ZoneName = "Guest"
+	base := DriftBaseline{EvidenceVersion: 1, ExposureScope: "wan-restricted", Targets: []string{ip + ":tcp/443"},
+		MemberIDs: []string{forward}, BackendOwners: map[string]string{ip: mac}}
+	for _, policies := range [][]unifi.FirewallPolicy{{auto}, {block, allow}, {response}, {wrongZone}} {
+		snap := &unifi.Snapshot{Clients: []unifi.Client{{IP: ip, MAC: mac, NetworkID: "lan"}},
+			Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}}, FirewallPolicies: policies,
+			PortForwards: []unifi.PortForward{{ID: "web", Enabled: true, Proto: "tcp", FwdIP: ip, DstPort: "443", Src: "203.0.113.1"}}}
+		in := EvaluateInput{Snapshot: snap, Merged: Merged{Risks: []RiskOverride{{ID: id, Disposition: DispositionAccept, Source: SourceUI, Baseline: &base}}}}
+		e := EvaluateRisks(in)
+		if v := e.Rules[0]; v.Status != RiskStatusActive || len(v.DriftReasons) != 0 || !slices.Equal(v.Observed.MemberIDs, base.MemberIDs) ||
+			v.Observed.ExposureScope != base.ExposureScope || len(v.Observed.GatewayPublications) != 0 {
+			t.Fatalf("forward-only baseline with %s: %+v", policies[0].Name, v)
+		}
+		// With the forward removed, only a confirmed gateway path can publish the socket
+		snap.PortForwards = nil
+		const check = "act:check:ub-test:" + ip + ":443"
+		in.Blast.Actions = []blast.Action{{ID: check}}
+		if b := CaptureBaseline(check, in); b.ExposureScope != "lan" || CaptureBaseline(id, in) != nil {
+			t.Errorf("non-publishing gateway rule established service scope: %+v", b)
+		}
+		if policies[0].IsAutoPortForward() && CaptureBaseline("act:gateway-routed:fw1", in) != nil {
+			t.Error("companion rule supplied independent gateway evidence")
+		}
+	}
+
+	t.Run("offline IPv6 without a VLAN prefix", func(t *testing.T) {
+		const v6, gateway = "2001:db8::2", "act:gateway-routed:fw1"
+		v6Allow := allow
+		v6Allow.IPVersion, v6Allow.Destination.IPs = "ipv6", []string{v6}
+		snap := &unifi.Snapshot{
+			Clients:          []unifi.Client{{MAC: mac, IP: ip, IPv6: []string{v6}, NetworkID: "lan"}},
+			Networks:         []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal", Subnet: "192.0.2.0/24"}},
+			PortForwards:     []unifi.PortForward{{ID: "web", Enabled: true, Proto: "tcp", FwdIP: ip, DstPort: "443"}},
+			FirewallPolicies: []unifi.FirewallPolicy{v6Allow},
+		}
+		finding := checks.Finding{CheckID: "UB-UNIFI-FW-WAN-LAN", Client: unifi.Client{MAC: "fw:fw1", IP: v6}, EffectiveSeverity: checks.SeverityHigh}
+		in := EvaluateInput{Snapshot: snap, Report: risk.Report{Findings: []checks.Finding{finding}},
+			Merged: Merged{Risks: []RiskOverride{{ID: id, Disposition: DispositionAccept, Source: SourceUI}}}}
+		in.Merged.Risks[0].Baseline = CaptureBaseline(id, in)
+		var prev *risk.State
+		for scan := range 3 {
+			if prev != nil {
+				snap.Clients = nil
+				in.KnownOwners = prev.KnownClientIPs
+			}
+			e := EvaluateRisks(in)
+			if v := e.Rules[0]; v.Status != RiskStatusActive || !slices.Equal(v.Observed.MemberIDs, []string{gateway, forward}) {
+				t.Fatalf("scan %d: status %s, matched %v, drift %v", scan, v.Status, v.MatchedIDs, v.DriftReasons)
+			}
+			diff := risk.ComputeDiff(prev, snap, in.Report, config.NetworkConfig{})
+			if len(diff.NewFindings) != 1 || diff.NewFindings[0].CheckID != finding.CheckID {
+				t.Fatalf("scan %d: expected the WAN rule finding before suppression, got %v", scan, diff.NewFindings)
+			}
+			prev = risk.BuildStateWithPrev(prev, snap, in.Report, config.NetworkConfig{}, nil)
+			e.SuppressDiff(&diff, prev, snap)
+			if len(diff.NewFindings) != 0 {
+				t.Fatalf("scan %d: accepted IPv6 rule produced an alert: %v", scan, diff.NewFindings)
+			}
+		}
+		v6Block := v6Allow
+		v6Block.ID, v6Block.Index, v6Block.Action = "block", 10, "BLOCK"
+		snap.FirewallPolicies = append(snap.FirewallPolicies, v6Block)
+		e := EvaluateRisks(in)
+		if v := e.Rules[0]; v.Status != RiskStatusActive || !slices.Equal(v.Observed.MemberIDs, []string{forward}) || e.IsFindingSuppressed(snap, finding) {
+			t.Fatalf("earlier IPv6 block should leave only the forward covered: %+v", v)
+		}
+
+		guest := v6Allow
+		guest.ID, guest.Destination.ZoneName = "guest", "Guest"
+		snap.FirewallPolicies = []unifi.FirewallPolicy{v6Allow, guest}
+		if b := CaptureBaseline(id, in); !slices.Equal(b.MemberIDs, []string{gateway, "act:gateway-routed:guest", forward}) {
+			t.Fatalf("offline socket published in two zones: %v", b.MemberIDs)
+		}
+		snap.Networks[0].IPv6Subnet = "2001:db8::/64"
+		if b := CaptureBaseline(id, in); !slices.Equal(b.MemberIDs, []string{gateway, forward}) {
+			t.Fatalf("offline socket with a known Internal prefix: %v", b.MemberIDs)
+		}
+	})
+}
+
 // TestWANServiceGatewayScope checks drift on a dedicated gateway rule and excludes mixed rules.
 func TestWANServiceGatewayScope(t *testing.T) {
 	const ip, mac = "192.0.2.2", "00:00:5e:00:53:02"
 	const id, gateway = "act:wan-service:" + mac + ":tcp/443", "act:gateway-routed:web"
 	snap := &unifi.Snapshot{
-		Clients:      []unifi.Client{{IP: ip, MAC: mac}},
+		Networks:     []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "lan"}},
+		Clients:      []unifi.Client{{IP: ip, MAC: mac, NetworkID: "lan"}},
 		PortForwards: []unifi.PortForward{{ID: "web", Enabled: true, Proto: "tcp", FwdIP: ip, DstPort: "80,443"}},
-		FirewallPolicies: []unifi.FirewallPolicy{{ID: "web", Enabled: true, Protocol: "tcp", IPVersion: "ipv6", Action: "ALLOW",
+		FirewallPolicies: []unifi.FirewallPolicy{{ID: "mixed", Enabled: true, Protocol: "tcp", IPVersion: "ipv6", Action: "ALLOW",
 			Source: unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true}, Destination: unifi.PolicyEndpoint{ZoneName: "lan", AnyTarget: true, Ports: []int{80, 443}}}},
 	}
 	in := EvaluateInput{Snapshot: snap, Merged: Merged{Risks: []RiskOverride{{ID: id, Disposition: DispositionAccept, Source: SourceConfig}}}}
-	in.Blast.Actions = []blast.Action{{ID: id, BundledActions: []string{gateway, "act:wan-pf:web"}}}
+	in.Blast.Actions = []blast.Action{{ID: id, BundledActions: []string{"act:gateway-routed:mixed", "act:wan-pf:web"}}}
 	in.PrevBaselines = EvaluateRisks(in).NextBaselines
 	snap.PortForwards[0].DstPort = "8080,443"
 	snap.FirewallPolicies[0].Destination.Ports = []int{8080, 443}
@@ -596,16 +845,119 @@ func TestWANServiceGatewayScope(t *testing.T) {
 	}
 	const v6 = "2001:db8::2"
 	snap.Clients[0].IPv6 = []string{v6}
-	snap.PortForwards[0].DstPort = "443"
-	p := &snap.FirewallPolicies[0]
+	snap.FirewallPolicies = append(snap.FirewallPolicies, snap.FirewallPolicies[0])
+	p := &snap.FirewallPolicies[1]
+	p.ID = "web"
 	p.Destination = unifi.PolicyEndpoint{ZoneName: "lan", IPs: []string{v6}, Ports: []int{443}}
 	p.Source = unifi.PolicyEndpoint{ZoneName: "External", IPs: []string{"2001:db8:1::1"}, AnyPort: true}
+	in.Blast = blast.Report{}
+	first := EvaluateRisks(in)
+	if v := first.Rules[0]; v.Status != RiskStatusDrifted || !slices.Contains(v.DriftReasons, "Bundle gained new item: "+gateway) {
+		t.Fatalf("first dedicated gateway publication: %+v", v)
+	}
+	snap.PortForwards = nil
 	in.PrevBaselines = nil
 	in.PrevBaselines = EvaluateRisks(in).NextBaselines
-	p.Source.IPs = []string{"2001:db8:1::/64"}
-	r = EvaluateRisks(in).Rules[0]
-	if r.Status != RiskStatusDrifted || !slices.ContainsFunc(r.DriftReasons, func(s string) bool { return strings.HasPrefix(s, "Published source changed:") }) {
-		t.Fatalf("wider gateway source for dedicated listener: %s %v", r.Status, r.DriftReasons)
+	base := in.PrevBaselines[id]
+	if !slices.Equal(base.MemberIDs, []string{gateway}) || len(base.GatewayPublications) != 1 {
+		t.Fatalf("dedicated gateway without a ranked bundle: %+v", base)
+	}
+	if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusActive {
+		t.Fatalf("saved gateway publication identifies its service member: %+v", v)
+	}
+	accepted := *p
+	for _, tc := range []struct {
+		name   string
+		change func(*unifi.FirewallPolicy)
+		reason string
+		member bool
+	}{
+		{"source prefix", func(p *unifi.FirewallPolicy) { p.Source.IPs = []string{"2001:db8:1::/64"} }, "Published source changed:", true},
+		{"second family", func(p *unifi.FirewallPolicy) { p.IPVersion = "both" }, "Gateway rule IP family widened to include ipv4", true},
+		{"second port", func(p *unifi.FirewallPolicy) { p.Destination.Ports = []int{443, 8443} }, "Published target changed:", false},
+		{"any target", func(p *unifi.FirewallPolicy) { p.Destination.IPs, p.Destination.AnyTarget = nil, true }, "Published target changed:", false},
+		{"opaque destination", func(p *unifi.FirewallPolicy) { p.Destination.UnsupportedSelector = "application" }, "Gateway rule coverage could not be verified", false},
+		{"opaque source", func(p *unifi.FirewallPolicy) { p.Source.UnsupportedSelector = "region" }, "Gateway rule coverage could not be verified", false},
+		{"different zone", func(p *unifi.FirewallPolicy) { p.Destination.ZoneName = "dmz" }, "Published target changed:", false},
+		{"gateway zone", func(p *unifi.FirewallPolicy) { p.Destination.ZoneName = "Gateway" }, "Published target changed:", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			*p = accepted
+			tc.change(p)
+			e := EvaluateRisks(in)
+			v := e.Rules[0]
+			if v.Status != RiskStatusDrifted || !slices.ContainsFunc(v.DriftReasons, func(s string) bool { return strings.HasPrefix(s, tc.reason) }) {
+				t.Fatalf("gateway edit needs %q: %+v", tc.reason, v)
+			}
+			if _, covered := e.ActiveRule(gateway); covered || slices.Contains(v.Observed.MemberIDs, gateway) != tc.member {
+				t.Errorf("gateway membership after edit: %v", v.Observed.MemberIDs)
+			}
+			if !tc.member && tc.name != "gateway zone" && CaptureBaseline(id, in) != nil {
+				t.Error("fresh service assessment includes a rule outside the service")
+			}
+		})
+	}
+	*p = accepted
+	p.ConnectionStates = []string{"established", "related"}
+	e := EvaluateRisks(in)
+	if v := e.Rules[0]; v.Status != RiskStatusInactive || v.Observed == nil || len(v.MatchedIDs) != 0 ||
+		len(v.DriftReasons) != 0 || e.InactiveCount != 1 || e.AcceptedCount != 0 {
+		t.Fatalf("former gateway member with no new connections: %+v", v)
+	}
+	snap.Clients[0].MAC = "00:00:5e:00:53:03"
+	if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusDrifted || !slices.Contains(v.DriftReasons, "Device at this IP address changed or could not be verified") {
+		t.Errorf("replacement owner on former gateway member: %+v", v)
+	}
+	snap.Clients = append(snap.Clients, unifi.Client{MAC: mac, IPv6: []string{v6}, NetworkID: "lan"})
+	if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusDrifted || !v.Observed.AddressConflict {
+		t.Errorf("conflicting owners on former gateway member: %+v", v)
+	}
+	snap.FirewallPolicies = nil
+	if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusInactive {
+		t.Errorf("removed gateway publication: %+v", v)
+	}
+}
+
+// TestWANServiceGatewaySuppression follows a dual-stack listener from a dedicated
+// gateway rule through widening and reassessment in the Blast simulator.
+func TestWANServiceGatewaySuppression(t *testing.T) {
+	const mac, ip, v6 = "00:00:5e:00:53:02", "192.0.2.2", "2001:db8::2"
+	const bundle, gateway, forward = "act:wan-service:" + mac + ":tcp/443", "act:gateway-routed:fw1", "act:wan-pf:web"
+	snap := &unifi.Snapshot{Networks: []unifi.Network{{ID: "lan", Name: "LAN", ZoneName: "Internal"}},
+		Clients:      []unifi.Client{{MAC: mac, IP: ip, IPv6: []string{v6}, NetworkID: "lan"}},
+		PortForwards: []unifi.PortForward{{ID: "web", Name: "NAS admin", Enabled: true, Proto: "tcp", FwdIP: ip, DstPort: "443"}},
+		FirewallPolicies: []unifi.FirewallPolicy{{ID: "fw1", Name: "NAS admin", Enabled: true, Action: "ALLOW", Protocol: "tcp", IPVersion: "ipv6",
+			Source:      unifi.PolicyEndpoint{ZoneName: "External", AnyTarget: true, AnyPort: true},
+			Destination: unifi.PolicyEndpoint{ZoneName: "Internal", IPs: []string{v6}, Ports: []int{443}}}}}
+	in := EvaluateInput{Snapshot: snap, Merged: Merged{Risks: []RiskOverride{{ID: bundle, Disposition: DispositionFalsePositive, Source: SourceUI}}}}
+	assess := func() *RiskEvaluation {
+		in.Blast = blast.Evaluate(blast.Input{Snapshot: snap})
+		e := EvaluateRisks(in)
+		e.ApplyToBlast(&in.Blast)
+		return e
+	}
+	gatewayEdge := func(port string) bool {
+		return slices.ContainsFunc(in.Blast.Simulation.Edges, func(e blast.SimEdge) bool {
+			return e.Tier == "wan" && slices.Contains(e.CutIDs, gateway) && strings.Contains(e.Label, "TCP/"+port)
+		})
+	}
+	in.Blast = blast.Evaluate(blast.Input{Snapshot: snap})
+	rule := &in.Merged.Risks[0]
+	rule.Baseline = CaptureBaseline(bundle, in)
+	if v := assess().Rules[0]; v.Status != RiskStatusActive || !slices.Equal(v.Observed.MemberIDs, []string{gateway, forward}) || gatewayEdge("443") {
+		t.Fatalf("dedicated gateway decision: %+v", v)
+	}
+	dst := &snap.FirewallPolicies[0].Destination
+	dst.AnyTarget, dst.IPs, dst.Ports = true, nil, []int{443, 8443}
+	if v := assess().Rules[0]; v.Status != RiskStatusDrifted || !gatewayEdge("443") || !gatewayEdge("8443") ||
+		!slices.ContainsFunc(in.Blast.Actions, func(a blast.Action) bool { return a.ID == bundle && slices.Contains(a.BundledActions, gateway) }) {
+		t.Fatalf("wider gateway must reopen the bundle and both routes: %+v", v)
+	}
+	in.Blast = blast.Evaluate(blast.Input{Snapshot: snap})
+	rule.Baseline = CaptureBaseline(bundle, in)
+	if v := assess().Rules[0]; v.Status != RiskStatusActive || !slices.Equal(v.Observed.MemberIDs, []string{forward}) ||
+		len(v.Observed.GatewayPublications) != 0 || gatewayEdge("443") || !gatewayEdge("8443") {
+		t.Fatalf("accepting the listener must preserve the wider gateway route: %+v", v)
 	}
 }
 
@@ -782,8 +1134,8 @@ func TestWANServiceScopingAndRetarget(t *testing.T) {
 	if evGW2.DriftedCount != 1 || !slices.Contains(evGW2.Rules[0].DriftReasons, "Published target changed: zone:gateway:tcp/443, zone:gateway:udp/443") {
 		t.Fatalf("gateway policy port widen did not drift: %+v", evGW2.Rules[0])
 	}
-	if evGWHost := EvaluateRisks(EvaluateInput{Merged: Merged{Risks: gwRules}, Snapshot: &unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{gwRetarget}}, PrevBaselines: evGW1.NextBaselines}); evGWHost.DriftedCount != 1 {
-		t.Fatalf("gateway policy destination IP change did not drift: %+v", evGWHost.Rules[0])
+	if evGWHost := EvaluateRisks(EvaluateInput{Merged: Merged{Risks: gwRules}, Snapshot: &unifi.Snapshot{FirewallPolicies: []unifi.FirewallPolicy{gwRetarget}}, PrevBaselines: evGW1.NextBaselines}); evGWHost.AcceptedCount != 1 {
+		t.Fatalf("gateway policy narrowed to one address: %+v", evGWHost.Rules[0])
 	}
 }
 

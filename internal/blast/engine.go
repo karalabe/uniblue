@@ -85,6 +85,19 @@ type edge struct {
 	finding uint32
 }
 
+// isCut reports whether any selected action severs the edge.
+func (e edge) isCut(cuts []bool) bool {
+	return cuts != nil && (cuts[e.cut] || cuts[e.bundle] || cuts[e.tagCut])
+}
+
+// permitsStart selects the VLAN policy start or the observed client starts for the solve.
+func (e edge) permitsStart(policy bool) bool {
+	if policy {
+		return !e.ephemeralStart
+	}
+	return !e.policyOnly
+}
+
 // Monotone difficulty levels ordered 0..4. Values 0..3 map 1-to-1 to the
 // difficulties table (unreachable is the sentinel), guaranteeing that solve
 // terminates after at most four relaxations per node per root.
@@ -289,10 +302,7 @@ func (g *graph) solveRootMode(r int, cuts []bool, dist []uint8, queue []int, ski
 	for head := 0; head < len(queue); head++ {
 		n := queue[head]
 		for _, e := range g.edges[n] {
-			if (skipEphemeral && e.ephemeralStart) || (!skipEphemeral && e.policyOnly) {
-				continue
-			}
-			if cuts != nil && (cuts[e.cut] || cuts[e.bundle] || cuts[e.tagCut]) {
+			if !e.permitsStart(skipEphemeral) || e.isCut(cuts) {
 				continue
 			}
 			level := max(dist[n], e.level)
@@ -327,7 +337,7 @@ func (g *graph) isHighProfileIn(n int, f fact, dist, base []uint8, cuts []bool) 
 	}
 	for _, he := range g.highProfileSources[n] {
 		e := g.edges[he.from][he.index]
-		if cuts != nil && (cuts[e.cut] || cuts[e.bundle]) {
+		if e.isCut(cuts) {
 			continue
 		}
 		if he.src >= len(dist) {

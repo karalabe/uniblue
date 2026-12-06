@@ -425,58 +425,6 @@ func isGatewayPolicyKind(kind string) bool {
 	return kind == "gateway-routed" || kind == "gateway-local"
 }
 
-// ingressPaths returns the non-gateway paths among cells, the result of query on the full
-// policy set, and every distinct gateway decision except allows that skipAutoPF matches.
-// It peels each winning gateway policy so later rules that independently permit the same
-// traffic become parallel graph edges.
-func (b *builder) ingressPaths(cells []risk.IsolationCell, query func(*risk.Oracle) []risk.IsolationCell, skipAutoPF func(risk.IsolationCell) bool) []risk.IsolationCell {
-	var out []risk.IsolationCell
-	excluded := map[string]bool{}
-	seen := map[string]bool{}
-	for step := 0; step <= len(b.Snapshot.FirewallPolicies); step++ {
-		if step > 0 {
-			cells = query(b.Oracle.WithoutPolicies(excluded))
-		}
-		progressed := false
-		for _, c := range cells {
-			if !isGatewayPolicyKind(c.PathKind) {
-				if step == 0 {
-					out = append(out, c)
-				}
-				continue
-			}
-			if c.Effective != "allow" {
-				key := "unk|" + cmp.Or(c.DecisiveRuleID, c.DecisiveRuleName, c.MissingInput) + "|" + c.DestIP + "|" + c.SourceNetwork
-				if !seen[key] {
-					seen[key] = true
-					out = append(out, c)
-				}
-				continue
-			}
-			if skipAutoPF != nil && skipAutoPF(c) {
-				if c.DecisiveRuleID != "" && !excluded[c.DecisiveRuleID] {
-					excluded[c.DecisiveRuleID] = true
-					progressed = true
-				}
-				continue
-			}
-			key := cmp.Or(c.DecisiveRuleID, c.DecisiveRuleName) + "|" + c.DestIP + "|" + c.SourceNetwork
-			if !seen[key] {
-				seen[key] = true
-				out = append(out, c)
-			}
-			if c.DecisiveRuleID != "" && !excluded[c.DecisiveRuleID] {
-				excluded[c.DecisiveRuleID] = true
-				progressed = true
-			}
-		}
-		if !progressed {
-			break
-		}
-	}
-	return out
-}
-
 // routedServiceCache shares decisions between anonymous attachment positions
 // on a VLAN. Concrete source addresses, zone overrides and same-VLAN paths
 // can change the policy decision even for the same destination socket.
@@ -579,7 +527,7 @@ func (b *builder) routes() {
 		for _, fam := range b.Oracle.Families(cl) {
 			query := func(o *risk.Oracle) []risk.IsolationCell { return o.InternetPolicy(cl, fam) }
 			// InternetPolicy returns only allowed or unresolved paths, so each one is possible ingress
-			for _, c := range b.ingressPaths(query(b.Oracle), query, nil) {
+			for _, c := range b.Oracle.IndependentIngress(query(b.Oracle), query, nil) {
 				if c.Effective == "allow" && b.isExpectedGatewayRule(c) {
 					// Built-in VPN listeners admit ingress, but control traffic such as DHCPv6 does not
 					if !gatewayControlTraffic(c.DecisiveRuleName) {
@@ -1071,7 +1019,7 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 		if hasPortForward {
 			skipAuto = b.isAutoPortForwardCell
 		}
-		for _, c := range b.ingressPaths(rawCells, query, skipAuto) {
+		for _, c := range b.Oracle.IndependentIngress(rawCells, query, skipAuto) {
 			if c.DestIP != "" && address(c.DestIP) != s.ip {
 				continue
 			}

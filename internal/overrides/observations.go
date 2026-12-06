@@ -160,12 +160,6 @@ func (o observations) serves(member, bundle string) bool {
 		return true
 	}
 	e := o[member]
-	if e != nil && len(e.policies) > 0 && len(e.Targets) == 1 {
-		host, socket := splitTarget(strings.TrimPrefix(bundle, "act:wan-service:"))
-		target, service := splitTarget(e.Targets[0])
-		owner, single := e.BackendOwners[target]
-		return single && socket == service && (host == target || host == owner)
-	}
 	if e == nil || len(e.sockets) == 0 {
 		return false
 	}
@@ -426,18 +420,23 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 		e := o.observe(id)
 		e.add(b)
 		if !strings.HasPrefix(RiskKey(id), "act:wan-service:") {
-			if isRange {
-				// A port range never fits inside a single-port wan-service bundle.
-				e.sockets = append(e.sockets, nil)
-			} else if len(aliases) > 0 {
-				e.sockets = append(e.sockets, aliases)
-			}
+			// Ranges and unresolved sockets have no matching service alias
+			e.sockets = append(e.sockets, aliases)
 		}
 	}
 	for _, pf := range snap.AllWANForwards() {
 		scope := wanScope(pf.IsSourceRestricted())
 		t.forwardTargets(pf, func(id string, l listener, portSpec string) {
 			record(id, l, portSpec, scope)
+			if pf.TargetUnknown {
+				ports := cmp.Or(pf.DstPort, pf.FwdPort)
+				if pf.FwdPort != "" && pf.FwdPort != ports {
+					ports += "->" + pf.FwdPort
+				}
+				target := "unresolved:" + l.host + ":" + unifi.NormalizeProtocol(pf.Proto) + "/" + ports
+				e := o.observe(id)
+				e.Targets = append(e.Targets, target)
+			}
 		})
 	}
 	add := func(id string, l listener, scope string) {
@@ -465,15 +464,12 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 		add(id, l, wanScope((unifi.PortForward{Src: m.Source}).IsSourceRestricted()))
 		o.observe(id).addressKey = l.host
 	}
+	gateways := risk.WANPolicySockets(snap, t.owners)
 	for _, p := range snap.FirewallPolicies {
-		if !p.Enabled || !strings.EqualFold(p.Action, "allow") || !strings.EqualFold(p.Source.ZoneName, "External") {
+		id := risk.WANPolicyActionID(p)
+		if id == "" {
 			continue
 		}
-		kind := "gateway-routed"
-		if strings.EqualFold(p.Destination.ZoneName, "Gateway") {
-			kind = "gateway-local"
-		}
-		id := RiskKey("act:" + kind + ":" + cmp.Or(p.ID, p.Name))
 		b := gatewayBaseline(id, p)
 		// Use the same single-address selector as the state that retains offline owners
 		if len(b.Targets) > 0 {
@@ -482,6 +478,9 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 		e := o.observe(id)
 		e.add(b)
 		e.policies = append(e.policies, p)
+		if socket := gateways[id]; socket.IP != "" && len(b.Targets) > 0 {
+			add(id, listener{socket.IP, socket.Transport, socket.Port}, b.ExposureScope)
+		}
 	}
 	// A publication belongs to a service only when every backend serves that socket
 	for member, e := range o {

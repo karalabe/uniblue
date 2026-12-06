@@ -169,7 +169,7 @@ func (g *graph) boundImpact(bounds []candidate, states [][]uint8, cuts []bool, b
 		for head := 0; head < len(queue); head++ {
 			n := queue[head]
 			for j, e := range g.edges[n] {
-				if e.policyOnly || cuts[e.cut] || cuts[e.bundle] || cuts[e.tagCut] {
+				if e.policyOnly || e.isCut(cuts) {
 					continue
 				}
 				if e.to == root || parent[e.to].from != 0 || max(dist[n], e.level) != dist[e.to] {
@@ -197,8 +197,7 @@ func (g *graph) boundImpact(bounds []candidate, states [][]uint8, cuts []bool, b
 				for n != root {
 					p := parent[n]
 					if p.from == 0 {
-						// A reused root state can keep an unknown route through a cut edge.
-						// Without a traced path, credit every action rather than prune.
+						// Without a witness path, every action needs an exact score
 						for id := range bounds {
 							credit(id)
 						}
@@ -216,6 +215,7 @@ func (g *graph) boundImpact(bounds []candidate, states [][]uint8, cuts []bool, b
 				e := g.edges[hp.from][hp.index]
 				credit(e.cut)
 				credit(e.bundle)
+				credit(e.tagCut)
 				if dist[hp.src] < unreachable {
 					trace(hp.src)
 				}
@@ -225,8 +225,9 @@ func (g *graph) boundImpact(bounds []candidate, states [][]uint8, cuts []bool, b
 }
 
 // activeByRoot reports, for each starting root, which action IDs currently
-// touch a reachable edge, plus which verification notices are reachable.
-func (g *graph) activeByRoot(states [][]uint8, cuts []bool) ([len(starts)][]bool, []bool) {
+// touch a reachable edge, plus which verification notices are reachable. When supplied,
+// confirmed records actions touching a confirmed edge from a confirmed path.
+func (g *graph) activeByRoot(states [][]uint8, cuts []bool, confirmed []bool) ([len(starts)][]bool, []bool) {
 	var byRoot [len(starts)][]bool
 	notices := make([]bool, len(g.actions))
 	for i, dist := range states {
@@ -239,14 +240,14 @@ func (g *graph) activeByRoot(states [][]uint8, cuts []bool) ([len(starts)][]bool
 			if f.kind == notice {
 				notices[g.actionIDs[f.detail]] = true
 			}
-			if d >= unknown {
-				continue
-			}
 			for _, e := range g.edges[n] {
-				if e.level < unknown && !cuts[e.cut] && !cuts[e.bundle] && !cuts[e.tagCut] {
+				if !e.policyOnly && !e.isCut(cuts) {
 					row[e.cut] = true
 					row[e.bundle] = true
 					row[e.tagCut] = true
+					if confirmed != nil && d < unknown && e.level < unknown {
+						confirmed[e.cut], confirmed[e.bundle], confirmed[e.tagCut] = true, true, true
+					}
 				}
 			}
 		}
@@ -256,9 +257,8 @@ func (g *graph) activeByRoot(states [][]uint8, cuts []bool) ([len(starts)][]bool
 }
 
 // rank greedily orders actionable changes by strictly positive marginal impact.
-// Once no single remaining change reduces exposure on its own, the loop stops
-// rather than silently applying arbitrary zero-credit cuts; remaining actions
-// and verification items are appended in deterministic order with zero credit.
+// Once no single change reduces exposure, it appends the remaining actions on initially
+// confirmed paths and reachable verification items in deterministic order with zero credit.
 func (g *graph) rank(states [][]uint8) []Action {
 	// Record direct targets before ranking removes overlapping benefits. Bundles
 	// cover each of their member edges even when a narrower fix ranks first.
@@ -272,24 +272,24 @@ func (g *graph) rank(states [][]uint8) []Action {
 		}
 	}
 	cuts := make([]bool, len(g.actions))
-	byRoot, notices := g.activeByRoot(states, cuts)
-	// Derive policy-only exposure scopes by re-solving AssumeBreach without
-	// ephemeral same-LAN appliance starts, so sleeping IoT/printer devices on an
-	// ordinary LAN do not flap an accepted risk between "lan" and "iot".
-	policyByRoot := byRoot
+	confirmedInitially := make([]bool, len(g.actions))
+	byRoot, notices := g.activeByRoot(states, cuts, confirmedInitially)
+	// Only confirmed policy paths establish exposure scope. AssumeBreach uses VLAN
+	// policy starts so the scope stays stable when an appliance goes offline.
+	var policyByRoot [len(starts)][]bool
 	for r, s := range starts {
-		if s.entry != AssumeBreach {
-			continue
+		dist := states[r]
+		if s.entry == AssumeBreach {
+			dist = make([]uint8, len(g.facts))
+			g.solveRootMode(g.roots[r], cuts, dist, make([]int, 0, len(g.facts)), true)
 		}
-		dist := make([]uint8, len(g.facts))
-		g.solveRootMode(g.roots[r], cuts, dist, make([]int, 0, len(g.facts)), true)
 		row := make([]bool, len(g.actions))
 		for n, d := range dist {
 			if d >= unknown {
 				continue
 			}
 			for _, e := range g.edges[n] {
-				if !e.ephemeralStart && e.level < unknown && !cuts[e.cut] && !cuts[e.bundle] && !cuts[e.tagCut] {
+				if e.level < unknown && e.permitsStart(s.entry == AssumeBreach) {
 					row[e.cut] = true
 					row[e.bundle] = true
 					row[e.tagCut] = true
@@ -420,9 +420,11 @@ func (g *graph) rank(states [][]uint8) []Action {
 				a, b := g.actions[i], g.actions[j]
 				return cmp.Or(cmp.Compare(laneOrder(a.Lane), laneOrder(b.Lane)), cmp.Compare(a.effort, b.effort), cmp.Compare(a.ID, b.ID))
 			})
-			// Clear any transient scoring fields from earlier candidate trials before
-			// appending the zero-credit residual actions.
+			// Only actions on initially confirmed paths qualify for the zero-credit list
 			for _, id := range remaining {
+				if !confirmedInitially[id] {
+					continue
+				}
 				g.actions[id].HighestTierReduced = ""
 				g.actions[id].PairsByTier = [5]int{}
 				g.actions[id].Benefits = nil
@@ -483,7 +485,7 @@ func (g *graph) rank(states [][]uint8) []Action {
 		}
 		currentStates = nextStates
 		before, beforeHP, beforeUntrustedHP = g.prioritiesByFact(initialStates, currentStates, cuts, pairs, witnesses)
-		byRoot, _ = g.activeByRoot(currentStates, cuts)
+		byRoot, _ = g.activeByRoot(currentStates, cuts, nil)
 		remaining = slices.Delete(remaining, best, best+1)
 	}
 	for _, id := range verify {

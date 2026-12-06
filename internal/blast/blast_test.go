@@ -7,8 +7,11 @@
 package blast
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strconv"
@@ -430,6 +433,43 @@ func TestGreedyComplementaryCuts(t *testing.T) {
 	}
 }
 
+// TestRankUnknownWANPatch checks that removing the last path to a CVE earns its full
+// priority even after a forward cut leaves only an unverified proxy route.
+func TestRankUnknownWANPatch(t *testing.T) {
+	g := graph{ids: map[fact]int{}, actionIDs: map[string]int{}, actions: []candidate{{}},
+		assets: map[string]asset{"web": {profile: classify.AssetProfile{Tier: classify.TierCrown}}}}
+	for r, s := range starts {
+		g.roots[r] = g.node(root(s.entry))
+	}
+	forward := g.action("act:wan-pf:web", "", "", LaneFixNow, 1)
+	proxy := g.action("act:proxy-route:proxy:web.example", "", "", LaneReduceExposure, 1)
+	patch := g.action("act:patch:CVE-2026-1000:web", "", "", LaneFixNow, 1)
+	socket := fact{endpoint, "web", "192.0.2.2/tcp/443"}
+	cve := fact{consequence, "web", "CVE-2026-1000"}
+	g.link(root(Internet), socket, trivial, forward, 0)
+	g.link(root(Internet), socket, unknown, proxy, 0)
+	g.link(socket, cve, low, patch, 0)
+	policy := g.action("policy-only", "", "", LaneReduceExposure, 1)
+	g.link(root(AssumeBreach), cve, trivial, policy, 0).policyOnly = true
+	for _, service := range []string{"tcp/80", "tcp/8443"} {
+		g.link(root(Internet), fact{consequence, "web", "public access to " + service}, trivial, forward, 0)
+	}
+	got := g.rank(g.solve(nil))
+	if len(got) != 2 || got[0].ID != "act:wan-pf:web" || got[0].PairsByTier != [5]int{2} ||
+		got[1].ID != "act:patch:CVE-2026-1000:web" || got[1].HighestTierReduced != P1 || got[1].PairsByTier != [5]int{1} {
+		t.Fatalf("WAN remedies in marginal credit order: %+v", got)
+	}
+	// With the patch unavailable, only the unverified proxy route can earn the second cut
+	g.edges[g.ids[socket]][0].cut = 0
+	port := g.action("act:port-ext:switch:1", "", "", LaneReduceExposure, 1)
+	g.link(root(Physical), fact{permission, "switch", "network access"}, unknown, port, 0)
+	got = g.rank(g.solve(nil))
+	if len(got) != 2 || got[0].ID != "act:wan-pf:web" || got[1].ID != "act:proxy-route:proxy:web.example" ||
+		got[1].HighestTierReduced != P1 || got[1].PairsByTier != [5]int{1} {
+		t.Fatalf("unknown-only proxy and port cuts: %+v", got)
+	}
+}
+
 // TestRankAgainstFullSolves checks that bounded ranking picks the same action with the
 // same credit in every round as scoring each remaining cut against all roots. The sites
 // vary how host remedies overlap the shared boundary cuts.
@@ -457,17 +497,19 @@ func TestRankAgainstFullSolves(t *testing.T) {
 		source := fact{endpoint, "web", "https"}
 		g.link(root(Internet), target, moderate, 0, 0)
 		g.link(root(Internet), source, moderate, g.action("route", "", "", LaneReduceExposure, seed%2), 0)
-		g.link(source, target, trivial, g.action("listener", "", "", LaneReduceExposure, 1-seed%2), 0)
+		listener := g.action("listener", "", "", LaneReduceExposure, 1-seed%2)
+		g.link(source, target, trivial, 0, 0).tagCut = listener
 		g.highProfileSources = make(map[int][]highProfileEdge)
 		g.markHighProfile(source, source)
+		g.link(root(Internet), source, unknown, listener, 0)
 		// The high-profile Wi-Fi fix wins a tie despite its later ID
 		g.highProfileHost = map[string]bool{"tagged": true}
 		for _, host := range []string{"plain", "tagged"} {
 			a := g.action(host, "", "", LaneReduceExposure, 0)
 			g.link(root(WiFi), fact{consequence, host, "control"}, trivial, 0, 0).tagCut = a
 		}
-		// Two WAN fixes remove the confirmed and unknown Wi-Fi routes in order. Only
-		// the physical route remains, even when Wi-Fi reuses the unknown distance.
+		// Two WAN fixes remove the confirmed and unknown Wi-Fi routes in order.
+		// The physical cut then earns credit without touching any Wi-Fi edge.
 		shared := fact{consequence, "shared", "control"}
 		for i, level := range []uint8{trivial, unknown} {
 			id := fmt.Sprintf("wan%d", i)
@@ -478,47 +520,127 @@ func TestRankAgainstFullSolves(t *testing.T) {
 		}
 		port := g.action("secure-port", "", "", LaneReduceExposure, 0)
 		g.link(root(Physical), shared, trivial, port, 0)
-		g.link(root(WiFi), fact{endpoint, "shared", "other"}, trivial, port, 0)
-		initial := g.solve(nil)
-		got := g.rank(initial)
-		cuts := make([]bool, len(g.actions))
-		pairs := g.pairIndexes()
-		for round := 0; ; round++ {
-			before, _, untrustedHP := g.prioritiesByFact(initial, g.solve(cuts), cuts, pairs, nil)
-			best := -1
-			var want candidate
-			for id := 1; id < len(cuts); id++ {
-				if cuts[id] {
-					continue
-				}
-				cuts[id] = true
-				after, _, _ := g.prioritiesByFact(initial, g.solve(cuts), cuts, pairs, nil)
-				cuts[id] = false
-				c := g.actions[id]
-				c.HighestTierReduced, c.PairsByTier = impact(before, after, c.priorityCap)
-				c.tieBreakHP = false
-				for n, p := range before {
-					if untrustedHP[n] && (after[n] == "" || after[n] > p) {
-						c.tieBreakHP = true
-						break
-					}
-				}
-				if c.HighestTierReduced != "" && (best < 0 || compareCandidates(&c, &want) < 0) {
-					best, want = id, c
-				}
-			}
-			if best < 0 {
-				if round == 0 || slices.ContainsFunc(got[round:], func(a Action) bool { return a.HighestTierReduced != "" }) {
-					t.Fatalf("site %d: credit disagrees after %d rounds", seed, round)
-				}
-				break
-			}
-			if round >= len(got) || got[round].ID != want.ID || got[round].PairsByTier != want.PairsByTier || got[round].HighestTierReduced != want.HighestTierReduced {
-				t.Fatalf("site %d round %d: want %s with %v; got %+v", seed, round, want.ID, want.PairsByTier, got)
-			}
-			cuts[best] = true
+		// Each root can retain a confirmed priority through an unknown path after a cut
+		ingress := g.action("ingress", "", "", LaneFixNow, 1)
+		for i, s := range starts {
+			host := fmt.Sprintf("server%d", i)
+			socket := fact{endpoint, host, "https"}
+			g.link(root(s.entry), socket, trivial, ingress, 0)
+			g.link(root(s.entry), socket, unknown, 0, g.actionIDs[fmt.Sprintf("boundary%d", (i+seed)%3)])
+			patch := g.action("patch:"+host, "", "", LaneFixNow, 1)
+			g.link(socket, fact{consequence, host, "CVE-2026-1000"}, low, patch, 0)
+			g.link(root(s.entry), fact{consequence, host, "public access to tcp/80"}, trivial, ingress, 0)
+		}
+		got := checkRankAgainstFullSolves(t, &g, seed)
+		if a := action(t, Report{Actions: got}, "secure-port"); a.PairsByTier != [5]int{0, 0, 1} {
+			t.Fatalf("physical cut after both Wi-Fi routes close: %+v", a)
 		}
 	}
+	for seed := range 64 {
+		rng := rand.New(rand.NewPCG(uint64(seed), 1))
+		g := graph{ids: map[fact]int{}, assets: map[string]asset{}, actionIDs: map[string]int{}, actions: []candidate{{}},
+			highProfileHost: map[string]bool{}, highProfileSources: map[int][]highProfileEdge{}}
+		for r, s := range starts {
+			g.roots[r] = g.node(root(s.entry))
+		}
+		bundles := []int{0, g.action("boundary", "", "", LaneReduceExposure, 2), g.action("service", "", "", LaneFixNow, 2)}
+		var sockets []fact
+		for i := range 3 + rng.IntN(6) {
+			host := fmt.Sprintf("host%d", i)
+			g.assets[host] = asset{profile: classify.AssetProfile{Tier: []classify.AssetTier{classify.TierLow, classify.TierHigh, classify.TierCrown}[rng.IntN(3)]}}
+			g.highProfileHost[host] = rng.IntN(4) == 0
+			socket := fact{endpoint, host, "https"}
+			sockets = append(sockets, socket)
+			from := root(starts[rng.IntN(len(starts))].entry)
+			for route, level := range []uint8{uint8(rng.IntN(int(unknown))), unknown} {
+				cut := g.action(fmt.Sprintf("route%d-%d", i, route), "", "", LaneFixNow, rng.IntN(3))
+				g.link(from, socket, level, cut, bundles[rng.IntN(len(bundles))])
+			}
+			target := fact{consequence, host, "control"}
+			fix := g.action("patch:"+host, "", "", LaneFixNow, rng.IntN(3))
+			g.link(socket, target, low, fix, 0)
+			g.markHighProfile(socket, socket)
+			g.link(root(starts[rng.IntN(len(starts))].entry), target, moderate, fix, 0)
+		}
+		for range 2 * len(sockets) {
+			from, to := sockets[rng.IntN(len(sockets))], sockets[rng.IntN(len(sockets))]
+			cut := 1 + rng.IntN(len(g.actions)-1)
+			g.link(from, to, uint8(rng.IntN(int(unknown)+1)), 0, 0).tagCut = cut
+		}
+		checkRankAgainstFullSolves(t, &g, seed)
+	}
+}
+
+// checkRankAgainstFullSolves compares each greedy winner and its credit with an
+// exhaustive solve over all roots and remaining actions, then returns the ranking.
+func checkRankAgainstFullSolves(t *testing.T, g *graph, seed int) []Action {
+	t.Helper()
+	initial := g.solve(nil)
+	got := g.rank(initial)
+	cuts := make([]bool, len(g.actions))
+	pairs := g.pairIndexes()
+	for round := 0; ; round++ {
+		before, hp, untrustedHP := g.prioritiesByFact(initial, g.solve(cuts), cuts, pairs, nil)
+		best := -1
+		var want candidate
+		for id := 1; id < len(cuts); id++ {
+			if cuts[id] {
+				continue
+			}
+			cuts[id] = true
+			after, _, _ := g.prioritiesByFact(initial, g.solve(cuts), cuts, pairs, nil)
+			cuts[id] = false
+			c := g.actions[id]
+			c.HighestTierReduced, c.PairsByTier = impact(before, after, c.priorityCap)
+			c.HighProfile, c.tieBreakHP = false, false
+			for n, p := range before {
+				if p != "" && (after[n] == "" || after[n] > p) {
+					c.HighProfile = c.HighProfile || hp[n]
+					c.tieBreakHP = c.tieBreakHP || untrustedHP[n]
+				}
+			}
+			if c.HighestTierReduced != "" && (best < 0 || compareCandidates(&c, &want) < 0) {
+				best, want = id, c
+			}
+		}
+		if best < 0 {
+			residual := map[int]bool{}
+			for n, edges := range g.edges {
+				if !slices.ContainsFunc(initial, func(d []uint8) bool { return d[n] < unknown }) {
+					continue
+				}
+				for _, e := range edges {
+					if e.level < unknown && !e.policyOnly {
+						for _, id := range []int{e.cut, e.bundle, e.tagCut} {
+							if id != 0 && !cuts[id] {
+								residual[id] = true
+							}
+						}
+					}
+				}
+			}
+			wantIDs := slices.Collect(maps.Keys(residual))
+			slices.SortFunc(wantIDs, func(i, j int) int {
+				a, b := g.actions[i], g.actions[j]
+				return cmp.Or(cmp.Compare(laneOrder(a.Lane), laneOrder(b.Lane)), cmp.Compare(a.effort, b.effort), cmp.Compare(a.ID, b.ID))
+			})
+			if len(got)-round != len(wantIDs) {
+				t.Fatalf("site %d: want %d residual actions after %d rounds, got %v", seed, len(wantIDs), round, got[round:])
+			}
+			for i, id := range wantIDs {
+				a := got[round+i]
+				if a.ID != g.actions[id].ID || a.HighestTierReduced != "" || a.PairsByTier != [5]int{} || a.HighProfile {
+					t.Fatalf("site %d residual %d: want %s with zero credit, got %+v", seed, i, g.actions[id].ID, a)
+				}
+			}
+			break
+		}
+		if round >= len(got) || got[round].ID != want.ID || got[round].PairsByTier != want.PairsByTier || got[round].HighestTierReduced != want.HighestTierReduced || got[round].HighProfile != want.HighProfile {
+			t.Fatalf("site %d round %d: want %s with %v; got %+v", seed, round, want.ID, want.PairsByTier, got)
+		}
+		cuts[best] = true
+	}
+	return got
 }
 
 // BenchmarkEvaluateRemediations ranks many listener fixes against a shared VLAN control
@@ -2663,9 +2785,68 @@ func TestDualStackWANListeners(t *testing.T) {
 	in.Snapshot.PortForwards[0].Name, in.Snapshot.PortForwards[0].DstPort = "NAS admin", "443"
 	in.Snapshot.FirewallPolicies[0].Name, in.Snapshot.FirewallPolicies[0].Destination.Ports = "NAS admin", []int{443}
 	r = Evaluate(in)
+	if a := action(t, r, "act:wan-service:dual:tcp/443"); a.HighestTierReduced != P1 || a.Lane != LaneFixNow {
+		t.Fatal(a)
+	}
 	for _, route := range []string{"act:wan-pf:web", id} {
 		if a := action(t, r, route); a.Lane != LaneFixNow {
 			t.Fatal(a)
+		}
+	}
+}
+
+// TestGatewayServiceCuts checks the membership and simulation edges of a service
+// bundle when a gateway rule sharing the listener changes scope.
+func TestGatewayServiceCuts(t *testing.T) {
+	cl := client("web", "192.0.2.2", "servers")
+	fw := allow("External", "servers")
+	fw.ID, fw.Protocol, fw.IPVersion = "fw1", "tcp", "ipv4"
+	fw.Destination = unifi.PolicyEndpoint{ZoneName: "servers", IPs: []string{cl.IP}, Ports: []int{443}}
+	in := Input{Snapshot: &unifi.Snapshot{Clients: []unifi.Client{cl}, Networks: []unifi.Network{network("servers")},
+		FirewallPolicies: []unifi.FirewallPolicy{fw}, PortForwards: []unifi.PortForward{
+			{ID: "https", Enabled: true, Proto: "tcp", FwdIP: cl.IP, DstPort: "443"},
+			{ID: "alt", Enabled: true, Proto: "tcp", FwdIP: cl.IP, DstPort: "8443", FwdPort: "443"},
+		}, Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, NATRulesAvailable: true, PortForwardsAvailable: true}}}
+	const bundle, gateway = "act:wan-service:web:tcp/443", "act:gateway-routed:fw1"
+	for _, scope := range []string{"dedicated", "multi-port", "zone-wide", "unverified"} {
+		p := fw
+		switch scope {
+		case "multi-port":
+			p.Destination.Ports = []int{443, 8443}
+		case "zone-wide":
+			p.Destination.IPs, p.Destination.AnyTarget = nil, true
+		case "unverified":
+			p.Destination.UnsupportedSelector = "application"
+		}
+		in.Snapshot.FirewallPolicies[0] = p
+		r := Evaluate(in)
+		a := action(t, r, bundle)
+		if slices.Contains(a.BundledActions, gateway) != (scope != "unverified") {
+			t.Errorf("%s gateway membership: %+v", scope, a)
+		}
+		found := false
+		for _, edge := range r.Simulation.Edges {
+			if edge.Tier == "wan" && slices.Contains(edge.CutIDs, gateway) {
+				found = true
+				if strings.Contains(edge.Label, "TCP/443") != slices.Contains(edge.CutIDs, bundle) {
+					t.Errorf("%s gateway edge cuts: %v", scope, edge.CutIDs)
+				}
+			}
+		}
+		if found != (scope != "unverified") {
+			t.Errorf("%s gateway edge present: %t", scope, found)
+		}
+		r.Simulation.ApplyRiskDispositions(func(id string) (string, string) {
+			if id == bundle {
+				return "false-positive", bundle
+			}
+			return "", ""
+		})
+		open := slices.ContainsFunc(r.Simulation.Edges, func(e SimEdge) bool {
+			return e.Tier == "wan" && slices.Contains(e.CutIDs, gateway) && strings.Contains(e.Label, "TCP/443")
+		})
+		if open {
+			t.Errorf("%s gateway TCP/443 edge after service suppression: %t", scope, open)
 		}
 	}
 }
