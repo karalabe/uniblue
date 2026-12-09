@@ -8,6 +8,7 @@ package overrides
 
 import (
 	"cmp"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -23,6 +24,8 @@ type targets struct {
 	owners   map[string]string
 	forwards map[string]unifi.PortForward
 	names    map[string]int
+	routes   []publishedRoute
+	routeIDs map[routeFinding]string
 }
 
 // address normalizes equivalent IPv4 and IPv6 spellings while retaining opaque host IDs.
@@ -41,7 +44,7 @@ func clientID(cl unifi.Client) string {
 // scanTargets indexes all attachments. It uses the last known owners of published proxy and
 // backend addresses only when no live attachment claims them. A shared IP has no unique owner.
 func scanTargets(snap *unifi.Snapshot, known map[string]string) targets {
-	t := targets{make(map[string]string), make(map[string]unifi.PortForward), make(map[string]int)}
+	t := targets{owners: make(map[string]string), forwards: make(map[string]unifi.PortForward), names: make(map[string]int)}
 	defer func() {
 		for ip, mac := range known {
 			ip = address(ip)
@@ -74,10 +77,18 @@ func scanTargets(snap *unifi.Snapshot, known map[string]string) targets {
 	}
 	for _, pf := range snap.AllWANForwards() {
 		if pf.Enabled {
-			t.forwards[RiskKey(pf.FindingID())] = pf
+			key := RiskKey(pf.FindingID())
+			if _, seen := t.forwards[key]; seen {
+				// Two ID-less rules can share a backend tuple but admit different WAN
+				// sources, so their shared key identifies neither rule
+				t.forwards[key] = unifi.PortForward{}
+			} else {
+				t.forwards[key] = pf
+			}
 			t.names[RiskKey(pf.Name)]++
 		}
 	}
+	t.indexRoutes(snap)
 	return t
 }
 
@@ -99,6 +110,60 @@ type listener struct {
 }
 
 func (l listener) suffix() string { return l.host + ":" + l.proto + "/" + strconv.Itoa(l.port) }
+
+// routeFinding identifies the finding of a public route by its check, property and backend.
+type routeFinding struct {
+	check, property string
+	backend         listener
+}
+
+// publishedRoute ties a public route to its finding, its Blast action, the address whose
+// owner its decisions record, and its exposure scope.
+type publishedRoute struct {
+	finding               routeFinding
+	id, addressKey, scope string
+}
+
+// indexRoutes records each public proxy route, tunnel and unexpired dynamic mapping. A
+// finding maps to an action only when its check, property and backend select one route
+// whose valid action ID no other route shares.
+func (t *targets) indexRoutes(snap *unifi.Snapshot) {
+	if snap == nil || len(snap.ProxyRoutes)+len(snap.PublishedTunnels)+len(snap.DynamicMappings) == 0 {
+		return
+	}
+	counts := make(map[string]int)
+	add := func(f routeFinding, id, owner, scope string) {
+		t.routes = append(t.routes, publishedRoute{f, id, owner, scope})
+		counts[RiskKey(id)]++
+	}
+	for _, r := range snap.ProxyRoutes {
+		if r.PublicExposed {
+			key := routeFinding{"UB-UNIFI-PROXY-ADMIN-PUBLIC", "proxy-admin-" + r.Hostname, listener{address(r.BackendIP), "tcp", r.BackendPort}}
+			add(key, "act:proxy-route:"+r.ProxyIP+":"+r.Hostname, r.ProxyIP, "wan")
+		}
+	}
+	for _, r := range snap.PublishedTunnels {
+		key := routeFinding{"UB-UNIFI-TUNNEL-ADMIN-PUBLIC", "tunnel-admin-" + r.Hostname, listener{address(r.BackendIP), "tcp", r.BackendPort}}
+		add(key, "act:published-tunnel:"+r.Provider+":"+r.Hostname, "", "wan")
+	}
+	for _, m := range snap.DynamicMappings {
+		if m.ExpiresAt != nil && !snap.CollectedAt.IsZero() && !m.ExpiresAt.After(snap.CollectedAt) {
+			continue
+		}
+		l := listener{address(m.InternalIP), strings.ToLower(m.Transport), m.IntPort}
+		key := routeFinding{"UB-UNIFI-DYNAMIC-NAT-MAPPING", fmt.Sprintf("dynamic-nat-%s-%d", m.Transport, m.ExtPort), l}
+		id := fmt.Sprintf("act:dynamic-mapping:%s:%s:%d:%s:%d:%s", strings.ToLower(m.Protocol), l.proto, m.ExtPort, l.host, l.port, m.Source)
+		add(key, id, l.host, wanScope((unifi.PortForward{Src: m.Source}).IsSourceRestricted()))
+	}
+	t.routeIDs = make(map[routeFinding]string, len(t.routes))
+	for _, r := range t.routes {
+		id := r.id
+		if _, seen := t.routeIDs[r.finding]; seen || counts[RiskKey(id)] != 1 || !config.ValidRiskActionID(id) {
+			id = ""
+		}
+		t.routeIDs[r.finding] = id
+	}
+}
 
 // normalizedPortTokens returns trimmed non-empty comma-separated port or range
 // tokens from raw (e.g., "80, 443" -> ["80", "443"], "8443-8450" -> ["8443-8450"]).
@@ -166,9 +231,24 @@ func (t targets) forwardTargets(pf unifi.PortForward, visit func(id string, l li
 	}
 }
 
-// findingIDs maps only findings addressed by the remedy. Other physical security
-// events on the same jack have independent notification lifecycles.
+// findingIDs maps only findings addressed by the remedy. Other physical security events
+// on the same jack have independent notification lifecycles. A public route finding maps
+// only to the route it uniquely identifies.
 func (t targets) findingIDs(f checks.Finding) []string {
+	switch check := strings.ToUpper(f.CheckID); check {
+	case "UB-UNIFI-DYNAMIC-NAT-MAPPING", "UB-UNIFI-PROXY-ADMIN-PUBLIC", "UB-UNIFI-TUNNEL-ADMIN-PUBLIC":
+		l := listener{address(f.Client.IP), f.EffectiveTransport(), f.Port}
+		if id := t.routeIDs[routeFinding{check, f.Property, l}]; l.host != "" && l.port > 0 && id != "" {
+			return []string{id}
+		}
+		return nil
+	}
+	return t.findingEvidenceIDs(f)
+}
+
+// findingEvidenceIDs lists the actions whose decision baselines record the finding's
+// severity. Public route findings list none, since a route's baseline records the route.
+func (t targets) findingEvidenceIDs(f checks.Finding) []string {
 	host := clientID(f.Client)
 	port := strconv.Itoa(f.Port)
 	switch strings.ToUpper(f.CheckID) {
@@ -253,16 +333,22 @@ func (t targets) findingIDs(f checks.Finding) []string {
 // FindingActionID identifies the individual dashboard remedy for a finding.
 // A physical finding needs a specific jack before it can be assessed individually.
 func FindingActionID(f checks.Finding, snap *unifi.Snapshot) string {
+	return FindingActionLookup(snap)(f)
+}
+
+// FindingActionLookup returns FindingActionID for one snapshot and indexes its targets once.
+func FindingActionLookup(snap *unifi.Snapshot) func(checks.Finding) string {
+	return scanTargets(snap, nil).findingActionID
+}
+
+// findingActionID resolves FindingActionID against indexed targets.
+func (t targets) findingActionID(f checks.Finding) string {
 	if strings.HasPrefix(f.CheckID, "UB-UNIFI-PORT-") && f.Port <= 0 {
 		return ""
 	}
 	// A dashboard decision covers the finding's own jack, even when an aggregate
 	// finding lists several
 	f.AffectedSwitchPorts = nil
-	var t targets
-	if f.CheckID == "UB-UNIFI-PORTFWD" {
-		t = scanTargets(snap, nil)
-	}
 	ids := t.findingIDs(f)
 	if len(ids) == 0 || !config.ValidRiskActionID(ids[0]) {
 		return ""

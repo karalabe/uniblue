@@ -1112,6 +1112,7 @@ func BuildPresentationModel(
 	}
 
 	// Index helper lookups.
+	findingActionID := overrides.FindingActionLookup(snap)
 	devByMAC := make(map[string]unifi.Device, len(snap.Devices))
 	devByName := make(map[string]unifi.Device, len(snap.Devices))
 	for _, d := range snap.Devices {
@@ -1326,25 +1327,7 @@ func BuildPresentationModel(
 				ent.ExactCVEs = exList
 				for i, s := range exList {
 					ent.ExactCVECount += s.TotalCVEs
-					sev := s.MaxSeverity.String()
-					ver := strings.TrimSpace(s.Product.Label + " " + s.Product.Version)
-					fix := "Upgrade to patched release"
-					if s.MinFixedVersion != "" {
-						fix = "Upgrade to >= " + s.MinFixedVersion
-					}
-					ent.Reasons = append(ent.Reasons, Reason{
-						ID:          fmt.Sprintf("cve-exact:%s/%d", id, i),
-						State:       VerdictExposed,
-						Kind:        "cve",
-						Ref:         strings.Join(s.TopCVEs, ", "),
-						Title:       fmt.Sprintf("%s: %d exact CVE(s) (max CVSS %.1f)", ver, s.TotalCVEs, s.MaxCVSS),
-						Severity:    sev,
-						Expected:    fix,
-						Observed:    ver,
-						Evidence:    fmt.Sprintf("%s matched %d exact CVE(s)%s: %s", ver, s.TotalCVEs, formatKEV(s.KEVCount), strings.Join(s.TopCVEs, ", ")),
-						Remediation: fix,
-						Source:      "nvd-cve",
-					})
+					ent.Reasons = append(ent.Reasons, exactCVEReason(fmt.Sprintf("cve-exact:%s/%d", id, i), s))
 				}
 			}
 			if potList := potByIP[strings.ToLower(strings.TrimSpace(d.IP))]; len(potList) > 0 {
@@ -1506,25 +1489,7 @@ func BuildPresentationModel(
 			ent.ExactCVEs, ent.exactCVEAliases = exList, aliases
 			for i, s := range exList {
 				ent.ExactCVECount += s.TotalCVEs
-				sev := s.MaxSeverity.String()
-				ver := strings.TrimSpace(s.Product.Label + " " + s.Product.Version)
-				fix := "Upgrade to patched release"
-				if s.MinFixedVersion != "" {
-					fix = "Upgrade to >= " + s.MinFixedVersion
-				}
-				ent.Reasons = append(ent.Reasons, Reason{
-					ID:          fmt.Sprintf("cve-exact:%s/%d", hid, i),
-					State:       VerdictExposed,
-					Kind:        "cve",
-					Ref:         strings.Join(s.TopCVEs, ", "),
-					Title:       fmt.Sprintf("%s: %d exact CVE(s) (max CVSS %.1f)", ver, s.TotalCVEs, s.MaxCVSS),
-					Severity:    sev,
-					Expected:    fix,
-					Observed:    ver,
-					Evidence:    fmt.Sprintf("%s matched %d exact CVE(s)%s: %s", ver, s.TotalCVEs, formatKEV(s.KEVCount), strings.Join(s.TopCVEs, ", ")),
-					Remediation: fix,
-					Source:      "nvd-cve",
-				})
+				ent.Reasons = append(ent.Reasons, exactCVEReason(fmt.Sprintf("cve-exact:%s/%d", hid, i), s))
 			}
 		}
 		if potList, _ := lookupCVEsForIPs(potByIP, cl.AllIPs()); len(potList) > 0 {
@@ -1718,7 +1683,7 @@ func BuildPresentationModel(
 		}
 		fid := fmt.Sprintf("find:%s@%d", f.CheckID, idxF)
 		sev := f.EffectiveSeverity.String()
-		actionID := overrides.FindingActionID(f, snap)
+		actionID := findingActionID(f)
 		findingKey := risk.StateFindingKey(f)
 		reasonFor := func(r Reason) Reason {
 			r.ActionID, r.findingKey = cmp.Or(r.ActionID, actionID), findingKey
@@ -1786,7 +1751,7 @@ func BuildPresentationModel(
 			portAction := func(idx int) string {
 				jack := f
 				jack.Client.MAC, jack.Port = swMAC, idx
-				return overrides.FindingActionID(jack, snap)
+				return findingActionID(jack)
 			}
 			actionID = portAction(portIdx)
 			pid := portEntityID(swMAC, portIdx)
@@ -2019,7 +1984,7 @@ func BuildPresentationModel(
 				TargetName: targetName,
 				State:      VerdictExposed,
 				Severity:   sev,
-				ActionID:   overrides.FindingActionID(f, snap),
+				ActionID:   actionID,
 				findingKey: risk.StateFindingKey(f),
 			})
 
@@ -2242,7 +2207,7 @@ func BuildPresentationModel(
 			flow.Label += " (public IPv6 WAN address)"
 		}
 		if f, ok := forwardFindings["portfwd:"+pf.FindingID()]; ok {
-			flow.ActionID, flow.findingKey = overrides.FindingActionID(f, snap), risk.StateFindingKey(f)
+			flow.ActionID, flow.findingKey = findingActionID(f), risk.StateFindingKey(f)
 			if flow.State == VerdictExposed {
 				r := Reason{ID: flow.ID, Ref: f.CheckID, Kind: "policy", State: flow.State, Title: f.Title, Severity: flow.Severity,
 					Evidence: f.Evidence, Remediation: f.Remediation.Summary, ActionID: flow.ActionID, findingKey: flow.findingKey, Source: "unifi-policy"}

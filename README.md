@@ -224,6 +224,8 @@ An explicit `-config` path must exist, so omit the flag when using only environm
 
 In Checkup, mark an individual action `accept` or `false-positive` to remove it from Top Priorities and silence its webhook alerts. Blast Radius draws accepted paths as dashed lines and keeps them reachable. A false positive requires a reason. Blast Radius excludes those edges from traversal and counts them in the review banner.
 
+`scan`, `ports`, and the HTTP API keep findings and CVEs that active decisions cover out of their open lists. Each covered finding or CVE rollup moves to the matching `suppressed_*` list instead. It names its decisions under `overrides`, each with an `id`, `disposition`, `source`, and `reason`. WAN and switch port inventories keep every observed row and list the decisions covering it under `overrides`. Text output counts the suppressed items and labels covered inventory rows. A product decision covers the host's server advisories and their patch verification, but not advisories for SSH client tools.
+
 UniBlue reopens dashboard and YAML decisions when severity or priority rises, exposure widens to Guest or WAN, a service drops mTLS, a new CVE appears, a patch target's version changes, or a published target changes or expands.
 
 Use device drawers to mark a switch, AP, or jack `indoor` or `outdoor`, set a host's asset value tier, or limit probes on a single listener. Each probe opt-out selects a host, transport, and port. Use `skip-ssh-auth` to skip SSH authentication queries, or `skip-active-probe` to skip application-layer probes on that listener (TCP connect still checks whether the port is open).
@@ -243,9 +245,9 @@ All `/api/v1/*` endpoints return JSON (except the SSE stream) and share one erro
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/v1/health` | Lightweight liveness and scan watchdog (`status`, `updated_at`, `last_scan_error`, `scanning`) |
-| `GET /api/v1/findings` | Active findings (`?severity=high&host=<ip\|mac>&category=...`) |
-| `GET /api/v1/cves` | Exact and potential CVE rollups (`?host=<ip\|mac>&kev=true&severity=...`) |
+| `GET /api/v1/health` | Lightweight liveness and scan watchdog (`status`, `updated_at`, `last_scan_error`, `scanning`). `finding_count` counts open findings. |
+| `GET /api/v1/findings` | Open `findings` and covered `suppressed_findings`. Filters apply to both (`?severity=high&host=<ip\|mac>&category=...`). |
+| `GET /api/v1/cves` | Open `exact` and `potential` CVE rollups, plus covered `suppressed_exact` and `suppressed_potential` rollups. A partly covered product appears on both sides. Filters apply to all four (`?host=<ip\|mac>&kev=true&severity=...`). |
 | `GET /api/v1/hosts` | Host inventory (`?vlan=<name>&state=exposed\|review\|ok\|unknown&role=...`) |
 | `GET /api/v1/hosts/{id}` | Single host or UniFi device detail by entity ID (`host:<mac>` / `dev:<mac>`), MAC, or IPv4/IPv6 (including primary gateway WAN IP) |
 | `GET /api/v1/hosts/{id}/blast` | Per-host blast simulation (`?mode=realistic\|proven\|worst`, repeatable `&fix=<action-id>`) with reached paths, L2 exposure, open What-If actions in `relevant_actions`, and matching override decisions in `suppressed_actions` when present |
@@ -261,7 +263,7 @@ All `/api/v1/*` endpoints return JSON (except the SSE stream) and share one erro
 | `DELETE /api/v1/overrides/asset_tiers?host=` | Remove a host's tier assignment |
 | `GET /api/v1/events` | Recent live events as JSON (`?since_id=42&type=...&severity=...&limit=50`) |
 | `GET /api/v1/events/stream` | Live Server-Sent Events stream. Resume after an event with the `Last-Event-ID` header or `?last_event_id=`. |
-| `GET /api/v1/state` | Full atomic snapshot powering the built-in web dashboard |
+| `GET /api/v1/state` | Full atomic snapshot powering the built-in web dashboard. Covered findings and CVEs appear under `report.suppressed_findings`, `suppressed_exact_cves`, and `suppressed_potential_cves`. |
 | `POST /api/v1/scans` | Queue a full rescan (or single-host scan with `{"host": "<id\|mac\|ip>"}`) |
 | `POST /api/v1/hosts/{id}/scan` | Queue a targeted single-host scan by entity ID, MAC, or IP |
 | `GET` / `POST` / `DELETE /api/v1/session` | Check, create (`HttpOnly` cookie), or revoke a browser dashboard session |

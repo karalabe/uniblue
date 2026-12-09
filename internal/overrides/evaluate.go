@@ -74,7 +74,7 @@ type EvaluateInput struct {
 	KnownOwners map[string]string
 }
 
-// RiskEvaluation is the shared decision for the action queue, traversal and alerts.
+// RiskEvaluation is the shared decision for the action queue, traversal, alerts and reports.
 type RiskEvaluation struct {
 	// Rules contains each decision in merged order, including offline targets.
 	Rules []EvaluatedRisk `json:"rules"`
@@ -89,12 +89,22 @@ type RiskEvaluation struct {
 	// InactiveCount counts decisions without a current match or drift.
 	InactiveCount int `json:"inactive_count"`
 
-	activeByAction     map[string]*EvaluatedRisk
-	driftedByAction    map[string]*EvaluatedRisk
-	suppressedFindings map[string]*EvaluatedRisk
-	// Each covered advisory is present, with its individual patch decision if one exists.
-	suppressedCVEs map[[3]string]map[string]*EvaluatedRisk
-	knownOwners    map[string]string
+	activeByAction  map[string]*EvaluatedRisk
+	driftedByAction map[string]*EvaluatedRisk
+	// suppressedFindings maps the state key of each covered finding to its decisions.
+	suppressedFindings map[string]ruleSet
+	// suppressedCVEs indexes covered exact advisories by product and advisory ID.
+	suppressedCVEs map[[3]string]map[string]ruleSet
+	// derivedActions holds the coverage of Blast actions without a decision of their own.
+	// An empty set keeps an action open even when a covered bundle lists it as a member.
+	derivedActions map[string]ruleSet
+	// targets indexes the evaluated snapshot for publishing its reports.
+	targets targets
+	// projectedCVEs holds the published rollups, or nil when no decision covers an advisory.
+	projectedCVEs *CVEProjection
+	// groups relates each raw product rollup to its open part and covering decisions.
+	groups      map[summaryKey]projectedGroup
+	knownOwners map[string]string
 }
 
 // needsMigration reports whether the saved decision predates owner evidence or lacks
@@ -546,6 +556,7 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 	}
 	t := scanTargets(in.Snapshot, in.KnownOwners)
 	e.knownOwners = in.KnownOwners
+	e.targets = t
 	obs := collectObservations(in, t)
 	e.Rules = make([]EvaluatedRisk, len(in.Merged.Risks))
 	e.activeByAction = make(map[string]*EvaluatedRisk)
@@ -663,82 +674,21 @@ func EvaluateRisks(in EvaluateInput) *RiskEvaluation {
 		}
 	}
 	// Findings already in the previous state need removal even on a silent diff.
-	e.suppressedFindings = make(map[string]*EvaluatedRisk)
+	e.suppressedFindings = make(map[string]ruleSet)
 	for _, findings := range [][]checks.Finding{in.Findings, in.Report.Findings} {
 		for _, f := range findings {
-			if e.coversFinding(t, f) {
-				// A finding covered by several independent rules has no single restore target.
-				key := risk.StateFindingKey(f)
-				if strings.EqualFold(f.CheckID, "UB-UNIFI-PORTFWD") {
-					// The finding displays only the first port of a multi-port forward.
-					f.Port = 0
-				}
-				var owner *EvaluatedRisk
-				for _, id := range t.findingIDs(f) {
-					if v, ok := e.ActiveRule(id); ok {
-						if owner != nil && v != owner {
-							owner = nil
-							break
-						}
-						owner = v
-					}
-				}
-				e.suppressedFindings[key] = owner
+			if rules := e.findingRules(t, f); len(rules) > 0 {
+				e.suppressedFindings[risk.StateFindingKey(f)] = rules
 			}
 		}
 	}
-	// Exact CVEs are persisted under the MAC even when the operator selected
-	// an individual IP. Remember both identities while the match is available.
-	e.suppressedCVEs = make(map[[3]string]map[string]*EvaluatedRisk)
-	for _, m := range in.CVEMatches {
-		p := m.Product
-		if m.Confidence != cve.ConfidenceExact || !e.covers(t.patchIDs(p.HostIP, p.Label, m.Record.ID)) {
-			continue
-		}
-		hosts := t.hosts(p.HostIP)
-		var patch *EvaluatedRisk
-		for _, host := range hosts {
-			if rule, ok := e.ActiveRule("act:patch:" + m.Record.ID + ":" + host); ok {
-				patch = rule
-				break
-			}
-		}
-		id := RiskKey(m.Record.ID)
-		for _, host := range hosts {
-			key := productKey(host, p.Label, p.Version)
-			if e.suppressedCVEs[key] == nil {
-				e.suppressedCVEs[key] = make(map[string]*EvaluatedRisk)
-			}
-			if prev := e.suppressedCVEs[key][id]; prev == nil || patch != nil && patch.Rule.ID < prev.Rule.ID {
-				e.suppressedCVEs[key][id] = patch
-			}
-		}
-	}
+	e.projectAdvisories(in, direct)
 	return e
 }
 
 // productKey groups advisories for the same installed version across equivalent host spellings.
 func productKey(host, label, version string) [3]string {
 	return [3]string{RiskKey(TierKey(host)), RiskKey(label), RiskKey(version)}
-}
-
-// ProductCVECoverage counts distinct exact advisories covered by individual patch
-// decisions. The lowest rule ID supplies stable display metadata across scans.
-func (e *RiskEvaluation) ProductCVECoverage(hostKeys []string, label, version string) (int, *EvaluatedRisk) {
-	seen := make(map[string]bool)
-	var covering *EvaluatedRisk
-	for _, host := range hostKeys {
-		for id, rule := range e.suppressedCVEs[productKey(host, label, version)] {
-			if rule == nil {
-				continue
-			}
-			seen[id] = true
-			if covering == nil || rule.Rule.ID < covering.Rule.ID {
-				covering = rule
-			}
-		}
-	}
-	return len(seen), covering
 }
 
 // ActiveRule returns the active decision covering an action or a live bundle member.
@@ -750,14 +700,43 @@ func (e *RiskEvaluation) ActiveRule(actionID string) (*EvaluatedRisk, bool) {
 // FindingRule returns the active decision covering a state finding key. A suppressed
 // finding covered by several independent decisions has no single owning rule.
 func (e *RiskEvaluation) FindingRule(key string) (*EvaluatedRisk, bool) {
-	r, ok := e.suppressedFindings[key]
-	return r, ok
+	r := e.suppressedFindings[key]
+	if len(r) == 1 {
+		return r[0], true
+	}
+	return nil, len(r) > 0
 }
 
-// ActiveDisposition returns the disposition and original ID of the covering rule.
+// actionRules returns the decisions covering a Blast action. A decision on the action
+// itself wins, even while it drifts. Derived coverage comes next and replaces bundle
+// membership, even when an open advisory leaves it empty.
+func (e *RiskEvaluation) actionRules(actionID string) ruleSet {
+	id := RiskKey(actionID)
+	if rules, derived := e.derivedActions[id]; derived {
+		return rules
+	}
+	if v := e.activeByAction[id]; v != nil {
+		return ruleSet{v}
+	}
+	return nil
+}
+
+// representative returns the accepting decision with the lowest ID, or the false positive
+// with the lowest ID when none accepts. One acceptance keeps a shared route reachable.
+func (rs ruleSet) representative() *EvaluatedRisk {
+	for _, v := range rs {
+		if v.Rule.Disposition == DispositionAccept {
+			return v
+		}
+	}
+	return rs[0]
+}
+
+// ActiveDisposition returns the disposition and ID of the representative covering decision.
 func (e *RiskEvaluation) ActiveDisposition(actionID string) (Disposition, string, bool) {
-	if v, ok := e.ActiveRule(actionID); ok {
-		return v.Rule.Disposition, v.Rule.ID, true
+	if rules := e.actionRules(actionID); len(rules) != 0 {
+		r := rules.representative().Rule
+		return r.Disposition, r.ID, true
 	}
 	return "", "", false
 }
@@ -772,31 +751,34 @@ func (e *RiskEvaluation) DriftedInfo(actionID string) (string, []string, bool) {
 
 // suppression requires every member to be covered before removing an implicit bundle.
 func (e *RiskEvaluation) suppression(a blast.Action) (blast.SuppressedAction, bool) {
-	if v, ok := e.ActiveRule(a.ID); ok {
-		return blast.SuppressedAction{Action: a, OverrideID: v.Rule.ID, Disposition: string(v.Rule.Disposition), Source: string(v.Rule.Source), Reason: v.Rule.Reason}, true
+	if rules := e.actionRules(a.ID); len(rules) != 0 {
+		return suppressedAction(a, rules)
 	}
-	if len(a.BundledActions) == 0 {
-		return blast.SuppressedAction{}, false
-	}
-	row := blast.SuppressedAction{Action: a, Disposition: string(DispositionFalsePositive), Source: string(SourceUI)}
-	var first *EvaluatedRisk
+	var rules ruleSet
 	for _, member := range a.BundledActions {
-		v, ok := e.ActiveRule(member)
-		if !ok {
+		covered := e.actionRules(member)
+		if len(covered) == 0 {
 			return blast.SuppressedAction{}, false
 		}
-		if v.Rule.Disposition == DispositionAccept {
-			row.Disposition = string(DispositionAccept)
-		}
+		rules = rules.add(covered...)
+	}
+	return suppressedAction(a, rules)
+}
+
+// suppressedAction builds the queue row for a covered action. The row names an override ID
+// and reason only when a single decision covers the action, since only then does removing
+// one decision restore it.
+func suppressedAction(a blast.Action, rules ruleSet) (blast.SuppressedAction, bool) {
+	if len(rules) == 0 {
+		return blast.SuppressedAction{}, false
+	}
+	row := blast.SuppressedAction{Action: a, Disposition: string(rules.representative().Rule.Disposition), Source: string(SourceUI)}
+	if len(rules) == 1 {
+		row.OverrideID, row.Reason = rules[0].Rule.ID, rules[0].Rule.Reason
+	}
+	for _, v := range rules {
 		if v.Rule.Source == SourceConfig {
 			row.Source = string(SourceConfig)
-		}
-		// Only expose a restorable ID when one decision covers the entire bundle.
-		if first == nil {
-			first = v
-			row.OverrideID, row.Reason = v.Rule.ID, v.Rule.Reason
-		} else if first != v {
-			row.OverrideID, row.Reason = "", ""
 		}
 	}
 	return row, true

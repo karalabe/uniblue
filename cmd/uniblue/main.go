@@ -169,22 +169,30 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		}
 	}
 
+	report := cycle.riskEval.ProjectReport(cycle.report)
+	cves := cycle.riskEval.ProjectCVEs(cycle.exactCVEs, cycle.potentialCVEs)
 	if *jsonOut {
 		out := map[string]any{
-			"report":           cycle.report,
-			"blast":            cycle.blast,
-			"profiles":         cycle.profiles,
-			"service_coverage": probe.ComputeServiceCoverage(cycle.profiles),
-			"cve_correlated":   cycle.cveLoaded,
-			"exact_cves":       cycle.exactCVEs,
-			"potential_cves":   cycle.potentialCVEs,
+			"report":                    report,
+			"blast":                     cycle.blast,
+			"profiles":                  cycle.profiles,
+			"service_coverage":          probe.ComputeServiceCoverage(cycle.profiles),
+			"cve_correlated":            cycle.cveLoaded,
+			"exact_cves":                cves.Exact,
+			"potential_cves":            cves.Potential,
+			"suppressed_exact_cves":     cves.SuppressedExact,
+			"suppressed_potential_cves": cves.SuppressedPotential,
 		}
 		if len(cycle.riskEval.Rules) > 0 {
 			out["risk_overrides"] = cycle.riskEval
 		}
 		return writeJSON(stdout, out)
 	}
-	printReport(stdout, cycle.snap, cycle.report, cycle.blast, cycle.profiles, cycle.exactCVEs, cycle.potentialCVEs, cycle.cveLoaded)
+	printReport(stdout, cycle.snap, report, cycle.blast, cycle.profiles, cves.Exact, cves.Potential, cycle.cveLoaded)
+	if n := len(report.SuppressedFindings) + len(cves.SuppressedExact) + len(cves.SuppressedPotential); n > 0 {
+		fmt.Fprintf(stdout, "\nSuppressed by risk overrides: %d finding(s), %d exact-version CVE rollup(s), %d patch verification rollup(s)\n",
+			len(report.SuppressedFindings), len(cves.SuppressedExact), len(cves.SuppressedPotential))
+	}
 	printLocalSSHKeyAudit(stdout, cycle.profiles)
 	return nil
 }
@@ -256,6 +264,24 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		printInfraBlast(stdout, result)
 		return nil
 	}
+	in.Checks = list
+	result, _, _, err := assessBlast(ctx, cfg, in, probed, prev, merged, !*noCVE, stderr)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(stdout, result)
+	}
+	printBlast(stdout, result)
+	printLocalSSHKeyAudit(stdout, profiles)
+	return nil
+}
+
+// assessBlast runs the checks and evaluates the Blast queue with risk decisions applied.
+// Profiles past the first probed entries receive only passive checks. It also returns the
+// raw risk report and the risk evaluation.
+func assessBlast(ctx context.Context, cfg *config.Config, in blast.Input, probed int, prev *risk.State, merged overrides.Merged, includeCVE bool, stderr io.Writer) (blast.Report, risk.Report, *overrides.RiskEvaluation, error) {
+	snap, profiles, netCfg, list := in.Snapshot, in.Profiles, in.NetCfg, in.Checks
 	prev.CompareSSHHostKeys(profiles)
 	findings := checks.NewRunner(list, cfg.Scan.Concurrency).RunAll(ctx, profiles[:probed])
 	// Inventory-only clients and bridge parents qualify only for passive checks
@@ -264,13 +290,14 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		findings = append(findings, passive.RunAll(ctx, inventory)...)
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return blast.Report{}, risk.Report{}, nil, err
 	}
 	findings = append(findings, checks.FindingsFromProfiles(profiles, findings)...)
 	base := risk.Evaluate(snap, findings, netCfg, profiles...)
-	in.Findings, in.Checks = findings, list
+	in.Findings = findings
 	in.Isolation, in.SwitchPorts = base.Isolation, base.SwitchPorts
-	if !*noCVE {
+	if includeCVE {
+		var err error
 		var signals []blast.TargetSignal
 		if in.CVEMatches, signals, err = localCVEMatchesAndSignals(cfg, snap, profiles); err != nil {
 			fmt.Fprintln(stderr, "Local vulnerability cache unavailable; skipping CVE matches.")
@@ -284,15 +311,10 @@ func runBlast(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		fmt.Fprintln(stderr, msg)
 	}
 	result := blast.Evaluate(in)
-	overrides.ApplyRisks(&result, prev, overrides.EvaluateInput{
+	eval := overrides.ApplyRisks(&result, prev, overrides.EvaluateInput{
 		Merged: merged, Snapshot: snap, Profiles: profiles, Findings: findings, Report: base, CVEMatches: in.CVEMatches,
 	})
-	if *asJSON {
-		return writeJSON(stdout, result)
-	}
-	printBlast(stdout, result)
-	printLocalSSHKeyAudit(stdout, profiles)
-	return nil
+	return result, base, eval, nil
 }
 
 // printLocalSSHKeyAudit displays opt-in SSH PK_OK audit details only when
@@ -780,7 +802,7 @@ func (w *watchSession) runCycle(ctx context.Context) error {
 		"escalated_actions", len(diff.EscalatedActions),
 		"resolved_actions", len(diff.ResolvedActionIDs),
 		"clients", report.ClientCount,
-		"findings", len(report.Findings),
+		"findings", len(cycle.riskEval.ProjectReport(report).Findings),
 		"new", len(diff.NewFindings),
 		"escalated", len(diff.EscalatedFindings),
 		"resolved", len(diff.ResolvedKeys),
@@ -1925,7 +1947,7 @@ func printReport(w io.Writer, snap *unifi.Snapshot, report risk.Report, blastRep
 				a.Forward.Name,
 				a.Forward.Proto, a.Forward.DstPort, a.Forward.FwdIP, a.Forward.FwdPort,
 				a.Client.DisplayName(),
-				a.RuleName,
+				a.RuleName+inventoryDecisionLabel(a.Overrides),
 			)
 		}
 		_ = tw.Flush()
@@ -2780,6 +2802,7 @@ func runTopology(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			Clients:        clientViews,
 			View:           viewModel,
 		}
+		stateSnap.ProjectRisks(riskEval)
 		var buf strings.Builder
 		if err := server.RenderStaticHTML(&buf, stateSnap); err != nil {
 			return err
@@ -2943,12 +2966,35 @@ func runPorts(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if err != nil {
 		return err
 	}
-	snap, netCfg, _, err := fetchConfiguredSnapshot(ctx, cfg)
+	snap, netCfg, merged, err := fetchConfiguredSnapshot(ctx, cfg)
 	if err != nil {
 		return err
 	}
 
-	report := risk.Evaluate(snap, nil, netCfg)
+	// Applying risk decisions takes the passive checks and Blast evaluation, which send no
+	// probes and write no state
+	var report risk.Report
+	if len(merged.Risks) == 0 {
+		report = risk.Evaluate(snap, nil, netCfg)
+	} else {
+		list, err := loadAllChecks(cfg.Scan.ChecksDir)
+		if err != nil {
+			return err
+		}
+		profiles := inventoryProfiles(snap.Clients)
+		children := enrichSiteAndProfiles(snap, profiles, netCfg)
+		profiles = server.AppendDeviceChildProfiles(snap, profiles, children)
+		u, err := url.Parse(cfg.UniFi.URL)
+		if err != nil {
+			return err
+		}
+		prev, _ := risk.LoadState(cfg.State.Path)
+		_, raw, eval, err := assessBlast(ctx, cfg, blast.Input{Snapshot: snap, NetCfg: netCfg, Profiles: profiles, Checks: list, ControllerHost: u.Hostname()}, 0, prev, merged, true, stderr)
+		if err != nil {
+			return err
+		}
+		report = eval.ProjectReport(raw)
+	}
 	var portFindings []checks.Finding
 	for _, f := range report.Findings {
 		if strings.HasPrefix(f.CheckID, "UB-UNIFI-PORT-") {
@@ -2956,16 +3002,47 @@ func runPorts(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		}
 	}
 
+	var covered []risk.SuppressedFinding
+	for _, f := range report.SuppressedFindings {
+		if strings.HasPrefix(f.CheckID, "UB-UNIFI-PORT-") {
+			covered = append(covered, f)
+		}
+	}
 	if *jsonOut {
 		return writeJSON(stdout, map[string]any{
-			"site":          snap.Site,
-			"switches":      report.SwitchPorts,
-			"findings":      portFindings,
-			"posture_notes": report.PostureNotes,
+			"site":                snap.Site,
+			"switches":            report.SwitchPorts,
+			"suppressed_findings": covered,
+			"findings":            portFindings,
+			"posture_notes":       report.PostureNotes,
 		})
 	}
 	printSwitchPorts(stdout, snap.Site, report.SwitchPorts, portFindings)
+	if len(covered) != 0 {
+		// The switch tables end with a blank line, but the alert list does not
+		if len(portFindings) != 0 {
+			fmt.Fprintln(stdout)
+		}
+		fmt.Fprintf(stdout, "Suppressed by risk overrides: %d physical port finding(s)\n", len(covered))
+	}
 	return nil
+}
+
+// inventoryDecisionLabel names the decisions covering an inventory row. The row keeps its
+// observed status, so the label shows that the risk is assessed rather than fixed.
+func inventoryDecisionLabel(rules []risk.Decision) string {
+	if len(rules) == 0 {
+		return ""
+	}
+	var labels []string
+	for _, r := range rules {
+		state := "accepted"
+		if r.Disposition == string(overrides.DispositionFalsePositive) {
+			state = "false positive"
+		}
+		labels = append(labels, state+": "+r.ID)
+	}
+	return " [" + strings.Join(labels, "; ") + "]"
 }
 
 // printSwitchPorts renders a concise physical port allocation & security table
@@ -3059,7 +3136,7 @@ func printSwitchPorts(w io.Writer, site string, switches []risk.SwitchDeviceView
 				status = fmt.Sprintf("%s: %s", status, strings.Join(p.Issues, "; "))
 			}
 			fmt.Fprintf(tw, "  #%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				p.PortIdx, state, strings.ToUpper(p.Zone), vlan, p.TaggedPolicy, deviceLock, poe, peerStr, status)
+				p.PortIdx, state, strings.ToUpper(p.Zone), vlan, p.TaggedPolicy, deviceLock, poe, peerStr, status+inventoryDecisionLabel(p.Overrides))
 		}
 		_ = tw.Flush()
 		fmt.Fprintln(w)

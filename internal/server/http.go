@@ -40,6 +40,7 @@ import (
 	"github.com/karalabe/uniblue/internal/checks"
 	"github.com/karalabe/uniblue/internal/config"
 	"github.com/karalabe/uniblue/internal/cve"
+	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/statefile"
 )
@@ -464,7 +465,7 @@ type HealthResponse struct {
 	CVELoaded bool `json:"cve_loaded"`
 	// ClientCount is the number of active UniFi clients in the latest snapshot.
 	ClientCount int `json:"client_count"`
-	// FindingCount is the total number of findings in the latest risk report.
+	// FindingCount is the number of open findings in the latest risk report.
 	FindingCount int `json:"finding_count"`
 }
 
@@ -1110,7 +1111,7 @@ func (e *Engine) handleState(w http.ResponseWriter, _ *http.Request) {
 }
 
 // handleFindings serves GET /api/v1/findings with optional minimum severity,
-// category, and host query filters.
+// category, and host query filters applied to both open and suppressed findings.
 func (e *Engine) handleFindings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	var (
@@ -1130,25 +1131,32 @@ func (e *Engine) handleFindings(w http.ResponseWriter, r *http.Request) {
 	catFilter := strings.TrimSpace(q.Get("category"))
 
 	snap := e.Snapshot()
-	out := make([]checks.Finding, 0, len(snap.Report.Findings))
-	for _, f := range snap.Report.Findings {
+	matches := func(f checks.Finding) bool {
 		if hasMinSev && f.EffectiveSeverity < minSev {
-			continue
+			return false
 		}
 		if catFilter != "" && !strings.EqualFold(f.Category, catFilter) {
-			continue
+			return false
 		}
-		if hostFilter != "" && !clientMatchesIdentifier(f.Client, hostFilter) &&
-			!strings.EqualFold(f.Client.DisplayName(), hostFilter) {
-			continue
-		}
-		out = append(out, f)
+		return hostFilter == "" || clientMatchesIdentifier(f.Client, hostFilter) || strings.EqualFold(f.Client.DisplayName(), hostFilter)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"findings": out})
+	writeJSON(w, http.StatusOK, map[string]any{"findings": selectRows(snap.Report.Findings, matches), "suppressed_findings": selectRows(snap.Report.SuppressedFindings, func(f risk.SuppressedFinding) bool { return matches(f.Finding) })})
 }
 
-// handleCVEs serves GET /api/v1/cves with optional minimum severity, KEV-only,
-// and host filters applied to both exact and potential CVE product rollups.
+// selectRows keeps the matching rows in their original order. It returns an empty slice
+// rather than nil, so the JSON array is never null.
+func selectRows[T any](in []T, matches func(T) bool) []T {
+	out := make([]T, 0, len(in))
+	for _, v := range in {
+		if matches(v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// handleCVEs serves GET /api/v1/cves with optional minimum severity, KEV-only, and host
+// filters applied to the open and suppressed exact and potential CVE product rollups.
 func (e *Engine) handleCVEs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	var (
@@ -1178,27 +1186,17 @@ func (e *Engine) handleCVEs(w http.ResponseWriter, r *http.Request) {
 	snap := e.Snapshot()
 	hostAliases := resolveHostFilterAliases(snap, hostFilter)
 
-	filterSummaries := func(in []cve.ProductSummary) []cve.ProductSummary {
-		out := make([]cve.ProductSummary, 0, len(in))
-		for _, s := range in {
-			if hasMinSev && s.MaxSeverity < minSev {
-				continue
-			}
-			if kevOnly && s.KEVCount == 0 {
-				continue
-			}
-			if hostFilter != "" && !matchesCVESummaryHost(s, hostFilter, hostAliases) {
-				continue
-			}
-			out = append(out, s)
-		}
-		return out
+	matches := func(s cve.ProductSummary) bool {
+		return (!hasMinSev || s.MaxSeverity >= minSev) && (!kevOnly || s.KEVCount != 0) && (hostFilter == "" || matchesCVESummaryHost(s, hostFilter, hostAliases))
 	}
+	covered := func(s overrides.SuppressedProduct) bool { return matches(s.ProductSummary) }
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"loaded":    snap.CVELoaded,
-		"exact":     filterSummaries(snap.ExactCVEs),
-		"potential": filterSummaries(snap.PotentialCVEs),
+		"loaded":               snap.CVELoaded,
+		"exact":                selectRows(snap.ExactCVEs, matches),
+		"potential":            selectRows(snap.PotentialCVEs, matches),
+		"suppressed_exact":     selectRows(snap.SuppressedExactCVEs, covered),
+		"suppressed_potential": selectRows(snap.SuppressedPotentialCVEs, covered),
 	})
 }
 

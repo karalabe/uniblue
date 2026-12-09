@@ -259,9 +259,9 @@ func (g *graph) addBundleMember(bundle, member int) {
 	}
 }
 
-// verify ties missing evidence to its reachable source. Collecting it earns no
-// hypothetical protection because its answer might be either allow or deny.
-func (g *graph) verify(from fact, code, target, title, reason string, assets ...string) {
+// verify ties missing evidence to its reachable source and returns the Verify action's index.
+// Collecting it earns no hypothetical protection because its answer might be allow or deny.
+func (g *graph) verify(from fact, code, target, title, reason string, assets ...string) int {
 	id := "act:verify:" + code + ":" + target
 	a := g.action(id, title, reason, LaneVerify, 0)
 	g.actions[a].addTarget(from.asset)
@@ -269,6 +269,7 @@ func (g *graph) verify(from fact, code, target, title, reason string, assets ...
 		g.actions[a].addTarget(key)
 	}
 	g.link(from, fact{notice, target, id}, unknown, 0, 0)
+	return a
 }
 
 // solve computes the least fixpoint for each starting point. Each node's

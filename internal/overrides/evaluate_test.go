@@ -554,8 +554,12 @@ func TestUnusedJackDecision(t *testing.T) {
 		Report: risk.Report{SwitchPorts: []risk.SwitchDeviceView{{MAC: mac, Ports: []risk.SwitchPortView{{PortIdx: 2, Zone: "unused", State: "inactive_enabled"}}}},
 			Findings: []checks.Finding{{CheckID: "UB-UNIFI-PORT-EXT-UNUSED-OPEN", AffectedSwitchPorts: []checks.SwitchPortRef{{SwitchMAC: "00-00-5e-00-53-01", PortIdx: 2}}, EffectiveSeverity: checks.SeverityHigh}}}}
 	in.PrevBaselines = EvaluateRisks(in).NextBaselines
-	if v := EvaluateRisks(in).Rules[0]; v.Status != RiskStatusActive {
+	e := EvaluateRisks(in)
+	if v := e.Rules[0]; v.Status != RiskStatusActive {
 		t.Fatal(v.Status)
+	}
+	if got := e.ProjectReport(in.Report).SwitchPorts[0].Ports[0].Overrides; len(got) != 1 || got[0].ID != "act:port-ext:"+mac+":2" {
+		t.Errorf("accepted jack not marked in inventory: %+v", got)
 	}
 	p := &in.Report.SwitchPorts[0].Ports[0]
 	p.Up, p.State = true, "active"
@@ -1360,6 +1364,79 @@ func TestAddressScopedDecision(t *testing.T) {
 	in.Snapshot.Clients = []unifi.Client{other}
 	if got := EvaluateRisks(in).Rules[0].Status; got != RiskStatusDrifted {
 		t.Errorf("mapping changed owners: %s", got)
+	}
+}
+
+// TestProductRemedyWitnesses checks remedies for two products on one host. A product decision
+// covers that product's Verify items, but a shared patch or Verify item stays open until both
+// products are covered. Drift reopens them, the saved baseline never changes, and a stale
+// advisory index keeps the patch open.
+func TestProductRemedyWitnesses(t *testing.T) {
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "192.0.2.4"}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{cl}}
+	const shared = "CVE-2024-6387"
+	const maybe = "CVE-2026-1234"
+	const unknown = "CVE-2026-1235"
+	var matches []cve.Match
+	for _, label := range []string{"Server", "Proxy"} {
+		p := cve.Product{HostIP: cl.IP, Label: label, Version: "1.2", Ports: []cve.EndpointPort{{Transport: "tcp", Port: 443}}}
+		for _, tc := range []struct {
+			id         string
+			confidence cve.Confidence
+		}{{shared, cve.ConfidenceExact}, {maybe, cve.ConfidenceVersionAmbiguous}, {unknown, cve.ConfidencePotential}} {
+			m := cve.Match{Product: p, Confidence: tc.confidence, Record: cve.Record{ID: tc.id, Severity: checks.SeverityCritical, AttackVector: "N"}}
+			matches = append(matches, m)
+			if tc.id == unknown {
+				m.Product.Version = ""
+				matches = append(matches, m)
+			}
+		}
+	}
+	id := "act:patch-product:server:" + cl.MAC
+	base := risk.OverrideBaseline{EvidenceVersion: 1, ExposureScope: "lan", Severity: "critical", Version: "1.2", CVEIDs: []string{shared, maybe, unknown}}
+	in := EvaluateInput{Snapshot: snap, PrevBaselines: map[string]risk.OverrideBaseline{id: base}, CVEMatches: matches, Merged: Merged{Risks: []RiskOverride{{ID: id, Source: SourceConfig, Disposition: DispositionAccept}}}}
+	check := func(sharedCovered, serverCovered, drifted bool) *RiskEvaluation {
+		t.Helper()
+		rep := blast.Evaluate(blast.Input{Snapshot: snap, CVEMatches: in.CVEMatches})
+		in.Blast = rep
+		e := EvaluateRisks(in)
+		e.ApplyToBlast(&rep)
+		if v := e.Rules[0]; (v.Status == RiskStatusDrifted) != drifted || !reflect.DeepEqual(e.NextBaselines[id], base) {
+			t.Fatalf("unexpected product status or baseline: %+v", v)
+		}
+		for target, want := range map[string]bool{
+			"act:patch:" + shared + ":" + cl.MAC:              sharedCovered,
+			"act:verify:" + maybe + ":" + cl.MAC + ":tcp/443": sharedCovered,
+			"act:verify:potential:" + cl.MAC + ":server":      serverCovered,
+			"act:verify:unversioned:" + cl.MAC + ":server":    serverCovered,
+		} {
+			open := slices.ContainsFunc(rep.Actions, func(a blast.Action) bool { return a.ID == target })
+			covered := slices.ContainsFunc(rep.SuppressedActions, func(a blast.SuppressedAction) bool { return a.Action.ID == target })
+			if covered != want || open == want {
+				t.Errorf("%s: open=%t, covered=%t, want covered=%t", target, open, covered, want)
+			}
+		}
+		return e
+	}
+	check(false, true, false)
+	in.Merged.Risks = append(in.Merged.Risks, RiskOverride{ID: "act:patch-product:proxy:" + cl.MAC, Source: SourceConfig, Disposition: DispositionFalsePositive})
+	patch := "act:patch:" + shared + ":" + cl.MAC
+	if d, rule, _ := check(true, true, false).ActiveDisposition(patch); d != DispositionAccept || rule != id {
+		t.Errorf("mixed decisions on shared patch: got %q from %q", d, rule)
+	}
+	added := matches[0]
+	added.Record.ID = "CVE-2026-9999"
+	in.CVEMatches = append(slices.Clone(matches), added)
+	check(false, false, true)
+	in.CVEMatches = matches
+	snap.PortForwards = []unifi.PortForward{{ID: "web", Enabled: true, Proto: "tcp", FwdIP: cl.IP, FwdPort: "443", DstPort: "8443"}}
+	check(false, false, true)
+	snap.PortForwards = nil
+	in.Blast = blast.Evaluate(blast.Input{Snapshot: snap, CVEMatches: matches})
+	in.CVEMatches = matches[:1]
+	EvaluateRisks(in).ApplyToBlast(&in.Blast)
+	if !slices.ContainsFunc(in.Blast.Actions, func(a blast.Action) bool { return a.ID == patch }) {
+		t.Fatal("shared patch covered despite a missing advisory match")
 	}
 }
 

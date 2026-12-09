@@ -50,6 +50,9 @@ type PortPeer struct {
 // SwitchPortView merges live link state, VLAN/MAC configuration, physical
 // perimeter zoning, connected peers, and security status for one switch port.
 type SwitchPortView struct {
+	// Overrides lists the active decisions covering findings on this jack. Other findings
+	// on the jack can remain open.
+	Overrides []Decision `json:"overrides,omitempty"`
 	// PortIdx is the 1-based physical port number on the switch.
 	PortIdx int `json:"port_idx"`
 

@@ -65,6 +65,9 @@ type ExposureRule struct {
 // ExposureAssessment records the deterministic classification of a single
 // enabled UniFi WAN port-forwarding rule.
 type ExposureAssessment struct {
+	// Overrides lists the active decisions covering the forward, present only when they
+	// cover every backend it exposes.
+	Overrides []Decision `json:"overrides,omitempty"`
 	// Forward is the underlying UniFi port-forward rule.
 	Forward unifi.PortForward `json:"forward"`
 

@@ -17,7 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/karalabe/uniblue/internal/blast"
+	"github.com/karalabe/uniblue/internal/checks"
 	"github.com/karalabe/uniblue/internal/config"
+	"github.com/karalabe/uniblue/internal/risk"
 	"github.com/karalabe/uniblue/internal/unifi"
 	"gopkg.in/yaml.v3"
 )
@@ -586,5 +589,96 @@ func TestIsConfigLocationSharedNameSpellsMAC(t *testing.T) {
 	cfg.Network.InternalDevices = []string{b}
 	if !Merge(cfg, File{}, AliasesFromSnapshot(snap)).IsConfigLocation(a, 0) {
 		t.Fatal("shared selector bypassed the configured member")
+	}
+}
+
+// TestPublicationFindingActions checks that a decision on one public proxy route, tunnel or
+// dynamic mapping covers only that route's finding. A missing or ambiguous route identity
+// offers no dashboard action and leaves the alert open.
+func TestPublicationFindingActions(t *testing.T) {
+	const backend, host = "192.0.2.9", "admin.example"
+	proxy := unifi.ProxyRoute{ProxyIP: "192.0.2.2", Hostname: host, BackendIP: backend, BackendPort: 443, PublicExposed: true, AdminVHost: true, FrontendAuth: new(false)}
+	tunnel := unifi.PublishedTunnel{Provider: "relay", Hostname: host, BackendIP: backend, BackendPort: 443, AccessPolicy: "none", AdminEndpoint: true}
+	lease := unifi.DynamicPortMapping{Protocol: "PCP", Transport: "TCP", ExtPort: 8443, InternalIP: backend, IntPort: 443, Source: "203.0.113.7"}
+	snap := &unifi.Snapshot{Clients: []unifi.Client{{IP: backend, MAC: "00:00:5e:00:53:09"}},
+		ProxyRoutes: []unifi.ProxyRoute{proxy}, PublishedTunnels: []unifi.PublishedTunnel{tunnel}, DynamicMappings: []unifi.DynamicPortMapping{lease}}
+	findings, _ := risk.AnalyzeExtendedNetworkChecks(snap, config.NetworkConfig{})
+	want := map[string]string{
+		"UB-UNIFI-DYNAMIC-NAT-MAPPING": "act:dynamic-mapping:pcp:tcp:8443:192.0.2.9:443:203.0.113.7",
+		"UB-UNIFI-PROXY-ADMIN-PUBLIC":  "act:proxy-route:192.0.2.2:admin.example",
+		"UB-UNIFI-TUNNEL-ADMIN-PUBLIC": "act:published-tunnel:relay:admin.example",
+	}
+	if len(findings) != len(want) {
+		t.Fatalf("got %d findings, want %d", len(findings), len(want))
+	}
+	routes := blast.Evaluate(blast.Input{Snapshot: snap}).Simulation.Edges
+	for _, f := range findings {
+		id := FindingActionID(f, snap)
+		if id == "" || id != want[f.CheckID] || !slices.ContainsFunc(routes, func(e blast.SimEdge) bool { return slices.Contains(e.CutIDs, id) }) {
+			t.Fatalf("%s dashboard action %q does not identify its Blast route %q", f.CheckID, id, want[f.CheckID])
+		}
+		in := EvaluateInput{Snapshot: snap, Merged: Merged{Risks: []RiskOverride{{ID: id, Source: SourceUI, Disposition: DispositionAccept}}}}
+		// Route baselines measure the same evidence with or without a posture finding
+		base := CaptureBaseline(id, in)
+		in.Report.Findings = findings
+		if base == nil || !reflect.DeepEqual(base, CaptureBaseline(id, in)) {
+			t.Fatalf("finding changed the route evidence for %s", id)
+		}
+		in.Merged.Risks[0].Baseline = base
+		e := EvaluateRisks(in)
+		diff := risk.Diff{NewFindings: slices.Clone(findings)}
+		st := risk.BuildState(snap, in.Report, config.NetworkConfig{})
+		e.SuppressDiff(&diff, st, snap)
+		if len(diff.NewFindings) != 2 || slices.ContainsFunc(diff.NewFindings, func(other checks.Finding) bool { return f.CheckID == other.CheckID }) {
+			t.Fatalf("accepting %s left new findings %+v", id, diff.NewFindings)
+		}
+		if _, ok := st.Findings[risk.StateFindingKey(f)]; ok || len(st.Findings) != 2 {
+			t.Fatalf("accepting %s retained the wrong state: %v", id, st.Findings)
+		}
+	}
+	// Shared finding keys cannot distinguish sources or providers. A shared action ID
+	// cannot distinguish two backends even when the finding keys do.
+	lease.Source = "203.0.113.8"
+	tunnel.Provider = "other-relay"
+	proxy.BackendPort = 8443
+	snap.DynamicMappings = append(snap.DynamicMappings, lease)
+	snap.PublishedTunnels = append(snap.PublishedTunnels, tunnel)
+	snap.ProxyRoutes = append(snap.ProxyRoutes, proxy)
+	findings, _ = risk.AnalyzeExtendedNetworkChecks(snap, config.NetworkConfig{})
+	in := EvaluateInput{Snapshot: snap, Report: risk.Report{Findings: findings}}
+	for _, id := range want {
+		in.Merged.Risks = append(in.Merged.Risks, RiskOverride{ID: id, Source: SourceConfig, Disposition: DispositionAccept})
+	}
+	e := EvaluateRisks(in)
+	if e.AcceptedCount != 3 || len(findings) != 6 {
+		t.Fatalf("ambiguous fixture has %d decisions and %d findings", e.AcceptedCount, len(findings))
+	}
+	for _, f := range findings {
+		if id := FindingActionID(f, snap); id != "" || FindingActionID(f, nil) != "" {
+			t.Fatalf("ambiguous or missing route offered %s for %s", id, f.CheckID)
+		}
+	}
+	diff := risk.Diff{NewFindings: slices.Clone(findings)}
+	e.SuppressDiff(&diff, risk.BuildState(snap, in.Report, config.NetworkConfig{}), snap)
+	if len(diff.NewFindings) != len(findings) {
+		t.Fatalf("suppression hid %d ambiguous findings", len(findings)-len(diff.NewFindings))
+	}
+}
+
+// TestForwardFindingTupleCollision keeps a finding open when two named ID-less forwards share
+// a translation but admit different WAN sources. Each forward stays individually assessable.
+func TestForwardFindingTupleCollision(t *testing.T) {
+	a := unifi.PortForward{Name: "first", Enabled: true, Proto: "tcp", FwdIP: "192.0.2.9", DstPort: "8443", FwdPort: "443", Src: "203.0.113.7"}
+	b := a
+	b.Name, b.Src = "second", "203.0.113.8"
+	snap := &unifi.Snapshot{PortForwards: []unifi.PortForward{a, b}}
+	f := checks.Finding{CheckID: "UB-UNIFI-PORTFWD", Property: "portfwd:tcp-8443-192.0.2.9-443", Port: 443}
+	in := EvaluateInput{Snapshot: snap, Merged: Merged{Risks: []RiskOverride{{ID: "act:wan-pf:second", Source: SourceConfig, Disposition: DispositionAccept}}}}
+	e := EvaluateRisks(in)
+	if !e.IsPortForwardSuppressed(snap, b) || e.IsPortForwardSuppressed(snap, a) {
+		t.Fatal("accepting the second forward did not cover that rule alone")
+	}
+	if id := FindingActionID(f, snap); id != "" || e.IsFindingSuppressed(snap, f) {
+		t.Fatalf("ambiguous forward finding matched action %q", id)
 	}
 }

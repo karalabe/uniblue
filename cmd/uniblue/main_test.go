@@ -2101,6 +2101,117 @@ func TestWatchDeviceLock(t *testing.T) {
 	}
 }
 
+// TestPublishedOverrideCommands runs scan and ports against a mock controller with an accepted
+// jack and forward. The covered findings leave the open lists and the alert text, inventory
+// rows name their decisions, and neither command writes state.
+func TestPublishedOverrideCommands(t *testing.T) {
+	t.Setenv("UNIBLUE_UNIFI_URL", "")
+	const mac = "02:00:00:00:00:02"
+	const jack = "act:port-ext:" + mac + ":2"
+	const forward = "act:wan-pf:pf1"
+	ctrl := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sites"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"site","internalReference":"default"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/devices"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"sw","macAddress":"02:00:00:00:00:02","model":"USW","name":"Switch","state":"ONLINE"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/stat/device"):
+			io.WriteString(w, `{"data":[{"mac":"02:00:00:00:00:02","type":"usw","model":"USW","name":"Switch","port_table":[{"port_idx":2,"enable":true,"up":false}]}]}`)
+		case strings.HasSuffix(r.URL.Path, "/clients"):
+			io.WriteString(w, `{"count":1,"totalCount":1,"data":[{"id":"server","macAddress":"02:00:00:00:00:03","ipAddress":"192.0.2.3","type":"WIRED"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/rest/portforward"):
+			io.WriteString(w, `{"data":[{"_id":"pf1","name":"Public HTTPS","enabled":true,"proto":"tcp","dst_port":"443","fwd_port":"443","fwd":"192.0.2.3"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/rest/setting"):
+			http.Error(w, "forbidden", http.StatusForbidden)
+		default:
+			io.WriteString(w, `{"count":0,"totalCount":0,"data":[]}`)
+		}
+	}))
+	defer ctrl.Close()
+	dir := t.TempDir()
+	path, state := filepath.Join(dir, "site.yaml"), filepath.Join(dir, "state.json")
+	cfg := fmt.Sprintf(`unifi:
+  url: %s
+  api_key: fixture
+  insecure_skip_verify: true
+state:
+  path: %s
+network:
+  physical_ports: [{device: '%s', port: 2, zone: unused}]
+overrides:
+  risks:
+    - {id: '%s', disposition: accept, reason: reviewed}
+    - {id: '%s', disposition: accept, reason: reviewed}
+`, ctrl.URL, state, mac, jack, forward)
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		CheckID   string `json:"check_id"`
+		Overrides []overrides.RiskOverride
+	}
+	type report struct {
+		Findings   []row
+		Suppressed []row                   `json:"suppressed_findings"`
+		WAN        []row                   `json:"wan_surface"`
+		Switches   []struct{ Ports []row } `json:"switch_ports"`
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, []string, io.Writer, io.Writer) error
+	}{{"scan", runScan}, {"ports", runPorts}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := tc.run(t.Context(), []string{"-config", path, "-json"}, &buf, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			var data struct {
+				report
+				Report   report
+				Switches []struct{ Ports []row } `json:"switches"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &data); err != nil {
+				t.Fatal(err)
+			}
+			r := data.report
+			r.Switches = data.Switches
+			if tc.name == "scan" {
+				r = data.Report
+				if len(r.WAN) != 1 || len(r.WAN[0].Overrides) != 1 || r.WAN[0].Overrides[0].ID != forward {
+					t.Errorf("unmarked WAN inventory: %+v", r.WAN)
+				}
+			}
+			if len(r.Switches) != 1 || len(r.Switches[0].Ports) != 1 || len(r.Switches[0].Ports[0].Overrides) != 1 || r.Switches[0].Ports[0].Overrides[0].ID != jack {
+				t.Errorf("unmarked jack: %+v", r.Switches)
+			}
+			for _, id := range []string{"UB-UNIFI-PORT-EXT-UNUSED-OPEN", "UB-UNIFI-PORTFWD"} {
+				if tc.name == "ports" && id == "UB-UNIFI-PORTFWD" {
+					continue
+				}
+				if slices.ContainsFunc(r.Findings, func(f row) bool { return f.CheckID == id }) || !slices.ContainsFunc(r.Suppressed, func(f row) bool {
+					return f.CheckID == id && len(f.Overrides) == 1 && f.Overrides[0].Reason == "reviewed"
+				}) {
+					t.Errorf("finding %s not partitioned: %+v", id, r)
+				}
+			}
+			buf.Reset()
+			if err := tc.run(t.Context(), []string{"-config", path}, &buf, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			label := "[accepted: " + jack + "]"
+			if tc.name == "scan" {
+				label = "[accepted: " + forward + "]"
+			}
+			if text := buf.String(); !strings.Contains(text, "Suppressed by risk overrides: ") || !strings.Contains(text, label) || strings.Contains(text, "[HIGH] UB-UNIFI-PORT-EXT-UNUSED-OPEN") {
+				t.Errorf("text lacks the suppression count or %s, or lists the covered alert: %s", label, text)
+			}
+		})
+	}
+	if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("unexpected state file: %v", err)
+	}
+}
+
 // TestPortsDeviceLockColumn distinguishes the two lock types and a reported mismatch.
 func TestPortsDeviceLockColumn(t *testing.T) {
 	const mac = "00:00:5e:00:53:ab"

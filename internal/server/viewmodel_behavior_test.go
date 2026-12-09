@@ -1935,6 +1935,7 @@ func TestIndividualPatchRollup(t *testing.T) {
 	first := cve.Match{Product: product, Confidence: cve.ConfidenceExact, Record: cve.Record{ID: "CVE-2026-1001", Severity: checks.SeverityHigh}}
 	second := first
 	second.Record.ID = "CVE-2026-1002"
+	second.Record.Severity = checks.SeverityMedium
 	alias := first
 	alias.Product.HostIP = cl.IPv6[0]
 	input := overrides.EvaluateInput{Snapshot: snap, CVEMatches: []cve.Match{first, second, alias}}
@@ -1953,6 +1954,9 @@ func TestIndividualPatchRollup(t *testing.T) {
 	rule.Baseline = overrides.CaptureBaseline(rule.ID, input)
 	input.Merged.Risks = append(input.Merged.Risks, rule)
 	apply(1, VerdictExposed)
+	if r := host.Reasons[0]; r.Ref != second.Record.ID || r.Severity != "medium" || !strings.Contains(r.Title, "1 exact CVE") {
+		t.Fatalf("partial product reason includes covered advisory: %+v", r)
+	}
 	rule.ID = "act:patch:" + second.Record.ID + ":" + cl.MAC
 	rule.Baseline = overrides.CaptureBaseline(rule.ID, input)
 	input.Merged.Risks = append(input.Merged.Risks, rule)

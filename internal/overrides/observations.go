@@ -8,7 +8,6 @@ package overrides
 
 import (
 	"cmp"
-	"fmt"
 	"maps"
 	"net/netip"
 	"slices"
@@ -308,7 +307,7 @@ func collectObservations(in EvaluateInput, t targets) observations {
 			for _, reason := range f.RiskReasons {
 				scope = wider(scope, reasonScope(reason))
 			}
-			for _, id := range t.findingIDs(f) {
+			for _, id := range t.findingEvidenceIDs(f) {
 				e := o.observe(id)
 				e.add(DriftBaseline{Severity: f.EffectiveSeverity.String()})
 				e.fallbackScope = wider(e.fallbackScope, scope)
@@ -445,24 +444,9 @@ func (o observations) publications(snap *unifi.Snapshot, t targets, services map
 			record("act:wan-service:"+(listener{host, l.proto, l.port}).suffix(), l, strconv.Itoa(l.port), scope)
 		}
 	}
-	for _, route := range snap.ProxyRoutes {
-		if route.PublicExposed {
-			id := "act:proxy-route:" + route.ProxyIP + ":" + route.Hostname
-			add(id, listener{address(route.BackendIP), "tcp", route.BackendPort}, "wan")
-			o.observe(id).addressKey = route.ProxyIP
-		}
-	}
-	for _, tunnel := range snap.PublishedTunnels {
-		add("act:published-tunnel:"+tunnel.Provider+":"+tunnel.Hostname, listener{address(tunnel.BackendIP), "tcp", tunnel.BackendPort}, "wan")
-	}
-	for _, m := range snap.DynamicMappings {
-		if m.ExpiresAt != nil && !snap.CollectedAt.IsZero() && !m.ExpiresAt.After(snap.CollectedAt) {
-			continue
-		}
-		l := listener{address(m.InternalIP), strings.ToLower(m.Transport), m.IntPort}
-		id := fmt.Sprintf("act:dynamic-mapping:%s:%s:%d:%s:%d:%s", strings.ToLower(m.Protocol), l.proto, m.ExtPort, l.host, l.port, m.Source)
-		add(id, l, wanScope((unifi.PortForward{Src: m.Source}).IsSourceRestricted()))
-		o.observe(id).addressKey = l.host
+	for _, r := range t.routes {
+		add(r.id, r.finding.backend, r.scope)
+		o.observe(r.id).addressKey = r.addressKey
 	}
 	gateways := risk.WANPolicySockets(snap, t.owners)
 	for _, p := range snap.FirewallPolicies {

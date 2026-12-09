@@ -49,6 +49,25 @@ const transientPatchActionGrace = 2 * time.Hour
 // CurrentScoringVersion identifies the baseline for finding scores and ranked action identities.
 const CurrentScoringVersion = 6
 
+// Decision is the published form of an operator decision, without its drift baseline.
+type Decision struct {
+	// ID is the action ID the decision names.
+	ID string `json:"id"`
+	// Disposition is accept or false-positive.
+	Disposition string `json:"disposition"`
+	// Source is ui for a dashboard decision or config.yaml for a declared one.
+	Source string `json:"source"`
+	// Reason explains the decision. A false positive always has one.
+	Reason string `json:"reason"`
+}
+
+// SuppressedFinding is a finding that active decisions cover.
+type SuppressedFinding struct {
+	checks.Finding
+	// Overrides lists every decision covering the finding.
+	Overrides []Decision `json:"overrides"`
+}
+
 // Report holds the complete risk-scored output of a single UniBlue scan.
 type Report struct {
 	// SSHHostKeys holds the next pinned SSH host-key fingerprint baseline keyed
@@ -82,9 +101,12 @@ type Report struct {
 	// UnknownFirmwareDevices counts devices for which the controller reports no update status.
 	UnknownFirmwareDevices int `json:"unknown_firmware_devices"`
 
-	// Findings holds all actionable check and posture findings sorted from
-	// highest to lowest effective severity.
+	// Findings holds actionable check and posture findings sorted from highest to
+	// lowest effective severity. A published report moves the findings that active
+	// decisions cover to SuppressedFindings.
 	Findings []checks.Finding `json:"findings"`
+	// SuppressedFindings holds the covered findings of a published report.
+	SuppressedFindings []SuppressedFinding `json:"suppressed_findings,omitempty"`
 
 	// WANSurface classifies every enabled WAN port forward into expected P2P/VPN,
 	// public web entrypoints, or dangerous admin/RPC exposures.

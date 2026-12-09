@@ -497,11 +497,30 @@ func attachAutoSides(pm *PresentationModel, snap *unifi.Snapshot, base config.Ne
 	}
 }
 
+// exactCVEReason builds the host verdict reason for an exact product rollup.
+func exactCVEReason(id string, s cve.ProductSummary) Reason {
+	ver := strings.TrimSpace(s.Product.Label + " " + s.Product.Version)
+	fix := "Upgrade to patched release"
+	if s.MinFixedVersion != "" {
+		fix = "Upgrade to >= " + s.MinFixedVersion
+	}
+	return Reason{ID: id, State: VerdictExposed, Kind: "cve", Ref: strings.Join(s.TopCVEs, ", "),
+		Title: fmt.Sprintf("%s: %d exact CVE(s) (max CVSS %.1f)", ver, s.TotalCVEs, s.MaxCVSS), Severity: s.MaxSeverity.String(), Expected: fix, Observed: ver,
+		Evidence: fmt.Sprintf("%s matched %d exact CVE(s)%s: %s", ver, s.TotalCVEs, formatKEV(s.KEVCount), strings.Join(s.TopCVEs, ", ")), Remediation: fix, Source: "nvd-cve"}
+}
+
 // attachRiskRefs relates exact product rollups and their reasons to the same patch
-// decision, including an IP-keyed assessment made before its MAC was known.
+// decision, including an IP-keyed assessment made before its MAC was known. Advisory counts
+// and the reason of a partly covered rollup include only open advisories.
 func attachRiskRefs(ent *Entity, merged overrides.Merged, eval *overrides.RiskEvaluation) {
 	ent.ExactCVECount = 0
+	ent.PotCVECount = 0
+	for _, s := range ent.PotentialCVEs {
+		open, _ := eval.OpenProduct(s)
+		ent.PotCVECount += open.TotalCVEs
+	}
 	cveReasons := make(map[string]RiskOverrideRef, len(ent.ExactCVEs))
+	summaries := make(map[string]cve.ProductSummary, len(ent.ExactCVEs))
 	for i, s := range ent.ExactCVEs {
 		host := cmp.Or(ent.MAC, ent.controllerID, s.Product.HostIP)
 		hostKeys := append([]string{host, s.Product.HostIP}, ent.exactCVEAliases[i]...)
@@ -526,25 +545,28 @@ func attachRiskRefs(ent *Entity, merged overrides.Merged, eval *overrides.RiskEv
 		if ent.CVEOverrides == nil {
 			ent.CVEOverrides = make(map[string]RiskOverrideRef)
 		}
-		if ref.Status != string(overrides.RiskStatusActive) {
-			open := s.TotalCVEs
-			if eval != nil && open > 1 {
-				covered, rule := eval.ProductCVECoverage(hostKeys, s.Product.Label, s.Product.Version)
-				open = max(0, open-covered)
-				if open == 0 {
-					ref.setRule(rule.Rule, rule.Status, nil)
-				}
-			}
-			ent.ExactCVECount += open
+		open, rule := eval.OpenProduct(s, ent.exactCVEAliases[i]...)
+		if rule != nil {
+			ref.setRule(rule.Rule, rule.Status, nil)
+		} else if ref.Status == string(overrides.RiskStatusActive) {
+			ref = RiskOverrideRef{ActionID: actionID}
 		}
+		ent.ExactCVECount += open.TotalCVEs
 		ent.CVEOverrides[s.Product.Label] = ref
-		cveReasons[fmt.Sprintf("cve-exact:%s/%d", ent.ID, i)] = ref
+		id := fmt.Sprintf("cve-exact:%s/%d", ent.ID, i)
+		cveReasons[id] = ref
+		if open.TotalCVEs != 0 {
+			s = open
+		}
+		summaries[id] = s
 	}
 	for i := range ent.Reasons {
 		r := &ent.Reasons[i]
 		ref, ok := cveReasons[r.ID]
 		if !ok {
 			ref = findingRiskRef(r.ActionID, r.findingKey, merged, eval)
+		} else {
+			*r = exactCVEReason(r.ID, summaries[r.ID])
 		}
 		r.ActionID, r.OverrideID, r.OverrideDisposition = ref.ActionID, ref.OverrideID, ref.Disposition
 		r.OverrideStatus, r.OverrideSource, r.DriftReasons = ref.Status, ref.Source, ref.DriftReasons

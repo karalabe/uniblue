@@ -16,63 +16,68 @@ import (
 	"github.com/karalabe/uniblue/internal/unifi"
 )
 
-func (e *RiskEvaluation) covers(ids []string) bool {
-	return slices.ContainsFunc(ids, func(id string) bool { _, ok := e.ActiveRule(id); return ok })
-}
-
-// coversFinding reports whether an active decision covers f. For a port-forward
-// finding backed by a snapshot rule, every backend exposed by that forward must
-// be covered so a single-service override cannot silence a multi-port or
-// dual-protocol forward.
-func (e *RiskEvaluation) coversFinding(t targets, f checks.Finding) bool {
+// findingRules returns the active decisions covering f. A port-forward finding backed by a
+// snapshot rule needs every backend of that forward covered, so a single-service decision
+// cannot silence a multi-port or dual-protocol forward. The aggregate unused-jack finding
+// needs a decision on every jack it lists.
+func (e *RiskEvaluation) findingRules(t targets, f checks.Finding) ruleSet {
 	if strings.EqualFold(f.CheckID, "UB-UNIFI-PORTFWD") {
 		if key, ok := strings.CutPrefix(RiskKey(f.Property), "portfwd:"); ok && key != "" {
 			if pf, exists := t.forwards[key]; exists {
-				return e.coversForward(t, pf)
+				return e.forwardRules(t, pf)
 			}
 		}
 	}
-	ids := t.findingIDs(f)
-	// The aggregate unused-jack finding stays open until decisions cover every jack it lists
-	if f.CheckID == "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
-		return !slices.ContainsFunc(ids, func(id string) bool { _, ok := e.ActiveRule(id); return !ok })
+	var rules ruleSet
+	for _, id := range t.findingIDs(f) {
+		if v, ok := e.ActiveRule(id); ok {
+			rules = rules.add(v)
+		} else if f.CheckID == "UB-UNIFI-PORT-EXT-UNUSED-OPEN" {
+			return nil
+		}
 	}
-	return e.covers(ids)
+	return rules
 }
 
 // IsFindingSuppressed reports whether an active decision covers this finding.
 func (e *RiskEvaluation) IsFindingSuppressed(snap *unifi.Snapshot, f checks.Finding) bool {
-	return e.coversFinding(scanTargets(snap, e.knownOwners), f)
+	return len(e.findingRules(scanTargets(snap, e.knownOwners), f)) != 0
 }
 
-// IsCVEAlertSuppressed resolves an exact vulnerability to its individual and product actions.
+// IsCVEAlertSuppressed reports whether a decision on the advisory or its product covers an
+// exact vulnerability alert.
 func (e *RiskEvaluation) IsCVEAlertSuppressed(snap *unifi.Snapshot, c risk.CVEAlert) bool {
-	return e.covers(scanTargets(snap, e.knownOwners).patchIDs(c.HostIP, c.Product, c.CVEID))
+	return len(e.advisoryRules(scanTargets(snap, e.knownOwners), c.HostIP, c.Product, c.Version, c.CVEID, false)) != 0
 }
 
-// coversForward reports whether every backend socket or port range exposed by pf
-// is covered by an active decision (either the forward itself or every exposed service).
-func (e *RiskEvaluation) coversForward(t targets, pf unifi.PortForward) bool {
+// forwardRules returns the active decisions covering pf, or nil unless they cover every
+// backend socket or port range it exposes. A decision on the forward covers all of them,
+// and a service decision covers its own socket.
+func (e *RiskEvaluation) forwardRules(t targets, pf unifi.PortForward) ruleSet {
 	type targetKey struct {
 		host, proto, spec string
 	}
 	covered := make(map[targetKey]bool)
+	var rules ruleSet
 	t.forwardTargets(pf, func(id string, l listener, portSpec string) {
 		k := targetKey{l.host, l.proto, portSpec}
-		_, ok := e.ActiveRule(id)
+		v, ok := e.ActiveRule(id)
+		if ok {
+			rules = rules.add(v)
+		}
 		covered[k] = covered[k] || ok
 	})
 	for _, ok := range covered {
 		if !ok {
-			return false
+			return nil
 		}
 	}
-	return len(covered) > 0
+	return rules
 }
 
 // IsPortForwardSuppressed reports whether an active decision covers this publication.
 func (e *RiskEvaluation) IsPortForwardSuppressed(snap *unifi.Snapshot, pf unifi.PortForward) bool {
-	return e.coversForward(scanTargets(snap, e.knownOwners), pf)
+	return len(e.forwardRules(scanTargets(snap, e.knownOwners), pf)) != 0
 }
 
 // SuppressDiff removes covered notifications and their persisted observations so
@@ -92,7 +97,7 @@ func (e *RiskEvaluation) SuppressDiff(diff *risk.Diff, nextState *risk.State, sn
 		forget(key)
 	}
 	finding := func(f checks.Finding) bool {
-		if !e.coversFinding(t, f) {
+		if len(e.findingRules(t, f)) == 0 {
 			return false
 		}
 		forget(risk.StateFindingKey(f))
@@ -101,7 +106,7 @@ func (e *RiskEvaluation) SuppressDiff(diff *risk.Diff, nextState *risk.State, sn
 	diff.NewFindings = slices.DeleteFunc(diff.NewFindings, finding)
 	diff.EscalatedFindings = slices.DeleteFunc(diff.EscalatedFindings, finding)
 	diff.NewCVEs = slices.DeleteFunc(diff.NewCVEs, func(c risk.CVEAlert) bool {
-		if !e.covers(t.patchIDs(c.HostIP, c.Product, c.CVEID)) {
+		if len(e.advisoryRules(t, c.HostIP, c.Product, c.Version, c.CVEID, false)) == 0 {
 			return false
 		}
 		for _, host := range t.hosts(c.HostIP) {
@@ -117,13 +122,13 @@ func (e *RiskEvaluation) SuppressDiff(diff *risk.Diff, nextState *risk.State, sn
 			continue
 		}
 		_, covered := e.suppressedCVEs[productKey(fields[0], fields[1], fields[2])][RiskKey(fields[3])]
-		if covered || e.covers(t.patchIDs(config.CanonicalMAC(fields[0]), fields[1], fields[3])) {
+		if covered || len(e.advisoryRules(t, config.CanonicalMAC(fields[0]), fields[1], fields[2], fields[3], false)) != 0 {
 			delete(nextState.ExactCVEs, key)
 			delete(nextState.ExactCVELastSeen, key)
 		}
 	}
 	forward := func(pf unifi.PortForward) bool {
-		if !e.coversForward(t, pf) {
+		if len(e.forwardRules(t, pf)) == 0 {
 			return false
 		}
 		delete(nextState.PortForwards, risk.PortForwardKey(pf))

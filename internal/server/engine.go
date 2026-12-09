@@ -192,10 +192,10 @@ type ClientView struct {
 	// OpenPorts lists TCP ports confirmed open during the latest probe.
 	OpenPorts []int `json:"open_ports,omitempty"`
 
-	// FindingCount is the number of active findings on this host.
+	// FindingCount is the number of open findings on this host.
 	FindingCount int `json:"finding_count"`
 
-	// MaxSeverity is the highest active finding severity on this host, or "clean".
+	// MaxSeverity is the highest open finding severity on this host, or "clean".
 	MaxSeverity string `json:"max_severity"`
 
 	// LastScannedAt records when this host was last actively probed.
@@ -256,11 +256,17 @@ type StateSnapshot struct {
 	// Report holds the latest risk-scored findings, WAN surface, and posture notes.
 	Report risk.Report `json:"report"`
 
-	// ExactCVEs holds rolled-up exact-version CVE matches.
+	// ExactCVEs holds rolled-up exact-version CVE matches that no decision covers.
 	ExactCVEs []cve.ProductSummary `json:"exact_cves,omitempty"`
 
-	// PotentialCVEs holds rolled-up version-unknown patch verification reminders.
+	// PotentialCVEs holds rolled-up patch verification reminders that no decision covers.
 	PotentialCVEs []cve.ProductSummary `json:"potential_cves,omitempty"`
+
+	// SuppressedExactCVEs holds rolled-up exact-version CVE matches that decisions cover.
+	SuppressedExactCVEs []overrides.SuppressedProduct `json:"suppressed_exact_cves,omitempty"`
+
+	// SuppressedPotentialCVEs holds rolled-up patch verification reminders that decisions cover.
+	SuppressedPotentialCVEs []overrides.SuppressedProduct `json:"suppressed_potential_cves,omitempty"`
 
 	// Topology holds the pure structural topology & placement model.
 	Topology *topology.Model `json:"topology,omitempty"`
@@ -274,6 +280,36 @@ type StateSnapshot struct {
 	// View holds the pre-evaluated single-source-of-truth UI presentation model
 	// (entities, verdicts, fix-next queue, physical blueprint, logical lanes).
 	View *PresentationModel `json:"view,omitempty"`
+}
+
+// ProjectRisks moves the findings and CVE rollups that eval covers to their suppressed lists,
+// marks covered inventory rows, and recounts each client's open findings and highest severity.
+func (s *StateSnapshot) ProjectRisks(eval *overrides.RiskEvaluation) {
+	s.Report = eval.ProjectReport(s.Report)
+	cves := eval.ProjectCVEs(s.ExactCVEs, s.PotentialCVEs)
+	s.ExactCVEs, s.PotentialCVEs = cves.Exact, cves.Potential
+	s.SuppressedExactCVEs, s.SuppressedPotentialCVEs = cves.SuppressedExact, cves.SuppressedPotential
+	type assessment struct {
+		count    int
+		severity checks.Severity
+	}
+	byHost := make(map[string]assessment)
+	for _, f := range s.Report.Findings {
+		k := clientKey(f.Client)
+		if k == "" || f.CheckID == "UB-UNIFI-PORTFWD" || f.CheckID == "UB-UNIFI-FIRMWARE" || f.IsInventoryOnly() {
+			continue
+		}
+		a := byHost[k]
+		byHost[k] = assessment{a.count + 1, max(a.severity, f.EffectiveSeverity)}
+	}
+	for i := range s.Clients {
+		cv := &s.Clients[i]
+		a := byHost[clientKey(cv.Client)]
+		cv.FindingCount, cv.MaxSeverity = a.count, "clean"
+		if a.count > 0 {
+			cv.MaxSeverity = a.severity.String()
+		}
+	}
 }
 
 // ScanProgress reports live step-by-step progress while a full LAN baseline or
@@ -2792,12 +2828,6 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	for _, hp := range profiles {
 		profileByKey[clientKey(hp.Client)] = hp
 	}
-	findingsByKey := make(map[string][]checks.Finding)
-	for _, f := range report.Findings {
-		if k := clientKey(f.Client); k != "" && f.CheckID != "UB-UNIFI-PORTFWD" && f.CheckID != "UB-UNIFI-FIRMWARE" && !f.IsInventoryOnly() {
-			findingsByKey[k] = append(findingsByKey[k], f)
-		}
-	}
 
 	excludedSet := netCfg.ExcludedSet()
 	honeypots := snap.ActiveHoneypotIPs()
@@ -2822,16 +2852,6 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 				ts := hp.ScannedAt
 				cv.LastScannedAt = &ts
 			}
-		}
-		if fl := findingsByKey[k]; len(fl) > 0 {
-			cv.FindingCount = len(fl)
-			maxSev := checks.SeverityInfo
-			for _, f := range fl {
-				if f.EffectiveSeverity > maxSev {
-					maxSev = f.EffectiveSeverity
-				}
-			}
-			cv.MaxSeverity = maxSev.String()
 		}
 		clientViews = append(clientViews, cv)
 	}
@@ -2983,6 +3003,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		Events:         eventsCopy,
 		View:           viewModel,
 	}
+	e.current.ProjectRisks(riskEval)
 	for _, ev := range postEvents {
 		e.emitLocked(ev)
 	}

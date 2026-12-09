@@ -25,6 +25,7 @@ import (
 	"github.com/karalabe/uniblue/internal/blast"
 	"github.com/karalabe/uniblue/internal/checks"
 	"github.com/karalabe/uniblue/internal/config"
+	"github.com/karalabe/uniblue/internal/cve"
 	"github.com/karalabe/uniblue/internal/overrides"
 	"github.com/karalabe/uniblue/internal/unifi"
 )
@@ -263,14 +264,61 @@ func TestDemoOverrideAPI(t *testing.T) {
 		t.Fatal("demo is read-only")
 	}
 	const host = "host:02:11:22:00:10:05"
+	var findings struct {
+		Findings   []checks.Finding
+		Suppressed []struct {
+			checks.Finding
+			Overrides []overrides.RiskOverride
+		} `json:"suppressed_findings"`
+	}
+	getBlastJSON(t, h, "findings?host=02:11:22:00:10:12", "", 200, &findings)
+	if len(findings.Suppressed) != 1 || findings.Suppressed[0].CheckID != "NERVA-SMB-V1-ENABLED" || len(findings.Suppressed[0].Overrides) != 1 || findings.Suppressed[0].Overrides[0].Source != overrides.SourceConfig || slices.ContainsFunc(findings.Findings, func(f checks.Finding) bool { return f.CheckID == "NERVA-SMB-V1-ENABLED" }) {
+		t.Errorf("accepted SMB finding not separated: %+v", findings)
+	}
 	ref := before.View.Entities[host].CVEOverrides["OpenSSH"]
 	if !config.ValidRiskActionID(ref.ActionID) {
 		t.Fatalf("invalid patch target: %+v", ref)
 	}
 	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q}`, ref.ActionID), 200, nil)
 	after := e.Snapshot()
+	var advisories struct {
+		Exact, Potential []cve.ProductSummary
+		Suppressed       []cve.ProductSummary `json:"suppressed_exact"`
+	}
+	getBlastJSON(t, h, "cves?host=02:11:22:00:10:05", "", 200, &advisories)
+	if len(advisories.Exact) != 0 || len(advisories.Suppressed) != 1 || advisories.Suppressed[0].TotalCVEs != 2 || !slices.ContainsFunc(advisories.Potential, func(s cve.ProductSummary) bool { return s.ClientOnly && slices.Contains(s.TopCVEs, "CVE-2023-38408") }) {
+		t.Errorf("server decision crossed component boundary or left server advisories open: %+v", advisories)
+	}
+	var queue blast.Report
+	getBlastJSON(t, h, "blast?include_simulation=true", "", 200, &queue)
+	const patch = "act:patch:CVE-2024-6387:02:11:22:00:10:05"
+	for _, id := range []string{"act:verify:UB-2026-0063:02:11:22:00:01:45:tcp/8060", patch} {
+		if !slices.ContainsFunc(queue.SuppressedActions, func(a blast.SuppressedAction) bool { return a.Action.ID == id }) {
+			t.Errorf("missing covered remedy %s", id)
+		}
+	}
+	var original, accepted int
+	for _, edge := range before.View.Blast.Simulation.Edges {
+		if slices.Contains(edge.CutIDs, patch) {
+			original++
+		}
+	}
+	for _, edge := range queue.Simulation.Edges {
+		if slices.Contains(edge.CutIDs, patch) && edge.OverrideState == "accepted" && slices.Contains(edge.OverrideIDs, ref.ActionID) {
+			accepted++
+		}
+	}
+	if original == 0 || accepted != original {
+		t.Errorf("product acceptance marked %d of %d patch edges", accepted, original)
+	}
 	if got := after.View.Entities[host].CVEOverrides["OpenSSH"]; got.OverrideID != ref.ActionID || got.Status != "active" || got.Disposition != "accept" || !after.CVELoaded || !before.LastFullScanAt.Equal(after.LastFullScanAt) {
 		t.Fatalf("demo patch decision: %+v", got)
+	}
+	overrideRequest(t, h, "PUT", "overrides/risks", fmt.Sprintf(`{"id":%q,"disposition":"false-positive","reason":"vendor backport"}`, ref.ActionID), 200, nil)
+	var excluded blast.Report
+	getBlastJSON(t, h, "blast?include_simulation=true", "", 200, &excluded)
+	if !slices.Contains(excluded.Simulation.ExcludedFalsePositiveIDs, ref.ActionID) || slices.ContainsFunc(excluded.Simulation.Edges, func(edge blast.SimEdge) bool { return slices.Contains(edge.CutIDs, patch) }) {
+		t.Error("false-positive product decision did not exclude its patch edges")
 	}
 	overrideRequest(t, h, "DELETE", "overrides/risks?id="+url.QueryEscape(ref.ActionID), "", 200, nil)
 	if got := e.Snapshot().View.Entities[host].CVEOverrides["OpenSSH"]; got.ActionID != ref.ActionID || got.OverrideID != "" {

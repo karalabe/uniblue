@@ -490,7 +490,8 @@ func (b *builder) services() {
 					if req := strings.TrimRight(strings.TrimSpace(g.Requires), "."); req != "" {
 						reason = "Check whether this applies: " + req + "."
 					}
-					b.verify(from, f.CheckID, host+":"+serviceName(s.proto, s.port), title, reason)
+					a := b.verify(from, f.CheckID, host+":"+serviceName(s.proto, s.port), title, reason)
+					b.actions[a].CheckRemedy = id
 					b.grant(s, from, g, 0).finding = uint32(i + 1)
 				} else {
 					title := fmt.Sprintf("Require sign-in or disable %s on port %d", name, f.Port)
@@ -557,8 +558,8 @@ func (b *builder) services() {
 			b.link(fact{consequence, host, "control"}, fact{consequence, key, "control"}, trivial, 0, 0)
 		}
 	}
-	for _, m := range b.CVEMatches {
-		b.cve(m, bundles)
+	for i := range b.CVEMatches {
+		b.cve(i, bundles)
 	}
 	b.bundleServices(bundles, byID)
 	for key, p := range b.Assets {
@@ -608,9 +609,11 @@ func remoteAdvisory(m cve.Match) bool {
 	return !m.ClientOnly && (r.AttackVector == "N" || r.AttackVector == "" && r.KEV)
 }
 
-// cve binds network-reachable CVEs to observed endpoints. Distribution-backport
-// ambiguity stays in Verify even for KEV entries; local-only CVEs are ignored.
-func (b *builder) cve(m cve.Match, bundles serviceBundles) {
+// cve binds the network-reachable match at index to observed endpoints, and records index
+// on each patch and advisory Verify action the match produces. Distribution-backport
+// ambiguity stays in Verify even for KEV entries. Local-only CVEs are ignored.
+func (b *builder) cve(index int, bundles serviceBundles) {
+	m := b.CVEMatches[index]
 	if !remoteAdvisory(m) {
 		return
 	}
@@ -625,9 +628,11 @@ func (b *builder) cve(m cve.Match, bundles serviceBundles) {
 		if strings.TrimSpace(m.Product.Version) != "" {
 			code, reason = "potential", "A version was reported, but the advisory could apply to a different build or platform. Check the affected versions and platform with the vendor."
 		}
-		if _, ok := b.actionIDs["act:verify:"+code+":"+target]; !ok {
-			b.verify(root(TrustedLAN), code, target, "Verify "+label+" patches on "+b.assets[host].name, reason, host)
+		a, ok := b.actionIDs["act:verify:"+code+":"+target]
+		if !ok {
+			a = b.verify(root(TrustedLAN), code, target, "Verify "+label+" patches on "+b.assets[host].name, reason, host)
 		}
+		b.actions[a].AdvisoryMatches = append(b.actions[a].AdvisoryMatches, index)
 		return
 	}
 	if !r.KEV && r.Severity < checks.SeverityHigh {
@@ -648,7 +653,8 @@ func (b *builder) cve(m cve.Match, bundles serviceBundles) {
 		}
 		b.link(root(TrustedLAN), s.fact(), trivial, 0, 0)
 		if m.Confidence == cve.ConfidenceVersionAmbiguous {
-			b.verify(s.fact(), r.ID, host+":"+serviceName(s.proto, s.port), "Check whether "+r.ID+" is patched on "+b.assets[host].name, "The version string matches, but the OS vendor may have already backported the security fix.")
+			a := b.verify(s.fact(), r.ID, host+":"+serviceName(s.proto, s.port), "Check whether "+r.ID+" is patched on "+b.assets[host].name, "The version string matches, but the OS vendor may have already backported the security fix.")
+			b.actions[a].AdvisoryMatches = append(b.actions[a].AdvisoryMatches, index)
 			b.link(s.fact(), fact{consequence, host, r.ID}, moderate, 0, 0)
 			continue
 		}
@@ -666,6 +672,7 @@ func (b *builder) cve(m cve.Match, bundles serviceBundles) {
 			d = moderate
 		}
 		a := b.action("act:patch:"+r.ID+":"+host, "Update "+b.assets[host].name+" to fix "+r.ID, "The running service version matches a known remote vulnerability.", LaneFixNow, 2)
+		b.actions[a].AdvisoryMatches = append(b.actions[a].AdvisoryMatches, index)
 		cf := fact{consequence, host, r.ID}
 		edge := b.link(s.fact(), cf, d, a, 0)
 		if b.isHighProfileSocket(s) {

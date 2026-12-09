@@ -152,6 +152,11 @@ type Action struct {
 	// BreaksApproved names approved workflows affected by this change.
 	BreaksApproved []string `json:"breaks_approved,omitempty"`
 
+	// CheckRemedy names the check action whose grant this Verify item asks to confirm.
+	CheckRemedy string `json:"-"`
+	// AdvisoryMatches indexes the Input.CVEMatches behind this patch or Verify item.
+	AdvisoryMatches []int `json:"-"`
+
 	// targetAssets includes direct targets and all devices helped by this change.
 	targetAssets map[string]bool
 }
