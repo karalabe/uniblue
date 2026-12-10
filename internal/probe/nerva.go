@@ -253,7 +253,7 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 						state = ServiceStateTLSUnknownApp
 					}
 				}
-				hp.Services = append(hp.Services, Service{
+				svc := Service{
 					Port:          port,
 					Transport:     "tcp",
 					Protocol:      proto,
@@ -264,7 +264,11 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 					TLSClientAuth: b.TLSClientAuth,
 					Title:         b.Title,
 					Banner:        b.Server,
-				})
+				}
+				if b.TLSExpired && b.TLSNotAfter != nil {
+					svc.Findings = []ServiceFinding{{ID: "tls-certificate-expired", Severity: "low", Evidence: "Leaf TLS certificate expired at " + b.TLSNotAfter.UTC().Format(time.RFC3339) + "."}}
+				}
+				hp.Services = append(hp.Services, svc)
 				continue
 			}
 			pendingPorts = append(pendingPorts, port)

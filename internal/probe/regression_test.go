@@ -744,8 +744,8 @@ func TestTLSSelfSignedRecognizesLeafCertWithoutCA(t *testing.T) {
 	leafTmpl := x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "device.local"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
+		NotBefore:    time.Now().Add(-2 * time.Hour),
+		NotAfter:     time.Now().Add(-time.Hour),
 	}
 	der, err := x509.CreateCertificate(rand.Reader, &leafTmpl, &caTmpl, &leafKey.PublicKey, caKey)
 	if err != nil {
@@ -758,6 +758,31 @@ func TestTLSSelfSignedRecognizesLeafCertWithoutCA(t *testing.T) {
 	if isSelfSignedCert(parsedLeaf) {
 		t.Fatal("CA-signed leaf cert must not be reported as self-signed")
 	}
+	t.Run("expired leaf without HTTP response", func(t *testing.T) {
+		var requests, connections atomic.Int32
+		s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			panic(http.ErrAbortHandler)
+		}))
+		s.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				connections.Add(1)
+			}
+		}
+		s.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: leafKey}}}
+		s.StartTLS()
+		defer s.Close()
+		addr := s.Listener.Addr().(*net.TCPAddr)
+		b, ok := fp.fetchHTTPBanner(t.Context(), "https", addr.IP.String(), addr.Port)
+		if !ok || !b.TLSExpired || b.TLSNotAfter == nil || !b.TLSNotAfter.Equal(parsedLeaf.NotAfter) {
+			t.Fatalf("expired leaf missing from HTTPS banner: %+v", b)
+		}
+		profiles := []HostProfile{{Client: unifi.Client{IP: addr.IP.String()}, OpenPorts: []int{addr.Port}, HTTP: map[int]HTTPBanner{addr.Port: b}}}
+		fp.enrichAlternatePorts(t.Context(), profiles, time.Second)
+		if svcs := profiles[0].Services; len(svcs) != 1 || len(svcs[0].Findings) != 1 || svcs[0].Findings[0].ID != "tls-certificate-expired" || svcs[0].Findings[0].Severity != "low" || requests.Load() != 1 || connections.Load() != 1 {
+			t.Fatalf("expiry findings: %+v, requests=%d, connections=%d", svcs, requests.Load(), connections.Load())
+		}
+	})
 }
 
 // TestWSDProbeGeneratesUniqueRandomMessageID verifies that buildWSDProbeXML

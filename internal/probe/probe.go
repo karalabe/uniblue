@@ -1470,12 +1470,16 @@ func (f *Fingerprinter) fetchHTTPBanner(ctx context.Context, scheme, ip string, 
 
 	client := f.httpClient
 	var auth clientCertRequest
-	var complete atomic.Bool
+	var handshake atomic.Pointer[tls.ConnectionState]
 	if scheme == "https" {
 		// Isolate the callback per listener. The HTTP response read also picks
 		// up TLS 1.3 alerts sent after the client completed its handshake.
 		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-			TLSHandshakeDone: func(_ tls.ConnectionState, err error) { complete.Store(err == nil) },
+			TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+				if err == nil {
+					handshake.Store(&state)
+				}
+			},
 		}))
 		tr := client.Transport.(*http.Transport).Clone()
 		tr.TLSClientConfig.GetClientCertificate = auth.anonymous
@@ -1483,27 +1487,21 @@ func (f *Fingerprinter) fetchHTTPBanner(ctx context.Context, scheme, ip string, 
 		defer client.CloseIdleConnections()
 	}
 	resp, err := client.Do(req)
-	if err != nil {
-		state := auth.result(ctx, addr, f.timeout, err, complete.Load())
-		return HTTPBanner{Scheme: scheme, TLSClientAuth: state}, state != ""
+	state := handshake.Load()
+	banner := HTTPBanner{Scheme: scheme, TLSClientAuth: auth.result(ctx, addr, f.timeout, err, state != nil)}
+	if err == nil {
+		defer resp.Body.Close()
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPFingerprintBytes))
+		banner.StatusCode = resp.StatusCode
+		banner.Server = strings.TrimSpace(resp.Header.Get("Server"))
+		banner.PoweredBy = strings.TrimSpace(resp.Header.Get("X-Powered-By"))
+		banner.WWWAuthenticate = strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))
+		banner.Title, banner.BodyIncomplete = extractTitle(string(body)), readErr != nil
 	}
-	defer resp.Body.Close()
-
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPFingerprintBytes))
-	banner := HTTPBanner{
-		Scheme:          scheme,
-		StatusCode:      resp.StatusCode,
-		TLSClientAuth:   auth.result(ctx, addr, f.timeout, nil, true),
-		Server:          strings.TrimSpace(resp.Header.Get("Server")),
-		PoweredBy:       strings.TrimSpace(resp.Header.Get("X-Powered-By")),
-		Title:           extractTitle(string(body)),
-		BodyIncomplete:  readErr != nil,
-		WWWAuthenticate: strings.TrimSpace(resp.Header.Get("WWW-Authenticate")),
-	}
-	if resp.TLS != nil {
-		banner.TLSVersion = tlsVersionString(resp.TLS.Version)
-		if len(resp.TLS.PeerCertificates) > 0 {
-			cert := resp.TLS.PeerCertificates[0]
+	if state != nil {
+		banner.TLSVersion = tlsVersionString(state.Version)
+		if len(state.PeerCertificates) > 0 {
+			cert := state.PeerCertificates[0]
 			banner.TLSSubjectCN = strings.TrimSpace(cert.Subject.CommonName)
 			if len(cert.Subject.Organization) > 0 {
 				banner.TLSSubjectOrg = strings.TrimSpace(cert.Subject.Organization[0])
@@ -1513,14 +1511,14 @@ func (f *Fingerprinter) fetchHTTPBanner(ctx context.Context, scheme, ip string, 
 			banner.TLSExpired = time.Now().UTC().After(exp)
 			banner.TLSSelfSigned = isSelfSignedCert(cert)
 			chain := x509.NewCertPool()
-			for _, intermediate := range resp.TLS.PeerCertificates[1:] {
+			for _, intermediate := range state.PeerCertificates[1:] {
 				chain.AddCert(intermediate)
 			}
 			_, err := cert.Verify(x509.VerifyOptions{DNSName: ip, Intermediates: chain})
 			banner.TLSVerified = err == nil
 		}
 	}
-	return banner, true
+	return banner, err == nil || state != nil || banner.TLSClientAuth != ""
 }
 
 // isSelfSignedCert reports whether cert was signed by its own public key.

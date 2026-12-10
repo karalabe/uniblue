@@ -124,7 +124,7 @@ func inboundSurfaces(hp probe.HostProfile) []TransportSurvival {
 		services[k] = svc
 	}
 	for port, banner := range hp.HTTP {
-		if banner.Scheme == "http" || banner.Scheme == "https" {
+		if banner.StatusCode > 0 && (banner.Scheme == "http" || banner.Scheme == "https") {
 			k := endpoint{ip, "tcp", port}
 			s := services[k]
 			s.Protocol, s.TLS = banner.Scheme, banner.Scheme == "https"
