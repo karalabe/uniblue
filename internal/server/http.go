@@ -516,19 +516,30 @@ func (e *Engine) Serve(ctx context.Context) error {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 		defer cancel()
-		if err := srv.Shutdown(shutCtx); err != nil {
-			_ = srv.Close()
-		}
+		// An HTTP edit may still be ranking. Give the outbox the same shutdown window.
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			if err := srv.Shutdown(shutCtx); err != nil {
+				_ = srv.Close()
+			}
+		}()
+		defer func() { <-stopped }()
 		flushed := make(chan error, 1)
 		go func() {
-			// A poll holds pollMu from fetch through publication. Wait for it before
-			// taking recomputeMu so it can hand its events to the webhook queue.
+			// Wait for poll adoption, then flush events without waiting for its rank
 			e.pollMu.Lock()
 			defer e.pollMu.Unlock()
 			e.recomputeMu.Lock()
 			defer e.recomputeMu.Unlock()
+			e.stopping = true
 			e.webhookMu.Lock()
 			defer e.webhookMu.Unlock()
+			if len(e.pendingPush) != 0 {
+				e.coalescedEvents = appendUniqueAlertEvents(e.coalescedEvents, e.pendingPush)
+				e.coalescedSite = e.snap.Site
+				e.pendingPush = nil
+			}
 			if len(e.coalescedEvents) != 0 {
 				flushed <- e.enqueueWebhookLocked(shutCtx, pendingWebhook{site: e.coalescedSite}, false)
 			} else {

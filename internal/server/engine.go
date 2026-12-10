@@ -516,9 +516,29 @@ type Engine struct {
 	// overrideMu serializes API edits from ownership checks through publication.
 	overrideMu sync.Mutex
 
-	// recomputeMu serializes read-diff-save-publish so concurrent scans
-	// never double-alert, roll back dashboard state, or race on state.json.
+	// recomputeMu guards capture, policy edits and commit, and the fields below
+	// up to revision.
 	recomputeMu sync.Mutex
+	// requested numbers publication requests. published is the newest request
+	// that a committed publication covers.
+	requested, published uint64
+	// fullScanRequest is the newest full scan's request, so the publication that
+	// covers it completes the baseline.
+	fullScanRequest uint64
+	// pendingEvents, pendingPush and pendingRechecks hold the live events, webhook
+	// events and endpoint verdicts that the next committed publication consumes.
+	pendingEvents   []LiveEvent
+	pendingPush     []risk.AlertEvent
+	pendingRechecks []risk.FindingRecheck
+	// stopping is set once shutdown flushes pending webhook events, so later
+	// rankings commit nothing.
+	stopping bool
+	// revision changes when a publication or policy edit supersedes a ranking.
+	revision uint64
+	// rankMu admits one scan or poll ranking. Decision edits rank independently.
+	rankMu sync.Mutex
+	// beforeBlast optionally pauses an evaluation in tests.
+	beforeBlast func()
 
 	// fullScanMu serializes full scans executed on their own goroutine.
 	fullScanMu sync.Mutex
@@ -1278,8 +1298,8 @@ func (e *Engine) pollDeltaTimeout() time.Duration {
 // pollMu so concurrent websocket and ticker polls never apply snapshots out of order.
 func (e *Engine) pollDelta(ctx context.Context) {
 	e.pollMu.Lock()
-	defer e.pollMu.Unlock()
 	if ctx.Err() != nil {
+		e.pollMu.Unlock()
 		return
 	}
 
@@ -1289,13 +1309,20 @@ func (e *Engine) pollDelta(ctx context.Context) {
 	snap, err := e.ctrl.FetchSnapshot(pollCtx)
 	if err != nil {
 		e.controllerUnavailable()
+		e.pollMu.Unlock()
 		if ctx.Err() == nil {
 			e.logger.Warn("unifi delta poll failed", "err", err)
 		}
 		return
 	}
 
-	toScan := e.applySnapshotDelta(ctx, snap, time.Now().UTC())
+	e.recomputeMu.Lock()
+	toScan, events, changed := e.adoptSnapshotDelta(snap, time.Now().UTC())
+	e.pollMu.Unlock()
+	if changed {
+		e.publishLatest(ctx, false, events)
+	}
+	e.recomputeMu.Unlock()
 	// Debounce newly joined or replugged hosts briefly so DHCP & daemons finish starting before probing.
 	if len(toScan) > 0 && ctx.Err() == nil {
 		go func(targets []hostScanTask) {
@@ -1344,11 +1371,11 @@ func (e *Engine) missingProbeSettingsLocked(snap *unifi.Snapshot, now time.Time)
 	return changed
 }
 
-// applySnapshotDelta diffs a newly fetched UniFi snapshot against the engine's
-// live state, evicting disconnected wired clients immediately on switch link-down
-// (even while UniFi still caches them), publishing the refreshed StateSnapshot
-// before broadcasting SSE events, and returning any hosts queued for rescanning.
-func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, now time.Time) []hostScanTask {
+// adoptSnapshotDelta diffs a newly fetched UniFi snapshot against the live state
+// under recomputeMu, evicting wired clients on switch link-down even while UniFi
+// still caches them. It returns the hosts to rescan, the events for the next
+// publication and whether the report needs rebuilding.
+func (e *Engine) adoptSnapshotDelta(snap *unifi.Snapshot, now time.Time) ([]hostScanTask, []LiveEvent, bool) {
 	var toScan []hostScanTask
 	queuedScan := make(map[string]struct{})
 	queueScan := func(cl unifi.Client, retryOnEmpty bool) {
@@ -1441,7 +1468,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 			pendingEvents = append(pendingEvents, *ev)
 		}
 		if existed && (prev.ClientType != cl.ClientType ||
-			(prev.APMAC != cl.APMAC || prev.ESSID != cl.ESSID) && peerContainmentApplies(e.current.Report.Isolation, cl) || prev.IsGuest != cl.IsGuest || prev.Blocked != cl.Blocked ||
+			(prev.APMAC != cl.APMAC || prev.ESSID != cl.ESSID) && (e.published < e.requested || peerContainmentApplies(e.current.Report.Isolation, cl)) || prev.IsGuest != cl.IsGuest || prev.Blocked != cl.Blocked ||
 			prev.VirtualNetworkOverrideID != cl.VirtualNetworkOverrideID || !equalBool(prev.Authorized, cl.Authorized)) {
 			changed = true
 		}
@@ -1639,6 +1666,8 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	}
 	e.deltaGen++
 	e.lastPorts = currPorts
+	// A live event about a pending inventory follows the publication that covers it
+	changed = changed || len(pendingEvents) != 0 && e.published < e.requested
 	if !changed {
 		e.current.ScannerIPs = snap.ScannerIPs
 		// Replace only the posture header so existing readers keep their log window.
@@ -1652,15 +1681,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		}
 	}
 	e.mu.Unlock()
-	if changed {
-		// recomputeAndPublish skips a canceled context, but this poll has already
-		// advanced its baselines. Publish its events even if shutdown begins meanwhile.
-		e.recomputeMu.Lock()
-		e.publishAssessment(ctx, e.collectScanEvidence(), false, pendingEvents)
-		e.recomputeMu.Unlock()
-	}
-
-	return toScan
+	return toScan, pendingEvents, changed
 }
 
 // hostScanWorker processes targeted single-host live probes queued when a
@@ -1834,10 +1855,12 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	runner.SetPreviousFindings(prevFindings)
 	assessment := runner.AssessHost(ctx, enrichedSingle[0])
 
-	if ctx.Err() != nil {
+	k := clientKey(cl)
+	e.recomputeMu.Lock()
+	defer e.recomputeMu.Unlock()
+	if e.stopping || ctx.Err() != nil {
 		return
 	}
-	k := clientKey(cl)
 	e.mu.Lock()
 	stored, selected := false, false
 	if e.lastProbeGap != gap {
@@ -1865,8 +1888,10 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 		return
 	}
 
-	e.recomputeAndPublish(ctx, false, nil)
-	if !selected {
+	e.publishLatest(ctx, false, nil)
+	if !selected || e.stopping || e.lastScan == nil || !slices.ContainsFunc(e.lastScan.profiles, func(p probe.HostProfile) bool {
+		return clientKey(p.Client) == k && p.ProbeIP == hp.ProbeIP && p.ScannedAt.Equal(hp.ScannedAt)
+	}) {
 		return
 	}
 
@@ -1878,7 +1903,7 @@ func (e *Engine) scanSingleHost(ctx context.Context, task hostScanTask) {
 	maxSev := checks.SeverityInfo
 	partial := len(assessment.InconclusiveKeys) > 0
 	for _, f := range published.Report.Findings {
-		sameHost := (k != "" && clientKey(f.Client) == k) || (clIP != "" && strings.EqualFold(f.Client.PrimaryIP(), clIP))
+		sameHost := k != "" && clientKey(f.Client) == k
 		if !sameHost || f.CheckID == "UB-UNIFI-PORTFWD" || f.CheckID == "UB-UNIFI-FIRMWARE" || f.IsInventoryOnly() {
 			continue
 		}
@@ -2041,8 +2066,8 @@ func (e *Engine) forgetHostScan(k string) {
 // that started more recently. An empty or partial scan of a different sibling
 // cannot clear findings on the observed endpoint. An inconclusive check on the
 // same endpoint keeps its earlier evidence. Without that evidence, a recent stored
-// key can still suppress checks it supersedes. The caller must hold e.mu and look
-// up cur by k in the active snapshot.
+// key can still suppress checks it supersedes. The caller holds recomputeMu and e.mu
+// and looks up cur by k in the active snapshot.
 func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile, assessment checks.HostAssessment, now time.Time) bool {
 	attachment := attachmentOf(cur)
 	if currentIP, scannedIP := cur.PrimaryIP(), hp.Client.PrimaryIP(); currentIP == scannedIP {
@@ -2053,7 +2078,7 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 		return false
 	}
 	var previous []checks.Finding
-	stored := e.prevRiskState.RecentFindingKeys(assessment.InconclusiveKeys, hp.EffectiveProbeIP(), now)
+	stored := e.prevRiskState.WithRechecks(e.pendingRechecks).RecentFindingKeys(assessment.InconclusiveKeys, hp.EffectiveProbeIP(), now)
 	unresolved := make(map[string]bool, len(assessment.InconclusiveKeys))
 	for _, key := range assessment.InconclusiveKeys {
 		unresolved[key] = true
@@ -2106,6 +2131,17 @@ func (e *Engine) storeHostScan(k string, cur unifi.Client, hp probe.HostProfile,
 		}
 	}
 	findings := assessment.WithPrevious(previous, stored, hp)
+	// Keep accepted verdicts even if a poll evicts the profile before publication
+	for _, key := range assessment.NegativeKeys {
+		e.pendingRechecks = append(e.pendingRechecks, risk.FindingRecheck{Key: key, IP: hp.ProbeIP, At: hp.ScannedAt})
+	}
+	derived := checks.FindingsFromProfiles([]probe.HostProfile{hp}, findings)
+	for _, f := range append(slices.Clip(findings), derived...) {
+		if f.RecheckInconclusive || f.IsInventoryOnly() || f.ConfirmedAt.IsZero() || !slices.Contains(f.ObservedIPs, hp.ProbeIP) {
+			continue
+		}
+		e.pendingRechecks = append(e.pendingRechecks, risk.FindingRecheck{Key: f.Key(), IP: hp.ProbeIP, At: f.ConfirmedAt, Seen: cmp.Or(f.EndpointTimes[hp.ProbeIP], f.ConfirmedAt)})
+	}
 	for _, f := range findings {
 		if f.RecheckInconclusive {
 			unresolved[f.Key()] = true
@@ -2404,8 +2440,7 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 		Initial:   isInitial,
 	})
 
-	// Holding recomputeMu from adoption through publication makes shutdown wait for this
-	// scan's alerts. A scan canceled before adoption leaves the baseline to the next one.
+	// Register this scan's events with its adoption so shutdown can flush them
 	e.recomputeMu.Lock()
 	defer e.recomputeMu.Unlock()
 	if ctx.Err() != nil {
@@ -2523,7 +2558,6 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 			e.findingsByMAC[k] = mergeHostFindings(e.findingsByMAC[k], assessments[i].Findings)
 		}
 	}
-	e.baselineComplete = true
 	e.lastScanError = ""
 	if discovery != nil {
 		e.lastDiscovery = discovery
@@ -2531,7 +2565,10 @@ func (e *Engine) runFullScan(ctx context.Context, reason string) error {
 	}
 	e.mu.Unlock()
 
-	e.publishAssessment(ctx, e.collectScanEvidence(), true, scanExtraEvents)
+	e.publishLatest(ctx, true, scanExtraEvents)
+	if e.stopping {
+		return context.Canceled
+	}
 
 	e.emit(LiveEvent{
 		Type:     "scan_complete",
@@ -2773,20 +2810,45 @@ func (e *Engine) collectScanEvidence() *scanEvidence {
 // detected findings) are broadcast over SSE only after e.current is atomically
 // updated so UI clients immediately fetch the fresh snapshot.
 func (e *Engine) recomputeAndPublish(ctx context.Context, isFullScan bool, extraEvents []LiveEvent) {
-	// Serialize the entire read -> diff -> notify -> save -> publish sequence so
-	// concurrent host scans, delta polls, and full scans never double-alert,
-	// publish stale snapshots out of order, or race on state.json.
 	e.recomputeMu.Lock()
 	defer e.recomputeMu.Unlock()
 	if ctx.Err() != nil {
 		return
 	}
 
-	e.publishAssessment(ctx, e.collectScanEvidence(), isFullScan, extraEvents)
+	e.publishLatest(ctx, isFullScan, extraEvents)
 }
 
-// publishAssessment reuses immutable scan observations while the caller holds recomputeMu.
-func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFullScan bool, extraEvents []LiveEvent) {
+// publishLatest takes the ranking slot before capturing all pending inputs. It enters
+// and returns with recomputeMu held. A newer capture can cover a waiting caller.
+func (e *Engine) publishLatest(ctx context.Context, isFullScan bool, extraEvents []LiveEvent) {
+	e.requested++
+	request := e.requested
+	e.pendingEvents = append(e.pendingEvents, extraEvents...)
+	if isFullScan {
+		e.fullScanRequest = request
+	}
+	// A later poll can move a client off the trusted VLAN that triggered an alert
+	if len(extraEvents) != 0 && e.snap != nil && !e.demoMode && e.notifier != nil && e.prevRiskState != nil && (e.baselineComplete || e.fullScanRequest > e.published) {
+		netCfg, _ := e.effectiveNetworkConfig(e.snap)
+		e.pendingPush = append(e.pendingPush, selectPushWorthyEvents(extraEvents, e.snap, netCfg, e.minNotify)...)
+	}
+	e.recomputeMu.Unlock()
+	e.rankMu.Lock()
+	defer e.rankMu.Unlock()
+	e.recomputeMu.Lock()
+	for !e.stopping && e.published < request {
+		e.publishAssessment(ctx, e.collectScanEvidence())
+	}
+}
+
+// publishAssessment ranks the captured evidence and commits the view, alerts and
+// saved baseline. It releases recomputeMu during blast evaluation and returns
+// with it held. A ranking superseded meanwhile commits nothing.
+func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence) {
+	capture, extraEvents, pushEvents := e.requested, e.pendingEvents, e.pendingPush
+	rechecks := len(e.pendingRechecks)
+	isFullScan := e.fullScanRequest > e.published
 	var baseNet config.NetworkConfig
 	if e.cfg != nil {
 		baseNet = e.cfg.Network
@@ -2803,10 +2865,12 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 			e.emitLocked(ev)
 		}
 		e.mu.Unlock()
+		e.revision++
+		e.published, e.pendingEvents = capture, nil
 		return
 	}
 	e.mu.RLock()
-	prevRisk := e.prevRiskState
+	prevRisk := e.prevRiskState.WithRechecks(e.pendingRechecks)
 	baselineReady := e.baselineComplete || isFullScan
 	e.mu.RUnlock()
 
@@ -2880,7 +2944,17 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		}
 	}
 	blastProfiles := AppendDeviceChildProfiles(snap, profiles, devChildren)
+	revision := e.revision
+	e.recomputeMu.Unlock()
+	if e.beforeBlast != nil {
+		e.beforeBlast()
+	}
 	blastRep, infraReps := EvaluateSiteBlast(snap, blastProfiles, rawFindings, report, netCfg, e.checkList, allCVEMatches, targetSignals, ctrlHost)
+	e.recomputeMu.Lock()
+	if e.stopping || e.revision != revision {
+		return
+	}
+	e.revision++
 	// Suppression compacts the action and edge slices and updates node entry exposure.
 	// Keep the raw report available to capture a baseline for an already suppressed action.
 	evalIn := overrides.EvaluateInput{
@@ -2936,7 +3010,6 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 			}
 		}
 		if !e.demoMode && prevRisk != nil && e.notifier != nil {
-			pushEvents := selectPushWorthyEvents(extraEvents, snap, netCfg, e.minNotify)
 			if diff.HasAlerts(e.minNotify) {
 				diff.Events = append(diff.Events, pushEvents...)
 				for _, batch := range notify.SplitCVEs(diff) {
@@ -3025,6 +3098,10 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 	} else if len(liveEventsToPush) > 0 {
 		e.enqueueLiveEvents(ctx, snap.Site, liveEventsToPush)
 	}
+	e.published = capture
+	e.pendingEvents = slices.Delete(e.pendingEvents, 0, len(extraEvents))
+	e.pendingPush = slices.Delete(e.pendingPush, 0, len(pushEvents))
+	e.pendingRechecks = slices.Delete(e.pendingRechecks, 0, rechecks)
 }
 
 func (e *Engine) pendingWebhooksPath() string {

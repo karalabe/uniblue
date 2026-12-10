@@ -1507,6 +1507,75 @@ func (s *State) WithPendingResolutions(keys []string) *State {
 	return &pending
 }
 
+// FindingRecheck records a verdict that a scan reached at one endpoint before
+// its publication.
+type FindingRecheck struct {
+	// Key identifies the finding.
+	Key string
+	// IP is the probed endpoint.
+	IP string
+	// At dates the verdict.
+	At time.Time
+	// Seen dates the observation behind a positive verdict and is zero for a
+	// negative one.
+	Seen time.Time
+}
+
+// WithRechecks applies unpublished verdicts to known findings without acknowledging
+// new findings or severity changes. A poll can evict the scan before its ranking
+// commits.
+func (s *State) WithRechecks(rechecks []FindingRecheck) *State {
+	if s == nil || len(rechecks) == 0 {
+		return s
+	}
+	next := *s
+	next.pendingResolutions = maps.Clone(s.pendingResolutions)
+	next.FindingEndpoints = maps.Clone(s.FindingEndpoints)
+	for _, r := range rechecks {
+		if _, known := s.Findings[r.Key]; !known || !isClientScopedFinding(splitFindingKey(r.Key)) {
+			continue
+		}
+		ip := canonicalIsolationIP(r.IP)
+		endpoints := s.FindingEndpoints[r.Key]
+		ep, known := endpoints[ip]
+		if updated, ok := next.FindingEndpoints[r.Key][ip]; ok {
+			ep = updated
+		}
+		seen := cmp.Or(ep.Seen, s.FindingLastSeen[r.Key], s.UpdatedAt)
+		if ip == "" || len(endpoints) != 0 && !known || r.At.Before(seen) || r.Seen.IsZero() && r.At.Equal(seen) {
+			continue
+		}
+		if known {
+			remaining := maps.Clone(next.FindingEndpoints[r.Key])
+			if r.Seen.IsZero() {
+				delete(remaining, ip)
+			} else {
+				if r.Seen.After(ep.Seen) {
+					ep.Seen = r.Seen
+				}
+				if !ep.RecheckedElsewhere.After(r.At) {
+					ep.RecheckedElsewhere = time.Time{}
+				}
+				remaining[ip] = ep
+			}
+			next.FindingEndpoints[r.Key] = remaining
+			if len(remaining) != 0 {
+				delete(next.pendingResolutions, r.Key)
+				continue
+			}
+		}
+		if r.Seen.IsZero() {
+			if next.pendingResolutions == nil {
+				next.pendingResolutions = make(map[string]bool)
+			}
+			next.pendingResolutions[r.Key] = true
+		} else {
+			delete(next.pendingResolutions, r.Key)
+		}
+	}
+	return &next
+}
+
 // RecentFindingKeys selects recent client findings at this probe address, except
 // those resolved by an undelivered diff.
 func (s *State) RecentFindingKeys(candidates []string, ip string, now time.Time) map[string]bool {

@@ -67,6 +67,17 @@ func scanInventory(rows ...unifi.Client) *unifi.Snapshot {
 		SecuritySettings: &unifi.SiteSecuritySettings{HoneypotExclusionsKnown: true}}
 }
 
+// applySnapshotDelta publishes a fixture poll without fetching controller inventory.
+func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, now time.Time) []hostScanTask {
+	e.recomputeMu.Lock()
+	defer e.recomputeMu.Unlock()
+	tasks, events, changed := e.adoptSnapshotDelta(snap, now)
+	if changed {
+		e.publishLatest(ctx, false, events)
+	}
+	return tasks
+}
+
 // TestCurrentScanClient follows the queued identity across roams and address changes
 // and rejects ambiguous or cached assignments.
 func TestCurrentScanClient(t *testing.T) {
@@ -963,7 +974,8 @@ func TestRestartSupersededFinding(t *testing.T) {
 	for _, tc := range []struct {
 		age          time.Duration
 		enqueueFails bool
-	}{{time.Hour, false}, {8 * 24 * time.Hour, false}, {time.Hour, true}} {
+		evict        bool
+	}{{time.Hour, false, false}, {8 * 24 * time.Hour, false, false}, {time.Hour, true, true}, {time.Hour, false, true}} {
 		age := tc.age
 		cfg := config.Default()
 		cfg.UniFi.URL, cfg.UniFi.APIKey = "https://controller.example", "test"
@@ -974,7 +986,7 @@ func TestRestartSupersededFinding(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+		e, err := NewEngine(cfg, []*checks.Check{generic, specific}, nil, Options{SkipCVE: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1012,6 +1024,9 @@ func TestRestartSupersededFinding(t *testing.T) {
 					if err := os.Remove(outbox); err != nil {
 						t.Fatal(err)
 					}
+				}
+				if i == 0 && tc.evict {
+					e.missingProbeSettingsLocked(&unifi.Snapshot{}, time.Now())
 					e.forgetHostScan(cl.MAC)
 				}
 			}
@@ -1026,6 +1041,78 @@ func TestRestartSupersededFinding(t *testing.T) {
 				t.Errorf("after overlapping scans: generic stored=%t, specific stored=%t", genericStored, specificStored)
 			}
 		}
+	}
+}
+
+// TestPublicationDuringBlast checks that a poll can adopt and an edit can publish
+// while an older scan ranks, without reverting the edit or losing the poll's event.
+func TestPublicationDuringBlast(t *testing.T) {
+	cfg := config.Default()
+	cfg.UniFi.URL = "https://unifi"
+	cfg.State.Path = filepath.Join(t.TempDir(), "state.json")
+	e, err := NewEngine(cfg, nil, nil, Options{SkipCVE: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := unifi.Client{MAC: "02:00:00:00:00:01", IP: "192.0.2.1"}
+	e.snap = scanInventory(cl)
+	e.recomputeAndPublish(t.Context(), true, nil)
+	e.lastScan.projectedUntil = time.Now().Add(-time.Second)
+	started, release := make(chan struct{}), make(chan struct{})
+	var ranks atomic.Int32
+	e.beforeBlast = func() {
+		if ranks.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	wg.Go(func() { e.recomputeAndPublish(t.Context(), false, nil) })
+	<-started
+	joined := unifi.Client{MAC: "02:00:00:00:00:02", IP: cl.IP}
+	moved := cl
+	moved.IP = "192.0.2.2"
+	wg.Go(func() { e.applySnapshotDelta(t.Context(), scanInventory(moved, joined), time.Now()) })
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		e.mu.RLock()
+		adopted := len(e.snap.Clients) == 2
+		e.mu.RUnlock()
+		if adopted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("poll did not adopt during ranking")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	edited := make(chan error, 1)
+	wg.Go(func() {
+		_, err := e.updateOverrides(t.Context(), overrideEdit{category: "asset_tiers", tier: overrides.AssetTierOverride{Host: cl.IP, Tier: "crown"}})
+		edited <- err
+	})
+	select {
+	case err := <-edited:
+		if err != nil || e.Snapshot().View.Entities[hostEntityID(cl)].AssetTier != "crown" {
+			t.Fatalf("edit did not publish: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("edit waited for the scan ranking")
+	}
+	unblock()
+	wg.Wait()
+	snap := e.Snapshot()
+	var joins int
+	for _, ev := range snap.Events {
+		if ev.Type == "client_joined" && ev.IP == joined.IP {
+			joins++
+		}
+	}
+	if ranks.Load() != 2 || joins != 1 || snap.View.Entities[hostEntityID(joined)] == nil || snap.View.Entities[hostEntityID(cl)].AssetTier != "crown" {
+		t.Fatalf("final publication: ranks=%d joins=%d clients=%+v", ranks.Load(), joins, snap.Clients)
 	}
 }
 
@@ -2361,7 +2448,9 @@ func TestSharedAddressClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			profiles := []probe.HostProfile{{Client: tc.profile, ProbeIP: tc.probeIP, HTTP: map[int]probe.HTTPBanner{443: {Title: "iDRAC"}}}}
 			for _, order := range [][]unifi.Client{{a, b}, {b, a}} {
-				e.publishAssessment(t.Context(), &scanEvidence{snapshot: &unifi.Snapshot{Clients: order}, profiles: profiles}, false, nil)
+				e.recomputeMu.Lock()
+				e.publishAssessment(t.Context(), &scanEvidence{snapshot: &unifi.Snapshot{Clients: order}, profiles: profiles})
+				e.recomputeMu.Unlock()
 				pm := e.Snapshot().View
 				x, y := pm.Entities["host:"+a.MAC], pm.Entities["host:"+b.MAC]
 				if pm.Census.BMCCount != tc.count || x.IsBMC != (tc.count == 1) || y.Role != "printer" || tc.count == 0 && x.Role != "personal" {
@@ -3245,17 +3334,18 @@ func TestFindingAfterIPv4Move(t *testing.T) {
 		keep     bool
 	}
 	for name, steps := range map[string][]step{
-		"returns":          {{60, b, "clean", true}, {8, a, "positive", true}},
-		"restart":          {{60, b, "clean", true}, {1, b, "restart", true}, {1, b, "", true}, {6, a, "positive", true}},
-		"restart expires":  {{60, b, "clean", true}, {1, b, "restart", true}, {16, b, "", false}},
-		"early scan":       {{60, b, "clean", true}, {16, b, "", false}},
-		"late scan":        {{60, b, "", true}, {16, b, "inconclusive", true}, {1, b, "clean", false}},
-		"second move":      {{60, b, "clean", true}, {5, c, "inconclusive", true}, {11, "", "", true}, {1, c, "", false}},
-		"cached positive":  {{60, b, "clean", true}, {1, a, "cached", true}, {1, c, "inconclusive", true}, {16, c, "", true}, {1, c, "clean", false}},
-		"protected port":   {{1, a, "protected", true}, {1, a, "clean", false}},
-		"expired sibling":  {{60, b, "", true}, {1, a, "positive", true}, {2, b, "projected", true}, {16, b, "expired", true}},
-		"recent departure": {{60, b, "", true}, {1, a, "positive", true}, {12, c, "", true}, {8, c, "clean", true}, {8, c, "", false}},
-		"leave grace":      {{60, b, "", true}, {1, a, "positive", true}, {12, b, "clean", true}, {16, b, "", false}, {0, "", "", false}, {0, b, "", false}},
+		"returns":              {{60, b, "clean", true}, {8, a, "positive", true}},
+		"restart":              {{60, b, "clean", true}, {1, b, "restart", true}, {1, b, "", true}, {6, a, "positive", true}},
+		"restart expires":      {{60, b, "clean", true}, {1, b, "restart", true}, {16, b, "", false}},
+		"early scan":           {{60, b, "clean", true}, {16, b, "", false}},
+		"late scan":            {{60, b, "", true}, {16, b, "inconclusive", true}, {1, b, "clean", false}},
+		"second move":          {{60, b, "clean", true}, {5, c, "inconclusive", true}, {11, "", "", true}, {1, c, "", false}},
+		"cached positive":      {{60, b, "clean", true}, {1, a, "cached", true}, {1, c, "inconclusive", true}, {16, c, "", true}, {1, c, "clean", false}},
+		"unpublished positive": {{60, b, "clean", true}, {1, a, "unpublished", true}, {1, c, "", true}, {16, c, "", true}, {1, a, "positive", true}},
+		"protected port":       {{1, a, "protected", true}, {1, a, "clean", false}},
+		"expired sibling":      {{60, b, "", true}, {1, a, "positive", true}, {2, b, "projected", true}, {16, b, "expired", true}},
+		"recent departure":     {{60, b, "", true}, {1, a, "positive", true}, {12, c, "", true}, {8, c, "clean", true}, {8, c, "", false}},
+		"leave grace":          {{60, b, "", true}, {1, a, "positive", true}, {12, b, "clean", true}, {16, b, "", false}, {0, "", "", false}, {0, b, "", false}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -3288,14 +3378,14 @@ func TestFindingAfterIPv4Move(t *testing.T) {
 						e.snap = &unifi.Snapshot{Clients: []unifi.Client{cl}}
 					}
 					switch s.scan {
-					case "restart", "clean", "positive", "cached", "inconclusive", "protected":
+					case "restart", "clean", "positive", "cached", "unpublished", "inconclusive", "protected":
 						hp := probe.HostProfile{Client: cl, ProbeIP: cl.IP, ScannedAt: time.Now(), SweepComplete: true}
 						var assessment checks.HostAssessment
 						switch s.scan {
 						case "cached":
 							f.EndpointTimes = map[string]time.Time{a: f.ConfirmedAt}
 							fallthrough
-						case "positive":
+						case "positive", "unpublished":
 							hp.OpenPorts = []int{80}
 							f.ConfirmedAt = hp.ScannedAt
 							assessment.Findings = []checks.Finding{f}
@@ -3306,6 +3396,13 @@ func TestFindingAfterIPv4Move(t *testing.T) {
 						}
 						if !e.storeHostScan(cl.MAC, cl, hp, assessment, time.Now()) {
 							t.Fatalf("%+v: rejected scan", s)
+						}
+						if s.scan == "unpublished" {
+							hp.ScannedAt = hp.ScannedAt.Add(time.Second)
+							if !e.storeHostScan(cl.MAC, cl, hp, checks.HostAssessment{InconclusiveKeys: []string{f.Key()}}, hp.ScannedAt) {
+								t.Fatal("inconclusive scan rejected")
+							}
+							continue
 						}
 					}
 					if s.scan == "expired" {

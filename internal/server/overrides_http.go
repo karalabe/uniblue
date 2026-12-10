@@ -298,21 +298,20 @@ func deletionError(deleted bool, err error) error {
 	return err
 }
 
-// updateOverrides pins the scan from baseline capture through publication. A racing
-// scan publishes either before or after the entire edit, including its SSE event.
+// updateOverrides captures decisions against published ranked evidence. A concurrent
+// scan can publish the edit if it ranks newer evidence with the updated policy.
 func (e *Engine) updateOverrides(ctx context.Context, edit overrideEdit) (*OverridesView, error) {
 	e.overrideMu.Lock()
 	defer e.overrideMu.Unlock()
 	e.recomputeMu.Lock()
 	defer e.recomputeMu.Unlock()
-	// Drop expired sibling observations before capturing the override's baseline
-	if scan := e.lastScan; scan != nil && !scan.projectedUntil.IsZero() && time.Now().After(scan.projectedUntil) {
-		e.publishAssessment(ctx, e.collectScanEvidence(), false, nil)
+	if e.stopping {
+		return nil, context.Canceled
 	}
 	e.mu.RLock()
 	scan, view := e.lastScan, e.current.View
 	in := overrides.EvaluateInput{
-		Merged: e.lastMerged, Snapshot: e.snap, Profiles: e.lastBlastProfiles,
+		Merged: e.lastMerged, Profiles: e.lastBlastProfiles,
 		Findings: e.lastRawFindings, Report: e.lastReport, Blast: e.lastRawBlast, CVEMatches: e.lastCVEMatches,
 	}
 	if e.prevRiskState != nil {
@@ -337,7 +336,17 @@ func (e *Engine) updateOverrides(ctx context.Context, edit overrideEdit) (*Overr
 	}
 	cat := overrideCategories[edit.category]
 	ev := LiveEvent{Type: "override_updated", Severity: "info", SubjectID: subject, Summary: fmt.Sprintf("%s %s override for %s", verb, cat, label)}
-	e.publishAssessment(ctx, scan, false, []LiveEvent{ev})
+	// Apply the decision to pending observations only after binding it to the displayed host
+	if e.published < e.requested || scan != nil && !scan.projectedUntil.IsZero() && time.Now().After(scan.projectedUntil) {
+		scan = e.collectScanEvidence()
+	}
+	e.revision++
+	e.requested++
+	e.pendingEvents = append(e.pendingEvents, ev)
+	e.publishAssessment(ctx, scan)
+	if e.stopping {
+		return nil, context.Canceled
+	}
 	return e.currentOverrides(), nil
 }
 

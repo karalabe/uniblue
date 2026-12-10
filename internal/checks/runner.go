@@ -408,11 +408,11 @@ const (
 	inconclusive
 )
 
-// checkOutcome records a verdict and, for an inconclusive result, its check and finding key.
+// checkOutcome records a verdict and the check and finding key it tests.
 type checkOutcome struct {
 	probeVerdict
-	unresolved string
-	check      *Check
+	key   string
+	check *Check
 }
 
 // checkVerdicts indexes per-port outcomes within a host assessment.
@@ -429,11 +429,7 @@ func (v checkVerdicts) record(chk *Check, cl unifi.Client, port int, verdict pro
 	if v[k].probeVerdict == match {
 		return
 	}
-	o := checkOutcome{probeVerdict: verdict}
-	if verdict == inconclusive {
-		o.unresolved, o.check = chk.findingKey(cl, port), chk
-	}
-	v[k] = o
+	v[k] = checkOutcome{verdict, chk.findingKey(cl, port), chk}
 }
 
 // missingSelector records eligible ports before an active check loses its passive trigger.
@@ -451,6 +447,8 @@ type HostAssessment struct {
 	Findings []Finding
 	// InconclusiveKeys contains stable finding keys for checks without a current verdict.
 	InconclusiveKeys []string
+	// NegativeKeys identifies the checks this assessment resolves at the probe address.
+	NegativeKeys []string
 	// verdicts holds the outcome per assessed check and port, so WithPrevious can
 	// distinguish a check that did not run from a negative one.
 	verdicts checkVerdicts
@@ -486,7 +484,7 @@ func (a HostAssessment) WithPrevious(previous []Finding, stored map[string]bool,
 	superseded := make(map[checkPort]bool)
 	if len(stored) != 0 {
 		for k, v := range a.verdicts {
-			if v.check == nil || len(v.check.Supersedes) == 0 || !stored[v.unresolved] || slices.ContainsFunc(previous, func(f Finding) bool { return f.Key() == v.unresolved }) {
+			if v.probeVerdict != inconclusive || v.check == nil || len(v.check.Supersedes) == 0 || !stored[v.key] || slices.ContainsFunc(previous, func(f Finding) bool { return f.Key() == v.key }) {
 				continue
 			}
 			// A stored HTTP match proves a read only if a required payload check accepts only 2xx
@@ -673,12 +671,18 @@ func (r *Runner) AssessHost(ctx context.Context, hp probe.HostProfile) HostAsses
 		if _, decided := result.verdicts[k]; !decided {
 			if chk := result.missingCheck(k, key, hp); chk != nil {
 				result.verdicts.record(chk, hp.Client, k.port, inconclusive)
+			} else if hp.SweepComplete && !hp.HasPort(k.port) && !hp.UnverifiedTCPPorts[k.port] && slices.ContainsFunc(r.checks, func(chk *Check) bool {
+				return chk.ID == k.id && chk.DefaultTransport() == "tcp" && chk.findingKey(hp.Client, k.port) == key
+			}) {
+				result.NegativeKeys = append(result.NegativeKeys, key)
 			}
 		}
 	}
 	for _, outcome := range result.verdicts {
 		if outcome.probeVerdict == inconclusive {
-			result.InconclusiveKeys = append(result.InconclusiveKeys, outcome.unresolved)
+			result.InconclusiveKeys = append(result.InconclusiveKeys, outcome.key)
+		} else if outcome.probeVerdict == noMatch && outcome.key != "" {
+			result.NegativeKeys = append(result.NegativeKeys, outcome.key)
 		}
 	}
 	return result

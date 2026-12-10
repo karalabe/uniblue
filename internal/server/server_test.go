@@ -729,40 +729,33 @@ func TestServePersistsPollingEvents(t *testing.T) {
 	// t.Context outlives the server and the window is 1h, so only shutdown can flush this
 	e.enqueueLiveEvents(t.Context(), "default", []risk.AlertEvent{{Type: "policy_changed", Summary: "earlier edit", Severity: checks.SeverityHigh}})
 
-	// Holding recomputeMu stops the poll after it adopts the edit and before it queues the alert
+	// Pause the poll after it adopts the edit and before it queues the alert
 	edited.Store(true)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	served := make(chan error, 1)
 	go func() { served <- e.Serve(ctx) }()
-	e.recomputeMu.Lock()
+	started, release := make(chan struct{}), make(chan struct{})
+	e.beforeBlast = func() { close(started); <-release }
+	saved, err := os.ReadFile(cfg.State.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	go func() {
 		e.pollDelta(ctx)
 		close(done)
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		e.mu.RLock()
-		adopted := e.policyBaseline != baseline
-		e.mu.RUnlock()
-		if adopted {
-			break
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			e.recomputeMu.Unlock()
-			<-done
-			<-served
-			t.Fatal("poll did not adopt the policy edit")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	<-started
 	cancel()
-	e.recomputeMu.Unlock()
-	defer func() { <-done }()
-	if err := <-served; err != nil {
+	err = <-served
+	close(release)
+	<-done
+	if err != nil {
 		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(cfg.State.Path); err != nil || string(after) != string(saved) {
+		t.Fatalf("poll advanced the saved baseline during shutdown: %v", err)
 	}
 	raw, err := os.ReadFile(e.pendingWebhooksPath())
 	if err != nil {
@@ -788,7 +781,7 @@ func TestServePersistsPollingEvents(t *testing.T) {
 	e.recomputeMu.Lock()
 	scanned := make(chan error, 1)
 	go func() { scanned <- e.runFullScan(ctx, "reconcile") }()
-	deadline = time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if p := e.Snapshot().ScanProgress; p != nil && p.Phase == "evaluating" {
 			break
