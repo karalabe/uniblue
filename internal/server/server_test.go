@@ -1329,20 +1329,23 @@ func TestHostBlastWithoutMAC(t *testing.T) {
 	clients := []unifi.Client{
 		{ID: "client-A", IPv6: []string{"2001:DB8::A", "2001:DB8::1A"}},
 		{IPv6: []string{"2001:DB8::B"}},
+		{ID: "left", IP: "192.0.2.7"}, {ID: "right", IP: "192.0.2.7"},
 	}
 	eng := newTestEngine()
-	report := blast.Evaluate(blast.Input{Snapshot: &unifi.Snapshot{Clients: clients}})
-	eng.current.View = &PresentationModel{Blast: &report}
-	for _, cl := range clients {
-		eng.current.Clients = append(eng.current.Clients, ClientView{Client: cl})
-	}
+	eng.cfg, eng.snap.Clients = &config.Config{}, clients
+	eng.recomputeAndPublish(t.Context(), false, nil)
 	h := eng.testHandler(t)
 	const drawerA, drawerB = "host:ip/2001:DB8::A", "host:ip/2001:DB8::B"
+	const left, right = "host:ip/192.0.2.7/left", "host:ip/192.0.2.7/right"
 	for _, tc := range []struct{ id, key, entity string }{
 		{"2001:db8::a", "client-A", drawerA}, {"2001:db8::1a", "client-A", drawerA},
 		{"client-A", "client-A", drawerA}, {drawerA, "client-A", drawerA},
 		{"2001:db8::b", "2001:DB8::B", drawerB}, {drawerB, "2001:DB8::B", drawerB},
+		{left, "left", left}, {right, "right", right},
 	} {
+		if ent := eng.Snapshot().View.Entities[tc.entity]; ent == nil || ent.Kind != "host" {
+			t.Errorf("missing drawer %q", tc.entity)
+		}
 		var site blast.Report
 		getBlastJSON(t, h, "blast?host="+tc.id, "", http.StatusOK, &site)
 		if len(site.Cloud) != 1 || site.Cloud[0].Asset != tc.key {

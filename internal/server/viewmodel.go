@@ -149,7 +149,7 @@ type ServiceView struct {
 //	dev:<mac>
 //	port:<mac>/<portIdx>
 //	net:<id-or-name>
-//	host:<mac>  (or host:ip/<ip> when MAC absent)
+//	host:<mac>  (or host:ip/<ip> with a suffix for MAC-less collisions)
 //	rule:<idx>  (includes the finding's slice index and can shift between snapshots)
 //	wanfwd:<idx>  (an exposed forward with a matching finding)
 //	site  (owns findings without a gateway or a more specific subject)
@@ -1018,12 +1018,9 @@ func registerChildEntities(pm *PresentationModel, parent *Entity, children []pro
 func portEntityID(mac string, idx int) string {
 	return fmt.Sprintf("port:%s/%d", strings.ToLower(strings.TrimSpace(mac)), idx)
 }
-func hostEntityID(cl unifi.Client) string {
-	if m := strings.ToLower(strings.TrimSpace(cl.MAC)); m != "" {
-		return "host:" + m
-	}
-	return "host:ip/" + strings.TrimSpace(cl.PrimaryIP())
-}
+
+func hostEntityID(cl unifi.Client) string { return cl.HostEntityID() }
+
 func netEntityID(id, name string) string {
 	if strings.TrimSpace(id) != "" {
 		return "net:" + strings.TrimSpace(id)

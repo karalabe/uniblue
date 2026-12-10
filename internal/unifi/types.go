@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -483,6 +484,9 @@ func expandPortSpec(spec string, maxRange int) []int {
 // Client represents a connected endpoint on the local network as observed by
 // UniFi (laptops, servers, IoT appliances, cameras, etc.).
 type Client struct {
+	// drawerSuffix distinguishes records that share a MAC-less drawer address.
+	drawerSuffix string
+
 	// ID is the controller's inventory identifier when available.
 	ID string `json:"id,omitempty"`
 
@@ -581,6 +585,44 @@ func (s *Snapshot) SitePostureAnchor() Device {
 // IsVPNClient reports whether the client connects through a VPN tunnel.
 func (c Client) IsVPNClient() bool {
 	return c.ClientType == "vpn" || c.ClientType == "teleport"
+}
+
+// HostEntityID identifies the client's dashboard drawer.
+func (c Client) HostEntityID() string {
+	if mac := strings.ToLower(strings.TrimSpace(c.MAC)); mac != "" {
+		return "host:" + mac
+	}
+	return "host:ip/" + c.PrimaryIP() + c.drawerSuffix
+}
+
+// AssignHostDrawers qualifies colliding address-based IDs with the controller ID.
+// Rows without a unique controller ID use their position within the collision.
+func AssignHostDrawers(clients []Client) {
+	groups := make(map[string][]*Client)
+	for i := range clients {
+		c := &clients[i]
+		if strings.TrimSpace(c.MAC) == "" {
+			c.drawerSuffix = ""
+			ip := strings.ToLower(c.PrimaryIP())
+			groups[ip] = append(groups[ip], c)
+		}
+	}
+	for _, group := range groups {
+		if len(group) < 2 {
+			continue
+		}
+		counts := make(map[string]int)
+		for _, c := range group {
+			counts[strings.ToLower(c.ID)]++
+		}
+		for i, c := range group {
+			if c.ID != "" && counts[strings.ToLower(c.ID)] == 1 {
+				c.drawerSuffix = "/" + url.PathEscape(c.ID)
+			} else {
+				c.drawerSuffix = "/row/" + strconv.Itoa(i+1)
+			}
+		}
+	}
 }
 
 // DisplayName returns the most readable identifier available for a client,

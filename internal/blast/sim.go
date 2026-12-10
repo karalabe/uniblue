@@ -806,14 +806,10 @@ func (b *builder) simNodes() []SimNode {
 				local = "Open / guest Wi-Fi"
 			}
 		}
-		mac := strings.ToLower(strings.TrimSpace(cl.MAC))
-		entity := "host:" + mac
-		if mac == "" {
-			entity = "host:ip/" + strings.TrimSpace(cl.PrimaryIP())
-		}
+		entity := cl.HostEntityID()
 		name := cl.DisplayName()
 		if device != nil {
-			entity, name = "dev:"+mac, deviceLabel(*device)
+			entity, name = "dev:"+strings.ToLower(strings.TrimSpace(cl.MAC)), deviceLabel(*device)
 			role = strings.ToLower(cmp.Or(device.InfraRole(), "device"))
 			if cl.NetworkID == risk.GatewayNetworkID {
 				vlan, role = "Gateway & Mgmt", "gateway"

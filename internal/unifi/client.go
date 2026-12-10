@@ -718,6 +718,7 @@ func (c *Controller) FetchSnapshot(ctx context.Context) (*Snapshot, error) {
 		if observed := date.Load(); observed != nil {
 			snap.ControllerTime = *observed
 		}
+		AssignHostDrawers(snap.Clients)
 		SyncGuestAccessPolicies(snap)
 		// Refresh local addresses alongside inventory so DHCP changes reach every report consumer.
 		addrs, _ := net.InterfaceAddrs()

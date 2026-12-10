@@ -1376,9 +1376,13 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	currPorts := snapshotPortStates(snap, netCfg)
 	snap.Clients = filterOfflineWiredClients(snap.Clients, currPorts)
 	prevClients := make(map[string]unifi.Client)
+	prevDrawers := make(map[string]bool)
 	if prevSnap != nil {
 		for _, cl := range prevSnap.Clients {
 			prevClients[clientKey(cl)] = cl
+			if cl.MAC == "" {
+				prevDrawers[cl.HostEntityID()] = true
+			}
 		}
 	}
 
@@ -1387,6 +1391,11 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 	for _, cl := range snap.Clients {
 		k := clientKey(cl)
 		seenNow[k] = struct{}{}
+		if cl.MAC == "" {
+			id := cl.HostEntityID()
+			changed = changed || !prevDrawers[id]
+			delete(prevDrawers, id)
+		}
 
 		// Check whether a Wi-Fi client was merely sleeping within the leave grace window.
 		prev, existed := prevClients[k]
@@ -1438,6 +1447,7 @@ func (e *Engine) applySnapshotDelta(ctx context.Context, snap *unifi.Snapshot, n
 		}
 		delete(e.missingClients, k)
 	}
+	changed = changed || len(prevDrawers) != 0
 
 	maps.DeleteFunc(e.parkedScans, func(k string, _ hostScanTask) bool {
 		_, present := seenNow[k]
@@ -2647,6 +2657,7 @@ func (e *Engine) collectScanEvidence() *scanEvidence {
 		}
 	}
 	snap := &snapCopy
+	unifi.AssignHostDrawers(snap.Clients)
 
 	// IP-based consumers must resolve the observed endpoint to the same MAC in
 	// the inventory, profile and findings. Live rescans still use e.snap.
@@ -4480,6 +4491,9 @@ func filterOfflineWiredClients(clients []unifi.Client, ports map[string]portLive
 			}
 		}
 		out = append(out, cl)
+	}
+	if len(out) != len(clients) {
+		unifi.AssignHostDrawers(out)
 	}
 	return out
 }
