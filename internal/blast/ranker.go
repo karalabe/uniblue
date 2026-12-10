@@ -336,6 +336,8 @@ func (g *graph) rank(states [][]uint8) []Action {
 		}
 		if touched {
 			slices.Sort(g.actions[i].BreaksApproved)
+			slices.Sort(g.actions[i].Sources)
+			g.actions[i].Sources = slices.Compact(g.actions[i].Sources)
 			remaining = append(remaining, i)
 		}
 	}

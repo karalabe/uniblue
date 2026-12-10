@@ -15,6 +15,7 @@ import (
 	"time"
 
 	embedded "github.com/karalabe/uniblue/checks"
+	"github.com/karalabe/uniblue/internal/blast"
 	"github.com/karalabe/uniblue/internal/checks"
 	"github.com/karalabe/uniblue/internal/classify"
 	"github.com/karalabe/uniblue/internal/config"
@@ -2342,6 +2343,30 @@ assert.equal(humanReason({ref:"UB-UNIFI-GUEST-PREAUTH-BROAD", evidence:"Allows t
 assert.ok(isIndividualOverrideActionID("act:wifi-security:open:office"));
 assert.ok(isIndividualOverrideActionID("act:wifi-security:weak-cipher:office"));
 assert.equal(humanReason({ref:"UB-UNIFI-WIFI-OPEN", evidence:"Anyone in range can join."}, {}).why, "Anyone in range can join.");`)
+}
+
+// TestForwardActionAfterRestart keeps a forward's action while a restart leaves its table unread.
+func TestForwardActionAfterRestart(t *testing.T) {
+	const id = "act:wan-pf:rdp"
+	for _, tc := range []struct {
+		sources      []string
+		classic, nat bool
+	}{
+		{nil, false, true},                   // baseline saved without sources, classic table unread
+		{[]string{"nat-rules"}, true, false}, // custom NAT table unread
+	} {
+		prev := &risk.State{UpdatedAt: time.Now().UTC(), ScoringVersion: risk.CurrentScoringVersion,
+			Actions: map[string]string{id: "P1"}, ActionSources: map[string][]string{id: tc.sources}}
+		snap := &unifi.Snapshot{Visibility: &unifi.SiteVisibility{PortForwardsAvailable: tc.classic, NATRulesAvailable: tc.nat}}
+		var missed risk.Diff
+		prev.Actions, prev.ActionLastSeen, prev.ActionPeakAt, prev.CarriedActions, prev.ActionAssets, prev.KnownClientIPs = ApplyBlastActionsToDiff(&missed, prev, snap, blast.Report{}, nil, nil, true)
+		snap.Visibility.PortForwardsAvailable, snap.Visibility.NATRulesAvailable = true, true
+		var recovered risk.Diff
+		ApplyBlastActionsToDiff(&recovered, prev, snap, blast.Report{Actions: []blast.Action{{ID: id, HighestTierReduced: blast.P1}}}, nil, nil, true)
+		if len(missed.ResolvedActionIDs) != 0 || len(recovered.NewActions) != 0 {
+			t.Fatalf("sources %v: outage resolved=%v; recovery new=%v", tc.sources, missed.ResolvedActionIDs, recovered.NewActions)
+		}
+	}
 }
 
 // TestDNATDashboard follows the rule identity and per-uplink reach through the dashboard and topology.

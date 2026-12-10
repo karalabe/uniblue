@@ -776,6 +776,7 @@ func TestServeRecheckAfterRestart(t *testing.T) {
 		Probe: checks.ProbeSpec{Type: "http", Scheme: "https", Timeout: time.Second,
 			HTTPStepSpec: checks.HTTPStepSpec{Method: "GET", Path: "/status", Match: checks.MatchSpec{Status: []int{http.StatusOK}}}}}
 	key := fmt.Sprintf("status|%s|%d|ready", cl.MAC, port)
+	action := fmt.Sprintf("act:check:status:%s:tcp/%d", cl.MAC, port)
 	for _, prior := range []string{"none", "passive", "incomplete"} {
 		t.Run(prior, func(t *testing.T) {
 			cfg := config.Default()
@@ -785,6 +786,7 @@ func TestServeRecheckAfterRestart(t *testing.T) {
 			seen := time.Now().UTC().Add(-time.Hour)
 			if err := risk.SaveState(cfg.State.Path, &risk.State{ScoringVersion: risk.CurrentScoringVersion, UpdatedAt: seen,
 				Findings: map[string]checks.Severity{key: checks.SeverityHigh}, FindingLastSeen: map[string]time.Time{key: seen},
+				Actions: map[string]string{action: "P3"}, ActionLastSeen: map[string]time.Time{action: seen},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -835,7 +837,13 @@ func TestServeRecheckAfterRestart(t *testing.T) {
 					code == http.StatusOK && !state.FindingLastSeen[key].After(seen) {
 					t.Fatalf("status %d: stored severity %v, last seen %v", code, state.Findings[key], state.FindingLastSeen[key])
 				}
+				if (state.Actions[action] != "") != kept || code == http.StatusServiceUnavailable && !state.ActionLastSeen[action].Equal(seen) {
+					t.Errorf("status %d: finding retained=%t, action=%q, seen=%v", code, kept, state.Actions[action], state.ActionLastSeen[action])
+				}
 				for _, batch := range e.pendingWebhooks {
+					if slices.ContainsFunc(batch.diff.NewActions, func(a risk.ActionAlert) bool { return a.ID == action }) {
+						t.Errorf("status %d queued a duplicate new action for %s", code, key)
+					}
 					if slices.ContainsFunc(batch.diff.NewFindings, func(f checks.Finding) bool { return f.Key() == key }) {
 						t.Fatalf("status %d queued a duplicate new finding for %s", code, key)
 					}
@@ -4141,9 +4149,18 @@ func TestEngineActionBaselineUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	cl := unifi.Client{MAC: "02:00:00:00:00:0a", IP: "192.0.2.10", NetworkID: "lab", NetworkName: "Sensors"}
+	console := unifi.Client{MAC: "02:00:00:00:00:0b", IP: "192.0.2.11", NetworkID: "lab", NetworkName: "Sensors"}
 	publish := func(port int) {
-		e.snap = &unifi.Snapshot{Site: "test", Clients: []unifi.Client{cl},
-			Networks: []unifi.Network{{ID: "lab", Name: cl.NetworkName, VLAN: "20", ZoneName: "Internal"}}}
+		e.snap = &unifi.Snapshot{Site: "test", Clients: []unifi.Client{cl, console},
+			Visibility: &unifi.SiteVisibility{GatewayPoliciesAvailable: true, PortForwardsAvailable: true, NATRulesAvailable: true},
+			Networks:   []unifi.Network{{ID: "lab", Name: cl.NetworkName, VLAN: "20", ZoneName: "Internal"}}}
+		if port == 80 {
+			e.snap.Visibility.MissingFeeds = []string{"nat-rules (HTTP 503)"}
+		} else {
+			e.snap.NATRules = []unifi.NATRule{{Type: "DNAT", WANIngress: new(true), PortForward: unifi.PortForward{
+				Name: "rdp", Enabled: true, Proto: "tcp", DstPort: "3389", FwdPort: "3389", FwdIP: cl.IP}}}
+			e.snap.PortForwards = []unifi.PortForward{{ID: "console", Enabled: true, Proto: "tcp", DstPort: "5900", FwdPort: "5900", FwdIP: console.IP}}
+		}
 		e.profilesByMAC[cl.MAC] = probe.HostProfile{Client: cl}
 		e.findingsByMAC[cl.MAC] = []checks.Finding{{
 			CheckID: fmt.Sprintf("service-%d", port), Title: "Review service", Client: cl, Port: port, BaseSeverity: checks.SeverityHigh,
@@ -4153,13 +4170,15 @@ func TestEngineActionBaselineUpgrade(t *testing.T) {
 	publish(80)
 	st, err := risk.LoadState(cfg.State.Path)
 	id := "act:check:service-80:" + cl.MAC + ":tcp/80"
-	if err != nil || st == nil || st.ScoringVersion != risk.CurrentScoringVersion || st.Actions[id] == "" || st.ActionPeakAt[id].IsZero() || e.webhookSeq != 0 {
+	if err != nil || st == nil || st.ScoringVersion != risk.CurrentScoringVersion || !st.PendingNATUpgrade ||
+		st.Actions[id] == "" || st.ActionPeakAt[id].IsZero() || e.webhookSeq != 0 {
 		t.Fatalf("upgrade state=%+v err=%v queued=%d", st, err, e.webhookSeq)
 	}
 	publish(443)
 	select {
 	case d := <-delivered:
-		if len(d.NewActions) != 0 || e.prevRiskState.Actions["act:check:service-443:"+cl.MAC+":tcp/443"] != "P3" ||
+		if len(d.NewActions) != 1 || d.NewActions[0].ID != "act:wan-pf:console" || e.prevRiskState.Actions["act:wan-pf:rdp"] != "P1" ||
+			e.prevRiskState.Actions["act:check:service-443:"+cl.MAC+":tcp/443"] != "P3" ||
 			len(d.NewFindings) != 1 || d.NewFindings[0].EffectiveSeverity != checks.SeverityHigh || len(d.EscalatedFindings) != 0 {
 			t.Fatalf("new service diff = %+v", d)
 		}
@@ -4334,7 +4353,7 @@ func TestPatchActionCoverageAtWebhookThreshold(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rep.Actions[0].HighestTierReduced = tc.tier
 			d := risk.Diff{NewCVEs: tc.cves}
-			actions, seen, _, _, _, _ := ApplyBlastActionsToDiff(&d, nil, snap, rep, nil, tc.cves, true)
+			actions, seen, _, _, _, _ := ApplyBlastActionsToDiff(&d, nil, snap, rep, nil, nil, true)
 			has := func(id string) bool {
 				return slices.ContainsFunc(d.NewActions, func(a risk.ActionAlert) bool { return a.ID == id })
 			}
@@ -4344,7 +4363,7 @@ func TestPatchActionCoverageAtWebhookThreshold(t *testing.T) {
 			if tc.tier == blast.P2 {
 				prev := risk.State{ScoringVersion: risk.CurrentScoringVersion, Actions: actions, ActionLastSeen: seen}
 				rep.Actions[0].HighestTierReduced = blast.P1
-				ApplyBlastActionsToDiff(&d, &prev, snap, rep, nil, tc.cves, true)
+				ApplyBlastActionsToDiff(&d, &prev, snap, rep, nil, nil, true)
 				if len(d.EscalatedActions) != 1 || d.EscalatedActions[0].ID != patch.ID || d.EscalatedActions[0].Previous != "P2" {
 					t.Fatalf("patch exposure escalation = %+v", d)
 				}
@@ -4355,7 +4374,7 @@ func TestPatchActionCoverageAtWebhookThreshold(t *testing.T) {
 	bundle := "act:patch-product:web-server:" + strings.ToLower(cl.MAC)
 	rep.Actions[0] = blast.Action{ID: bundle, HighestTierReduced: blast.P2, Lane: blast.LaneFixNow}
 	d := risk.Diff{NewCVEs: []risk.CVEAlert{high}}
-	ApplyBlastActionsToDiff(&d, nil, snap, rep, nil, d.NewCVEs, true)
+	ApplyBlastActionsToDiff(&d, nil, snap, rep, nil, nil, true)
 	if len(d.NewActions) != 1 || d.NewActions[0].ID != other.ID || len(d.NewCVEs) != 1 {
 		t.Fatal(d)
 	}
@@ -4394,7 +4413,7 @@ func TestOverrideWebhookDiff(t *testing.T) {
 		var diff risk.Diff
 		diff.NewCVEs, next.ExactCVEs, next.ExactCVELastSeen = diffExactCVEs(prev, snap, nil, []cve.Match{match}, nil)
 		e.SuppressDiff(&diff, next, snap)
-		next.Actions, next.ActionLastSeen, next.ActionPeakAt, next.CarriedActions, next.ActionAssets, next.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prev, snap, report, nil, diff.NewCVEs, true)
+		next.Actions, next.ActionLastSeen, next.ActionPeakAt, next.CarriedActions, next.ActionAssets, next.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prev, snap, report, nil, next, true)
 		next.RiskOverrideBaselines = e.NextBaselines
 		if diff.HasAlerts(checks.SeverityHigh) != wantAlert || (wantAlert && len(diff.NewCVEs) != 1) || len(diff.NewActions) != 0 {
 			t.Fatalf("want alert=%t, got %+v", wantAlert, diff)

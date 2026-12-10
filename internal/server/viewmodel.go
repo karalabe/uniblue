@@ -717,7 +717,7 @@ func ActionAlertsFromBlast(actions []blast.Action) []risk.ActionAlert {
 			}
 		}
 		alerts = append(alerts, risk.ActionAlert{
-			ID: a.ID, Title: title, Reason: reason, Lane: string(a.Lane),
+			ID: a.ID, Title: title, Reason: reason, Lane: string(a.Lane), Sources: a.Sources,
 			Priority: priority, Severity: risk.ActionPrioritySeverity(priority),
 			Benefits: a.Benefits, AffectedAssets: a.AffectedAssets, HighProfile: a.HighProfile, BundledActions: a.BundledActions,
 		})
@@ -728,12 +728,12 @@ func ActionAlertsFromBlast(actions []blast.Action) []risk.ActionAlert {
 // ApplyBlastActionsToDiff adds action changes to the outbound diff and returns
 // the action baseline to persist. To avoid duplicate webhook alerts for the
 // same root cause, it suppresses new patch actions already covered by a
-// same-or-higher-severity CVE alert in newCVEs, and once an action baseline is
+// same-or-higher-severity CVE alert in the diff, and once an action baseline is
 // live (or on a fresh baseline), suppresses new/escalated findings covered by
 // an equally-or-more-severe blast action. A pre-existing baseline with no
 // action history keeps its finding alerts for the cycle in which actions are
 // first seeded.
-func ApplyBlastActionsToDiff(diff *risk.Diff, prev *risk.State, snap *unifi.Snapshot, blastRep blast.Report, probedHostKeys map[string]struct{}, newCVEs []risk.CVEAlert, cveMatched bool) (map[string]string, map[string]time.Time, map[string]time.Time, map[string]bool, map[string]map[string]time.Time, map[string]string) {
+func ApplyBlastActionsToDiff(diff *risk.Diff, prev *risk.State, snap *unifi.Snapshot, blastRep blast.Report, probedHostKeys map[string]struct{}, state *risk.State, cveMatched bool) (map[string]string, map[string]time.Time, map[string]time.Time, map[string]bool, map[string]map[string]time.Time, map[string]string) {
 	// A silenced remedy must also leave the retained action history. In particular,
 	// patch actions would otherwise survive the transient banner grace period.
 	if prev != nil && len(blastRep.SuppressedActions) > 0 {
@@ -754,26 +754,68 @@ func ApplyBlastActionsToDiff(diff *risk.Diff, prev *risk.State, snap *unifi.Snap
 		}
 		prev = &prior
 	}
-	alerts := ActionAlertsFromBlast(blastRep.Actions)
-	newActions, escalated, resolved, next, seen, peakAt, carried, assets, owners := risk.ComputeActionDiff(prev, snap, alerts, probedHostKeys, cveMatched)
-	// Unknown classic routes can mask the benefit of closing a known classic or DNAT forward
-	if prev != nil && snap != nil && snap.Visibility != nil && !snap.Visibility.PortForwardsAvailable && len(resolved) > 0 {
-		forward := func(id string) bool { return strings.HasPrefix(id, "act:wan-pf:") }
-		for _, a := range blastRep.Actions {
-			if _, lost := slices.BinarySearch(resolved, a.ID); !lost || a.HighestTierReduced != "" || !(forward(a.ID) || slices.ContainsFunc(a.BundledActions, forward)) {
+	held := make(map[string]bool)
+	// Baselines saved without sources name a check action only by its host and port
+	if state != nil && len(state.CarriedFindings) > 0 && snap != nil {
+		hosts := make(map[string]string, len(snap.Clients))
+		for _, cl := range snap.Clients {
+			hosts[config.CanonicalMAC(cmp.Or(cl.MAC, cl.IP))] = blastHostKey(cl)
+		}
+		for key := range state.CarriedFindings {
+			parts := strings.Split(key, "|")
+			if len(parts) < 3 {
 				continue
 			}
-			next[a.ID], seen[a.ID], peakAt[a.ID] = prev.Actions[a.ID], prev.ActionLastSeen[a.ID], prev.ActionPeakAt[a.ID]
-			if old := prev.ActionAssets[a.ID]; len(old) > 0 {
-				assets[a.ID] = maps.Clone(old)
+			if host := hosts[config.CanonicalMAC(parts[1])]; host != "" {
+				base, port := "act:check:"+parts[0]+":"+host+":", parts[2]
+				for _, service := range []string{port, port + ":udp", "tcp/" + port, "udp/" + port} {
+					held[base+service] = true
+				}
 			}
 		}
-		resolved = slices.DeleteFunc(resolved, func(id string) bool { return next[id] != "" })
+	}
+	if prev != nil && state != nil {
+		for id, sources := range prev.ActionSources {
+			held[id] = slices.ContainsFunc(sources, func(key string) bool { return state.CarriedFindings[key] })
+		}
+	}
+	// A restart forgets the forwarding tables, so an unread table cannot resolve its forwards
+	if prev != nil && snap != nil && snap.Visibility != nil {
+		forward := func(id string) bool { return strings.HasPrefix(id, "act:wan-pf:") }
+		unread := map[string]bool{"port-forwards": !snap.Visibility.PortForwardsAvailable, "nat-rules": !snap.Visibility.NATRulesAvailable}
+		for id := range prev.Actions {
+			sources := prev.ActionSources[id]
+			if forward(id) && (slices.ContainsFunc(sources, func(s string) bool { return unread[s] }) || len(sources) == 0 && (unread["port-forwards"] || unread["nat-rules"])) {
+				held[id] = true
+			}
+		}
+		// Unknown classic routes can mask the benefit of closing a known classic or DNAT forward
+		if unread["port-forwards"] {
+			for _, a := range blastRep.Actions {
+				if a.HighestTierReduced == "" && (forward(a.ID) || slices.ContainsFunc(a.BundledActions, forward)) {
+					held[a.ID] = true
+				}
+			}
+		}
+	}
+	alerts := ActionAlertsFromBlast(blastRep.Actions)
+	newActions, escalated, resolved, next, seen, peakAt, carried, assets, owners := risk.ComputeActionDiff(prev, snap, alerts, probedHostKeys, held, cveMatched)
+	if state != nil {
+		maps.DeleteFunc(state.ActionSources, func(id string, _ []string) bool { return next[id] == "" })
+		for _, a := range alerts {
+			if len(a.Sources) == 0 || len(a.BundledActions) > 0 || next[a.ID] == "" {
+				continue
+			}
+			if state.ActionSources == nil {
+				state.ActionSources = make(map[string][]string)
+			}
+			state.ActionSources[a.ID] = a.Sources
+		}
 	}
 	// Drop new patch actions that duplicate an exact CVE alert at equal or
 	// higher severity in this same diff.
-	if len(newCVEs) > 0 && len(newActions) > 0 {
-		patchSevs := alertedPatchIDs(snap, newCVEs)
+	if len(diff.NewCVEs) > 0 && len(newActions) > 0 {
+		patchSevs := alertedPatchIDs(snap, diff.NewCVEs)
 		newActions = slices.DeleteFunc(newActions, func(a risk.ActionAlert) bool {
 			sev, ok := patchSevs[strings.ToLower(a.ID)]
 			return ok && sev >= a.Severity

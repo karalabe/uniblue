@@ -956,7 +956,7 @@ func TestLegacyStateScoringVersionSilentRebaseline(t *testing.T) {
 	report := Evaluate(snap, findings, cfg)
 	diff := ComputeDiff(prev, snap, report, cfg)
 	next := BuildStateWithPrev(prev, snap, report, cfg, nil)
-	diff.NewActions, diff.EscalatedActions, diff.ResolvedActionIDs, next.Actions, next.ActionLastSeen, next.ActionPeakAt, next.CarriedActions, next.ActionAssets, next.KnownClientIPs = ComputeActionDiff(prev, snap, nil, nil, true)
+	diff.NewActions, diff.EscalatedActions, diff.ResolvedActionIDs, next.Actions, next.ActionLastSeen, next.ActionPeakAt, next.CarriedActions, next.ActionAssets, next.KnownClientIPs = ComputeActionDiff(prev, snap, nil, nil, nil, true)
 	if diff.HasAlerts(checks.SeverityInfo) || len(diff.ResolvedKeys)+len(diff.ResolvedActionIDs) != 0 || next.Findings[findings[0].Key()] != checks.SeverityHigh {
 		t.Fatalf("upgrade diff = %+v, findings = %v", diff, next.Findings)
 	}
@@ -968,7 +968,7 @@ func TestLegacyStateScoringVersionSilentRebaseline(t *testing.T) {
 		t.Fatalf("reloaded baseline = %+v, err = %v", prev, err)
 	}
 	action := ActionAlert{ID: "act:check:service:" + cl.MAC + ":23", Priority: "P3"}
-	diff.NewActions, _, _, prev.Actions, prev.ActionLastSeen, prev.ActionPeakAt, _, _, _ = ComputeActionDiff(prev, snap, []ActionAlert{action}, nil, true)
+	diff.NewActions, _, _, prev.Actions, prev.ActionLastSeen, prev.ActionPeakAt, _, _, _ = ComputeActionDiff(prev, snap, []ActionAlert{action}, nil, nil, true)
 	if len(diff.NewActions) != 1 || diff.NewActions[0].ID != action.ID || !diff.HasAlerts(checks.SeverityMedium) {
 		t.Fatalf("first action after empty seed = %+v", diff)
 	}
@@ -976,7 +976,7 @@ func TestLegacyStateScoringVersionSilentRebaseline(t *testing.T) {
 	findings[0].Client = snap.Clients[0]
 	report = Evaluate(snap, findings, cfg)
 	diff = ComputeDiff(prev, snap, report, cfg)
-	diff.NewActions, diff.EscalatedActions, diff.ResolvedActionIDs, _, _, _, _, _, _ = ComputeActionDiff(prev, snap, []ActionAlert{action}, nil, true)
+	diff.NewActions, diff.EscalatedActions, diff.ResolvedActionIDs, _, _, _, _, _, _ = ComputeActionDiff(prev, snap, []ActionAlert{action}, nil, nil, true)
 	if diff.HasAlerts(checks.SeverityInfo) || report.Findings[0].EffectiveSeverity != checks.SeverityHigh {
 		t.Fatalf("VLAN rename changed alerts or severity: %+v, %+v", diff, report.Findings)
 	}
@@ -1063,7 +1063,7 @@ func TestUnnamedDNATRemoval(t *testing.T) {
 func actionCycle(prev *State, snap *unifi.Snapshot, current []ActionAlert, probed map[string]struct{}, cveMatched bool) (*State, Diff) {
 	next := BuildStateWithPrev(prev, snap, Report{}, config.NetworkConfig{}, &ProbeCoverage{hosts: probed})
 	var d Diff
-	d.NewActions, d.EscalatedActions, d.ResolvedActionIDs, next.Actions, next.ActionLastSeen, next.ActionPeakAt, next.CarriedActions, next.ActionAssets, next.KnownClientIPs = ComputeActionDiff(prev, snap, current, probed, cveMatched)
+	d.NewActions, d.EscalatedActions, d.ResolvedActionIDs, next.Actions, next.ActionLastSeen, next.ActionPeakAt, next.CarriedActions, next.ActionAssets, next.KnownClientIPs = ComputeActionDiff(prev, snap, current, probed, nil, cveMatched)
 	return next, d
 }
 

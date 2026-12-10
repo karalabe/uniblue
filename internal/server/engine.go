@@ -2922,7 +2922,7 @@ func (e *Engine) publishAssessment(ctx context.Context, scan *scanEvidence, isFu
 		ApplyExactCVEsToDiff(&diff, prevRisk, nextState, snap, probedHostKeys, allCVEMatches, exactCVEs, cveMatched)
 		riskEval.SuppressDiff(&diff, nextState, snap)
 		nextState.RiskOverrideBaselines = riskEval.NextBaselines
-		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prevRisk, snap, blastRep, probedHostKeys, diff.NewCVEs, cveMatched)
+		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = ApplyBlastActionsToDiff(&diff, prevRisk, snap, blastRep, probedHostKeys, nextState, cveMatched)
 		if prevRisk != nil && !rebaselining {
 			for _, nf := range diff.NewFindings {
 				postEvents = append(postEvents, LiveEvent{

@@ -978,6 +978,7 @@ func (b *builder) lateral(pos risk.Position, from, to fact, dstID string, c risk
 
 type publication struct {
 	label        string
+	source       string
 	s            socket
 	entry        Entry
 	level        uint8
@@ -1043,6 +1044,7 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 			}
 			id := cmp.Or(c.DecisiveRuleID, c.DecisiveRuleName)
 			kind := c.PathKind
+			source := kind
 			entryLabel := "WAN " + strings.ToUpper(serviceName(s.proto, s.port))
 			label := b.assets[s.host].name
 			title := "Limit inbound internet rule " + cmp.Or(c.DecisiveRuleName, "for "+label)
@@ -1058,6 +1060,7 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 			switch kind {
 			case "port-forward":
 				kind = "wan-pf"
+				source = "port-forwards"
 				clean = clean && !b.anonymousSockets[s]
 				name := cmp.Or(c.DecisiveRuleName, "to "+label)
 				title = "Close port forward " + name
@@ -1082,6 +1085,7 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 						}
 					}
 					if pf.Kind == "dnat" {
+						source = "nat-rules"
 						title = "Review " + pf.Label() + " rule " + name
 					}
 					if pf.DstPort != "" {
@@ -1143,6 +1147,9 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 			actionID := "act:" + kind + ":" + id
 			_, existing := b.actionIDs[actionID]
 			act := b.action(actionID, title, why, lane, 1)
+			if kind == "wan-pf" {
+				b.actions[act].Sources = append(b.actions[act].Sources, source)
+			}
 			if !existing && mtls {
 				b.actions[act].priorityCap = P3
 			} else if !mtls {
@@ -1156,7 +1163,7 @@ func (b *builder) internet(a attachment, sockets []socket, groups map[fact][]pub
 				}
 			}
 			k := fact{consequence, a.host, "public access to " + serviceName(s.proto, s.port)}
-			groups[k] = append(groups[k], publication{label: entryLabel, s: s, entry: entry, level: level, action: act, expected: expected, outcomeLevel: outcomeLevel})
+			groups[k] = append(groups[k], publication{label: entryLabel, source: source, s: s, entry: entry, level: level, action: act, expected: expected, outcomeLevel: outcomeLevel})
 		}
 	}
 	return anyIngress || ingressUnknown
@@ -1177,6 +1184,7 @@ func (b *builder) linkPublications(groups map[fact][]publication) {
 			bundle = b.action("act:wan-service:"+host+":"+service, verb+" all public routes to "+b.assets[host].name+" on "+service, "Multiple routes publish this same service. Closing only one leaves it reachable through the others.", lane, 2)
 			for _, r := range routes {
 				b.addBundleMember(bundle, r.action)
+				b.actions[bundle].Sources = append(b.actions[bundle].Sources, r.source)
 				for _, name := range b.actions[r.action].BreaksApproved {
 					b.approved(bundle, name)
 				}

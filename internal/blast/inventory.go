@@ -456,6 +456,7 @@ func (b *builder) services() {
 					title += " (" + f.Title + ")"
 				}
 				a := b.action("act:check:"+f.CheckID+":"+host+":"+service, title, cmp.Or(f.Title, f.CheckID), LaneReduceExposure, 1)
+				b.actions[a].Sources = append(b.actions[a].Sources, f.Key())
 				cf := fact{consequence, host, serviceSettingPrefix + service + " - " + f.CheckID}
 				node := b.node(cf)
 				b.settingSeverity[node] = max(b.settingSeverity[node], f.BaseSeverity)
@@ -504,6 +505,7 @@ func (b *builder) services() {
 						title = "Restrict SNMP read access on " + name
 					}
 					a := b.action(id, title, reason, lane, 1)
+					b.actions[a].Sources = append(b.actions[a].Sources, f.Key())
 					b.grant(s, from, g, a)
 					if lane == LaneFixNow && c != nil {
 						bundles.record(b, from, s.port, checksByHost, f.CheckID)

@@ -1366,7 +1366,7 @@ func buildCycleState(prev *risk.State, cycle *scanResult, coverage *risk.ProbeCo
 		nextState.RiskOverrideBaselines = cycle.riskEval.NextBaselines
 	}
 	if cycle.blast != nil {
-		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = server.ApplyBlastActionsToDiff(diff, prev, snap, *cycle.blast, coverage.HostKeys(), diff.NewCVEs, cycle.cveLoaded)
+		nextState.Actions, nextState.ActionLastSeen, nextState.ActionPeakAt, nextState.CarriedActions, nextState.ActionAssets, nextState.KnownClientIPs = server.ApplyBlastActionsToDiff(diff, prev, snap, *cycle.blast, coverage.HostKeys(), nextState, cycle.cveLoaded)
 	}
 	return nextState
 }

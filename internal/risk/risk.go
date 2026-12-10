@@ -237,6 +237,9 @@ type State struct {
 	// Actions maps stable action IDs to their retained priority. An empty map records a seeded site.
 	Actions map[string]string `json:"actions"`
 
+	// ActionSources records the finding keys or WAN feeds behind each action.
+	ActionSources map[string][]string `json:"action_sources,omitempty"`
+
 	// ActionLastSeen records the most recent observation at any priority.
 	ActionLastSeen map[string]time.Time `json:"action_last_seen,omitempty"`
 
@@ -313,6 +316,8 @@ func (s *State) NeedsScoringRebaseline() bool {
 
 // ActionAlert describes a remediation whose priority is new or has increased.
 type ActionAlert struct {
+	// Sources lists the finding keys or WAN feeds behind this action.
+	Sources []string `json:"-"`
 	// ID identifies the remediation independently of its wording or queue position.
 	ID string `json:"id"`
 	// Title describes the change the operator can make.
@@ -938,6 +943,7 @@ func BuildStateWithPrev(prev *State, snap *unifi.Snapshot, report Report, netCfg
 			st.RiskOverrideBaselines[id] = baseline.Clone()
 		}
 		st.Actions = maps.Clone(prev.Actions)
+		st.ActionSources = maps.Clone(prev.ActionSources)
 		st.ActionLastSeen = maps.Clone(prev.ActionLastSeen)
 		st.ActionPeakAt = maps.Clone(prev.ActionPeakAt)
 		st.CarriedActions = maps.Clone(prev.CarriedActions)
@@ -1793,6 +1799,7 @@ func ComputeDiffWithProbed(prev *State, snap *unifi.Snapshot, report Report, net
 //   - probedHostKeys: hosts actively probed in this cycle (nil means probe
 //     coverage is unavailable, so the previous carry-forward flag decides
 //     retention for an online host).
+//   - held: action IDs whose source evidence or measured benefit is unavailable.
 //   - cveMatched: whether exact-version CVE matching ran in this cycle (when
 //     false, patch actions are carried forward rather than resolved).
 //
@@ -1817,6 +1824,7 @@ func ComputeActionDiff(
 	snap *unifi.Snapshot,
 	current []ActionAlert,
 	probedHostKeys map[string]struct{},
+	held map[string]bool,
 	cveMatched bool,
 ) (newActions, escalatedActions []ActionAlert, resolvedIDs []string, nextActions map[string]string, nextLastSeen, nextPeakAt map[string]time.Time, nextCarried map[string]bool, nextAssets map[string]map[string]time.Time, nextOwners map[string]string) {
 	now := time.Now().UTC()
@@ -1851,6 +1859,7 @@ func ComputeActionDiff(
 	activeHosts := activeClientHostSet(snap)
 	infraHosts := activeInfraHostSet(snap)
 	upgradeHosts := upgradeActionHosts(prev.UpgradeCarriedHosts, snap, now)
+	pendingFeeds := map[string]bool{"port-forwards": prev.PendingForwardUpgrade, "nat-rules": prev.PendingNATUpgrade}
 	aliases, migrated := previousWANServiceAliases(prev, byID, onlineOwners, now)
 	for _, a := range byID {
 		oldID := cmp.Or(aliases[a.ID], a.ID)
@@ -1861,11 +1870,16 @@ func ComputeActionDiff(
 				nextAssets[a.ID] = assets
 			}
 		}
+		// Seed only when every route behind the action needs its first clean table
+		pending := len(a.Sources) > 0
+		for _, source := range a.Sources {
+			pending = pending && pendingFeeds[source]
+		}
+		if seed || pending {
+			continue
+		}
 		old, exists := prev.Actions[oldID]
 		if !exists {
-			if seed {
-				continue
-			}
 			if _, marked := upgradeHosts[observationHostKey(ActionClientHost(a.ID))]; marked {
 				continue
 			}
@@ -1903,8 +1917,11 @@ func ComputeActionDiff(
 			}
 		}
 		if !keep {
-			resolvedIDs = append(resolvedIDs, id)
-			continue
+			if !held[id] {
+				resolvedIDs = append(resolvedIDs, id)
+				continue
+			}
+			assets = maps.Clone(prev.ActionAssets[id])
 		}
 		nextActions[id] = priority
 		nextLastSeen[id] = lastSeen
