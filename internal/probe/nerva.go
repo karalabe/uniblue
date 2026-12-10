@@ -266,7 +266,7 @@ func (f *Fingerprinter) enrichAlternatePorts(ctx context.Context, profiles []Hos
 					Banner:        b.Server,
 				}
 				if b.TLSExpired && b.TLSNotAfter != nil {
-					svc.Findings = []ServiceFinding{{ID: "tls-certificate-expired", Severity: "low", Evidence: "Leaf TLS certificate expired at " + b.TLSNotAfter.UTC().Format(time.RFC3339) + "."}}
+					svc.Findings = []ServiceFinding{{ID: "tls-certificate-expired", Severity: "low", Evidence: "Leaf TLS certificate expired on " + b.TLSNotAfter.UTC().Format("2006-01-02 at 15:04 UTC")}}
 				}
 				hp.Services = append(hp.Services, svc)
 				continue

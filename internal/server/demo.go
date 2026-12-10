@@ -729,7 +729,7 @@ func buildDemoDataset(now time.Time) (
 				{
 					Port: 443, Transport: "tcp", Protocol: "https", State: probe.ServiceStateObservedProtocol, TLS: true, Title: "TrueNAS SCALE",
 					Findings: []probe.ServiceFinding{
-						{ID: "tls-certificate-expired", Severity: "medium", Evidence: "Leaf TLS certificate expired 19 days ago"},
+						{ID: "tls-certificate-expired", Severity: "medium", Evidence: "Leaf TLS certificate expired on " + now.AddDate(0, 0, -19).UTC().Format("2006-01-02 at 15:04 UTC")},
 					},
 				},
 			},
