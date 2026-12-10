@@ -2289,8 +2289,7 @@ func probeFTPAnonymous(ctx context.Context, ip string, port int, obs *Observatio
 	}
 	defer conn.Close()
 
-	br := bufio.NewReader(io.LimitReader(conn, 4096))
-	code, greeting, ok := readFTPResponse(br, obs)
+	code, greeting, ok := readFTPResponse(conn, obs)
 	if !ok || code != 220 {
 		return "", false
 	}
@@ -2298,7 +2297,7 @@ func probeFTPAnonymous(ctx context.Context, ip string, port int, obs *Observatio
 	if _, err := io.WriteString(conn, "USER anonymous\r\n"); err != nil {
 		return "", false
 	}
-	code, _, ok = readFTPResponse(br, obs)
+	code, _, ok = readFTPResponse(conn, obs)
 	if !ok {
 		return "", false
 	}
@@ -2306,7 +2305,7 @@ func probeFTPAnonymous(ctx context.Context, ip string, port int, obs *Observatio
 		if _, err := io.WriteString(conn, "PASS uniblue@local\r\n"); err != nil {
 			return "", false
 		}
-		code, _, ok = readFTPResponse(br, obs)
+		code, _, ok = readFTPResponse(conn, obs)
 		if !ok {
 			return "", false
 		}
@@ -2321,8 +2320,9 @@ func probeFTPAnonymous(ctx context.Context, ip string, port int, obs *Observatio
 
 // readFTPResponse returns the numeric code and text of a complete reply line.
 // A read error or an exhausted reply budget leaves the check inconclusive.
-func readFTPResponse(br *bufio.Reader, obs *Observation) (int, string, bool) {
-	for range 16 {
+func readFTPResponse(conn io.Reader, obs *Observation) (int, string, bool) {
+	br := bufio.NewReader(io.LimitReader(conn, 16*1024))
+	for range 256 {
 		line, err := br.ReadString('\n')
 		if err != nil {
 			obs.incomplete = true

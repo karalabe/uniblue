@@ -990,7 +990,7 @@ func TestProtocolProbes(t *testing.T) {
 		}
 		portAnon, closeAnon := startMockTCP(t, func(conn net.Conn) {
 			br := bufio.NewReader(conn)
-			_, _ = io.WriteString(conn, "220 WiFi FTP Server Ready\r\n")
+			_, _ = io.WriteString(conn, "220-Welcome\r\n"+strings.Repeat("  Site policy and anonymous download information.\r\n", 100)+"220 WiFi FTP Server Ready\r\n")
 			_, _ = br.ReadString('\n')
 			_, _ = io.WriteString(conn, "331 Anonymous login ok\r\n")
 			_, _ = br.ReadString('\n')
@@ -998,8 +998,10 @@ func TestProtocolProbes(t *testing.T) {
 		})
 		defer closeAnon()
 
-		if _, ok := probeFTPAnonymous(context.Background(), "127.0.0.1", portAnon, &Observation{}); !ok {
-			t.Fatal("expected anonymous FTP to match")
+		chk := &Check{ID: "ftp", Preconditions: Preconditions{PortsAny: []int{portAnon}}, Probe: ProbeSpec{Type: "ftp-anon", Timeout: time.Second}}
+		hp := probe.HostProfile{Client: unifi.Client{IP: "127.0.0.1"}, OpenPorts: []int{portAnon}, ScannedAt: time.Now()}
+		if got := NewRunner([]*Check{chk}, 1).AssessHost(t.Context(), hp); len(got.Findings) != 1 || got.Findings[0].CheckID != "ftp" {
+			t.Fatalf("long FTP greeting: findings %v, unresolved %v", got.Findings, got.InconclusiveKeys)
 		}
 
 		portAuth, closeAuth := startMockTCP(t, func(conn net.Conn) {
